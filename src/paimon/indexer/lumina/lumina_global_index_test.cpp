@@ -341,6 +341,38 @@ TEST_P(LuminaGlobalIndexBackendTest, TestSimple) {
     }
 }
 
+TEST_F(LuminaGlobalIndexTest, TestNativeScoresAndCapabilities) {
+    ASSERT_TRUE(LuminaGlobalIndex(options_).SupportsVectorSearch());
+    ASSERT_FALSE(LuminaGlobalIndex(options_).SupportsFullTextSearch());
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(
+        data_type_, R"([[[2,0,0,0]], [[0,2,0,0]], [[-1,0,0,0]]])");
+    ASSERT_TRUE(data.ok()) << data.status();
+    struct MetricScores {
+        std::string metric;
+        VectorSearch::DistanceType distance_type;
+        std::vector<float> native;
+    };
+    for (const auto& [metric, distance_type, native] : std::vector<MetricScores>{
+             {"l2", VectorSearch::DistanceType::EUCLIDEAN, {0, 8, 9}},
+             {"cosine", VectorSearch::DistanceType::COSINE, {0, 1, 2}},
+             {"inner_product", VectorSearch::DistanceType::INNER_PRODUCT, {4, 0, -2}}}) {
+        SCOPED_TRACE(metric);
+        auto dir = paimon::test::UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto options = options_;
+        options["lumina.distance.metric"] = metric;
+        ASSERT_OK_AND_ASSIGN(GlobalIndexIOMeta meta,
+                             WriteGlobalIndex(dir->Str(), data_type_, options, *data, Range(0, 2)));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexReader> reader,
+                             CreateGlobalIndexReader(dir->Str(), data_type_, options, meta));
+        auto search = std::make_shared<VectorSearch>("f0", 3, std::vector<float>{2, 0, 0, 0},
+                                                     nullptr, nullptr, distance_type, options);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredGlobalIndexResult> result,
+                             reader->VisitVectorSearch(search));
+        CheckResult(result, {0, 1, 2}, native);
+    }
+}
+
 TEST_P(LuminaGlobalIndexBackendTest, TestWithFilter) {
     auto test_root_dir = paimon::test::UniqueTestDirectory::Create();
     ASSERT_TRUE(test_root_dir);

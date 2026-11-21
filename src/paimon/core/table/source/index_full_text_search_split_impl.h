@@ -38,8 +38,9 @@ class IndexFullTextSearchSplitImpl : public IndexFullTextSearchSplit {
  public:
     /// "PFTSPLT1" in ASCII.
     static constexpr int64_t MAGIC = 0x50465453504C5431L;
-    /// Version 2 adds scalar index files. Version 3 adds the planning schema ID.
-    static constexpr int32_t VERSION = 3;
+    /// Version 2 adds scalar index files. Version 3 adds the planning schema ID. Version 4 adds
+    /// the snapshot schema ID used to resolve snapshot-scoped options such as deletion vectors.
+    static constexpr int32_t VERSION = 4;
 
     /// Creates a split.
     /// @param snapshot_id       The snapshot the split is planned from.
@@ -62,6 +63,13 @@ class IndexFullTextSearchSplitImpl : public IndexFullTextSearchSplit {
         std::vector<Range> search_row_ranges,
         const std::vector<std::shared_ptr<IndexFileMeta>>& scalar_index_files,
         std::optional<int64_t> schema_id);
+
+    static Result<std::shared_ptr<IndexFullTextSearchSplitImpl>> Create(
+        int64_t snapshot_id, const std::string& column_name, int64_t row_range_start,
+        int64_t row_range_end, std::vector<std::shared_ptr<IndexFileMeta>> full_text_index_files,
+        std::vector<Range> search_row_ranges,
+        const std::vector<std::shared_ptr<IndexFileMeta>>& scalar_index_files,
+        std::optional<int64_t> schema_id, std::optional<int64_t> snapshot_schema_id);
 
     /// Checks that the global index range is ordered, non-negative and has a representable count.
     static Status CheckIndexFile(const std::shared_ptr<IndexFileMeta>& file, const char* kind);
@@ -98,6 +106,10 @@ class IndexFullTextSearchSplitImpl : public IndexFullTextSearchSplit {
         return schema_id_;
     }
 
+    std::optional<int64_t> SnapshotSchemaId() const {
+        return snapshot_schema_id_;
+    }
+
     bool operator==(const IndexFullTextSearchSplitImpl& other) const;
 
     std::string ToString() const;
@@ -108,7 +120,8 @@ class IndexFullTextSearchSplitImpl : public IndexFullTextSearchSplit {
                                  std::vector<std::shared_ptr<IndexFileMeta>> full_text_index_files,
                                  std::vector<Range> search_row_ranges,
                                  std::vector<std::shared_ptr<IndexFileMeta>> scalar_index_files,
-                                 std::optional<int64_t> schema_id)
+                                 std::optional<int64_t> schema_id,
+                                 std::optional<int64_t> snapshot_schema_id)
         : snapshot_id_(snapshot_id),
           column_name_(column_name),
           row_range_start_(row_range_start),
@@ -116,7 +129,8 @@ class IndexFullTextSearchSplitImpl : public IndexFullTextSearchSplit {
           full_text_index_files_(std::move(full_text_index_files)),
           search_row_ranges_(std::move(search_row_ranges)),
           scalar_index_files_(std::move(scalar_index_files)),
-          schema_id_(schema_id) {}
+          schema_id_(schema_id),
+          snapshot_schema_id_(snapshot_schema_id) {}
 
     int64_t snapshot_id_;
     std::string column_name_;
@@ -126,6 +140,7 @@ class IndexFullTextSearchSplitImpl : public IndexFullTextSearchSplit {
     std::vector<Range> search_row_ranges_;
     std::vector<std::shared_ptr<IndexFileMeta>> scalar_index_files_;
     std::optional<int64_t> schema_id_;
+    std::optional<int64_t> snapshot_schema_id_;
 };
 
 }  // namespace paimon

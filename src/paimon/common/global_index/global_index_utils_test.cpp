@@ -23,11 +23,14 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"
 #include "gtest/gtest.h"
+#include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/global_index/bitmap_scored_global_index_result.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/utils/range.h"
@@ -175,7 +178,66 @@ TEST_F(GlobalIndexUtilsTest, TestRowIdsOfAndWithin) {
     ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, Range(8, max_row_id)),
               RoaringBitmap64::From({10, max_row_id}));
     ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, Range(4, 6)), RoaringBitmap64());
+    ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, std::vector<Range>{}), RoaringBitmap64());
+    ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, {Range(3, 7)}),
+              RoaringBitmap64::From({3, 7}));
+    ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, {Range(0, 3), Range(4, 7)}),
+              RoaringBitmap64::From({0, 3, 7}));
+    ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, {Range(3, 3), Range(10, max_row_id)}),
+              RoaringBitmap64::From({3, 10, max_row_id}));
+    ASSERT_EQ(GlobalIndexUtils::RowIdsWithin(row_ids, {Range(0, 0), Range(7, 7), Range(10, 10)}),
+              RoaringBitmap64::From({0, 7, 10}));
     ASSERT_EQ(row_ids, RoaringBitmap64::From({0, 3, 7, 10, max_row_id}));
+
+    auto bitmap_result = std::make_shared<BitmapGlobalIndexResult>(row_ids);
+    ASSERT_OK_AND_ASSIGN(RoaringBitmap64 from_bitmap, GlobalIndexUtils::ToBitmap(bitmap_result));
+    ASSERT_EQ(from_bitmap, row_ids);
+
+    class VectorGlobalIndexResult : public GlobalIndexResult {
+     public:
+        explicit VectorGlobalIndexResult(std::vector<int64_t> ids) : ids_(std::move(ids)) {}
+        Result<bool> IsEmpty() const override {
+            return ids_.empty();
+        }
+        Result<std::unique_ptr<Iterator>> CreateIterator() const override {
+            class VectorIterator : public Iterator {
+             public:
+                explicit VectorIterator(const std::vector<int64_t>& ids) : ids_(ids) {}
+                bool HasNext() const override {
+                    return pos_ < ids_.size();
+                }
+                int64_t Next() override {
+                    return ids_[pos_++];
+                }
+
+             private:
+                const std::vector<int64_t>& ids_;
+                size_t pos_ = 0;
+            };
+            return std::make_unique<VectorIterator>(ids_);
+        }
+        Result<std::shared_ptr<GlobalIndexResult>> AddOffset(int64_t offset) override {
+            std::vector<int64_t> shifted = ids_;
+            for (int64_t& id : shifted) {
+                id += offset;
+            }
+            return std::make_shared<VectorGlobalIndexResult>(std::move(shifted));
+        }
+        std::string ToString() const override {
+            return "vector";
+        }
+
+     private:
+        std::vector<int64_t> ids_;
+    };
+    auto iter_result =
+        std::make_shared<VectorGlobalIndexResult>(std::vector<int64_t>{0, 3, max_row_id});
+    ASSERT_OK_AND_ASSIGN(RoaringBitmap64 from_iter, GlobalIndexUtils::ToBitmap(iter_result));
+    ASSERT_EQ(from_iter, RoaringBitmap64::From({0, 3, max_row_id}));
+    auto empty_iter_result = std::make_shared<VectorGlobalIndexResult>(std::vector<int64_t>{});
+    ASSERT_OK_AND_ASSIGN(RoaringBitmap64 from_empty_iter,
+                         GlobalIndexUtils::ToBitmap(empty_iter_result));
+    ASSERT_TRUE(from_empty_iter.IsEmpty());
 }
 
 }  // namespace paimon::test
