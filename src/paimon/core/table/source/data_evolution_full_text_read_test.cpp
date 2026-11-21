@@ -782,6 +782,10 @@ TEST_F(DataEvolutionFullTextReadTest, TestRejectsInvalidSplits) {
                                    /*index_field_id=*/1, std::nullopt, /*snapshot_id=*/2);
     ASSERT_NOK_WITH_MSG(read->Read({split, other_snapshot}),
                         "planned from snapshots 1 and 2 cannot be read together");
+    auto* evolution_read = dynamic_cast<DataEvolutionFullTextRead*>(read.get());
+    ASSERT_NE(evolution_read, nullptr);
+    ASSERT_NOK_WITH_MSG(evolution_read->Read({split}, BuildTestSnapshot(2)),
+                        "full-text search splits do not refer to the planned snapshot");
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<RawFullTextSearchSplitImpl> raw_split,
         RawFullTextSearchSplitImpl::Create(1, "content", kFakeIndexType, {Range(2, 3)}, 1, 0));
