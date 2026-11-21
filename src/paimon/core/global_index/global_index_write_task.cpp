@@ -58,9 +58,12 @@ Result<std::pair<std::shared_ptr<TableSchema>, CoreOptions>> LoadSchemaAndOption
     const std::string& table_path, std::optional<int64_t> schema_id,
     const std::map<std::string, std::string>& options,
     const std::shared_ptr<FileSystem>& file_system) {
+    PAIMON_ASSIGN_OR_RAISE(
+        std::string branch,
+        BranchManager::ResolveBranch(std::nullopt, options, std::nullopt, "global index write"));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
                            CoreOptions::ResolveFileSystem(options, file_system));
-    SchemaManager schema_manager(metadata_fs, table_path);
+    SchemaManager schema_manager(metadata_fs, table_path, branch);
     std::shared_ptr<TableSchema> table_schema;
     if (schema_id) {
         PAIMON_ASSIGN_OR_RAISE(table_schema, schema_manager.ReadSchema(*schema_id));
@@ -593,9 +596,17 @@ Result<std::shared_ptr<CommitMessage>> GlobalIndexWriteTask::WriteIndex(
                                       global_index_writer.get(), arrow_pool.get()));
 
     // generate commit message
+    std::shared_ptr<Bytes> source_meta;
+    if (core_options.DataEvolutionEnabled() && !indexer->SupportsFullTextSearch() &&
+        !indexer->SupportsVectorSearch() && data_split->SnapshotId() > 0) {
+        PAIMON_ASSIGN_OR_RAISE(
+            DataEvolutionIndexSourceMeta meta,
+            DataEvolutionIndexSourceMeta::Create(data_split->SnapshotId(), table_schema->Id()));
+        PAIMON_ASSIGN_OR_RAISE(source_meta, meta.Serialize(pool));
+    }
     return ToCommitMessage(index_type, field.Id(), range, global_index_io_metas,
                            data_split->Partition(), data_split->Bucket(), index_file_manager,
-                           extra_field_ids, nullptr, std::nullopt);
+                           extra_field_ids, std::move(source_meta), std::nullopt);
 }
 
 Status GlobalIndexWriteTask::DeleteCheckpoint(const std::string& table_path,
