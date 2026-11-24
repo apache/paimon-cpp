@@ -60,6 +60,7 @@
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/arrow/writer.h"
 #include "parquet/column_page.h"
 #include "parquet/file_reader.h"
 #include "parquet/properties.h"
@@ -80,8 +81,13 @@ class SyntheticOffsetIndex : public ::parquet::OffsetIndex {
         return pages_;
     }
 
+    const std::vector<int64_t>& unencoded_byte_array_data_bytes() const override {
+        return byte_array_sizes_;
+    }
+
  private:
     std::vector<::parquet::PageLocation> pages_;
+    std::vector<int64_t> byte_array_sizes_;
 };
 
 class SyntheticPageIndexReader : public ::parquet::RowGroupPageIndexReader {
@@ -113,32 +119,27 @@ class MockArrowFileReader : public ::parquet::arrow::FileReader {
     MOCK_METHOD(arrow::Status, GetSchema, (std::shared_ptr<arrow::Schema>*), (override));
     MOCK_METHOD(arrow::Status, ReadColumn, (int32_t, std::shared_ptr<arrow::ChunkedArray>*),
                 (override));
-    MOCK_METHOD(arrow::Status, GetRecordBatchReader, (std::unique_ptr<arrow::RecordBatchReader>*),
+    MOCK_METHOD(arrow::Result<std::unique_ptr<arrow::RecordBatchReader>>, GetRecordBatchReader, (),
                 (override));
-    MOCK_METHOD(arrow::Status, GetRecordBatchReader,
-                (const std::vector<int32_t>&, std::unique_ptr<arrow::RecordBatchReader>*),
-                (override));
-    MOCK_METHOD(arrow::Status, GetRecordBatchReader,
-                (const std::vector<int32_t>&, const std::vector<int32_t>&,
-                 std::unique_ptr<arrow::RecordBatchReader>*),
-                (override));
+    MOCK_METHOD(arrow::Result<std::unique_ptr<arrow::RecordBatchReader>>, GetRecordBatchReader,
+                (const std::vector<int32_t>&), (override));
+    MOCK_METHOD(arrow::Result<std::unique_ptr<arrow::RecordBatchReader>>, GetRecordBatchReader,
+                (const std::vector<int32_t>&, const std::vector<int32_t>&), (override));
     MOCK_METHOD(arrow::Result<std::function<arrow::Future<std::shared_ptr<arrow::RecordBatch>>()>>,
                 GetRecordBatchGenerator,
                 (std::shared_ptr<::parquet::arrow::FileReader>, const std::vector<int32_t>,
                  const std::vector<int32_t>, arrow::internal::Executor*, int64_t),
                 (override));
-    MOCK_METHOD(arrow::Status, ReadTable, (std::shared_ptr<arrow::Table>*), (override));
-    MOCK_METHOD(arrow::Status, ReadTable,
-                (const std::vector<int32_t>&, std::shared_ptr<arrow::Table>*), (override));
-    MOCK_METHOD(arrow::Status, ReadRowGroup,
-                (int32_t, const std::vector<int32_t>&, std::shared_ptr<arrow::Table>*), (override));
-    MOCK_METHOD(arrow::Status, ReadRowGroup, (int32_t, std::shared_ptr<arrow::Table>*), (override));
-    MOCK_METHOD(arrow::Status, ReadRowGroups,
-                (const std::vector<int32_t>&, const std::vector<int32_t>&,
-                 std::shared_ptr<arrow::Table>*),
-                (override));
-    MOCK_METHOD(arrow::Status, ReadRowGroups,
-                (const std::vector<int32_t>&, std::shared_ptr<arrow::Table>*), (override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>, ReadTable, (), (override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>, ReadTable,
+                (const std::vector<int32_t>&), (override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>, ReadRowGroup,
+                (int32_t, const std::vector<int32_t>&), (override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>, ReadRowGroup, (int32_t), (override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>, ReadRowGroups,
+                (const std::vector<int32_t>&, const std::vector<int32_t>&), (override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>, ReadRowGroups,
+                (const std::vector<int32_t>&), (override));
     MOCK_METHOD(arrow::Status, ScanContents, (std::vector<int32_t>, int32_t, int64_t*), (override));
     MOCK_METHOD(std::shared_ptr<::parquet::arrow::RowGroupReader>, RowGroup, (int32_t), (override));
     MOCK_METHOD(int32_t, num_row_groups, (), (const, override));
@@ -807,6 +808,54 @@ TEST_F(PageFilteredRowGroupReaderTest, StringColumnPageFilter) {
     ASSERT_TRUE(result);
     // Pages 2 (ccc_20..ccc_29) and 3 (ddd_30..ddd_39) should match.
     ASSERT_EQ(20, result->length());
+
+    const std::string large_file = dir_->Str() + "/large_string_filter.parquet";
+    arrow::LargeStringBuilder large_builder;
+    ASSERT_TRUE(large_builder.Reserve(40).ok());
+    for (int32_t i = 0; i < 40; ++i) {
+        ASSERT_TRUE(
+            large_builder.Append(prefixes[i / 10] + "_" + (i < 10 ? "0" : "") + std::to_string(i))
+                .ok());
+    }
+    auto large_array = large_builder.Finish().ValueOrDie();
+    auto large_schema = arrow::schema({arrow::field("val", arrow::large_utf8())});
+    auto large_batch = arrow::RecordBatch::Make(large_schema, 40, {large_array});
+    auto writer_props = ::parquet::WriterProperties::Builder()
+                            .write_batch_size(10)
+                            ->max_row_group_length(40)
+                            ->disable_dictionary()
+                            ->enable_write_page_index()
+                            ->data_pagesize(1)
+                            ->build();
+    auto arrow_props = ::parquet::ArrowWriterProperties::Builder().store_schema()->build();
+    auto output = arrow::io::FileOutputStream::Open(large_file).ValueOrDie();
+    auto writer = ::parquet::arrow::FileWriter::Open(*large_schema, arrow_pool_.get(), output,
+                                                     writer_props, arrow_props)
+                      .ValueOrDie();
+    ASSERT_TRUE(writer->WriteRecordBatch(*large_batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+    ASSERT_TRUE(output->Close().ok());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(large_file));
+    ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
+    auto stream = std::make_shared<ArrowInputStreamAdapter>(input, length, arrow_pool_);
+    std::unique_ptr<::parquet::arrow::FileReader> file_reader;
+    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get()).Value(&file_reader).ok());
+    auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
+    TargetRowGroup target(0, true, RowRanges(RowRanges::Range(20, 39)));
+    const auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
+        target, {0}, indexes, file_reader->parquet_reader());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
+                         PageFilteredRowGroupReader::ReadFilteredRowGroup(
+                             target, {0}, arrow::io::CacheOptions::Defaults(), false, page_ranges,
+                             40, indexes, arrow_pool_, file_reader.get()));
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE(batches->ReadNext(&batch).ok());
+    ASSERT_NE(nullptr, batch);
+    ASSERT_EQ(arrow::Type::LARGE_STRING, batch->column(0)->type_id());
+    ASSERT_TRUE(batch->column(0)->Equals(*large_array->Slice(20, 20)));
+    ASSERT_TRUE(batches->ReadNext(&batch).ok());
+    ASSERT_EQ(nullptr, batch);
 }
 
 /// Test: ComputePageRanges returns only matching page byte ranges.
@@ -1018,7 +1067,7 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingAlignsMisalignedChunksAcrossDeco
     ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
     auto stream = std::make_shared<ArrowInputStreamAdapter>(input, length, arrow_pool_);
     std::unique_ptr<::parquet::arrow::FileReader> file_reader;
-    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get(), &file_reader).ok());
+    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get()).Value(&file_reader).ok());
     auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
     const RowRanges ranges(
         {RowRanges::Range(2, 5), RowRanges::Range(10, 15), RowRanges::Range(19, 23)});
@@ -2006,7 +2055,7 @@ TEST_F(PageFilteredRowGroupReaderTest, InvalidOffsetIndexFallsBackWithoutChangin
     ASSERT_OK_AND_ASSIGN(int64_t length, in->Length());
     auto stream = std::make_shared<ArrowInputStreamAdapter>(in, length, arrow_pool_);
     std::unique_ptr<::parquet::arrow::FileReader> reader;
-    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get(), &reader).ok());
+    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get()).Value(&reader).ok());
     auto valid_index =
         reader->parquet_reader()->GetPageIndexReader()->RowGroup(0)->GetOffsetIndex(1);
     ASSERT_NE(nullptr, valid_index);
@@ -3030,7 +3079,7 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingBoundsDecodedMemoryAndPreservesR
         ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
         auto stream = std::make_shared<ArrowInputStreamAdapter>(input, length, read_pool);
         std::unique_ptr<::parquet::arrow::FileReader> file_reader;
-        ASSERT_TRUE(::parquet::arrow::OpenFile(stream, read_pool.get(), &file_reader).ok());
+        ASSERT_TRUE(::parquet::arrow::OpenFile(stream, read_pool.get()).Value(&file_reader).ok());
         auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
         TargetRowGroup target(0, true, ranges);
         const auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
@@ -3104,7 +3153,7 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingDefersLaterPageDecodeErrors) {
     ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
     auto stream = std::make_shared<ArrowInputStreamAdapter>(input, length, arrow_pool_);
     std::unique_ptr<::parquet::arrow::FileReader> original;
-    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get(), &original).ok());
+    ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get()).Value(&original).ok());
     auto index = original->parquet_reader()->GetPageIndexReader()->RowGroup(0)->GetOffsetIndex(1);
     ASSERT_NE(nullptr, index);
     ASSERT_EQ(10, index->page_locations().size());
@@ -3122,7 +3171,7 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingDefersLaterPageDecodeErrors) {
                                                   contents.size());
     auto corrupted = std::make_shared<arrow::io::BufferReader>(buffer);
     std::unique_ptr<::parquet::arrow::FileReader> file_reader;
-    ASSERT_TRUE(::parquet::arrow::OpenFile(corrupted, arrow_pool_.get(), &file_reader).ok());
+    ASSERT_TRUE(::parquet::arrow::OpenFile(corrupted, arrow_pool_.get()).Value(&file_reader).ok());
     auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
     TargetRowGroup target(0, true, RowRanges::CreateSingle(100));
     const auto ranges = PageFilteredRowGroupReader::ComputePageRanges(

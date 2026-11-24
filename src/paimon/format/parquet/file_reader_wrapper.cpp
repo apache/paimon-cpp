@@ -119,33 +119,34 @@ Result<std::unique_ptr<FileReaderWrapper>> FileReaderWrapper::Create(
         if (file_reader == nullptr) {
             return Status::Invalid("file reader wrapper create failed. file reader is nullptr");
         }
+        const auto metadata = file_reader->parquet_reader()->metadata();
+        const int32_t row_group_count = metadata->num_row_groups();
         std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges;
-        auto meta_data = file_reader->parquet_reader()->metadata();
-        // prepare [start_row_idx, end_row_idx) for all row groups
+        all_row_group_ranges.reserve(row_group_count);
+        TargetRowGroups all_target_row_groups;
+        all_target_row_groups.reserve(row_group_count);
         uint64_t start_row_idx = 0;
-        for (int32_t i = 0; i < meta_data->num_row_groups(); i++) {
-            uint64_t end_row_idx = start_row_idx + meta_data->RowGroup(i)->num_rows();
+        for (int32_t i = 0; i < row_group_count; i++) {
+            const uint64_t end_row_idx = start_row_idx + metadata->RowGroup(i)->num_rows();
             all_row_group_ranges.emplace_back(start_row_idx, end_row_idx);
+            if (start_row_idx < end_row_idx) {
+                all_target_row_groups.emplace_back(i, /*is_partially_matched=*/false, RowRanges());
+            }
             start_row_idx = end_row_idx;
         }
-        uint64_t num_rows = file_reader->parquet_reader()->metadata()->num_rows();
+        const uint64_t num_rows = metadata->num_rows();
         if (start_row_idx != num_rows) {
             assert(false);
             return Status::Invalid(fmt::format(
                 "unexpected error. row group ranges not match with num rows {}", num_rows));
         }
-        std::vector<int32_t> columns_indices =
-            arrow::internal::Iota(file_reader->parquet_reader()->metadata()->num_columns());
-        auto file_reader_wrapper = std::unique_ptr<FileReaderWrapper>(new FileReaderWrapper(
-            std::move(file_reader), all_row_group_ranges, num_rows, batch_size, pool));
+        std::vector<int32_t> column_indices = arrow::internal::Iota(metadata->num_columns());
+        auto file_reader_wrapper = std::unique_ptr<FileReaderWrapper>(
+            new FileReaderWrapper(std::move(file_reader), std::move(all_row_group_ranges), num_rows,
+                                  batch_size, std::move(pool)));
         file_reader_wrapper->enable_offset_index_cache_ = enable_offset_index_cache;
-        std::vector<TargetRowGroup> all_target_row_groups;
-        for (int32_t i = 0; i < file_reader_wrapper->GetNumberOfRowGroups(); i++) {
-            all_target_row_groups.emplace_back(/*rg_index=*/i, /*is_partially_matched=*/false,
-                                               /*ranges=*/RowRanges());
-        }
-        PAIMON_RETURN_NOT_OK(
-            file_reader_wrapper->PrepareForReadingLazy(all_target_row_groups, columns_indices));
+        PAIMON_RETURN_NOT_OK(file_reader_wrapper->PrepareForReadingLazy(
+            std::move(all_target_row_groups), std::move(column_indices)));
         return file_reader_wrapper;
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::Create")
@@ -176,10 +177,10 @@ Status FileReaderWrapper::Close() {
 
 FileReaderWrapper::FileReaderWrapper(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
-    const std::vector<std::pair<uint64_t, uint64_t>>& all_row_group_ranges, uint64_t num_rows,
+    std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges, uint64_t num_rows,
     int64_t batch_size, std::shared_ptr<::arrow::MemoryPool> pool)
     : file_reader_(std::move(file_reader)),
-      all_row_group_ranges_(all_row_group_ranges),
+      all_row_group_ranges_(std::move(all_row_group_ranges)),
       pool_(std::move(pool)),
       batch_size_(batch_size),
       num_rows_(num_rows) {}
@@ -254,8 +255,9 @@ Status FileReaderWrapper::SeekToRow(uint64_t row_number) {
                     }
                 }
                 if (!fully_matched_indices.empty()) {
-                    PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_->GetRecordBatchReader(
-                        fully_matched_indices, target_column_indices_, &batch_reader_));
+                    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+                        batch_reader_, file_reader_->GetRecordBatchReader(fully_matched_indices,
+                                                                          target_column_indices_));
                 } else {
                     batch_reader_.reset();
                 }
@@ -423,11 +425,23 @@ Result<std::vector<std::pair<uint64_t, uint64_t>>> FileReaderWrapper::GetRowGrou
     return row_group_ranges;
 }
 
-Status FileReaderWrapper::PrepareForReadingLazy(
-    const std::vector<TargetRowGroup>& target_row_groups,
-    const std::vector<int32_t>& column_indices) {
-    target_row_groups_ = target_row_groups;
-    target_column_indices_ = column_indices;
+void FileReaderWrapper::EraseEmptyRowGroups(TargetRowGroups* target_row_groups) const {
+    // Arrow skips empty row groups when producing batches.
+    std::erase_if(*target_row_groups, [this](const TargetRowGroup& target_rg) {
+        const int32_t rg_idx = target_rg.GetRowGroupIndex();
+        if (rg_idx < 0 || static_cast<size_t>(rg_idx) >= all_row_group_ranges_.size()) {
+            return false;
+        }
+        const auto& range = all_row_group_ranges_[rg_idx];
+        return range.first >= range.second;
+    });
+}
+
+Status FileReaderWrapper::PrepareForReadingLazy(TargetRowGroups target_row_groups,
+                                                std::vector<int32_t> column_indices) {
+    EraseEmptyRowGroups(&target_row_groups);
+    target_row_groups_ = std::move(target_row_groups);
+    target_column_indices_ = std::move(column_indices);
     reader_initialized_ = false;
     pending_start_idx_.reset();
     return Status::OK();
@@ -520,6 +534,7 @@ Status FileReaderWrapper::PrepareForReading(const std::vector<TargetRowGroup>& t
         current_page_filtered_reader_.reset();
         filtered_global_offset_ = 0;
         target_row_groups_ = target_row_groups;
+        EraseEmptyRowGroups(&target_row_groups_);
         target_column_indices_ = column_indices;
 
         // Find the first row group to read: skip read-range-excluded ones, and honor a
@@ -560,8 +575,9 @@ Status FileReaderWrapper::PrepareForReading(const std::vector<TargetRowGroup>& t
 
         // Create standard reader for fully-matched row groups.
         if (!fully_matched_row_groups.empty()) {
-            PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_->GetRecordBatchReader(
-                fully_matched_row_groups, column_indices, &batch_reader_));
+            PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+                batch_reader_,
+                file_reader_->GetRecordBatchReader(fully_matched_row_groups, column_indices));
         } else {
             batch_reader_.reset();
         }

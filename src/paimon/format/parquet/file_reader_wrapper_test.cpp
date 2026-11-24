@@ -34,6 +34,7 @@
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/io/caching.h"
+#include "arrow/io/file.h"
 #include "arrow/memory_pool.h"
 #include "fmt/format.h"
 #include "gtest/gtest.h"
@@ -53,6 +54,7 @@
 #include "paimon/record_batch.h"
 #include "paimon/testing/utils/testharness.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/arrow/writer.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
 #include "parquet/page_index.h"
@@ -252,6 +254,8 @@ class FileReaderWrapperTest : public ::testing::Test {
             builder.enable_write_page_index();
             builder.disable_dictionary();
             builder.data_pagesize(1);
+        } else {
+            builder.disable_write_page_index();
         }
         auto writer_properties = builder.build();
         ASSERT_OK_AND_ASSIGN(
@@ -438,6 +442,109 @@ TEST_F(FileReaderWrapperTest, Simple) {
     ASSERT_FALSE(record_batch);
     ASSERT_EQ(5500, reader_wrapper->GetNextRowToRead());
     ASSERT_EQ(5500, reader_wrapper->GetPreviousBatchFirstRowNumber().value());
+}
+
+TEST_F(FileReaderWrapperTest, SkipsEmptyRowGroups) {
+    const auto schema_pair = PrepareArrowSchema();
+    const auto& schema = schema_pair.first;
+    const auto& struct_type = schema_pair.second;
+    auto data = arrow::RecordBatch::FromStructArray(PrepareArray(struct_type, 4)).ValueOrDie();
+    auto write_file = [&](const std::string& path, const std::vector<int64_t>& row_counts) {
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        auto writer =
+            ::parquet::arrow::FileWriter::Open(*schema, arrow_pool_.get(), output).ValueOrDie();
+        int64_t offset = 0;
+        for (int64_t row_count : row_counts) {
+            ASSERT_OK(ToPaimonStatus(writer->NewBufferedRowGroup()));
+            if (row_count > 0) {
+                ASSERT_OK(
+                    ToPaimonStatus(writer->WriteRecordBatch(*data->Slice(offset, row_count))));
+                offset += row_count;
+            }
+        }
+        ASSERT_OK(ToPaimonStatus(writer->Close()));
+        ASSERT_OK(ToPaimonStatus(output->Close()));
+    };
+
+    const std::string file_path = PathUtil::JoinPath(dir_->Str(), "empty-row-groups.parquet");
+    ASSERT_NO_FATAL_FAILURE(write_file(file_path, {0, 2, 0, 2, 0}));
+
+    ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapper(file_path));
+    const std::vector<std::pair<uint64_t, uint64_t>> expected_ranges = {
+        {0, 0}, {0, 2}, {2, 2}, {2, 4}, {4, 4}};
+    ASSERT_EQ(expected_ranges, reader->GetAllRowGroupRanges());
+    for (int64_t first_row : {0, 2}) {
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+        ASSERT_TRUE(batch);
+        ASSERT_TRUE(batch->Equals(*data->Slice(first_row, 2)));
+        ASSERT_EQ(first_row, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(first_row + 2, reader->GetNextRowToRead());
+    }
+    ASSERT_OK_AND_ASSIGN(auto end, reader->Next());
+    ASSERT_FALSE(end);
+
+    ASSERT_OK(reader->SeekToRow(2));
+    ASSERT_OK_AND_ASSIGN(auto seeked_batch, reader->Next());
+    ASSERT_TRUE(seeked_batch);
+    ASSERT_TRUE(seeked_batch->Equals(*data->Slice(2, 2)));
+    ASSERT_EQ(2, reader->GetPreviousBatchFirstRowNumber().value());
+    ASSERT_EQ(4, reader->GetNextRowToRead());
+    ASSERT_OK_AND_ASSIGN(end, reader->Next());
+    ASSERT_FALSE(end);
+
+    TargetRowGroups all_groups;
+    for (int32_t i = 0; i < 5; ++i) {
+        all_groups.emplace_back(i, /*is_partially_matched=*/false, RowRanges());
+    }
+    ASSERT_OK(reader->PrepareForReading(all_groups, {0, 1, 2}));
+    for (int64_t first_row : {0, 2}) {
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+        ASSERT_TRUE(batch);
+        ASSERT_TRUE(batch->Equals(*data->Slice(first_row, 2)));
+        ASSERT_EQ(first_row, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(first_row + 2, reader->GetNextRowToRead());
+    }
+    ASSERT_OK_AND_ASSIGN(end, reader->Next());
+    ASSERT_FALSE(end);
+
+    ASSERT_OK(reader->PrepareForReadingLazy(all_groups, {0, 1, 2}));
+    ASSERT_OK(reader->SeekToRow(2));
+    ASSERT_OK_AND_ASSIGN(seeked_batch, reader->Next());
+    ASSERT_TRUE(seeked_batch);
+    ASSERT_TRUE(seeked_batch->Equals(*data->Slice(2, 2)));
+    ASSERT_EQ(2, reader->GetPreviousBatchFirstRowNumber().value());
+    ASSERT_EQ(4, reader->GetNextRowToRead());
+    ASSERT_OK_AND_ASSIGN(end, reader->Next());
+    ASSERT_FALSE(end);
+
+    auto batch_reader = reader->GetFileReader()->GetRecordBatchReader({0, 1, 2, 3, 4});
+    ASSERT_TRUE(batch_reader.ok()) << batch_reader.status().ToString();
+    for (int64_t first_row : {0, 2}) {
+        auto batch = (*batch_reader)->Next();
+        ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+        ASSERT_TRUE(*batch);
+        ASSERT_TRUE((*batch)->Equals(*data->Slice(first_row, 2)));
+    }
+    auto batch_end = (*batch_reader)->Next();
+    ASSERT_TRUE(batch_end.ok()) << batch_end.status().ToString();
+    ASSERT_FALSE(*batch_end);
+
+    auto empty_only_reader = reader->GetFileReader()->GetRecordBatchReader({0, 2, 4});
+    ASSERT_TRUE(empty_only_reader.ok()) << empty_only_reader.status().ToString();
+    auto empty_only_end = (*empty_only_reader)->Next();
+    ASSERT_TRUE(empty_only_end.ok()) << empty_only_end.status().ToString();
+    ASSERT_FALSE(*empty_only_end);
+
+    const std::string empty_file_path =
+        PathUtil::JoinPath(dir_->Str(), "only-empty-row-groups.parquet");
+    ASSERT_NO_FATAL_FAILURE(write_file(empty_file_path, {0, 0}));
+    ASSERT_OK_AND_ASSIGN(auto empty_wrapper, PrepareReaderWrapper(empty_file_path));
+    const std::vector<std::pair<uint64_t, uint64_t>> expected_empty_ranges = {{0, 0}, {0, 0}};
+    ASSERT_EQ(expected_empty_ranges, empty_wrapper->GetAllRowGroupRanges());
+    ASSERT_EQ(0, empty_wrapper->GetNumberOfRows());
+    ASSERT_OK_AND_ASSIGN(auto empty_wrapper_end, empty_wrapper->Next());
+    ASSERT_FALSE(empty_wrapper_end);
+    ASSERT_EQ(0, empty_wrapper->GetNextRowToRead());
 }
 
 /// The prefetch framework always issues SeekToRow right after SetReadRanges, while the

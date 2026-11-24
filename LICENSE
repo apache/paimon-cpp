@@ -327,7 +327,6 @@ This product includes code from Apache Arrow.
     - include/paimon/string_builder.h
     - src/paimon/common/utils/status.cpp
     - src/paimon/common/utils/status_test.cpp
-  * Arrow C Data Interface in include/paimon/arrow/abi.h
 * Build support utilities:
   * build_support/asan-suppressions.txt
   * build_support/get-upstream-commit.sh
@@ -353,6 +352,7 @@ This product includes code from Apache Arrow.
   * third_party/versions.txt
 * Upstream source patches:
   * cmake_modules/arrow.diff
+  * cmake_modules/arrow_backports.diff
 
 Copyright: 2016-2024 The Apache Software Foundation.
 Home page: https://arrow.apache.org/

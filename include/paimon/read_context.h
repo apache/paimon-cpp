@@ -25,7 +25,6 @@
 #include <string>
 #include <vector>
 
-#include "arrow/c/abi.h"
 #include "paimon/cache/cache.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/predicate/predicate.h"
@@ -33,6 +32,8 @@
 #include "paimon/type_fwd.h"
 #include "paimon/utils/prefetch_cache_config.h"
 #include "paimon/visibility.h"
+
+struct ArrowSchema;
 
 namespace paimon {
 class Catalog;
@@ -192,9 +193,7 @@ class PAIMON_EXPORT ReadContext {
     }
 
     /// Whether a read schema (C ArrowSchema) for nested column pruning was provided.
-    bool HasReadSchema() const {
-        return read_schema_ != nullptr && read_schema_->release != nullptr;
-    }
+    bool HasReadSchema() const;
 
     /// Get the read schema as a mutable C ArrowSchema pointer.
     /// ImportSchema will consume (release) the schema content.
