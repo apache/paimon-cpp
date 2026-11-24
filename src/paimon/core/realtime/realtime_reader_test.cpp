@@ -23,7 +23,7 @@
 #include <optional>
 #include <utility>
 
-#include "paimon/arrow/abi.h"
+#include "arrow/c/abi.h"
 #include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {

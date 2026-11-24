@@ -795,6 +795,72 @@ TEST_F(ParquetFileBatchReaderTest, TestNextBatchWithDictionary) {
     };
     check_result(true);
     check_result(false);
+
+    {
+        constexpr int32_t kRowCount = 2500;
+        arrow::StringBuilder non_null_builder;
+        arrow::StringBuilder mixed_null_builder;
+        arrow::BinaryBuilder all_null_builder;
+        ASSERT_TRUE(non_null_builder.Reserve(kRowCount).ok());
+        ASSERT_TRUE(mixed_null_builder.Reserve(kRowCount).ok());
+        ASSERT_TRUE(all_null_builder.Reserve(kRowCount).ok());
+        for (int32_t i = 0; i < kRowCount; ++i) {
+            const std::string val = "dict_val_" + std::to_string(i % 16);
+            ASSERT_TRUE(non_null_builder.Append(val).ok());
+            if (i % 7 == 0) {
+                ASSERT_TRUE(mixed_null_builder.AppendNull().ok());
+            } else {
+                ASSERT_TRUE(mixed_null_builder.Append(val).ok());
+            }
+            ASSERT_TRUE(all_null_builder.AppendNull().ok());
+        }
+        auto non_null_col = non_null_builder.Finish().ValueOrDie();
+        auto mixed_null_col = mixed_null_builder.Finish().ValueOrDie();
+        auto all_null_col = all_null_builder.Finish().ValueOrDie();
+        arrow::FieldVector dense_fields = {
+            arrow::field("non_null_str", arrow::utf8(), /*nullable=*/false),
+            arrow::field("nullable_no_null_str", arrow::utf8()),
+            arrow::field("mixed_null_str", arrow::utf8()),
+            arrow::field("all_null_bin", arrow::binary())};
+        auto dense_schema = arrow::schema(dense_fields);
+        auto dense_array =
+            arrow::StructArray::Make({non_null_col, non_null_col, mixed_null_col, all_null_col},
+                                     dense_fields)
+                .ValueOrDie();
+        const std::string dense_path = PathUtil::JoinPath(dir_->Str(), "dense_dict_batch.parquet");
+        WriteArray(dense_path, dense_array, dense_schema, /*write_batch_size=*/kRowCount,
+                   /*enable_dictionary=*/true, /*max_row_group_length=*/kRowCount);
+
+        auto metadata_file =
+            arrow::io::ReadableFile::Open(dense_path, arrow::default_memory_pool());
+        ASSERT_TRUE(metadata_file.ok());
+        std::unique_ptr<::parquet::arrow::FileReader> metadata_reader;
+        ASSERT_TRUE(
+            ::parquet::arrow::OpenFile(metadata_file.ValueOrDie(), arrow::default_memory_pool())
+                .Value(&metadata_reader)
+                .ok());
+        auto metadata = metadata_reader->parquet_reader()->metadata();
+        auto row_group = metadata->RowGroup(0);
+        ASSERT_EQ(0, metadata->schema()->Column(0)->max_definition_level());
+        ASSERT_EQ(1, metadata->schema()->Column(1)->max_definition_level());
+        ASSERT_TRUE(row_group->ColumnChunk(0)->has_dictionary_page());
+        ASSERT_TRUE(row_group->ColumnChunk(1)->has_dictionary_page());
+        ASSERT_TRUE(row_group->ColumnChunk(2)->has_dictionary_page());
+
+        auto batch_reader = PrepareParquetFileBatchReader(dense_path, dense_schema,
+                                                          /*predicate=*/nullptr,
+                                                          /*selection_bitmap=*/std::nullopt,
+                                                          /*batch_size=*/kRowCount);
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<arrow::ChunkedArray> dense_result,
+            paimon::test::ReadResultCollector::CollectResult(std::move(batch_reader)));
+        ASSERT_EQ(1, dense_result->num_chunks());
+        auto result_struct = checked_pointer_cast<arrow::StructArray>(dense_result->chunk(0));
+        ASSERT_TRUE(result_struct->field(0)->Equals(*non_null_col));
+        ASSERT_TRUE(result_struct->field(1)->Equals(*non_null_col));
+        ASSERT_TRUE(result_struct->field(2)->Equals(*mixed_null_col));
+        ASSERT_TRUE(result_struct->field(3)->Equals(*all_null_col));
+    }
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArrowSchema) {
@@ -2357,8 +2423,8 @@ TEST_F(ParquetFileBatchReaderTest, TestDictionaryPassthroughSkipsFallbackToPlain
     auto metadata_file = arrow::io::ReadableFile::Open(file_path, arrow::default_memory_pool());
     ASSERT_TRUE(metadata_file.ok());
     std::unique_ptr<::parquet::arrow::FileReader> metadata_reader;
-    ASSERT_TRUE(::parquet::arrow::OpenFile(metadata_file.ValueOrDie(), arrow::default_memory_pool(),
-                                           &metadata_reader)
+    ASSERT_TRUE(::parquet::arrow::OpenFile(metadata_file.ValueOrDie(), arrow::default_memory_pool())
+                    .Value(&metadata_reader)
                     .ok());
     std::unique_ptr<::parquet::ColumnChunkMetaData> column_chunk =
         metadata_reader->parquet_reader()->metadata()->RowGroup(0)->ColumnChunk(0);
@@ -2453,8 +2519,8 @@ TEST_F(ParquetFileBatchReaderTest, TestDictionaryPassthroughRequiresEveryRowGrou
     auto metadata_file = arrow::io::ReadableFile::Open(file_path, arrow::default_memory_pool());
     ASSERT_TRUE(metadata_file.ok());
     std::unique_ptr<::parquet::arrow::FileReader> metadata_reader;
-    ASSERT_TRUE(::parquet::arrow::OpenFile(metadata_file.ValueOrDie(), arrow::default_memory_pool(),
-                                           &metadata_reader)
+    ASSERT_TRUE(::parquet::arrow::OpenFile(metadata_file.ValueOrDie(), arrow::default_memory_pool())
+                    .Value(&metadata_reader)
                     .ok());
     std::shared_ptr<::parquet::FileMetaData> metadata =
         metadata_reader->parquet_reader()->metadata();

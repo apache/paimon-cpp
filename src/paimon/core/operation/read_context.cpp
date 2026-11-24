@@ -94,6 +94,10 @@ ReadContext::~ReadContext() {
     }
 }
 
+bool ReadContext::HasReadSchema() const {
+    return read_schema_ != nullptr && read_schema_->release != nullptr;
+}
+
 void ReadContext::SetReadSchema(std::unique_ptr<ArrowSchema> schema) {
     if (schema && schema->release) {
         if (schema.get() == read_schema_.get()) {

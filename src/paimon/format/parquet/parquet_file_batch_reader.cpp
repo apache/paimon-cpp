@@ -464,7 +464,8 @@ Status ParquetFileBatchReader::SetReadSchema(
                              target_row_groups.size());
 
         PAIMON_RETURN_NOT_OK(UpdateAllTargetRowRanges(target_row_groups));
-        PAIMON_RETURN_NOT_OK(reader_->PrepareForReadingLazy(target_row_groups, column_indices));
+        PAIMON_RETURN_NOT_OK(reader_->PrepareForReadingLazy(std::move(target_row_groups),
+                                                            std::move(column_indices)));
         PAIMON_RETURN_NOT_OK(reader_->ApplyReadRanges(read_ranges_));
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("ParquetFileBatchReader::SetReadSchema")
