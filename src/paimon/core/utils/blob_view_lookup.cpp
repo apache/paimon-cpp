@@ -28,6 +28,7 @@
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
 #include "paimon/catalog/catalog.h"
+#include "paimon/common/data/video_frame_descriptor.h"
 #include "paimon/common/executor/future.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -252,10 +253,10 @@ Status BlobViewLookup::ExtractBlobDescriptors(const Identifier& identifier,
                 std::string_view bytes = binary_array->GetView(row);
                 PAIMON_ASSIGN_OR_RAISE(bool is_descriptor, BlobDescriptor::IsBlobDescriptor(
                                                                bytes.data(), bytes.size()));
-                if (!is_descriptor) {
+                if (!is_descriptor && !VideoFrameDescriptor::HasMagic(bytes.data(), bytes.size())) {
                     return Status::Invalid(
-                        "requires blob field value to be a serialized BlobDescriptor in source "
-                        "table.");
+                        "requires a serialized BlobDescriptor or VideoFrameDescriptor in the "
+                        "source table.");
                 }
                 auto descriptor_bytes = std::make_shared<Bytes>(bytes.size(), pool.get());
                 std::memcpy(descriptor_bytes->data(), bytes.data(), bytes.size());

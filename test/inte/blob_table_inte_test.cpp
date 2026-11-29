@@ -4644,6 +4644,92 @@ TEST_P(BlobTableInteTest, TestBlobViewFieldWithUpstreamDescriptorBlob) {
         << "expected:" << expected_with_rk->ToString();
 }
 
+TEST_P(BlobTableInteTest, TestBlobViewFieldWithUpstreamVideo) {
+    if (GetParam() == "mosaic") {
+        GTEST_SKIP() << "Mosaic does not support inline BLOB view fields";
+    }
+    const auto downstream_fields = CreateBlobViewTable(/*deletion_vectors_enabled=*/false);
+    const std::string downstream_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+    const Identifier upstream_identifier("foo", "video_source");
+    const arrow::FieldVector upstream_fields = {downstream_fields[0],
+                                                BlobUtils::ToArrowField("video", true)};
+    const std::map<std::string, std::string> upstream_options = {
+        {Options::FILE_FORMAT, GetParam()},
+        {Options::FILE_SYSTEM, "local"},
+        {Options::BUCKET, "-1"},
+        {Options::ROW_TRACKING_ENABLED, "true"},
+        {Options::DATA_EVOLUTION_ENABLED, "true"},
+        {BlobDefs::kVideoFrameFieldOption, "video"}};
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Catalog> catalog, Catalog::Create(dir_->Str(), {}));
+    ArrowSchema upstream_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*arrow::schema(upstream_fields), &upstream_schema).ok());
+    ASSERT_OK(catalog->CreateTable(upstream_identifier, &upstream_schema, {}, {}, upstream_options,
+                                   /*ignore_if_exists=*/false));
+    ASSERT_OK_AND_ASSIGN(std::string upstream_path, catalog->GetTableLocation(upstream_identifier));
+
+    auto id_rows = checked_pointer_cast<arrow::StructArray>(
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({upstream_fields[0]}),
+                                                  "[[10], [20]]")
+            .ValueOrDie());
+    ASSERT_OK_AND_ASSIGN(auto upstream_messages, WriteArray(upstream_path, {}, {"f0"}, {id_rows}));
+    ASSERT_EQ(upstream_messages.size(), 1);
+    auto upstream_message = std::dynamic_pointer_cast<CommitMessageImpl>(upstream_messages[0]);
+    ASSERT_TRUE(upstream_message);
+    auto& new_files = upstream_message->data_increment_.new_files_;
+    ASSERT_EQ(new_files.size(), 1);
+
+    // Attach a Java-written video alongside the data file so the upstream catalog scan sees it.
+    ASSERT_OK_AND_ASSIGN(std::string video, ReadJavaVideoFixture("video-v1-moov.hex"));
+    const std::string video_name = "frames.video";
+    auto fs = dir_->GetFileSystem();
+    ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(upstream_path, "bucket-0/" + video_name), video,
+                            /*overwrite=*/false));
+    const auto& data_file = new_files[0];
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataFileMeta> video_file,
+                         DataFileMeta::ForAppend(
+                             video_name, video.size(), /*row_count=*/2, SimpleStats::EmptyStats(),
+                             data_file->min_sequence_number, data_file->max_sequence_number,
+                             data_file->schema_id, FileSource::Append(), std::nullopt, std::nullopt,
+                             std::nullopt, std::vector<std::string>{"video"}));
+    new_files.push_back(std::move(video_file));
+    ASSERT_OK(Commit(upstream_path, upstream_messages));
+
+    arrow::LargeBinaryBuilder view_builder;
+    for (const int64_t row_id : {1, 0}) {
+        BlobViewStruct view(upstream_identifier, /*field_id=*/1, row_id);
+        ASSERT_OK_AND_ASSIGN(PAIMON_UNIQUE_PTR<Bytes> bytes, view.Serialize(pool_));
+        ASSERT_TRUE(view_builder.Append(bytes->data(), bytes->size()).ok());
+    }
+    std::shared_ptr<arrow::Array> view_array;
+    ASSERT_TRUE(view_builder.Finish(&view_array).ok());
+    auto downstream_rows =
+        arrow::StructArray::Make({id_rows->field(0), view_array}, downstream_fields).ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto downstream_messages,
+                         WriteArray(downstream_path, {}, {"f0", "view"}, {downstream_rows}));
+    ASSERT_OK(Commit(downstream_path, downstream_messages));
+
+    ASSERT_OK_AND_ASSIGN(auto result, ScanAndReadResult(downstream_path, {"view"}));
+    ASSERT_TRUE(result);
+    auto rows =
+        checked_pointer_cast<arrow::StructArray>(arrow::Concatenate(result->chunks()).ValueOrDie());
+    ASSERT_EQ(rows->length(), 2);
+    auto views = checked_pointer_cast<arrow::LargeBinaryArray>(rows->GetFieldByName("view"));
+    ASSERT_TRUE(views);
+    for (int64_t row = 0; row < views->length(); ++row) {
+        ASSERT_FALSE(views->IsNull(row));
+        const std::string_view bytes = views->GetView(row);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<Blob> frame,
+                             Blob::FromDescriptor(bytes.data(), bytes.size()));
+        ASSERT_TRUE(frame->IsVideoFrame());
+        ASSERT_EQ(frame->FrameIndex(), 8 - row);
+        ASSERT_EQ(frame->MoovOffset(), 16);
+        ASSERT_EQ(frame->MoovLength(), 8);
+        ASSERT_OK_AND_ASSIGN(auto payload, frame->ToData(fs, pool_));
+        ASSERT_EQ(std::string_view(payload->data(), payload->size()),
+                  std::string_view(video).substr(0, 24));
+    }
+}
+
 TEST_P(BlobTableInteTest, TestBlobViewFieldWithMultipleUpstreamTables) {
     auto file_format = GetParam();
     if (file_format == "avro" || file_format == "mosaic") {
