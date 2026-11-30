@@ -72,6 +72,17 @@ static inline const char PARQUET_READ_CACHE_OPTION_HOLE_SIZE_LIMIT[] =
     "parquet.read.cache-option.hole-size-limit";
 static inline const char PARQUET_READ_CACHE_OPTION_RANGE_SIZE_LIMIT[] =
     "parquet.read.cache-option.range-size-limit";
+// Soft byte budget for projected Parquet data buffered or in flight per reader. When positive, at
+// least the current row group is prefetched even if it exceeds this budget; subsequent row groups
+// are prefetched only while within budget. Zero disables the prefetch window.
+static inline const char PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT[] =
+    "parquet.read.cache-option.window-size-limit";
+static constexpr int64_t DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT = 128 * 1024 * 1024;
+// Maximum number of subsequent row groups to prefetch beyond the current row group.
+// Zero disables lookahead beyond the current row group.
+static inline const char PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS[] =
+    "parquet.read.cache-option.prefetch-row-groups";
+static constexpr int64_t DEFAULT_PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS = 1;
 // Strategy for refining row ranges using the selection bitmap produced by pushed-down
 // predicates. Two options:
 //   * "coalesce" (default): build row-level ranges from the bitmap, then merge nearby
