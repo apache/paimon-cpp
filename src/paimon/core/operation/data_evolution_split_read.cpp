@@ -1302,9 +1302,9 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
                                           selected_ranges);
             if (!file_ranges.empty()) {
                 BlobFallbackBatchReader::Segment segment;
-                segment.open_file = [open_file, file, ranges = std::move(file_ranges)](
+                segment.open_file = [open_file, file_meta = file, ranges = std::move(file_ranges)](
                                         std::shared_ptr<BlobReadContext>* context) {
-                    return open_file(file, ranges, context);
+                    return open_file(file_meta, ranges, context);
                 };
                 segments.push_back(std::move(segment));
             }
