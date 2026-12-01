@@ -63,6 +63,10 @@ class FieldMappingBuilder {
     Result<std::unique_ptr<FieldMapping>> CreateFieldMapping(
         const std::shared_ptr<arrow::Schema>& data_schema) const;
 
+    /// Maps the predicate to physical fields for pushdown without building a read projection.
+    Result<std::shared_ptr<Predicate>> CreateDataFilters(
+        const std::vector<DataField>& data_fields) const;
+
     /// Map current table field names to file field names by field ID, independently of projection.
     /// Fields absent from the file schema are omitted.
     static std::map<std::string, std::string> CreateFieldNameMapping(
@@ -93,8 +97,6 @@ class FieldMappingBuilder {
     Result<NonPartitionInfo> CreateNonPartitionInfo(
         const std::vector<DataField>& data_fields, const ExistFieldInfo& exist_field_info,
         const std::map<std::string, int32_t>& partition_keys) const;
-    Result<std::shared_ptr<Predicate>> CreateDataFilters(
-        const std::vector<DataField>& data_fields) const;
 
     static Result<std::optional<std::shared_ptr<Predicate>>> ReconstructLeafPredicate(
         const std::shared_ptr<LeafPredicateImpl>& leaf_predicate,
