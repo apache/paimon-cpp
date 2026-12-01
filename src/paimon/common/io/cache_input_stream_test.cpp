@@ -26,10 +26,12 @@
 
 #include "gtest/gtest.h"
 #include "paimon/common/factories/io_hook.h"
+#include "paimon/common/io/offset_input_stream.h"
 #include "paimon/common/utils/read_ahead_cache.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/file_system_factory.h"
+#include "paimon/io/buffered_input_stream.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/testing/utils/io_exception_helper.h"
@@ -119,6 +121,20 @@ TEST_F(CacheInputStreamTest, TestReadWithOffsetNullCache) {
     ASSERT_OK_AND_ASSIGN(int64_t bytes_read, stream.Read(buffer.data(), 5, /*offset=*/2));
     ASSERT_EQ(bytes_read, 5);
     ASSERT_EQ(buffer, "cdefg");
+}
+
+TEST_F(CacheInputStreamTest, CachedBufferedSliceKeepsFileOffset) {
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> slice,
+                         OffsetInputStream::Create(OpenFile(), /*length=*/8, /*offset=*/5));
+    auto cache = std::make_shared<ReadAheadCache>(slice, CacheConfig(), 8, pool_);
+    ASSERT_OK(cache->AddRanges({{0, 8}}));
+    CacheInputStream stream(std::make_unique<BufferedInputStream>(slice, 8, pool_.get()), cache);
+    std::string bytes(4, '\0');
+    ASSERT_OK_AND_ASSIGN(int64_t size, stream.Read(bytes.data(), bytes.size(), /*offset=*/0));
+    ASSERT_EQ(size, 4);
+    ASSERT_EQ(bytes, content_.substr(5, 4));
+    ASSERT_OK_AND_ASSIGN(int64_t base, stream.GetFileOffset());
+    ASSERT_EQ(base, 5);
 }
 
 // Test Read(offset) with cache hit → memcpy from cache

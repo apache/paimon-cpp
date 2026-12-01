@@ -70,6 +70,8 @@ class PAIMON_EXPORT BufferedInputStream : public InputStream {
     static constexpr int64_t DEFAULT_BUFFER_SIZE = 8192;
 
  private:
+    friend class FileOffsetInputStream;
+
     /// Fill the internal buffer from the underlying stream.
     Status Fill();
 

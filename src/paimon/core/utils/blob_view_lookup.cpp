@@ -28,12 +28,11 @@
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
 #include "paimon/catalog/catalog.h"
-#include "paimon/common/data/video_frame_descriptor.h"
+#include "paimon/common/data/blob_utils.h"
 #include "paimon/common/executor/future.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
-#include "paimon/data/blob_descriptor.h"
 #include "paimon/defs.h"
 #include "paimon/executor.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
@@ -251,9 +250,8 @@ Status BlobViewLookup::ExtractBlobDescriptors(const Identifier& identifier,
                     continue;
                 }
                 std::string_view bytes = binary_array->GetView(row);
-                PAIMON_ASSIGN_OR_RAISE(bool is_descriptor, BlobDescriptor::IsBlobDescriptor(
-                                                               bytes.data(), bytes.size()));
-                if (!is_descriptor && !VideoFrameDescriptor::HasMagic(bytes.data(), bytes.size())) {
+                PAIMON_ASSIGN_OR_RAISE(bool is_descriptor, BlobUtils::IsBlobReference(bytes));
+                if (!is_descriptor) {
                     return Status::Invalid(
                         "requires a serialized BlobDescriptor or VideoFrameDescriptor in the "
                         "source table.");

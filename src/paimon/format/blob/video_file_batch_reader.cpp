@@ -28,7 +28,6 @@
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/video_frame_descriptor.h"
-#include "paimon/common/io/offset_input_stream.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/reader/blob_read_context.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
@@ -37,6 +36,7 @@
 #include "paimon/fs/file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/io/data_input_stream.h"
+#include "paimon/io/file_offset_input_stream.h"
 #include "paimon/memory/bytes.h"
 
 namespace paimon::blob {
@@ -182,8 +182,8 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
     if (!reader->videos_.empty() && reader->uri_.empty()) {
         return Status::Invalid("video frame descriptors require a reopenable file URI");
     }
-    if (const auto* slice = dynamic_cast<const OffsetInputStream*>(input.get())) {
-        PAIMON_ASSIGN_OR_RAISE(int64_t base, slice->GetFileOffset());
+    PAIMON_ASSIGN_OR_RAISE(int64_t base, FileOffsetInputStream::GetFileOffset(*input));
+    if (base != 0) {
         for (auto& video : reader->videos_) {
             if (base > std::numeric_limits<int64_t>::max() - video.offset - video.length) {
                 return Status::Invalid("video payload range overflows the backing file offset");

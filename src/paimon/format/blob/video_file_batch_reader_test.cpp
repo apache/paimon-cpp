@@ -29,6 +29,7 @@
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/video_frame_descriptor.h"
+#include "paimon/common/io/cache_input_stream.h"
 #include "paimon/common/io/offset_input_stream.h"
 #include "paimon/common/reader/blob_read_context.h"
 #include "paimon/common/utils/delta_varint_compressor.h"
@@ -204,9 +205,15 @@ TEST(VideoFileBatchReaderTest, ReopensFramesFromContainerSlice) {
     ASSERT_OK(fs->WriteFile(path, "12345" + pack + "suffix", true));
     ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
     ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(4));
-    for (int prefix : {5, 2}) {
+    for (const auto& [prefix, cached] :
+         {std::pair{5, false}, std::pair{2, false}, std::pair{5, true}, std::pair{2, true}}) {
+        SCOPED_TRACE(::testing::Message() << "prefix=" << prefix << ", cached=" << cached);
         ASSERT_OK_AND_ASSIGN(auto blob, Blob::FromPath(path, prefix, pack.size() + 5 - prefix));
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, blob->NewInputStream(fs));
+        ASSERT_OK_AND_ASSIGN(auto slice, blob->NewInputStream(fs));
+        if (cached) {
+            slice = std::make_unique<CacheInputStream>(std::move(slice), nullptr);
+        }
+        std::shared_ptr<InputStream> input = std::move(slice);
         if (prefix != 5) {
             ASSERT_OK_AND_ASSIGN(input, OffsetInputStream::Create(input, pack.size(), 5 - prefix));
         }

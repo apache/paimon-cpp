@@ -3750,6 +3750,40 @@ TEST_P(BlobTableInteTest, TestBlobDescriptorField) {
     ASSERT_TRUE(read_struct->GetFieldByName("b1")->Equals(desc_array->GetFieldByName("b1")));
 }
 
+TEST_P(BlobTableInteTest, RoundTripsInlineVideoFrameDescriptor) {
+    if (GetParam() == "mosaic") {
+        GTEST_SKIP() << "Mosaic does not support inline BLOB descriptor fields";
+    }
+    const arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                       BlobUtils::ToArrowField("ref", true)};
+    CreateTable(fields, {},
+                {{Options::FILE_FORMAT, GetParam()},
+                 {Options::ROW_TRACKING_ENABLED, "true"},
+                 {Options::DATA_EVOLUTION_ENABLED, "true"},
+                 {Options::BLOB_DESCRIPTOR_FIELD, "ref"}});
+    const auto path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+    ASSERT_OK_AND_ASSIGN(std::string bytes, ReadJavaVideoFixture("video-frame-descriptor-v1.hex"));
+    auto ids = arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[1]").ValueOrDie();
+    auto write = [&](const std::string& descriptor) {
+        auto refs = MakeBlobUpdateArray(fields[1], {descriptor});
+        auto rows = arrow::StructArray::Make({ids, refs->field(0)}, fields).ValueOrDie();
+        return WriteArray(path, {}, {"id", "ref"}, {rows});
+    };
+    ASSERT_NOK_WITH_MSG(write(bytes.substr(0, bytes.size() - 1)),
+                        "invalid video frame descriptor length");
+    ASSERT_OK_AND_ASSIGN(auto messages, write(bytes));
+    ASSERT_OK(Commit(path, messages));
+    ASSERT_OK_AND_ASSIGN(auto result, ScanAndReadResult(path, {"ref"}));
+    ASSERT_EQ(result->length(), 1);
+    auto rows = checked_pointer_cast<arrow::StructArray>(result->chunk(0));
+    auto refs = checked_pointer_cast<arrow::LargeBinaryArray>(rows->GetFieldByName("ref"));
+    const auto stored = refs->GetView(0);
+    ASSERT_EQ(stored, bytes);
+    ASSERT_OK_AND_ASSIGN(auto frame, Blob::FromDescriptor(stored.data(), stored.size()));
+    ASSERT_TRUE(frame->IsVideoFrame());
+    ASSERT_EQ(frame->FrameIndex(), 42);
+}
+
 TEST_P(BlobTableInteTest, TestBlobDescriptorFieldPartialInline) {
     if (GetParam() == "mosaic") {
         return;

@@ -338,9 +338,10 @@ Paimon C++ reads scalar BLOB columns from v1 ``.video`` files that match only
 the six-index layout (29-byte footer). It rejects files whose estimated peak
 index memory exceeds 64 MiB.
 
-Reimport five-index or ambiguous files with a Java reader for the source
-layout and a current Java writer. Verify row counts, frame ordinals and row
-alignment in C++ before switching.
+Reimport four-index (21-byte footer), five-index (25-byte footer), or ambiguous v1
+files with a Java reader for the source layout and a current Java writer.
+Regenerate frame descriptors stored in downstream tables from the new files,
+then verify row counts, frame ordinals and row alignment in C++ before switching.
 
 Non-null rows return frame descriptors even with ``blob-as-descriptor=false``.
 Open them with ``Blob::FromDescriptor()``. Use ``FrameIndex()`` for the zero-based
