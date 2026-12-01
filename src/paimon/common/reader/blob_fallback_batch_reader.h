@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -67,13 +68,16 @@ class BlobFallbackBatchReader : public BatchReader {
     /// with the usual per-file mapping readers and row selection), or a virtual gap standing for
     /// row ids the group's files do not cover. Segments must be ordered by ascending row id.
     struct Segment {
-        /// File segment: emits the rows of one blob file. Null for a gap segment.
+        /// Open file segment. A deferred file installs its reader on first use.
         std::unique_ptr<FileBatchReader> reader;
         /// Gap segment only: the selected row ids the gap emits (all placeholders), as sorted
         /// disjoint ranges. Must not be empty for a gap segment.
         std::vector<Range> gap_selected_ranges;
         /// File segment only: shared with the bottom blob reader before any per-file wrapping.
         std::shared_ptr<BlobReadContext> blob_context = nullptr;
+        /// Opens the file and returns the context shared with its bottom reader.
+        std::function<Result<std::unique_ptr<FileBatchReader>>(std::shared_ptr<BlobReadContext>*)>
+            open_file = nullptr;
     };
 
     /// `sequence_groups` must be ordered by descending max sequence number and contain at least

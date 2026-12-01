@@ -1236,9 +1236,31 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
         }
         sequence_groups[file->max_sequence_number].emplace_back(file_range.from, file);
     }
-    // the blob format reader must emit placeholder sentinels instead of failing on them
-    const std::map<std::string, std::string> blob_format_options = {
-        {BlobDefs::kEmitPlaceholderSentinelKey, "true"}};
+    auto split_read =
+        std::make_shared<DataEvolutionSplitRead>(path_factory_, context_, pool_, executor_);
+    split_read->file_indexes_evaluated_ = file_indexes_evaluated_;
+    split_read->group_selection_ = group_selection_;
+    const auto selected_ranges =
+        SelectedRangesInRange(union_first_row_id, union_last_row_id, row_ranges);
+    auto open_file =
+        [split_read, partition, file_read_schema, group_dv_factory, data_file_path_factory](
+            const std::shared_ptr<DataFileMeta>& file, const std::vector<Range>& ranges,
+            std::shared_ptr<BlobReadContext>* context) -> Result<std::unique_ptr<FileBatchReader>> {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::vector<RawFileReaderWithMeta> readers,
+            split_read->CreateRawFileReadersWithMeta(
+                partition, {file}, file_read_schema, /*predicate=*/nullptr, group_dv_factory,
+                ranges, data_file_path_factory, {{BlobDefs::kEmitPlaceholderSentinelKey, "true"}},
+                /*attach_blob_context=*/true));
+        if (readers.size() != 1) {
+            return Status::Invalid("Unexpected: blob fallback file reader was skipped.");
+        }
+        if (!readers[0].blob_context) {
+            return Status::Invalid("Blob fallback file segment needs a blob read context.");
+        }
+        *context = std::move(readers[0].blob_context);
+        return std::move(readers[0].reader);
+    };
     std::vector<std::vector<BlobFallbackBatchReader::Segment>> groups;
     groups.reserve(sequence_groups.size());
     for (auto& [max_sequence_number, group_files] : sequence_groups) {
@@ -1276,24 +1298,15 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
                         BlobFallbackBatchReader::Segment{nullptr, std::move(gap_selected_ranges)});
                 }
             }
-            std::optional<std::vector<Range>> file_ranges =
-                SelectedRangesInRange(union_first_row_id, union_last_row_id, row_ranges);
-            if (!SelectedRangesInRange(first_row_id, first_row_id + file->row_count - 1,
-                                       file_ranges)
-                     .empty()) {
-                PAIMON_ASSIGN_OR_RAISE(std::vector<RawFileReaderWithMeta> file_readers,
-                                       CreateRawFileReadersWithMeta(
-                                           partition, {file}, file_read_schema,
-                                           /*predicate=*/nullptr, group_dv_factory, file_ranges,
-                                           data_file_path_factory, blob_format_options,
-                                           /*attach_blob_context=*/true));
-                if (file_readers.size() != 1) {
-                    return Status::Invalid("Unexpected: blob fallback file reader was skipped.");
-                }
-                segments.push_back(
-                    BlobFallbackBatchReader::Segment{std::move(file_readers[0].reader),
-                                                     {},
-                                                     std::move(file_readers[0].blob_context)});
+            auto file_ranges = Range::And({Range(first_row_id, first_row_id + file->row_count - 1)},
+                                          selected_ranges);
+            if (!file_ranges.empty()) {
+                BlobFallbackBatchReader::Segment segment;
+                segment.open_file = [open_file, file, ranges = std::move(file_ranges)](
+                                        std::shared_ptr<BlobReadContext>* context) {
+                    return open_file(file, ranges, context);
+                };
+                segments.push_back(std::move(segment));
             }
             next_row_id = std::max(next_row_id, first_row_id + file->row_count);
         }

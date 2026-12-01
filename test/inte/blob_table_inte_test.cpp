@@ -80,6 +80,7 @@
 #include "paimon/table/source/data_split.h"
 #include "paimon/table/source/startup_mode.h"
 #include "paimon/table/source/table_read.h"
+#include "paimon/testing/utils/counting_reader_file_system.h"
 #include "paimon/testing/utils/deletion_vector_test_helper.h"
 #include "paimon/testing/utils/io_exception_helper.h"
 #include "paimon/testing/utils/test_helper.h"
@@ -1420,6 +1421,97 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     ASSERT_OK_AND_ASSIGN(auto payload, frame->ToData(fs, pool_));
     ASSERT_EQ(std::string_view(payload->data(), payload->size()),
               std::string_view(base).substr(0, 24));
+}
+
+TEST_P(BlobTableInteTest, TestOpenVideoFilesByRowRange) {
+    const arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                       BlobUtils::ToArrowField("video", /*nullable=*/true)};
+    CreateTable(fields, {},
+                {{Options::FILE_FORMAT, GetParam()},
+                 {Options::ROW_TRACKING_ENABLED, "true"},
+                 {Options::DATA_EVOLUTION_ENABLED, "true"},
+                 {BlobDefs::kVideoFrameFieldOption, "video"}});
+    const std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+    auto ids = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({fields[0]}),
+                                                         "[[0], [1], [2], [3]]")
+                   .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto messages, WriteArray(table_path, {}, {"id"}, {ids}));
+    ASSERT_OK(Commit(table_path, messages));
+    ASSERT_OK_AND_ASSIGN(auto plan, ScanTable(table_path));
+    ASSERT_EQ(1u, plan->Splits().size());
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits()[0]);
+    ASSERT_TRUE(split);
+    auto files = split->DataFiles();
+    ASSERT_EQ(1u, files.size());
+    ASSERT_OK_AND_ASSIGN(int64_t first, files.front()->NonNullFirstRowId());
+    const int64_t seq = files.front()->max_sequence_number + 1;
+    ASSERT_OK_AND_ASSIGN(std::string video, ReadJavaVideoFixture("video-v1-moov.hex"));
+    for (int i = 0; i < 2; ++i) {
+        const std::string name = std::to_string(i) + ".video";
+        ASSERT_OK(dir_->GetFileSystem()->WriteFile(PathUtil::JoinPath(split->BucketPath(), name),
+                                                   video, true));
+        ASSERT_OK_AND_ASSIGN(
+            auto file, DataFileMeta::ForAppend(
+                           name, video.size(), /*row_count=*/2, SimpleStats::EmptyStats(), seq, seq,
+                           /*schema_id=*/0, FileSource::Append(), std::nullopt, std::nullopt,
+                           first + i * 2, std::vector<std::string>{"video"}));
+        files.push_back(std::move(file));
+    }
+    ASSERT_OK_AND_ASSIGN(auto video_split,
+                         DataSplitImpl::Builder(split->Partition(), split->Bucket(),
+                                                split->BucketPath(), std::move(files))
+                             .WithSnapshot(split->SnapshotId())
+                             .WithTotalBuckets(split->TotalBuckets())
+                             .RawConvertible(false)
+                             .Build());
+
+    auto open_reader = [&](const std::shared_ptr<CountingReaderFileSystem>& fs)
+        -> Result<std::unique_ptr<BatchReader>> {
+        ReadContextBuilder builder(table_path);
+        builder.SetReadFieldNames({"id", "video"})
+            .WithFileSystem(fs)
+            .AddOption(Options::READ_BATCH_SIZE, "128");
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReadContext> context, builder.Finish());
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableRead> read,
+                               TableRead::Create(std::move(context)));
+        return read->CreateReader(video_split);
+    };
+    for (int batches_to_read : {1, 2}) {
+        auto fs = std::make_shared<CountingReaderFileSystem>(".video");
+        ASSERT_OK_AND_ASSIGN(auto reader, open_reader(fs));
+        ASSERT_EQ(0u, fs->counts->opens.load());
+        for (int i = 0; i < batches_to_read; ++i) {
+            ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+            ASSERT_FALSE(BatchReader::IsEofBatch(batch));
+            auto array = arrow::ImportArray(batch.first.get(), batch.second.get());
+            ASSERT_TRUE(array.ok()) << array.status().ToString();
+            auto rows = checked_pointer_cast<arrow::StructArray>(*array);
+            ASSERT_EQ(2, rows->length());
+            auto row_ids = checked_pointer_cast<arrow::Int32Array>(rows->GetFieldByName("id"));
+            ASSERT_EQ(i * 2, row_ids->Value(0));
+            ASSERT_EQ(i * 2 + 1, row_ids->Value(1));
+            ASSERT_EQ(static_cast<uint64_t>(i + 1), fs->counts->opens.load());
+        }
+        if (batches_to_read == 2) {
+            ASSERT_OK_AND_ASSIGN(auto eof, reader->NextBatch());
+            ASSERT_TRUE(BatchReader::IsEofBatch(eof));
+        }
+        reader->Close();
+        ASSERT_EQ(static_cast<uint64_t>(batches_to_read), fs->counts->opens.load());
+    }
+
+    auto fs = std::make_shared<CountingReaderFileSystem>("1.video");
+    fs->before_open = [](const std::string&) {
+        return Status::IOError("cannot open second video");
+    };
+    ASSERT_OK_AND_ASSIGN(auto reader, open_reader(fs));
+    ASSERT_OK_AND_ASSIGN(auto first_batch, reader->NextBatch());
+    ASSERT_FALSE(BatchReader::IsEofBatch(first_batch));
+    ReaderUtils::ReleaseReadBatch(std::move(first_batch));
+    ASSERT_EQ(0u, fs->counts->opens.load());
+    ASSERT_NOK_WITH_MSG(reader->NextBatch(), "cannot open second video");
+    ASSERT_EQ(1u, fs->counts->opens.load());
+    reader->Close();
 }
 
 TEST_P(BlobTableInteTest, TestDataEvolutionBlobPartialUpdateFallback) {

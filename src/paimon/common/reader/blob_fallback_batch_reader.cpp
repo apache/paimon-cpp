@@ -78,7 +78,7 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
             if (segment.reader != nullptr && segment.blob_context == nullptr) {
                 return Status::Invalid("Blob fallback file segment needs a blob read context.");
             }
-            if (segment.reader == nullptr && segment.gap_selected_ranges.empty()) {
+            if (!segment.reader && !segment.open_file && segment.gap_selected_ranges.empty()) {
                 return Status::Invalid(
                     "Blob fallback gap segment should cover at least one selected row id.");
             }
@@ -140,6 +140,19 @@ Result<int64_t> BlobFallbackBatchReader::FillWindow(size_t group_idx, int64_t wa
             break;
         }
         Segment& segment = cursor.segments[cursor.segment_idx];
+        if (segment.open_file) {
+            // The newest layer sets the window. Return available rows before opening another file.
+            if (group_idx == 0 && collected > 0) {
+                break;
+            }
+            auto reader = segment.open_file(&segment.blob_context);
+            if (!reader.ok()) {
+                Close();
+                return reader.status();
+            }
+            segment.reader = std::move(reader).value();
+            segment.open_file = nullptr;
+        }
         if (segment.reader == nullptr) {
             // gap segment: all rows are placeholders, stepped range by range so the row ids
             // stay available for all-placeholder rows
@@ -442,6 +455,7 @@ void BlobFallbackBatchReader::Close() {
             }
         }
     }
+    groups_.clear();
     closed_ = true;
 }
 
