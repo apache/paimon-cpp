@@ -68,8 +68,9 @@ class ArrowMemPoolAdaptor : public arrow::MemoryPool {
         uint8_t* new_out = nullptr;
         try {
             new_out = reinterpret_cast<uint8_t*>(pool_.Malloc(size, alignment));
-        } catch (const std::bad_alloc&) {
-            return arrow::Status::OutOfMemory(fmt::format("failed to allocate {} bytes", size));
+        } catch (const std::bad_alloc& e) {
+            return arrow::Status::OutOfMemory(
+                fmt::format("failed to allocate {} bytes: {}", size, e.what()));
         }
         if (size > 0 && new_out == nullptr) {
             return arrow::Status::OutOfMemory(fmt::format("failed to allocate {} bytes", size));
@@ -85,9 +86,10 @@ class ArrowMemPoolAdaptor : public arrow::MemoryPool {
         try {
             new_ptr =
                 reinterpret_cast<uint8_t*>(pool_.Realloc(*ptr, old_size, new_size, alignment));
-        } catch (const std::bad_alloc&) {
+        } catch (const std::bad_alloc& e) {
             return arrow::Status::OutOfMemory(
-                fmt::format("failed to reallocate memory from {} to {} bytes", old_size, new_size));
+                fmt::format("failed to reallocate memory from {} to {} bytes: {}", old_size,
+                            new_size, e.what()));
         }
         if (new_size > 0 && new_ptr == nullptr) {
             return arrow::Status::OutOfMemory(
