@@ -414,13 +414,40 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReade
                                        options_.GetFileSystem(), executor_, pool_, arrow_pool_);
 }
 
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::OpenDataFileReader(
+    const std::shared_ptr<DataFileMeta>& file,
+    const DataFilePathFactory& data_file_path_factory) const {
+    PAIMON_ASSIGN_OR_RAISE(std::string format_identifier, file->FileFormat());
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
+                           PrepareReaderBuilder(format_identifier, /*extra_format_options=*/{}));
+    return CreateFileBatchReader(format_identifier, data_file_path_factory.ToPath(file),
+                                 file->file_size, std::move(reader_builder));
+}
+
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ConfigureOpenedFileReader(
+    const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
+    const std::shared_ptr<arrow::Schema>& read_schema, DeletionVector::Factory dv_factory,
+    const std::optional<std::vector<Range>>& row_ranges,
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+    std::unique_ptr<FileBatchReader> file_reader) const {
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+                           FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(),
+                                                       /*predicate=*/nullptr));
+    return CreateFieldMappingReader(data_file_path_factory->ToPath(file), file, partition,
+                                    /*reader_builder=*/nullptr, field_mapping_builder.get(),
+                                    dv_factory, row_ranges, data_file_path_factory,
+                                    /*exact_selection=*/nullptr, /*blob_context=*/nullptr,
+                                    std::move(file_reader));
+}
+
 Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappingReader(
     const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
     const BinaryRow& partition, std::unique_ptr<ReaderBuilder> reader_builder,
     const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
     const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
-    const RoaringBitmap32* exact_selection, std::shared_ptr<BlobReadContext> blob_context) const {
+    const RoaringBitmap32* exact_selection, std::shared_ptr<BlobReadContext> blob_context,
+    std::unique_ptr<FileBatchReader> file_reader) const {
     std::shared_ptr<TableSchema> data_schema;
     if (file_meta->schema_id == context_->GetTableSchema()->Id()) {
         data_schema = context_->GetTableSchema();
@@ -485,9 +512,11 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
         builder->SetBlobReadContext(blob_context);
     }
     PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
-                           CreateFileBatchReader(file_format_identifier, data_file_path,
-                                                 file_meta->file_size, std::move(reader_builder)));
+    if (!file_reader) {
+        PAIMON_ASSIGN_OR_RAISE(
+            file_reader, CreateFileBatchReader(file_format_identifier, data_file_path,
+                                               file_meta->file_size, std::move(reader_builder)));
+    }
     if (is_video) {
         PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
         if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {

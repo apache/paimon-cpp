@@ -80,6 +80,8 @@ class PrefetchFileBatchReaderImpl : public PrefetchFileBatchReader {
     Result<FileBatchReader::ReadBatchWithBitmap> NextBatchWithBitmap() override;
 
     std::shared_ptr<Metrics> GetReaderMetrics() const override;
+    std::shared_ptr<Metrics> GetSkippedReaderMetrics(
+        bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const;
 
     Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const override;
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
@@ -126,6 +128,8 @@ class PrefetchFileBatchReaderImpl : public PrefetchFileBatchReader {
         const std::shared_ptr<Executor>& executor, const std::shared_ptr<ReadAheadCache>& cache,
         const std::shared_ptr<PrefetchIoMetricsState>& io_metrics, WarmupLevel warmup_level,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
+
+    void CollectPrefetchMetrics(const std::shared_ptr<Metrics>& result) const;
 
     Status CleanUp();
     void Workloop();
