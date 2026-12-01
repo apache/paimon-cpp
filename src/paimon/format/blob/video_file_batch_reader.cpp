@@ -42,10 +42,10 @@
 namespace paimon::blob {
 namespace {
 
-// Encoded video payloads, six delta varint indexes, then the footer.
-// The footer stores six little endian int32 index lengths followed by the magic and version.
-constexpr int64_t kFooterSize = 29;
-constexpr int64_t kLegacyFooterSize = 25;
+// All v1 footers end with little-endian int32 index lengths, int32 magic and int8 version.
+constexpr int64_t FooterSize(size_t index_count) {
+    return (index_count + 1) * sizeof(int32_t) + sizeof(int8_t);
+}
 constexpr int32_t kMagic = 0x4F454449;
 constexpr int8_t kVersion = 1;
 constexpr uint64_t kMaxIndexMemoryBytes = 64 * 1024 * 1024;
@@ -71,15 +71,16 @@ Status ReadAtFully(InputStream* input, int64_t offset, char* data, int64_t size)
     return Status::OK();
 }
 
-Result<int64_t> PlanIndexStart(const IndexLengths& lengths, int64_t footer_start, int64_t tail_end,
-                               uint64_t video_entry_size, uint64_t run_entry_size) {
-    if (footer_start < 0) {
+Result<int64_t> PlanIndexStart(const IndexLengths& lengths, size_t index_count, int64_t file_size,
+                               uint64_t video_entry_size = 0, uint64_t run_entry_size = 0) {
+    int64_t start = file_size - FooterSize(index_count);
+    if (start < 0) {
         return Status::Invalid("video file is smaller than its footer");
     }
-    int64_t start = footer_start;
     uint64_t decoded_bytes = 0;
     uint64_t peak = 0;
-    for (int32_t length : lengths) {
+    for (size_t i = lengths.size() - index_count; i < lengths.size(); ++i) {
+        const int32_t length = lengths[i];
         if (length < 0 || length > start) {
             return Status::Invalid("video indexes exceed the file size");
         }
@@ -90,10 +91,12 @@ Result<int64_t> PlanIndexStart(const IndexLengths& lengths, int64_t footer_start
         decoded_bytes += index_bytes;
     }
     // Each materialized group has equal entry counts, bounded by its shortest index.
-    const uint64_t videos = std::min({lengths[0], lengths[1], lengths[2]});
-    const uint64_t runs = std::min({lengths[3], lengths[4], lengths[5]});
-    peak = std::max(peak, decoded_bytes + videos * video_entry_size + runs * run_entry_size);
-    if (peak + (tail_end - start) > kMaxIndexMemoryBytes) {
+    if (index_count == lengths.size()) {
+        const uint64_t videos = std::min({lengths[0], lengths[1], lengths[2]});
+        const uint64_t runs = std::min({lengths[3], lengths[4], lengths[5]});
+        peak = std::max(peak, decoded_bytes + videos * video_entry_size + runs * run_entry_size);
+    }
+    if (peak + (file_size - FooterSize(4) - start) > kMaxIndexMemoryBytes) {
         return Status::CapacityError("video indexes exceed the memory budget of ",
                                      kMaxIndexMemoryBytes, " bytes");
     }
@@ -113,22 +116,29 @@ bool IsValidFrameRun(int64_t length, int64_t reference, int64_t first, size_t vi
             (reference >= 0 && static_cast<uint64_t>(reference) < video_count && first >= 0));
 }
 
-Status ValidateLegacyLayout(std::string_view tail, const IndexLengths& lengths,
+Status ValidateLegacyLayout(std::string_view tail, const IndexLengths& lengths, size_t index_count,
                             int64_t index_start) {
-    // Before apache/paimon#10905, the payload area contained videos followed by keyframe
-    // indexes. The footer had two physical indexes and three run indexes.
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> videos, DecodeIndex(&tail, lengths[1]));
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> keyframes, DecodeIndex(&tail, lengths[2]));
-    if (videos.size() != keyframes.size()) {
-        return Status::Invalid("legacy video and keyframe indexes have different counts");
-    }
+    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> videos,
+                           DecodeIndex(&tail, lengths[lengths.size() - index_count]));
     int64_t remaining = index_start;
-    for (size_t i = 0; i < videos.size(); ++i) {
-        if (videos[i] <= 0 || videos[i] > remaining || keyframes[i] < 0 ||
-            keyframes[i] > remaining - videos[i]) {
-            return Status::Invalid("invalid legacy video or keyframe length");
+    for (int64_t length : videos) {
+        if (length <= 0 || length > remaining) {
+            return Status::Invalid("invalid legacy video length");
         }
-        remaining -= videos[i] + keyframes[i];
+        remaining -= length;
+    }
+    // The five-index layout added one keyframe index length per physical video.
+    if (index_count == 5) {
+        PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> keyframes, DecodeIndex(&tail, lengths[2]));
+        if (videos.size() != keyframes.size()) {
+            return Status::Invalid("legacy video and keyframe indexes have different counts");
+        }
+        for (int64_t length : keyframes) {
+            if (length < 0 || length > remaining) {
+                return Status::Invalid("invalid legacy keyframe length");
+            }
+            remaining -= length;
+        }
     }
     if (remaining != 0) {
         return Status::Invalid("legacy payload length does not match its indexes");
@@ -196,12 +206,12 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
 
 Status VideoFileBatchReader::ReadIndexes(InputStream* input) {
     PAIMON_ASSIGN_OR_RAISE(int64_t size, input->Length());
-    if (size < kLegacyFooterSize) {
+    if (size < FooterSize(4)) {
         return Status::Invalid(
             "corrupt or unsupported .video layout. File is smaller than its footer");
     }
-    // Both layouts end with the same five lengths, magic and version. The index data
-    // for those lengths starts four bytes earlier in the six-index interpretation.
+    // Read the longest footer. Shorter v1 layouts use a suffix of these length fields.
+    constexpr int64_t kFooterSize = FooterSize(6);
     char footer[kFooterSize] = {};
     const int64_t footer_size = std::min(size, kFooterSize);
     PAIMON_RETURN_NOT_OK(
@@ -218,26 +228,24 @@ Status VideoFileBatchReader::ReadIndexes(InputStream* input) {
         return Status::Invalid("corrupt or unsupported .video footer");
     }
 
-    const int64_t tail_end = size - kLegacyFooterSize;
-    IndexLengths legacy_lengths = index_lengths;
-    legacy_lengths[0] = 0;
-    const Result<int64_t> legacy = PlanIndexStart(legacy_lengths, tail_end, tail_end, 0, 0);
-    // Every six-index candidate contains all five legacy lengths and needs at least
-    // as much memory. If the legacy range cannot be probed, neither layout can be read.
-    if (!legacy.ok()) {
-        return legacy.status().IsInvalid()
+    const Result<int64_t> four_start = PlanIndexStart(index_lengths, 4, size);
+    // Both longer candidates contain these four lengths and need at least as much memory.
+    if (!four_start.ok()) {
+        return four_start.status().IsInvalid()
                    ? Status::Invalid("corrupt or unsupported .video layout. ",
-                                     legacy.status().message())
-                   : legacy.status();
+                                     four_start.status().message())
+                   : four_start.status();
     }
-    const Result<int64_t> modern = PlanIndexStart(index_lengths, size - kFooterSize, tail_end,
-                                                  sizeof(VideoRange), sizeof(FrameRun));
+    const Result<int64_t> five_start = PlanIndexStart(index_lengths, 5, size);
+    const Result<int64_t> six_start =
+        PlanIndexStart(index_lengths, 6, size, sizeof(VideoRange), sizeof(FrameRun));
 
-    // The six-index range starts first and its budget covers both probes. If it does
-    // not fit, read only the five-index range to check whether the file needs reimport.
-    const int64_t start = modern.ok() ? modern.value() : legacy.value();
+    // Read the union of all ranges that fit. The longest viable layout starts earliest.
+    const int64_t legacy_start = five_start.ok() ? five_start.value() : four_start.value();
+    const int64_t start = six_start.ok() ? six_start.value() : legacy_start;
+    const int64_t tail_end = size - FooterSize(4);
     Bytes buffer(tail_end - start, pool_.get());
-    constexpr int64_t kFooterOverlap = kFooterSize - kLegacyFooterSize;
+    constexpr int64_t kFooterOverlap = kFooterSize - FooterSize(4);
     const int64_t overlap = std::min<int64_t>(buffer.size(), kFooterOverlap);
     const int64_t read_size = buffer.size() - overlap;
     PAIMON_RETURN_NOT_OK(ReadAtFully(input, start, buffer.data(), read_size));
@@ -246,27 +254,39 @@ Status VideoFileBatchReader::ReadIndexes(InputStream* input) {
     }
     const std::string_view tail(buffer.data(), buffer.size());
 
-    const Status legacy_status =
-        ValidateLegacyLayout(tail.substr(legacy.value() - start), legacy_lengths, legacy.value());
-    Status modern_status = modern.status();
-    if (modern.ok()) {
-        modern_status = ReadSixIndexLayout(tail, index_lengths, modern.value());
-    }
-    if (legacy_status.ok()) {
-        if (modern_status.ok()) {
+    auto probe_legacy = [&](const Result<int64_t>& plan, size_t index_count) -> Status {
+        PAIMON_ASSIGN_OR_RAISE(int64_t offset, plan);
+        return ValidateLegacyLayout(tail.substr(offset - start), index_lengths, index_count,
+                                    offset);
+    };
+    const Status four_status = probe_legacy(four_start, 4);
+    const Status five_status = probe_legacy(five_start, 5);
+    const Status six_status = six_start.ok()
+                                  ? ReadSixIndexLayout(tail, index_lengths, six_start.value())
+                                  : six_start.status();
+    if (four_status.ok() || five_status.ok()) {
+        const char* legacy_layout = four_status.ok() ? "four-index" : "five-index";
+        if (six_status.ok()) {
+            return Status::Invalid("ambiguous v1 .video layout. Both ", legacy_layout,
+                                   " and six-index validation passed. Reimport the file");
+        }
+        if (four_status.ok() && five_status.ok()) {
             return Status::Invalid(
-                "ambiguous v1 .video layout. Both five-index and six-index "
+                "ambiguous v1 .video layout. Both four-index and five-index "
                 "validation passed. Reimport the file");
         }
-        return Status::Invalid("Legacy five-index .video files require reimport");
+        return Status::Invalid("Legacy ", legacy_layout, " .video files require reimport");
     }
-    if (!legacy_status.IsInvalid()) {
-        return legacy_status;
+    if (!four_status.IsInvalid()) {
+        return four_status;
     }
-    if (modern_status.IsInvalid()) {
-        return Status::Invalid("corrupt or unsupported .video layout. ", modern_status.message());
+    if (!five_status.IsInvalid()) {
+        return five_status;
     }
-    return modern_status;
+    if (six_status.IsInvalid()) {
+        return Status::Invalid("corrupt or unsupported .video layout. ", six_status.message());
+    }
+    return six_status;
 }
 
 Status VideoFileBatchReader::ReadSixIndexLayout(std::string_view tail,

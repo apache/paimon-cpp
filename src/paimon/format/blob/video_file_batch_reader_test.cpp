@@ -299,6 +299,27 @@ TEST(VideoFileBatchReaderTest, RejectsInvalidFooter) {
     ASSERT_NOK_WITH_MSG(result, uri);
 }
 
+TEST(VideoFileBatchReaderTest, RejectsFourIndexPackThatAlsoMatchesSixIndexes) {
+    // Two 25-byte videos, eight one-row runs. As six indexes the same pack describes
+    // 58 rows starting at frame 0 instead of eight rows starting at frame 1.
+    std::string bytes(50, '\0');
+    bytes[38] = 38;
+    bytes[44] = 2;
+    AppendVideoIndexes(
+        &bytes,
+        {{25, 25}, {1, 1, 1, 1, 1, 1, 1, 1}, {0, 1, 0, 1, 0, 1, 0, 1}, {1, 1, 1, 1, 2, 2, 2, 2}});
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(64));
+    auto open = [&] { return builder->Build(std::make_shared<VideoTailStream>(0, bytes)); };
+    auto ambiguous = open();
+    ASSERT_NOK_WITH_MSG(ambiguous, "ambiguous v1 .video layout");
+    ASSERT_NOK_WITH_MSG(ambiguous, "four-index and six-index");
+    ASSERT_NOK_WITH_MSG(ambiguous, kVideoUri);
+
+    bytes[38] = 0;  // Invalidates the six-index lengths but is payload data in the old layout.
+    ASSERT_NOK_WITH_MSG(open(), "Legacy four-index .video files require reimport");
+}
+
 TEST(VideoFileBatchReaderTest, RejectsLegacyAndAmbiguousVideoLayouts) {
     // Five indexes describe two 25-byte videos, no keyframe indexes and four
     // one-row runs. The same bytes also encode two 22-byte videos with no moov
@@ -383,43 +404,49 @@ TEST(VideoFileBatchReaderTest, ReadsJavaIndexesWithOneTailRead) {
 }
 
 TEST(VideoFileBatchReaderTest, RecognizesLegacyIndexesWithinFooterRead) {
-    for (const auto& runs : {std::vector<int64_t>{}, std::vector<int64_t>{1}}) {
-        // A 25-byte empty file or a 28-byte file with one null row fits in the footer read.
-        std::string bytes;
-        AppendVideoIndexes(&bytes, {{},
-                                    {},
-                                    runs,
-                                    std::vector<int64_t>(runs.size(), -1),
-                                    std::vector<int64_t>(runs.size(), 0)});
-        auto input = std::make_shared<VideoTailStream>(0, std::move(bytes));
-        auto result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
-        ASSERT_NOK_WITH_MSG(result, "Legacy five-index .video files require reimport");
-        ASSERT_EQ(input->reads.size(), 1u);
+    // Empty packs and one-NULL-row packs of either legacy layout fit in the footer read.
+    for (size_t index_count : {4, 5}) {
+        const char* expected = index_count == 4 ? "Legacy four-index" : "Legacy five-index";
+        for (const auto& runs : {std::vector<int64_t>{}, std::vector<int64_t>{1}}) {
+            std::string bytes;
+            std::vector<std::vector<int64_t>> indexes(index_count - 3);
+            indexes.insert(indexes.end(), {runs, std::vector<int64_t>(runs.size(), -1),
+                                           std::vector<int64_t>(runs.size(), 0)});
+            AppendVideoIndexes(&bytes, indexes);
+            auto input = std::make_shared<VideoTailStream>(0, std::move(bytes));
+            auto result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
+            ASSERT_NOK_WITH_MSG(result, expected);
+            ASSERT_EQ(input->reads.size(), 1u);
+        }
     }
 }
 
-TEST(VideoFileBatchReaderTest, RecognizesLegacyWhenSixIndexCandidateExceedsBudget) {
+TEST(VideoFileBatchReaderTest, RecognizesLegacyWhenLongerCandidatesExceedBudget) {
     constexpr int64_t kVideoSize = 10 * 1024 * 1024;
     constexpr int64_t kPayloadSize = 4 * kVideoSize;
-    std::string tail;
-    // The last four first-frame bytes also spell a 32 MiB six-index length.
-    AppendVideoIndexes(&tail, {{kVideoSize, kVideoSize, kVideoSize, kVideoSize},
-                               {0, 0, 0, 0},
-                               {1, 1, 1, 1},
-                               {0, 1, 2, 3},
-                               {0, 0, 0, 1}});
-    auto input = std::make_shared<VideoTailStream>(kPayloadSize, tail);
-    auto result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
-    ASSERT_NOK_WITH_MSG(result, "Legacy five-index .video files require reimport");
-    ASSERT_NOK_WITH_MSG(result, kVideoUri);
-    ASSERT_TRUE(result.status().IsInvalid());
-    ASSERT_EQ(input->reads.size(), 2u);
-    ASSERT_EQ(input->reads.back().first, kPayloadSize);
+    for (bool has_keyframes : {false, true}) {
+        std::vector<std::vector<int64_t>> indexes{{kVideoSize, kVideoSize, kVideoSize, kVideoSize}};
+        if (has_keyframes) {
+            indexes.push_back({0, 0, 0, 0});
+        }
+        // The last four first-frame bytes also spell a 32 MiB index length in a longer footer.
+        indexes.insert(indexes.end(), {{1, 1, 1, 1}, {0, 1, 2, 3}, {0, 0, 0, 1}});
+        std::string tail;
+        AppendVideoIndexes(&tail, indexes);
+        auto input = std::make_shared<VideoTailStream>(kPayloadSize, tail);
+        auto result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
+        const char* expected = has_keyframes ? "Legacy five-index" : "Legacy four-index";
+        ASSERT_NOK_WITH_MSG(result, expected);
+        ASSERT_NOK_WITH_MSG(result, kVideoUri);
+        ASSERT_TRUE(result.status().IsInvalid());
+        ASSERT_EQ(input->reads.size(), 2u);
+        ASSERT_EQ(input->reads.back().first, kPayloadSize);
 
-    // Losing access to the real legacy indexes leaves the layout undetermined.
-    input = std::make_shared<VideoTailStream>(kPayloadSize + 1, tail.substr(1));
-    result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
-    ASSERT_TRUE(result.status().IsIOError()) << result.status();
+        // Losing access to the real legacy indexes leaves the layout undetermined.
+        input = std::make_shared<VideoTailStream>(kPayloadSize + 1, tail.substr(1));
+        result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
+        ASSERT_TRUE(result.status().IsIOError()) << result.status();
+    }
 }
 
 TEST(VideoFileBatchReaderTest, RejectsOversizedIndexesBeforeReadingThem) {
@@ -448,7 +475,7 @@ TEST(VideoFileBatchReaderTest, CountsSharedTailInMaterializationBudget) {
     auto result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
     ASSERT_TRUE(result.status().IsCapacityError()) << result.status();
     ASSERT_EQ(input->reads.size(), 2u);
-    ASSERT_EQ(input->reads.back().first, 4);  // Only the five-index candidate fits.
+    ASSERT_EQ(input->reads.back().first, 4);  // Both legacy probes fit in the five-index range.
 }
 
 TEST(VideoFileBatchReaderTest, ReadsLargeIndexWithinMemoryBudget) {
