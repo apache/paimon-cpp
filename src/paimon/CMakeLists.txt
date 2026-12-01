@@ -1145,6 +1145,8 @@ if(PAIMON_BUILD_TESTS)
     if(PAIMON_ENABLE_OSS OR PAIMON_ENABLE_S3)
         list(APPEND PAIMON_OBJECT_STORE_FS_TEST_SOURCES
              common/fs/object_store_file_system_test.cpp)
+        set(PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS
+            ${PAIMON_BLOB_FILE_FORMAT_STATIC_LINK_LIBS})
     endif()
 
     add_paimon_test(fs_test
@@ -1159,6 +1161,7 @@ if(PAIMON_BUILD_TESTS)
                     paimon_shared
                     ${PAIMON_LOCAL_FILE_SYSTEM_STATIC_LINK_LIBS}
                     ${PAIMON_JINDO_FS_TEST_LINK_LIBS}
+                    ${PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS}
                     test_utils_static
                     ${GTEST_LINK_TOOLCHAIN}
                     EXTRA_INCLUDES

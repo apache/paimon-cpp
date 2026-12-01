@@ -34,12 +34,13 @@ class PAIMON_EXPORT DeltaVarintCompressor {
     static std::vector<char> Compress(const std::vector<int64_t>& data);
     // Decompresses a byte array back to the original long array
     static Result<std::vector<int64_t>> Decompress(const std::vector<char>& bytes);
+    static Result<std::vector<int64_t>> Decompress(const char* data, size_t size);
 
  private:
     // Encodes a long value using ZigZag and Varints
     static void EncodeVarint(int64_t value, std::vector<char>* out);
     // Decodes a Varints-encoded value and reverses ZigZag transformation
-    static Result<int64_t> DecodeVarint(const std::vector<char>& in, size_t* pos);
+    static Result<int64_t> DecodeVarint(const char* data, size_t size, size_t* pos);
 
     inline static uint64_t ZigZag(int64_t value) {
         return ((static_cast<uint64_t>(value) << 1) ^ (value >> 63));

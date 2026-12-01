@@ -52,16 +52,20 @@ std::vector<char> DeltaVarintCompressor::Compress(const std::vector<int64_t>& da
 }
 
 Result<std::vector<int64_t>> DeltaVarintCompressor::Decompress(const std::vector<char>& bytes) {
-    if (bytes.empty()) {
+    return Decompress(bytes.data(), bytes.size());
+}
+
+Result<std::vector<int64_t>> DeltaVarintCompressor::Decompress(const char* data, size_t size) {
+    if (size == 0) {
         return std::vector<int64_t>();
     }
 
     // 1. Decode ZigZag + Varint → delta
     std::vector<int64_t> deltas;
-    deltas.reserve(bytes.size());
+    deltas.reserve(size);
     size_t pos = 0;
-    while (pos < bytes.size()) {
-        PAIMON_ASSIGN_OR_RAISE(int64_t delta, DecodeVarint(bytes, &pos));
+    while (pos < size) {
+        PAIMON_ASSIGN_OR_RAISE(int64_t delta, DecodeVarint(data, size, &pos));
         deltas.push_back(delta);
     }
 
@@ -89,14 +93,14 @@ void DeltaVarintCompressor::EncodeVarint(int64_t value, std::vector<char>* out) 
     out->push_back(static_cast<char>(tmp));
 }
 
-Result<int64_t> DeltaVarintCompressor::DecodeVarint(const std::vector<char>& in, size_t* pos) {
+Result<int64_t> DeltaVarintCompressor::DecodeVarint(const char* data, size_t size, size_t* pos) {
     uint64_t result = 0;
     int32_t shift = 0;
     while (true) {
-        if (*pos >= in.size()) {
+        if (*pos >= size) {
             return Status::Invalid("Unexpected end of input");
         }
-        char byte = in[(*pos)++];
+        char byte = data[(*pos)++];
         // Extract 7 bits
         result |= (static_cast<uint64_t>(byte & 0x7F) << shift);
         // MSB is 0, end of encoding

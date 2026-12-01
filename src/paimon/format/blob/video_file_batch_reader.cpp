@@ -36,6 +36,7 @@
 #include "paimon/fs/file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/io/data_input_stream.h"
+#include "paimon/memory/bytes.h"
 
 namespace paimon::blob {
 namespace {
@@ -51,12 +52,6 @@ constexpr int64_t kNullReference = -1;
 constexpr int64_t kPlaceholderReference = -2;
 
 using IndexLengths = std::array<int32_t, 6>;
-
-struct IndexLayout {
-    int64_t start;
-    uint64_t decoded_bytes = 0;
-    uint64_t decode_peak_bytes = 0;
-};
 
 Status ReadAtFully(InputStream* input, int64_t offset, char* data, int64_t size) {
     for (int64_t read = 0; read < size;) {
@@ -75,39 +70,39 @@ Status ReadAtFully(InputStream* input, int64_t offset, char* data, int64_t size)
     return Status::OK();
 }
 
-Result<IndexLayout> PlanIndexes(const IndexLengths& lengths, int64_t footer_start) {
+Result<int64_t> PlanIndexStart(const IndexLengths& lengths, int64_t footer_start, int64_t tail_end,
+                               uint64_t video_entry_size, uint64_t run_entry_size) {
     if (footer_start < 0) {
         return Status::Invalid("video file is smaller than its footer");
     }
-    IndexLayout layout{footer_start};
+    int64_t start = footer_start;
+    uint64_t decoded_bytes = 0;
+    uint64_t peak = 0;
     for (int32_t length : lengths) {
-        if (length < 0 || length > layout.start) {
+        if (length < 0 || length > start) {
             return Status::Invalid("video indexes exceed the file size");
         }
-        layout.start -= length;
+        start -= length;
         // A varint can be one byte. The decoder holds both deltas and decoded values.
-        const uint64_t decoded_bytes = static_cast<uint64_t>(length) * sizeof(int64_t);
-        layout.decode_peak_bytes =
-            std::max(layout.decode_peak_bytes, layout.decoded_bytes + length + 2 * decoded_bytes);
-        layout.decoded_bytes += decoded_bytes;
+        const uint64_t index_bytes = static_cast<uint64_t>(length) * sizeof(int64_t);
+        peak = std::max(peak, decoded_bytes + 2 * index_bytes);
+        decoded_bytes += index_bytes;
     }
-    return layout;
-}
-
-Status CheckIndexBudget(const IndexLayout& layout, uint64_t materialized_bytes) {
-    if (std::max(layout.decode_peak_bytes, layout.decoded_bytes + materialized_bytes) >
-        kMaxIndexMemoryBytes) {
+    // Each materialized group has equal entry counts, bounded by its shortest index.
+    const uint64_t videos = std::min({lengths[0], lengths[1], lengths[2]});
+    const uint64_t runs = std::min({lengths[3], lengths[4], lengths[5]});
+    peak = std::max(peak, decoded_bytes + videos * video_entry_size + runs * run_entry_size);
+    if (peak + (tail_end - start) > kMaxIndexMemoryBytes) {
         return Status::CapacityError("video indexes exceed the memory budget of ",
                                      kMaxIndexMemoryBytes, " bytes");
     }
-    return Status::OK();
+    return start;
 }
 
-Result<std::vector<int64_t>> ReadIndex(InputStream* input, int64_t* offset, int32_t length) {
-    std::vector<char> bytes(length);
-    PAIMON_RETURN_NOT_OK(ReadAtFully(input, *offset, bytes.data(), length));
-    *offset += length;
-    return DeltaVarintCompressor::Decompress(bytes);
+Result<std::vector<int64_t>> DecodeIndex(std::string_view* tail, int32_t length) {
+    const char* data = tail->data();
+    tail->remove_prefix(length);
+    return DeltaVarintCompressor::Decompress(data, length);
 }
 
 bool IsValidFrameRun(int64_t length, int64_t reference, int64_t first, size_t video_count,
@@ -117,12 +112,12 @@ bool IsValidFrameRun(int64_t length, int64_t reference, int64_t first, size_t vi
             (reference >= 0 && static_cast<uint64_t>(reference) < video_count && first >= 0));
 }
 
-Status ValidateLegacyLayout(InputStream* input, const IndexLengths& lengths, int64_t index_start) {
+Status ValidateLegacyLayout(std::string_view tail, const IndexLengths& lengths,
+                            int64_t index_start) {
     // Before apache/paimon#10905, the payload area contained videos followed by keyframe
     // indexes. The footer had two physical indexes and three run indexes.
-    int64_t offset = index_start;
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> videos, ReadIndex(input, &offset, lengths[1]));
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> keyframes, ReadIndex(input, &offset, lengths[2]));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> videos, DecodeIndex(&tail, lengths[1]));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> keyframes, DecodeIndex(&tail, lengths[2]));
     if (videos.size() != keyframes.size()) {
         return Status::Invalid("legacy video and keyframe indexes have different counts");
     }
@@ -138,10 +133,9 @@ Status ValidateLegacyLayout(InputStream* input, const IndexLengths& lengths, int
         return Status::Invalid("legacy payload length does not match its indexes");
     }
 
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> runs, ReadIndex(input, &offset, lengths[3]));
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> references, ReadIndex(input, &offset, lengths[4]));
-    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> first_frames,
-                           ReadIndex(input, &offset, lengths[5]));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> runs, DecodeIndex(&tail, lengths[3]));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> references, DecodeIndex(&tail, lengths[4]));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<int64_t> first_frames, DecodeIndex(&tail, lengths[5]));
     if (runs.size() != references.size() || runs.size() != first_frames.size()) {
         return Status::Invalid("legacy video run indexes have different counts");
     }
@@ -176,6 +170,18 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
     if (!input || !pool || batch_size <= 0) {
         return Status::Invalid("invalid video reader input, pool, or batch size");
     }
+    PAIMON_ASSIGN_OR_RAISE(std::string uri, input->GetUri());
+    auto reader = std::unique_ptr<VideoFileBatchReader>(new VideoFileBatchReader(
+        std::move(uri), batch_size, pool, emit_placeholder_sentinel, blob_context));
+    const Status status = reader->ReadIndexes(input.get());
+    if (!status.ok()) {
+        return reader->uri_.empty() ? status
+                                    : status.WithMessage(status.message(), " (", reader->uri_, ")");
+    }
+    return reader;
+}
+
+Status VideoFileBatchReader::ReadIndexes(InputStream* input) {
     PAIMON_ASSIGN_OR_RAISE(int64_t size, input->Length());
     if (size < kLegacyFooterSize) {
         return Status::Invalid(
@@ -185,8 +191,8 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
     // for those lengths starts four bytes earlier in the six-index interpretation.
     char footer[kFooterSize] = {};
     const int64_t footer_size = std::min(size, kFooterSize);
-    PAIMON_RETURN_NOT_OK(ReadAtFully(input.get(), size - footer_size,
-                                     footer + kFooterSize - footer_size, footer_size));
+    PAIMON_RETURN_NOT_OK(
+        ReadAtFully(input, size - footer_size, footer + kFooterSize - footer_size, footer_size));
     DataInputStream footer_input(std::make_shared<ByteArrayInputStream>(footer, sizeof(footer)));
     footer_input.SetOrder(ByteOrder::PAIMON_LITTLE_ENDIAN);
     IndexLengths index_lengths;
@@ -199,40 +205,39 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
         return Status::Invalid("corrupt or unsupported .video footer");
     }
 
-    // Check both budgets before reading index data. The legacy probe frees its decoded
-    // indexes before the six-index reader allocates its own.
-    const Result<IndexLayout> modern_layout = PlanIndexes(index_lengths, size - kFooterSize);
-    if (modern_layout.ok()) {
-        // Each group has equal entry counts, bounded by its shortest encoded index.
-        const uint64_t videos = std::min({index_lengths[0], index_lengths[1], index_lengths[2]});
-        const uint64_t runs = std::min({index_lengths[3], index_lengths[4], index_lengths[5]});
-        PAIMON_RETURN_NOT_OK(CheckIndexBudget(
-            modern_layout.value(), videos * sizeof(VideoRange) + runs * sizeof(FrameRun)));
-    }
+    const int64_t tail_end = size - kLegacyFooterSize;
     IndexLengths legacy_lengths = index_lengths;
     legacy_lengths[0] = 0;
-    const Result<IndexLayout> legacy_layout = PlanIndexes(legacy_lengths, size - kLegacyFooterSize);
-    Status legacy_status = legacy_layout.status();
-    if (legacy_layout.ok()) {
-        PAIMON_RETURN_NOT_OK(CheckIndexBudget(legacy_layout.value(), 0));
-        legacy_status =
-            ValidateLegacyLayout(input.get(), legacy_lengths, legacy_layout.value().start);
-        if (!legacy_status.ok() && !legacy_status.IsInvalid()) {
-            return legacy_status;
-        }
+    const Result<int64_t> legacy = PlanIndexStart(legacy_lengths, tail_end, tail_end, 0, 0);
+    // Every six-index candidate contains all five legacy lengths and needs at least
+    // as much memory. If the legacy range cannot be probed, neither layout can be read.
+    if (!legacy.ok()) {
+        return legacy.status().IsInvalid()
+                   ? Status::Invalid("corrupt or unsupported .video layout. ",
+                                     legacy.status().message())
+                   : legacy.status();
     }
+    const Result<int64_t> modern = PlanIndexStart(index_lengths, size - kFooterSize, tail_end,
+                                                  sizeof(VideoRange), sizeof(FrameRun));
 
-    std::unique_ptr<VideoFileBatchReader> reader;
-    Status modern_status = modern_layout.status();
-    if (modern_layout.ok()) {
-        PAIMON_ASSIGN_OR_RAISE(std::string uri, input->GetUri());
-        reader.reset(new VideoFileBatchReader(std::move(uri), batch_size, pool,
-                                              emit_placeholder_sentinel, blob_context));
-        modern_status =
-            reader->ReadSixIndexLayout(input.get(), index_lengths, modern_layout.value().start);
-        if (!modern_status.ok() && !modern_status.IsInvalid()) {
-            return modern_status;
-        }
+    // The six-index range starts first and its budget covers both probes. If it does
+    // not fit, read only the five-index range to check whether the file needs reimport.
+    const int64_t start = modern.ok() ? modern.value() : legacy.value();
+    Bytes buffer(tail_end - start, pool_.get());
+    constexpr int64_t kFooterOverlap = kFooterSize - kLegacyFooterSize;
+    const int64_t overlap = std::min<int64_t>(buffer.size(), kFooterOverlap);
+    const int64_t read_size = buffer.size() - overlap;
+    PAIMON_RETURN_NOT_OK(ReadAtFully(input, start, buffer.data(), read_size));
+    if (overlap > 0) {
+        std::copy_n(footer + kFooterOverlap - overlap, overlap, buffer.data() + read_size);
+    }
+    const std::string_view tail(buffer.data(), buffer.size());
+
+    const Status legacy_status =
+        ValidateLegacyLayout(tail.substr(legacy.value() - start), legacy_lengths, legacy.value());
+    Status modern_status = modern.status();
+    if (modern.ok()) {
+        modern_status = ReadSixIndexLayout(tail, index_lengths, modern.value());
     }
     if (legacy_status.ok()) {
         if (modern_status.ok()) {
@@ -242,19 +247,21 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
         }
         return Status::Invalid("Legacy five-index .video files require reimport");
     }
-    if (!modern_status.ok()) {
-        return Status::Invalid("corrupt or unsupported .video layout. ", modern_status.ToString());
+    if (!legacy_status.IsInvalid()) {
+        return legacy_status;
     }
-    return reader;
+    if (modern_status.IsInvalid()) {
+        return Status::Invalid("corrupt or unsupported .video layout. ", modern_status.message());
+    }
+    return modern_status;
 }
 
-Status VideoFileBatchReader::ReadSixIndexLayout(InputStream* input,
+Status VideoFileBatchReader::ReadSixIndexLayout(std::string_view tail,
                                                 const IndexLengths& index_lengths,
                                                 int64_t index_start) {
     std::array<std::vector<int64_t>, 6> indexes;
-    int64_t index_offset = index_start;
     for (size_t i = 0; i < indexes.size(); ++i) {
-        PAIMON_ASSIGN_OR_RAISE(indexes[i], ReadIndex(input, &index_offset, index_lengths[i]));
+        PAIMON_ASSIGN_OR_RAISE(indexes[i], DecodeIndex(&tail, index_lengths[i]));
     }
 
     const auto& video_lengths = indexes[0];

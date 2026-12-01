@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "paimon/reader/file_batch_reader.h"
@@ -79,7 +80,8 @@ class VideoFileBatchReader : public FileBatchReader {
                          bool emit_placeholder_sentinel,
                          const std::shared_ptr<BlobReadContext>& blob_context);
 
-    Status ReadSixIndexLayout(InputStream* input, const std::array<int32_t, 6>& index_lengths,
+    Status ReadIndexes(InputStream* input);
+    Status ReadSixIndexLayout(std::string_view tail, const std::array<int32_t, 6>& index_lengths,
                               int64_t index_start);
 
     std::string uri_;
