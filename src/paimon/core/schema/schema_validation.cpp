@@ -37,6 +37,7 @@
 #include "arrow/type.h"
 #include "fmt/format.h"
 #include "fmt/ranges.h"
+#include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/shredding/map_shared_shredding_utils.h"
 #include "paimon/common/data/variant/variant_type_utils.h"
@@ -935,45 +936,52 @@ Status SchemaValidation::ValidateBlobFields(const TableSchema& schema, const Cor
     const auto& configured_blob_names = options.GetBlobFields();
     const auto& blob_descriptor_names = options.GetBlobDescriptorFields();
     const auto& blob_view_names = options.GetBlobViewFields();
-    if (configured_blob_names.empty() && blob_descriptor_names.empty() && blob_view_names.empty()) {
+    const auto video_frame_names = BlobUtils::GetVideoFrameFields(schema.Options());
+    if (configured_blob_names.empty() && blob_descriptor_names.empty() && blob_view_names.empty() &&
+        video_frame_names.empty()) {
         return Status::OK();
     }
 
+    std::unordered_map<std::string, std::string> storage_option_by_field;
     auto validate_blob_fields = [&](const std::vector<std::string>& field_names,
-                                    const std::string& option_key,
-                                    bool allow_container_blob) -> Status {
+                                    const std::string& option_key) -> Status {
         if (field_names.empty()) {
             return Status::OK();
         }
         PAIMON_RETURN_NOT_OK(ValidateNoDuplicateField(field_names, option_key));
         PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> blob_fields, schema.GetFields(field_names));
+        const bool is_blob_field_option = option_key == Options::BLOB_FIELD;
         for (const auto& blob_field : blob_fields) {
-            bool is_blob = allow_container_blob ? BlobUtils::IsAnyBlobField(blob_field.ArrowField())
+            bool is_blob = is_blob_field_option ? BlobUtils::IsAnyBlobField(blob_field.ArrowField())
                                                 : BlobUtils::IsBlobField(blob_field.ArrowField());
             if (!is_blob) {
                 const std::string expected_type =
-                    allow_container_blob ? "BLOB, ARRAY<BLOB> or MAP<..., BLOB>" : "BLOB";
+                    is_blob_field_option ? "BLOB, ARRAY<BLOB> or MAP<..., BLOB>" : "BLOB";
                 return Status::Invalid(
                     fmt::format("Field '{}' in '{}' must be a {} field in table schema.",
                                 blob_field.Name(), option_key, expected_type));
+            }
+            // blob-field can also name a video column. The other storage modes are exclusive.
+            if (!is_blob_field_option) {
+                auto [it, inserted] =
+                    storage_option_by_field.emplace(blob_field.Name(), option_key);
+                if (!inserted) {
+                    return Status::Invalid(
+                        fmt::format("Field '{}' in '{}' can not also be in '{}'.",
+                                    blob_field.Name(), option_key, it->second));
+                }
             }
         }
         return Status::OK();
     };
 
-    PAIMON_RETURN_NOT_OK(validate_blob_fields(configured_blob_names, Options::BLOB_FIELD, true));
+    PAIMON_RETURN_NOT_OK(validate_blob_fields(configured_blob_names, Options::BLOB_FIELD));
     PAIMON_RETURN_NOT_OK(
-        validate_blob_fields(blob_descriptor_names, Options::BLOB_DESCRIPTOR_FIELD, false));
-    PAIMON_RETURN_NOT_OK(validate_blob_fields(blob_view_names, Options::BLOB_VIEW_FIELD, false));
-
-    std::set<std::string> blob_descriptor_name_set(blob_descriptor_names.begin(),
-                                                   blob_descriptor_names.end());
-    for (const auto& blob_view_name : blob_view_names) {
-        if (blob_descriptor_name_set.count(blob_view_name) > 0) {
-            return Status::Invalid(fmt::format("Field '{}' in '{}' can not also be in '{}'.",
-                                               blob_view_name, Options::BLOB_VIEW_FIELD,
-                                               Options::BLOB_DESCRIPTOR_FIELD));
-        }
+        validate_blob_fields(blob_descriptor_names, Options::BLOB_DESCRIPTOR_FIELD));
+    PAIMON_RETURN_NOT_OK(validate_blob_fields(blob_view_names, Options::BLOB_VIEW_FIELD));
+    PAIMON_RETURN_NOT_OK(validate_blob_fields(video_frame_names, BlobDefs::kVideoFrameFieldOption));
+    if (!video_frame_names.empty() && !schema.PrimaryKeys().empty()) {
+        return Status::Invalid("video-frame-field only supports append-only tables");
     }
     return Status::OK();
 }

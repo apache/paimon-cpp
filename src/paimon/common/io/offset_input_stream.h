@@ -59,6 +59,9 @@ class PAIMON_EXPORT OffsetInputStream : public InputStream {
 
     Result<std::string> GetUri() const override;
 
+    /// Offset of this view in the file identified by GetUri(), including enclosing slices.
+    Result<int64_t> GetFileOffset() const;
+
  private:
     OffsetInputStream(const std::shared_ptr<InputStream>& wrapped, int64_t length, int64_t offset);
     Status AssertBoundary(int64_t inner_pos) const;

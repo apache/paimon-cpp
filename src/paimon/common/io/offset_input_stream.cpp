@@ -19,6 +19,7 @@
 
 #include "paimon/common/io/offset_input_stream.h"
 
+#include <limits>
 #include <utility>
 
 #include "fmt/format.h"
@@ -124,6 +125,19 @@ Status OffsetInputStream::Close() {
 
 Result<std::string> OffsetInputStream::GetUri() const {
     return wrapped_->GetUri();
+}
+
+Result<int64_t> OffsetInputStream::GetFileOffset() const {
+    int64_t offset = offset_;
+    auto* parent = dynamic_cast<const OffsetInputStream*>(wrapped_.get());
+    while (parent) {
+        if (parent->offset_ > std::numeric_limits<int64_t>::max() - offset) {
+            return Status::Invalid("file slice offset overflows int64");
+        }
+        offset += parent->offset_;
+        parent = dynamic_cast<const OffsetInputStream*>(parent->wrapped_.get());
+    }
+    return offset;
 }
 
 Result<int64_t> OffsetInputStream::GetPos() const {

@@ -63,13 +63,13 @@ Result<std::unique_ptr<VideoFrameDescriptor>> VideoFrameDescriptor::Create(
 }
 
 bool VideoFrameDescriptor::HasMagic(const char* buffer, uint64_t size) {
-    return buffer != nullptr && size >= kHeaderSize &&
+    return buffer != nullptr && size >= kHeaderSize && buffer[0] == kVersion &&
            std::string_view(buffer + sizeof(kVersion), kMagic.size()) == kMagic;
 }
 
 Result<std::unique_ptr<VideoFrameDescriptor>> VideoFrameDescriptor::Deserialize(const char* buffer,
                                                                                 uint64_t size) {
-    if (size < kFixedSize || !HasMagic(buffer, size) || buffer[0] != kVersion) {
+    if (size < kFixedSize || !HasMagic(buffer, size)) {
         return Status::Invalid("invalid or unsupported video frame descriptor header");
     }
     DataInputStream input(std::make_shared<ByteArrayInputStream>(buffer, size));

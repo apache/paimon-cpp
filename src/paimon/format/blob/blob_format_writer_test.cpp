@@ -731,6 +731,18 @@ TEST_F(BlobFormatWriterWriteNullTest, TestRejectVideoFrameDescriptor) {
                         "video frame descriptors cannot be written to .blob files");
 }
 
+TEST_F(BlobFormatWriterWriteNullTest, WritesRawBytesWithVideoMagicAndDifferentVersion) {
+    const std::string bytes = "xMRFOEDIV";
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<BlobFormatWriter> writer, CreateDefaultWriter());
+    ASSERT_OK_AND_ASSIGN(auto array, MakeBlobArrayFromBytes(bytes));
+    ASSERT_OK(AddBatchOnce(writer, array));
+    ASSERT_OK(writer->Finish());
+    ASSERT_OK_AND_ASSIGN(auto rows, ReadBackAsData());
+    auto values = checked_pointer_cast<arrow::LargeBinaryArray>(rows->field(0));
+    ASSERT_EQ(values->length(), 1);
+    ASSERT_EQ(values->GetView(0), bytes);
+}
+
 TEST_F(BlobFormatWriterWriteNullTest, TestWriteNullOnMissingFile) {
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<BlobFormatWriter> writer,

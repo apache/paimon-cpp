@@ -194,6 +194,19 @@ bool BlobUtils::IsBlobMetadata(const std::shared_ptr<const arrow::KeyValueMetada
     return extension_name.ValueUnsafe() == BlobDefs::kExtensionTypeValue;
 }
 
+std::vector<std::string> BlobUtils::GetVideoFrameFields(
+    const std::map<std::string, std::string>& options) {
+    auto it = options.find(BlobDefs::kVideoFrameFieldOption);
+    if (it == options.end()) {
+        return {};
+    }
+    auto names = StringUtils::Split(it->second, ",");
+    for (auto& name : names) {
+        StringUtils::Trim(&name);
+    }
+    return names;
+}
+
 bool BlobUtils::IsBlobFile(const std::string& file_name) {
     return StringUtils::EndsWith(file_name, ".blob") || StringUtils::EndsWith(file_name, ".video");
 }

@@ -141,10 +141,11 @@ class BlobTableInteTest : public testing::Test, public ::testing::WithParamInter
     Result<std::vector<std::shared_ptr<CommitMessage>>> WriteArray(
         const std::string& table_path, const std::map<std::string, std::string>& partition,
         const std::vector<std::string>& write_cols,
-        const std::vector<std::shared_ptr<arrow::Array>>& write_arrays) const {
+        const std::vector<std::shared_ptr<arrow::Array>>& write_arrays,
+        const std::map<std::string, std::string>& options = {}) const {
         // write
         WriteContextBuilder write_builder(table_path, "commit_user_1");
-        write_builder.WithWriteSchema(write_cols);
+        write_builder.WithWriteSchema(write_cols).SetOptions(options);
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<WriteContext> write_context, write_builder.Finish());
         PAIMON_ASSIGN_OR_RAISE(auto file_store_write,
                                FileStoreWrite::Create(std::move(write_context)));
@@ -1330,6 +1331,34 @@ std::shared_ptr<arrow::StructArray> MakeBlobUpdateArray(
     return std::dynamic_pointer_cast<arrow::StructArray>(array);
 }
 
+TEST_P(BlobTableInteTest, ValidateVideoFrameFieldsOnCreateTable) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32()), BlobUtils::ToArrowField("video", true),
+                       arrow::field("frames", arrow::list(BlobUtils::ToArrowField("item", true)))});
+    ASSERT_OK_AND_ASSIGN(auto catalog, Catalog::Create(dir_->Str(), {}));
+    ASSERT_OK(catalog->CreateDatabase("foo", {}, false));
+    auto create = [&](const std::string& fields, const std::string& other_option = "") {
+        std::map<std::string, std::string> options = {{Options::FILE_FORMAT, GetParam()},
+                                                      {Options::ROW_TRACKING_ENABLED, "true"},
+                                                      {Options::DATA_EVOLUTION_ENABLED, "true"},
+                                                      {BlobDefs::kVideoFrameFieldOption, fields}};
+        if (!other_option.empty()) {
+            options[other_option] = "video";
+        }
+        ::ArrowSchema c_schema;
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*schema, &c_schema));
+        return catalog->CreateTable(Identifier("foo", "bar"), &c_schema, {}, {}, options, false);
+    };
+    for (const auto& name : {"missing", "id", "frames"}) {
+        ASSERT_NOK_WITH_MSG(create(name), name);
+    }
+    ASSERT_NOK_WITH_MSG(create("video,video"), "duplicate");
+    for (const auto& conflict : {Options::BLOB_DESCRIPTOR_FIELD, Options::BLOB_VIEW_FIELD}) {
+        ASSERT_NOK_WITH_MSG(create("video", conflict), conflict);
+    }
+    ASSERT_OK(create("video", Options::BLOB_FIELD));
+}
+
 TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     const arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
                                        BlobUtils::ToArrowField("video", /*nullable=*/true)};
@@ -1343,11 +1372,24 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     auto id_array =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({fields[0]}), "[[10], [20]]")
             .ValueOrDie();
-    // The table option is present, but a projection that excludes video can still write.
-    ASSERT_OK_AND_ASSIGN(auto commit_messages, WriteArray(table_path, {}, {"id"}, {id_array}));
+    const std::map<std::string, std::string> override = {{BlobDefs::kVideoFrameFieldOption, ""}};
+    // Clearing the declaration for a write still permits a projection that excludes video.
+    ASSERT_OK_AND_ASSIGN(auto commit_messages,
+                         WriteArray(table_path, {}, {"id"}, {id_array}, override));
     ASSERT_OK(Commit(table_path, commit_messages));
     auto video_array = MakeBlobUpdateArray(fields[1], {"payload"});
     ASSERT_NOK_WITH_MSG(WriteArray(table_path, {}, {"video"}, {video_array}),
+                        "writing video-frame-field 'video' is not supported");
+
+    auto full_row =
+        arrow::StructArray::Make(
+            {std::static_pointer_cast<arrow::StructArray>(id_array)->field(0)->Slice(0, 1),
+             video_array->field(0)},
+            fields)
+            .ValueOrDie();
+    ASSERT_NOK_WITH_MSG(WriteArray(table_path, {}, {}, {full_row}, override),
+                        "writing video-frame-field 'video' is not supported");
+    ASSERT_NOK_WITH_MSG(WriteArray(table_path, {}, {"video"}, {video_array}, override),
                         "writing video-frame-field 'video' is not supported");
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, ScanTable(table_path));

@@ -100,7 +100,10 @@ Result<int64_t> DeltaVarintCompressor::DecodeVarint(const char* data, size_t siz
         if (*pos >= size) {
             return Status::Invalid("Unexpected end of input");
         }
-        char byte = data[(*pos)++];
+        const uint8_t byte = static_cast<uint8_t>(data[(*pos)++]);
+        if (shift == 63 && byte > 1) {
+            return Status::Invalid("Varint overflow");
+        }
         // Extract 7 bits
         result |= (static_cast<uint64_t>(byte & 0x7F) << shift);
         // MSB is 0, end of encoding
@@ -108,9 +111,6 @@ Result<int64_t> DeltaVarintCompressor::DecodeVarint(const char* data, size_t siz
             break;
         }
         shift += 7;
-        if (shift > 63) {
-            return Status::Invalid("Varint overflow");
-        }
     }
     return UnZigZag(result);
 }

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "fmt/format.h"
+#include "paimon/common/data/blob_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
 #include "paimon/core/index/index_file_handler.h"
@@ -116,6 +117,15 @@ Result<std::unique_ptr<FileStoreWrite>> AppendOnlyFileStoreTable::CreateWrite(
         write_schema = arrow::schema(write_fields);
     }
 
+    // A per-write override must not turn a persisted video column into an ordinary blob.
+    for (const auto* declaration : {&schema->Options(), &options.ToMap()}) {
+        for (const auto& name : BlobUtils::GetVideoFrameFields(*declaration)) {
+            if (write_schema->GetFieldIndex(name) >= 0) {
+                return Status::NotImplemented(
+                    fmt::format("writing video-frame-field '{}' is not supported", name));
+            }
+        }
+    }
     std::shared_ptr<RealtimeSchemaLayout> realtime_schema_layout;
     if (ctx.GetRealtimeContext()) {
         const RealtimeStoreMode mode =

@@ -29,6 +29,7 @@
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/video_frame_descriptor.h"
+#include "paimon/common/io/offset_input_stream.h"
 #include "paimon/common/reader/blob_read_context.h"
 #include "paimon/common/utils/delta_varint_compressor.h"
 #include "paimon/data/blob.h"
@@ -195,6 +196,64 @@ TEST(VideoFileBatchReaderTest, ReadsJavaCompatibleRunsAndSelection) {
     ASSERT_EQ(imported.ValueOrDie()->length(), 2);
 }
 
+TEST(VideoFileBatchReaderTest, ReopensFramesFromContainerSlice) {
+    auto dir = UniqueTestDirectory::Create();
+    auto fs = dir->GetFileSystem();
+    const std::string path = dir->Str() + "/container";
+    const std::string pack = MakeVideoFile();
+    ASSERT_OK(fs->WriteFile(path, "12345" + pack + "suffix", true));
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(4));
+    for (int prefix : {5, 2}) {
+        ASSERT_OK_AND_ASSIGN(auto blob, Blob::FromPath(path, prefix, pack.size() + 5 - prefix));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, blob->NewInputStream(fs));
+        if (prefix != 5) {
+            ASSERT_OK_AND_ASSIGN(input, OffsetInputStream::Create(input, pack.size(), 5 - prefix));
+        }
+        ASSERT_OK_AND_ASSIGN(auto reader, builder->Build(input));
+        auto schema = arrow::schema({BlobUtils::ToArrowField("video", true)});
+        ::ArrowSchema c_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+        auto rows = std::static_pointer_cast<arrow::StructArray>(
+            arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie());
+        reader->Close();
+        ASSERT_OK(input->Close());
+        auto values = std::static_pointer_cast<arrow::LargeBinaryArray>(rows->field(0));
+        ASSERT_EQ(values->length(), 4);
+        for (int i : {0, 3}) {
+            const auto bytes = values->GetView(i);
+            ASSERT_OK_AND_ASSIGN(auto frame, Blob::FromDescriptor(bytes.data(), bytes.size()));
+            ASSERT_EQ(frame->FrameIndex(), i == 0 ? 4 : 9);
+            ASSERT_EQ(frame->MoovOffset(), i == 0 ? 2 : 0);
+            ASSERT_OK_AND_ASSIGN(auto payload, frame->ToData(fs, GetDefaultPool()));
+            ASSERT_EQ(std::string_view(payload->data(), payload->size()),
+                      i == 0 ? "VIDEO" : "film");
+        }
+    }
+}
+
+TEST(VideoFileBatchReaderTest, RejectsFramesWithoutFileUri) {
+    const auto bytes = MakeVideoFile();
+    auto input = std::make_shared<ByteArrayInputStream>(bytes.data(), bytes.size());
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(2));
+    ASSERT_NOK_WITH_MSG(builder->Build(input), "reopenable file URI");
+}
+
+TEST(VideoFileBatchReaderTest, RejectsOverflowingFrameIndex) {
+    // A tenth byte of 2 encodes 2^64, which would truncate to frame zero.
+    std::string bytes("V\x02\x00\x00\x02\x00", 6);
+    bytes.append(9, static_cast<char>(0x80));
+    bytes.push_back(2);
+    AppendVideoFooter(&bytes, {1, 1, 1, 1, 1, 10});
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(1));
+    ASSERT_NOK_WITH_MSG(builder->Build(std::make_shared<VideoTailStream>(0, bytes)),
+                        "Varint overflow");
+}
+
 TEST(VideoFileBatchReaderTest, RoundTripsJavaFrameDescriptor) {
     ASSERT_OK_AND_ASSIGN(std::string bytes, ReadJavaVideoFixture("video-frame-descriptor-v1.hex"));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Blob> blob,
@@ -227,9 +286,10 @@ TEST(VideoFileBatchReaderTest, RejectsInvalidFooter) {
     ASSERT_OK(fs->WriteFile(path, bytes, true));
     ASSERT_OK_AND_ASSIGN(auto input, fs->Open(path));
     std::shared_ptr<InputStream> shared_input(std::move(input));
+    ASSERT_OK_AND_ASSIGN(std::string uri, shared_input->GetUri());
     auto result = VideoFileBatchReader::Create(shared_input, 2, GetDefaultPool(), false, nullptr);
     ASSERT_NOK_WITH_MSG(result, "corrupt or unsupported .video footer");
-    ASSERT_NOK_WITH_MSG(result, path);
+    ASSERT_NOK_WITH_MSG(result, uri);
 }
 
 TEST(VideoFileBatchReaderTest, RejectsLegacyAndAmbiguousVideoLayouts) {
@@ -406,10 +466,11 @@ TEST(VideoFileBatchReaderTest, RejectsMoovRangeOutsideVideo) {
     ASSERT_OK(
         fs->WriteFile(path, MakeVideoFile(/*placeholder=*/false, /*first_moov_length=*/4), true));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs->Open(path));
+    ASSERT_OK_AND_ASSIGN(std::string uri, input->GetUri());
     auto result = VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr);
     ASSERT_NOK_WITH_MSG(result, "corrupt or unsupported .video layout");
     ASSERT_NOK_WITH_MSG(result, "invalid moov range");
-    ASSERT_NOK_WITH_MSG(result, path);
+    ASSERT_NOK_WITH_MSG(result, uri);
 }
 
 TEST(VideoFileBatchReaderTest, ExposesPlaceholdersOnlyForBlobFallback) {
