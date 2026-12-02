@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -154,6 +155,27 @@ class AbstractFileStoreWrite : public FileStoreWrite {
 
     Result<std::shared_ptr<BatchWriter>> GetWriter(const BinaryRow& partition, int32_t bucket);
 
+    /// Whether `ForceBufferSpill()` may still switch the writers, checked before counting
+    /// them for every new writer.
+    virtual bool CanForceBufferSpill() const {
+        return false;
+    }
+
+    /// Called before a writer is created once the number of active writers has reached
+    /// `write-max-writers-to-spill`, so that many concurrent writers do not run out of memory.
+    /// Runs while the writer map is locked; use `VisitWritersLocked()` to reach the writers.
+    /// @param active_writer_count The number of active writers, not counting the one about to be
+    ///                            created.
+    virtual Status ForceBufferSpill(int64_t active_writer_count) {
+        return Status::OK();
+    }
+
+    /// Passes every active writer with its partition and bucket to `visitor`. Only call it while
+    /// the writer map is locked, as it is inside `ForceBufferSpill()`.
+    Status VisitWritersLocked(
+        const std::function<Status(const BinaryRow&, int32_t, const std::shared_ptr<BatchWriter>&)>&
+            visitor) const;
+
     Result<std::shared_ptr<RestoreFiles>> ScanExistingFileMetas(const BinaryRow& partition,
                                                                 int32_t bucket) const;
     int32_t GetDefaultBucketNum() const;
@@ -185,6 +207,8 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     Status CheckRealtimeWriteUsable() const;
     void InvalidateRealtimeContext();
     Status PoisonRealtimeWrite(const Status& cause);
+    /// Returns the number of active writers. Only call it while the writer map is locked.
+    int64_t GetActiveWriterCountLocked() const;
 
     Result<std::vector<RealtimeCommitProgress>> PrepareRealtimeCommit();
 

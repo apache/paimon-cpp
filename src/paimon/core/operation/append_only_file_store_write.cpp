@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "arrow/c/bridge.h"
@@ -48,6 +49,7 @@
 #include "paimon/core/manifest/manifest_file.h"
 #include "paimon/core/manifest/manifest_list.h"
 #include "paimon/core/operation/append_only_file_store_scan.h"
+#include "paimon/core/operation/blob_file_context.h"
 #include "paimon/core/operation/commit/realtime_commit_properties.h"
 #include "paimon/core/operation/file_store_scan.h"
 #include "paimon/core/operation/internal_read_context.h"
@@ -102,7 +104,7 @@ AppendOnlyFileStoreWrite::AppendOnlyFileStoreWrite(
     const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
     const std::shared_ptr<IOManager>& io_manager, const CoreOptions& options,
     bool ignore_previous_files, bool is_streaming_mode, bool ignore_num_bucket_check,
-    const std::shared_ptr<RealtimeContext>& realtime_context,
+    bool enable_multi_thread_spill, const std::shared_ptr<RealtimeContext>& realtime_context,
     const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool)
     : AbstractFileStoreWrite(file_store_path_factory, snapshot_manager, schema_manager, commit_user,
                              root_path, table_schema, schema, write_schema, realtime_schema_layout,
@@ -110,6 +112,7 @@ AppendOnlyFileStoreWrite::AppendOnlyFileStoreWrite(
                              /*primary_key_index_maintainer_factory=*/nullptr, io_manager, options,
                              ignore_previous_files, is_streaming_mode, ignore_num_bucket_check,
                              executor, pool),
+      enable_multi_thread_spill_(enable_multi_thread_spill),
       realtime_context_(realtime_context),
       logger_(Logger::GetLogger("AppendOnlyFileStoreWrite")) {
     write_cols_ = write_schema->field_names();
@@ -120,6 +123,8 @@ AppendOnlyFileStoreWrite::AppendOnlyFileStoreWrite(
     if (schema->Equals(write_schema)) {
         write_cols_ = std::nullopt;
     }
+    std::unique_ptr<BlobFileContext> blob_context = BlobFileContext::Create(write_schema, options);
+    require_blob_file_writer_ = blob_context && blob_context->RequireBlobFileWriter();
     if (realtime_context_) {
         writer_memory_manager_ = std::make_unique<NoopWriterMemoryManager>();
     }
@@ -234,9 +239,9 @@ Result<std::vector<std::shared_ptr<DataFileMeta>>> AppendOnlyFileStoreWrite::Com
         ShreddingWritePlanFactories::SelectActive(options_, write_schema_, pool_));
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> veto_reason,
                            GetDictionaryPassthroughVetoReason(plan_factory));
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<BatchReader> reader,
-        CreateFilesReader(partition, bucket, dv_factory, to_compact, veto_reason));
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader,
+                           CreateFilesReader(partition, bucket, dv_factory, to_compact, veto_reason,
+                                             /*read_field_names=*/std::nullopt));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> data_file_path_factory,
                            file_store_path_factory_->CreateDataFilePathFactory(partition, bucket));
     PAIMON_ASSIGN_OR_RAISE(WriterFactory writer_factory,
@@ -349,9 +354,31 @@ Result<std::shared_ptr<BatchWriter>> AppendOnlyFileStoreWrite::CreateWriter(
             /*materialize_dv_on_commit=*/!options_.GetRealtimeDeduplicateKeyFields().empty());
     }
 
+    bool use_write_buffer = !realtime_context_ && !require_blob_file_writer_ &&
+                            (options_.GetWriteBufferForAppend() || force_buffer_spill_);
+    bool spillable = use_write_buffer && io_manager_ != nullptr &&
+                     (options_.GetWriteBufferSpillable() || force_buffer_spill_) &&
+                     IsSpillDirectoryAvailable();
+    std::shared_ptr<IOManager> spill_io_manager = spillable ? io_manager_ : nullptr;
+    // Reads the files a writer closes when it switches to a spillable write buffer back into the
+    // buffer. The files are new, so they have no deletion vectors, and nothing forwards their
+    // dictionary encoding into the buffer.
+    // TODO(SteNicholas): With dedicated VECTOR storage, `RawFileSplitRead` reads the main file and
+    // the VECTOR file separately, so one logical row can come back as two partial rows with NULLs
+    // for the missing columns. Paimon Java's `AppendOnlyWriter.toBufferedWriter()` has the same
+    // issue; align this with its fix once that is merged.
+    AppendOnlyWriter::FilesReaderFactory files_reader_factory =
+        [this, partition, bucket](const std::vector<std::shared_ptr<DataFileMeta>>& files)
+        -> Result<std::unique_ptr<BatchReader>> {
+        return CreateFilesReader(
+            partition, bucket, /*dv_factory=*/nullptr, files,
+            std::optional<std::string>("the rows are read back into a write buffer"),
+            write_schema_->field_names());
+    };
     auto writer = std::make_shared<AppendOnlyWriter>(
         options_, table_schema_->Id(), write_schema_, write_cols_, restore_max_seq_number,
-        data_file_path_factory, compact_manager, pool_);
+        data_file_path_factory, compact_manager, use_write_buffer, spill_io_manager,
+        enable_multi_thread_spill_, files_reader_factory, pool_);
     if (!realtime_context_) {
         return std::shared_ptr<BatchWriter>(std::move(writer));
     }
@@ -372,6 +399,63 @@ Result<std::shared_ptr<BatchWriter>> AppendOnlyFileStoreWrite::CreateWriter(
     return RealtimeAppendOnlyWriter::Create(partition_map, bucket, realtime_context_, writer,
                                             realtime_schema_layout_, options_,
                                             io_manager_ ? io_manager_->GetTempDir() : "", pool_);
+}
+
+bool AppendOnlyFileStoreWrite::CanForceBufferSpill() const {
+    return !force_buffer_spill_ && !spill_directory_unavailable_ && io_manager_ != nullptr &&
+           !realtime_context_ && !require_blob_file_writer_;
+}
+
+bool AppendOnlyFileStoreWrite::IsSpillDirectoryAvailable() {
+    if (spill_directory_unavailable_) {
+        return false;
+    }
+    Result<std::string> spill_dir = io_manager_->GetSpillDir();
+    if (!spill_dir.ok()) {
+        spill_directory_unavailable_ = true;
+        PAIMON_LOG_WARN(logger_,
+                        "Cannot create the spill directory under %s, so append-only writers write "
+                        "data files instead of spilling or switching to spillable write buffers: "
+                        "%s",
+                        io_manager_->GetTempDir().c_str(), spill_dir.status().ToString().c_str());
+        return false;
+    }
+    return true;
+}
+
+Status AppendOnlyFileStoreWrite::ForceBufferSpill(int64_t active_writer_count) {
+    if (!IsSpillDirectoryAvailable()) {
+        return Status::OK();
+    }
+    // Writers switched by an earlier failed attempt are left as they are.
+    PAIMON_RETURN_NOT_OK(VisitWritersLocked([this](const BinaryRow& partition, int32_t bucket,
+                                                   const std::shared_ptr<BatchWriter>& writer) {
+        auto append_writer = std::dynamic_pointer_cast<AppendOnlyWriter>(writer);
+        if (append_writer == nullptr) {
+            return Status::OK();
+        }
+        // Lets the memory manager flush the largest writers after each batch read back, so the
+        // rows read back by all writers stay within write-buffer-size.
+        BatchWriter* batch_writer = writer.get();
+        Status status =
+            append_writer->SwitchToSpillableBuffer(io_manager_, [this, batch_writer]() -> Status {
+                return writer_memory_manager_->OnWriteCompleted(batch_writer);
+            });
+        if (!status.ok()) {
+            return status.WithMessage("Failed to switch the writer of partition ",
+                                      partition.ToString(), ", bucket ", bucket,
+                                      " to a spillable write buffer: ", status.message());
+        }
+        writer_memory_manager_->RefreshWriterMemory(batch_writer);
+        return status;
+    }));
+    force_buffer_spill_ = true;
+    PAIMON_LOG_INFO(logger_,
+                    "Switched %ld active append-only writers to spillable write buffers, as they "
+                    "reached %s = %d",
+                    active_writer_count, Options::WRITE_MAX_WRITERS_TO_SPILL,
+                    options_.GetWriteMaxWritersToSpill());
+    return Status::OK();
 }
 
 Result<AppendOnlyFileStoreWrite::WriterFactory> AppendOnlyFileStoreWrite::GetDataFileWriterFactory(
@@ -416,8 +500,12 @@ Result<std::optional<std::string>> AppendOnlyFileStoreWrite::GetDictionaryPassth
 Result<std::unique_ptr<BatchReader>> AppendOnlyFileStoreWrite::CreateFilesReader(
     const BinaryRow& partition, int32_t bucket, DeletionVector::Factory dv_factory,
     const std::vector<std::shared_ptr<DataFileMeta>>& files,
-    const std::optional<std::string>& veto_reason) const {
+    const std::optional<std::string>& veto_reason,
+    const std::optional<std::vector<std::string>>& read_field_names) const {
     ReadContextBuilder context_builder(root_path_);
+    if (read_field_names) {
+        context_builder.SetReadFieldNames(read_field_names.value());
+    }
     context_builder.SetOptions(options_.ToMap())
         .WithFileSystem(options_.GetFileSystem())
         .EnablePrefetch(true)
@@ -438,7 +526,7 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyFileStoreWrite::CreateFilesReader
             OptionsUtils::GetValueFromMap<bool>(options, kParquetReadEnableDictionaryPassthrough,
                                                 kDefaultParquetReadEnableDictionaryPassthrough);
         if (requested.ok() && requested.value()) {
-            PAIMON_LOG_DEBUG(logger_, "Ignoring %s for this compaction rewrite: %s",
+            PAIMON_LOG_DEBUG(logger_, "Ignoring %s for this rewrite: %s",
                              kParquetReadEnableDictionaryPassthrough, veto_reason->c_str());
         }
         options[kParquetReadEnableDictionaryPassthrough] = "false";

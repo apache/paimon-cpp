@@ -43,10 +43,16 @@
 #include "paimon/commit_context.h"
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/data/binary_row_writer.h"
+#include "paimon/common/data/blob_utils.h"
+#include "paimon/common/data/blob_view_struct.h"
 #include "paimon/common/data/shredding/map_shared_shredding_utils.h"
 #include "paimon/common/data/shredding/map_shredding_defs.h"
+#include "paimon/common/factories/io_hook.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/core/append/append_only_writer.h"
+#include "paimon/core/append/append_write_buffer.h"
+#include "paimon/core/disk/io_manager.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/operation/restore_files.h"
 #include "paimon/core/realtime/realtime_schema_layout.h"
@@ -64,7 +70,9 @@
 #include "paimon/realtime/realtime_context.h"
 #include "paimon/record_batch.h"
 #include "paimon/status.h"
+#include "paimon/table/source/startup_mode.h"
 #include "paimon/testing/utils/read_result_collector.h"
+#include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/write_context.h"
 
@@ -91,13 +99,14 @@ class AppendOnlyFileStoreWriteTest : public testing::Test {
     }
 
     void CreateTable(const std::string& warehouse, const std::shared_ptr<arrow::Schema>& schema,
-                     const std::map<std::string, std::string>& options) const {
+                     const std::map<std::string, std::string>& options,
+                     const std::vector<std::string>& partition_keys = {}) const {
         ::ArrowSchema c_schema;
         ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
         ASSERT_OK_AND_ASSIGN(auto catalog, Catalog::Create(warehouse, options));
         ASSERT_OK(catalog->CreateDatabase("foo", {}, /*ignore_if_exists=*/false));
-        ASSERT_OK(catalog->CreateTable(Identifier("foo", "bar"), &c_schema,
-                                       /*partition_keys=*/{}, /*primary_keys=*/{}, options,
+        ASSERT_OK(catalog->CreateTable(Identifier("foo", "bar"), &c_schema, partition_keys,
+                                       /*primary_keys=*/{}, options,
                                        /*ignore_if_exists=*/false));
     }
 
@@ -881,6 +890,603 @@ TEST_F(AppendOnlyFileStoreWriteTest, TestSharedShreddingPartialWriteSkipsMissing
         auto metadata = field->metadata() ? field->metadata()->Copy() : nullptr;
         ASSERT_FALSE(MapSharedShreddingUtils::HasShreddingMetadata(metadata));
     }
+}
+
+namespace {
+
+std::vector<std::shared_ptr<AppendOnlyWriter>> AppendWriters(AppendOnlyFileStoreWrite* write) {
+    std::vector<std::shared_ptr<AppendOnlyWriter>> writers;
+    for (const auto& [_, bucket_writers] : write->writers_) {
+        for (const auto& [__, container] : bucket_writers) {
+            writers.push_back(std::dynamic_pointer_cast<AppendOnlyWriter>(container.writer));
+        }
+    }
+    return writers;
+}
+
+size_t CountSpillFiles(AppendOnlyFileStoreWrite* write) {
+    EXPECT_OK_AND_ASSIGN(std::string spill_dir, write->io_manager_->GetSpillDir());
+    std::vector<BasicFileStatus> spill_files;
+    EXPECT_OK(write->options_.GetFileSystem()->ListDir(spill_dir, &spill_files));
+    return spill_files.size();
+}
+
+/// Returns the files in the bucket directories of an unpartitioned table, sorted.
+std::vector<std::string> ListBucketFiles(const std::string& table_path) {
+    auto fs = std::make_shared<LocalFileSystem>();
+    std::vector<BasicFileStatus> entries;
+    EXPECT_OK(fs->ListDir(table_path, &entries));
+    std::vector<std::string> files;
+    for (const BasicFileStatus& entry : entries) {
+        std::string dir_name = PathUtil::GetName(entry.GetPath());
+        if (!entry.IsDir() || dir_name.rfind("bucket-", 0) != 0) {
+            continue;
+        }
+        std::vector<BasicFileStatus> bucket_files;
+        EXPECT_OK(fs->ListDir(entry.GetPath(), &bucket_files));
+        for (const BasicFileStatus& file : bucket_files) {
+            if (!file.IsDir()) {
+                files.push_back(PathUtil::JoinPath(dir_name, PathUtil::GetName(file.GetPath())));
+            }
+        }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+}  // namespace
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillWhenWritersReachThreshold) {
+    auto schema = arrow::schema({arrow::field("id", arrow::int32()),
+                                 arrow::field("tags", arrow::map(arrow::utf8(), arrow::int64()))});
+    struct TestCase {
+        std::string file_format;
+        bool shared_shredding;
+        bool non_spillable_buffer;
+    };
+    for (const auto& test_case : std::vector<TestCase>{{"orc", false, false},
+                                                       {"parquet", true, false},
+                                                       {"orc", true, false},
+                                                       {"orc", false, true}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "file_format=" << test_case.file_format
+                     << ", shared_shredding=" << test_case.shared_shredding
+                     << ", non_spillable_buffer=" << test_case.non_spillable_buffer);
+        std::map<std::string, std::string> options = {{Options::FILE_FORMAT, test_case.file_format},
+                                                      {Options::WRITE_ONLY, "true"},
+                                                      {Options::BUCKET, "2"},
+                                                      {Options::BUCKET_KEY, "id"},
+                                                      {Options::WRITE_MAX_WRITERS_TO_SPILL, "1"},
+                                                      {Options::WRITE_BUFFER_SIZE, "1b"}};
+        if (test_case.non_spillable_buffer) {
+            options[Options::WRITE_BUFFER_FOR_APPEND] = "true";
+            options[Options::WRITE_BUFFER_SPILLABLE] = "false";
+        }
+        if (test_case.shared_shredding) {
+            options["fields.tags.map.storage-layout"] = "shared-shredding";
+            options["fields.tags.map.shared-shredding.max-columns"] = "10";
+            options["fields.tags.map.shared-shredding.column-placement-policy"] = "plain";
+        }
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto tmp_dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(tmp_dir);
+        CreateTable(dir->Str(), schema, options);
+        const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+        WriteContextBuilder builder(table_path, commit_user_);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<WriteContext> write_context,
+            builder.SetOptions(options).WithTempDirectory(tmp_dir->Str()).Finish());
+        ASSERT_OK_AND_ASSIGN(auto file_store_write,
+                             FileStoreWrite::Create(std::move(write_context)));
+        auto* write = dynamic_cast<AppendOnlyFileStoreWrite*>(file_store_write.get());
+        ASSERT_NE(nullptr, write);
+
+        auto write_to_bucket = [&](const std::string& json, int32_t bucket) {
+            auto batch = MakeBatch(schema, json);
+            batch->SetBucket(bucket);
+            return file_store_write->Write(std::move(batch));
+        };
+
+        // Below the threshold, rows go to a data file, directly or through a buffer that cannot
+        // spill.
+        ASSERT_OK(write_to_bucket(R"([[1, [["a", 10]]], [2, [["b", 20]]]])", /*bucket=*/0));
+        ASSERT_FALSE(write->force_buffer_spill_);
+        for (const auto& writer : AppendWriters(write)) {
+            ASSERT_NE(nullptr, writer);
+            if (test_case.non_spillable_buffer) {
+                ASSERT_NE(nullptr, writer->GetWriteBuffer());
+                ASSERT_FALSE(writer->GetWriteBuffer()->IsSpillable());
+            } else {
+                ASSERT_EQ(nullptr, writer->GetWriteBuffer());
+            }
+        }
+
+        // Opening a second writer switches existing and new writers to spillable buffers, even
+        // with write-buffer-spillable = false; the tiny write buffer then spills. The rows bucket
+        // 0 wrote to a data file are read back into its buffer and spilled; a buffer that could
+        // not spill has already flushed them to a data file instead.
+        ASSERT_OK(write_to_bucket(R"([[3, [["c", 30]]]])", /*bucket=*/1));
+        ASSERT_TRUE(write->force_buffer_spill_);
+        std::vector<std::shared_ptr<AppendOnlyWriter>> writers = AppendWriters(write);
+        ASSERT_EQ(2, writers.size());
+        for (const auto& writer : writers) {
+            ASSERT_NE(nullptr, writer);
+            ASSERT_NE(nullptr, writer->GetWriteBuffer());
+            ASSERT_TRUE(writer->GetWriteBuffer()->IsSpillable());
+        }
+        const int64_t spilled_before_switch = test_case.non_spillable_buffer ? 0 : 1;
+        ASSERT_EQ(spilled_before_switch + 1, CountSpillFiles(write));
+
+        ASSERT_OK(write_to_bucket(R"([[4, [["d", 40]]], [5, [["e", 50]]]])", /*bucket=*/0));
+        ASSERT_EQ(spilled_before_switch + 2, CountSpillFiles(write));
+
+        ASSERT_OK_AND_ASSIGN(auto commit_msgs,
+                             file_store_write->PrepareCommit(
+                                 /*wait_compaction=*/false, /*commit_identifier=*/0));
+        ASSERT_EQ(0, CountSpillFiles(write));
+        // Data files read back into a buffer are deleted, so only committed files remain.
+        ASSERT_EQ(test_case.non_spillable_buffer ? 3 : 2, ListBucketFiles(table_path).size());
+        ASSERT_EQ(2, commit_msgs.size());
+        for (const auto& commit_msg : commit_msgs) {
+            auto msg = std::dynamic_pointer_cast<CommitMessageImpl>(commit_msg);
+            ASSERT_NE(nullptr, msg);
+            const auto& files = msg->GetNewFilesIncrement().NewFiles();
+            if (msg->Bucket() == 1) {
+                ASSERT_EQ(1, files.size());
+                ASSERT_EQ(1, files[0]->row_count);
+                continue;
+            }
+            ASSERT_EQ(0, msg->Bucket());
+            // Rows written before the switch are replayed with the later rows into one data
+            // file, unless a buffer that could not spill flushed them to their own data file
+            // first. Either way the bucket keeps its write order.
+            ASSERT_EQ(test_case.non_spillable_buffer ? 2 : 1, files.size());
+            std::vector<int32_t> ids;
+            for (const auto& file : files) {
+                if (test_case.shared_shredding) {
+                    std::shared_ptr<arrow::Schema> file_schema =
+                        ReadDataFileSchema(table_path, file, options);
+                    ASSERT_EQ(1, ShreddingMeta(file_schema, /*field_index=*/1).max_row_width);
+                }
+                std::shared_ptr<arrow::StructArray> array =
+                    ReadDataFileArray(table_path, file, options);
+                ASSERT_NE(nullptr, array);
+                auto id_array = checked_pointer_cast<arrow::Int32Array>(array->field(0));
+                for (int64_t i = 0; i < id_array->length(); ++i) {
+                    ids.push_back(id_array->Value(i));
+                }
+            }
+            ASSERT_EQ(std::vector<int32_t>({1, 2, 4, 5}), ids);
+        }
+        ASSERT_OK(file_store_write->Close());
+        ASSERT_EQ(0, CountSpillFiles(write));
+
+        // Every committed row is read back exactly once.
+        Commit(table_path, options, commit_msgs);
+        ASSERT_OK_AND_ASSIGN(auto helper,
+                             TestHelper::Create(table_path, options, /*is_streaming_mode=*/false));
+        ASSERT_OK_AND_ASSIGN(auto splits, helper->NewScan(StartupMode::LatestFull(),
+                                                          /*snapshot_id=*/std::nullopt,
+                                                          /*is_streaming=*/false));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                             helper->ReadResult(splits));
+        std::vector<int32_t> ids;
+        for (const auto& chunk : result->chunks()) {
+            // The first column is the row kind.
+            auto row_array = checked_pointer_cast<arrow::StructArray>(chunk);
+            auto id_array = checked_pointer_cast<arrow::Int32Array>(row_array->field(1));
+            auto tags_array = checked_pointer_cast<arrow::MapArray>(row_array->field(2));
+            auto keys = checked_pointer_cast<arrow::StringArray>(tags_array->keys());
+            auto items = checked_pointer_cast<arrow::Int64Array>(tags_array->items());
+            for (int64_t i = 0; i < id_array->length(); ++i) {
+                int32_t id = id_array->Value(i);
+                ids.push_back(id);
+                // Row i holds the single tag {"a" + (id - 1): id * 10}.
+                ASSERT_EQ(1, tags_array->value_length(i));
+                int64_t offset = tags_array->value_offset(i);
+                ASSERT_EQ(std::string(1, static_cast<char>('a' + id - 1)), keys->GetString(offset));
+                ASSERT_EQ(id * 10, items->Value(offset));
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+        ASSERT_EQ(std::vector<int32_t>({1, 2, 3, 4, 5}), ids);
+        ASSERT_OK(helper->write_->Close());
+    }
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestWriteBufferSizeIsSharedAcrossBuckets) {
+    struct TestCase {
+        int32_t spill_thread_number;
+        bool switch_to_buffer;
+    };
+    // Spill files are written and read back with and without spill threads. Rows that switched
+    // writers read back into their buffers share the limit as well.
+    for (const auto& test_case : std::vector<TestCase>{{0, false}, {2, false}, {0, true}}) {
+        SCOPED_TRACE(::testing::Message() << "spill_thread_number=" << test_case.spill_thread_number
+                                          << ", switch_to_buffer=" << test_case.switch_to_buffer);
+        auto schema =
+            arrow::schema({arrow::field("id", arrow::int32()), arrow::field("v", arrow::int64())});
+        // A 1000-row batch buffers about 12 KB, so one bucket stays below the shared 20 KB limit
+        // while two buckets together exceed it.
+        std::map<std::string, std::string> options = {
+            {Options::FILE_FORMAT, "orc"},
+            {Options::WRITE_ONLY, "true"},
+            {Options::BUCKET, "2"},
+            {Options::BUCKET_KEY, "id"},
+            {Options::WRITE_BUFFER_FOR_APPEND, test_case.switch_to_buffer ? "false" : "true"},
+            {Options::WRITE_BUFFER_SIZE, "20kb"}};
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto tmp_dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(tmp_dir);
+        CreateTable(dir->Str(), schema, options);
+        const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+        WriteContextBuilder builder(table_path, commit_user_);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context,
+                             builder.SetOptions(options)
+                                 .WithTempDirectory(tmp_dir->Str())
+                                 .SetWriteBufferSpillThreadNumber(test_case.spill_thread_number)
+                                 .Finish());
+        ASSERT_OK_AND_ASSIGN(auto file_store_write,
+                             FileStoreWrite::Create(std::move(write_context)));
+        auto* write = dynamic_cast<AppendOnlyFileStoreWrite*>(file_store_write.get());
+        ASSERT_NE(nullptr, write);
+        ASSERT_EQ(test_case.spill_thread_number > 0, write->enable_multi_thread_spill_);
+        auto write_to_bucket = [&](int32_t bucket) {
+            std::string json = "[";
+            for (int32_t i = 0; i < 1000; ++i) {
+                json += (i == 0 ? "[" : ", [") + std::to_string(i) + ", 10]";
+            }
+            json += "]";
+            auto batch = MakeBatch(schema, json);
+            batch->SetBucket(bucket);
+            return file_store_write->Write(std::move(batch));
+        };
+
+        ASSERT_OK(write_to_bucket(/*bucket=*/0));
+        ASSERT_EQ(0, CountSpillFiles(write));
+        ASSERT_OK(write_to_bucket(/*bucket=*/1));
+        if (test_case.switch_to_buffer) {
+            // Both buckets wrote data files. The switch reads them back one bucket after the
+            // other, and spills before the rows read back by both stay in memory together.
+            ASSERT_EQ(0, CountSpillFiles(write));
+            ASSERT_OK(write->ForceBufferSpill(write->GetActiveWriterCountLocked()));
+            uint64_t memory_usage = 0;
+            for (const auto& writer : AppendWriters(write)) {
+                ASSERT_NE(nullptr, writer);
+                memory_usage += writer->GetMemoryUsage();
+            }
+            ASSERT_LT(memory_usage, static_cast<uint64_t>(write->options_.GetWriteBufferSize()));
+        }
+        ASSERT_EQ(1, CountSpillFiles(write));
+
+        ASSERT_OK_AND_ASSIGN(auto commit_msgs,
+                             file_store_write->PrepareCommit(
+                                 /*wait_compaction=*/false, /*commit_identifier=*/0));
+        int64_t row_count = 0;
+        for (const auto& commit_msg : commit_msgs) {
+            auto msg = std::dynamic_pointer_cast<CommitMessageImpl>(commit_msg);
+            ASSERT_NE(nullptr, msg);
+            for (const auto& file : msg->GetNewFilesIncrement().NewFiles()) {
+                row_count += file->row_count;
+            }
+        }
+        ASSERT_EQ(2000, row_count);
+        ASSERT_EQ(2, ListBucketFiles(table_path).size());
+        ASSERT_EQ(0, CountSpillFiles(write));
+        ASSERT_OK(file_store_write->Close());
+    }
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillAtDefaultThreshold) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("v", arrow::int64())});
+    enum class TempDir { kAvailable, kMissing, kUnavailable };
+    for (bool write_buffer_for_append : {false, true}) {
+        for (TempDir temp_dir : {TempDir::kAvailable, TempDir::kMissing, TempDir::kUnavailable}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "write_buffer_for_append=" << write_buffer_for_append
+                         << ", temp_dir=" << static_cast<int>(temp_dir));
+            std::map<std::string, std::string> options = {
+                {Options::FILE_FORMAT, "orc"},
+                {Options::WRITE_ONLY, "true"},
+                {Options::BUCKET, "12"},
+                {Options::BUCKET_KEY, "id"},
+                {Options::WRITE_BUFFER_FOR_APPEND, write_buffer_for_append ? "true" : "false"}};
+            const bool with_temp_dir = temp_dir == TempDir::kAvailable;
+            auto dir = UniqueTestDirectory::Create();
+            ASSERT_TRUE(dir);
+            auto tmp_dir = UniqueTestDirectory::Create();
+            ASSERT_TRUE(tmp_dir);
+            CreateTable(dir->Str(), schema, options);
+            const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+            WriteContextBuilder builder(table_path, commit_user_);
+            builder.SetOptions(options);
+            if (temp_dir == TempDir::kAvailable) {
+                builder.WithTempDirectory(tmp_dir->Str());
+            } else if (temp_dir == TempDir::kUnavailable) {
+                // A regular file where the spill directory should be created.
+                const std::string blocker = PathUtil::JoinPath(tmp_dir->Str(), "blocker");
+                ASSERT_OK_AND_ASSIGN(auto output,
+                                     tmp_dir->GetFileSystem()->Create(blocker, /*overwrite=*/true));
+                ASSERT_OK(output->Close());
+                builder.WithTempDirectory(PathUtil::JoinPath(blocker, "tmp"));
+            }
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context, builder.Finish());
+            ASSERT_OK_AND_ASSIGN(auto file_store_write,
+                                 FileStoreWrite::Create(std::move(write_context)));
+            auto* write = dynamic_cast<AppendOnlyFileStoreWrite*>(file_store_write.get());
+            ASSERT_NE(nullptr, write);
+            for (int32_t bucket = 0; bucket < 12; ++bucket) {
+                SCOPED_TRACE(::testing::Message() << "bucket=" << bucket);
+                auto batch = MakeBatch(schema, "[[" + std::to_string(bucket) + ", 10]]");
+                batch->SetBucket(bucket);
+                ASSERT_OK(file_store_write->Write(std::move(batch)));
+                ASSERT_EQ(bucket + 1, write->GetActiveWriterCountLocked());
+                // With the default write-max-writers-to-spill of 10, creating the 11th writer
+                // switches, unless there is no temporary directory to spill to. The spill
+                // directory is first created by the first spillable writer or by the switch;
+                // if that fails, the writers write data files instead.
+                ASSERT_EQ(with_temp_dir && bucket >= 10, write->force_buffer_spill_);
+                ASSERT_EQ(
+                    temp_dir == TempDir::kUnavailable && (write_buffer_for_append || bucket >= 10),
+                    write->spill_directory_unavailable_);
+            }
+            std::vector<std::shared_ptr<AppendOnlyWriter>> writers = AppendWriters(write);
+            ASSERT_EQ(12, writers.size());
+            for (const auto& writer : writers) {
+                ASSERT_NE(nullptr, writer);
+                if (with_temp_dir || write_buffer_for_append) {
+                    ASSERT_NE(nullptr, writer->GetWriteBuffer());
+                    ASSERT_EQ(with_temp_dir, writer->GetWriteBuffer()->IsSpillable());
+                } else {
+                    ASSERT_EQ(nullptr, writer->GetWriteBuffer());
+                }
+            }
+            ASSERT_OK_AND_ASSIGN(auto commit_msgs,
+                                 file_store_write->PrepareCommit(
+                                     /*wait_compaction=*/false, /*commit_identifier=*/0));
+            ASSERT_EQ(12, commit_msgs.size());
+            ASSERT_EQ(12, ListBucketFiles(table_path).size());
+            ASSERT_OK(file_store_write->Close());
+            ASSERT_EQ(0, write->GetActiveWriterCountLocked());
+        }
+    }
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillWithBlobFields) {
+    auto schema =
+        arrow::schema({arrow::field("pt", arrow::utf8()), arrow::field("id", arrow::int32()),
+                       BlobUtils::ToArrowField("blob", /*nullable=*/true)});
+    for (bool inline_blob : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "inline_blob=" << inline_blob);
+        std::map<std::string, std::string> options = {{Options::FILE_FORMAT, "orc"},
+                                                      {Options::BUCKET, "-1"},
+                                                      {Options::ROW_TRACKING_ENABLED, "true"},
+                                                      {Options::DATA_EVOLUTION_ENABLED, "true"},
+                                                      {Options::WRITE_MAX_WRITERS_TO_SPILL, "1"},
+                                                      {Options::WRITE_BUFFER_SIZE, "1b"}};
+        if (inline_blob) {
+            options[Options::BLOB_VIEW_FIELD] = "blob";
+        } else {
+            options[Options::WRITE_BUFFER_FOR_APPEND] = "true";
+        }
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto tmp_dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(tmp_dir);
+        CreateTable(dir->Str(), schema, options, /*partition_keys=*/{"pt"});
+        const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+        WriteContextBuilder builder(table_path, commit_user_);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<WriteContext> write_context,
+            builder.SetOptions(options).WithTempDirectory(tmp_dir->Str()).Finish());
+        ASSERT_OK_AND_ASSIGN(auto file_store_write,
+                             FileStoreWrite::Create(std::move(write_context)));
+        auto* write = dynamic_cast<AppendOnlyFileStoreWrite*>(file_store_write.get());
+        ASSERT_NE(nullptr, write);
+
+        auto pool = GetDefaultPool();
+        auto write_to_partition = [&](const std::string& partition, int32_t id) -> Status {
+            arrow::StringBuilder pt_builder;
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(pt_builder.Append(partition));
+            arrow::Int32Builder id_builder;
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(id_builder.Append(id));
+            arrow::LargeBinaryBuilder blob_builder;
+            if (inline_blob) {
+                BlobViewStruct view(Identifier("db", "tbl"), /*field_id=*/1, /*row_id=*/id);
+                PAIMON_ASSIGN_OR_RAISE(PAIMON_UNIQUE_PTR<Bytes> view_bytes, view.Serialize(pool));
+                PAIMON_RETURN_NOT_OK_FROM_ARROW(
+                    blob_builder.Append(view_bytes->data(), view_bytes->size()));
+            } else {
+                PAIMON_RETURN_NOT_OK_FROM_ARROW(blob_builder.Append("blob-" + std::to_string(id)));
+            }
+            std::vector<std::shared_ptr<arrow::Array>> children(3);
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(pt_builder.Finish(&children[0]));
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(id_builder.Finish(&children[1]));
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(blob_builder.Finish(&children[2]));
+            PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> array,
+                                              arrow::StructArray::Make(children, schema->fields()));
+            ::ArrowArray c_array;
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*array, &c_array));
+            RecordBatchBuilder batch_builder(&c_array);
+            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<RecordBatch> batch,
+                                   batch_builder.SetPartition({{"pt", partition}}).Finish());
+            return file_store_write->Write(std::move(batch));
+        };
+
+        ASSERT_OK(write_to_partition("a", 1));
+        ASSERT_OK(write_to_partition("b", 2));
+        // Inline BLOB fields are buffered like other fields, while BLOBs written to dedicated
+        // .blob files bypass the write buffer, even with write-buffer-for-append.
+        ASSERT_EQ(inline_blob, write->force_buffer_spill_);
+        std::vector<std::shared_ptr<AppendOnlyWriter>> writers = AppendWriters(write);
+        ASSERT_EQ(2, writers.size());
+        for (const auto& writer : writers) {
+            ASSERT_NE(nullptr, writer);
+            if (inline_blob) {
+                ASSERT_NE(nullptr, writer->GetWriteBuffer());
+                ASSERT_TRUE(writer->GetWriteBuffer()->IsSpillable());
+            } else {
+                ASSERT_EQ(nullptr, writer->GetWriteBuffer());
+                ASSERT_EQ(0, writer->GetMemoryUsage());
+            }
+        }
+        // The rows partition "a" wrote to a data file are read back into its buffer and spilled,
+        // and the tiny write buffer of partition "b" spills its rows.
+        ASSERT_EQ(inline_blob ? 2 : 0, CountSpillFiles(write));
+
+        ASSERT_OK_AND_ASSIGN(auto commit_msgs,
+                             file_store_write->PrepareCommit(
+                                 /*wait_compaction=*/false, /*commit_identifier=*/0));
+        ASSERT_EQ(0, CountSpillFiles(write));
+        ASSERT_EQ(2, commit_msgs.size());
+        ASSERT_OK(file_store_write->Close());
+    }
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillSkipsRealtimeWrite) {
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, "parquet"},
+                                                  {Options::WRITE_ONLY, "true"},
+                                                  {Options::BUCKET, "1"},
+                                                  {Options::BUCKET_KEY, "id"},
+                                                  {Options::REALTIME_ENABLED, "true"},
+                                                  {Options::WRITE_BUFFER_FOR_APPEND, "true"},
+                                                  {Options::WRITE_MAX_WRITERS_TO_SPILL, "0"}};
+    auto logical_schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("name", arrow::utf8())});
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<RealtimeSchemaLayout> schema_layout,
+        RealtimeSchemaLayout::Create(RealtimeStoreMode::APPEND_ONLY, logical_schema));
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto tmp_dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(tmp_dir);
+    CreateTable(dir->Str(), logical_schema, options);
+    const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeContext> realtime_context,
+                         RealtimeContext::Create());
+    WriteContextBuilder builder(table_path, commit_user_);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context,
+                         builder.SetOptions(options)
+                             .WithStreamingMode(true)
+                             .WithRealtimeContext(realtime_context)
+                             .WithTempDirectory(tmp_dir->Str())
+                             .Finish());
+    ASSERT_OK_AND_ASSIGN(auto file_store_write, FileStoreWrite::Create(std::move(write_context)));
+    auto* write = dynamic_cast<AppendOnlyFileStoreWrite*>(file_store_write.get());
+    ASSERT_NE(nullptr, write);
+
+    // The first writer already reaches write-max-writers-to-spill = 0, but real-time writes never
+    // switch to spillable write buffers.
+    ASSERT_OK(file_store_write->Write(
+        MakeBatch(schema_layout->InputSchema(), R"([[10, 1, "a"], [20, 2, "b"]])")));
+    ASSERT_FALSE(write->force_buffer_spill_);
+    ASSERT_OK_AND_ASSIGN(auto prepared,
+                         file_store_write->PrepareCommitWithProgress(/*commit_identifier=*/0));
+    ASSERT_EQ(1, prepared.size());
+    ASSERT_EQ(2, OnlyNewFile({prepared[0].commit_message})->row_count);
+    ASSERT_OK(file_store_write->Close());
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillWithFailedSwitch) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("v", arrow::int64())});
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, "orc"},
+                                                  {Options::WRITE_ONLY, "true"},
+                                                  {Options::BUCKET, "2"},
+                                                  {Options::BUCKET_KEY, "id"},
+                                                  {Options::WRITE_MAX_WRITERS_TO_SPILL, "1"}};
+    auto io_hook = IOHook::GetInstance();
+    bool switch_failed = false;
+    bool run_complete = false;
+    for (int64_t pos = 0; pos < 200 && !run_complete; ++pos) {
+        SCOPED_TRACE(::testing::Message() << "io error position=" << pos);
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto tmp_dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(tmp_dir);
+        CreateTable(dir->Str(), schema, options);
+        const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+        WriteContextBuilder builder(table_path, commit_user_);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<WriteContext> write_context,
+            builder.SetOptions(options).WithTempDirectory(tmp_dir->Str()).Finish());
+        ASSERT_OK_AND_ASSIGN(auto file_store_write,
+                             FileStoreWrite::Create(std::move(write_context)));
+        auto* write = dynamic_cast<AppendOnlyFileStoreWrite*>(file_store_write.get());
+        ASSERT_NE(nullptr, write);
+        auto write_to_bucket = [&](const std::string& json, int32_t bucket) {
+            auto batch = MakeBatch(schema, json);
+            batch->SetBucket(bucket);
+            return file_store_write->Write(std::move(batch));
+        };
+        ASSERT_OK(write_to_bucket("[[1, 10], [2, 20]]", /*bucket=*/0));
+        // Create the spill directory first: failing to create it only skips the switch.
+        ASSERT_OK(write->io_manager_->GetSpillDir());
+
+        // Opening the second writer switches the first one, which closes its data file and reads
+        // it back.
+        io_hook->Reset(pos, IOHook::Mode::RETURN_ERROR);
+        Status status = write_to_bucket("[[3, 30]]", /*bucket=*/1);
+        io_hook->Clear();
+        if (status.ok()) {
+            run_complete = true;
+        } else {
+            ASSERT_NOK_WITH_MSG(status, "io hook triggered io error");
+            Status retry = write_to_bucket("[[3, 30]]", /*bucket=*/1);
+            if (!retry.ok()) {
+                // Bucket 0 lost the rows of its discarded or deleted data file, so the write keeps
+                // failing instead of committing without them.
+                ASSERT_NOK_WITH_MSG(retry, "Failed to switch the writer of partition");
+                ASSERT_FALSE(write->force_buffer_spill_);
+                ASSERT_NOK_WITH_MSG(file_store_write->PrepareCommit(/*wait_compaction=*/false,
+                                                                    /*commit_identifier=*/0),
+                                    "Append-only writer failed after accepting rows");
+                ASSERT_OK(file_store_write->Close());
+                switch_failed = true;
+                continue;
+            }
+        }
+        ASSERT_TRUE(write->force_buffer_spill_);
+        std::vector<std::shared_ptr<AppendOnlyWriter>> writers = AppendWriters(write);
+        ASSERT_EQ(2, writers.size());
+        for (const auto& writer : writers) {
+            ASSERT_NE(nullptr, writer);
+            ASSERT_NE(nullptr, writer->GetWriteBuffer());
+            ASSERT_TRUE(writer->GetWriteBuffer()->IsSpillable());
+        }
+
+        ASSERT_OK_AND_ASSIGN(auto commit_msgs,
+                             file_store_write->PrepareCommit(
+                                 /*wait_compaction=*/false, /*commit_identifier=*/0));
+        // Both buckets commit every row exactly once.
+        auto fs = std::make_shared<LocalFileSystem>();
+        std::map<int32_t, int64_t> bucket_rows;
+        for (const auto& commit_msg : commit_msgs) {
+            auto msg = std::dynamic_pointer_cast<CommitMessageImpl>(commit_msg);
+            ASSERT_NE(nullptr, msg);
+            for (const auto& file : msg->GetNewFilesIncrement().NewFiles()) {
+                std::string file_path = PathUtil::JoinPath(
+                    PathUtil::JoinPath(table_path, "bucket-" + std::to_string(msg->Bucket())),
+                    file->file_name);
+                ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+                ASSERT_TRUE(exists) << file_path;
+                bucket_rows[msg->Bucket()] += file->row_count;
+            }
+        }
+        ASSERT_EQ((std::map<int32_t, int64_t>{{0, 2}, {1, 1}}), bucket_rows);
+        ASSERT_OK(file_store_write->Close());
+    }
+    ASSERT_TRUE(switch_failed);
+    ASSERT_TRUE(run_complete);
 }
 
 }  // namespace paimon::test
