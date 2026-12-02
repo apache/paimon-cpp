@@ -100,7 +100,7 @@ Result<int64_t> DeltaVarintCompressor::DecodeVarint(const char* data, size_t siz
         if (*pos >= size) {
             return Status::Invalid("Unexpected end of input");
         }
-        const uint8_t byte = static_cast<uint8_t>(data[(*pos)++]);
+        const auto byte = static_cast<uint8_t>(data[(*pos)++]);
         if (shift == 63 && byte > 1) {
             return Status::Invalid("Varint overflow");
         }
