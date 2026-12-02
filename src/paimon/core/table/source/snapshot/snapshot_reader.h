@@ -109,6 +109,10 @@ class SnapshotReader {
         return scan_->GetNonPartitionPredicate();
     }
 
+    bool HasNonPartitionFilter() const {
+        return scan_->HasNonPartitionFilter();
+    }
+
     const std::optional<RowRangeIndex>& GetRowRangeIndex() const {
         return scan_->GetRowRangeIndex();
     }

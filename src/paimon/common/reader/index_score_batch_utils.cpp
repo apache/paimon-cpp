@@ -74,8 +74,8 @@ Result<BatchReader::ReadBatchWithBitmap> IndexScoreBatchUtils::CompleteScoresImp
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array, builder.Finish());
         arrays.push_back(std::move(array));
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> output,
-                                      arrow::StructArray::Make(arrays, output_schema->fields()));
+    auto output = std::make_shared<arrow::StructArray>(arrow::struct_(output_schema->fields()),
+                                                       data->length(), arrays);
     PAIMON_RETURN_NOT_OK_FROM_ARROW(
         arrow::ExportArray(*output, batch.first.first.get(), batch.first.second.get()));
     PAIMON_RETURN_NOT_OK(

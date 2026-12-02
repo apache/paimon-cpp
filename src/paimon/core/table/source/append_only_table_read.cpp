@@ -201,7 +201,7 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyTableRead::CreateRealtimeReader(
                                                realtime_split->MemoryEndOffset())));
         if (schema_plan->NeedsProjection()) {
             memory_reader = std::make_unique<ProjectionBatchReader>(
-                std::move(memory_reader), schema_plan->GetOutputSchema()->field_names(),
+                std::move(memory_reader), context_->GetProjectionFieldNames(),
                 context_->GetArrowMemoryPool());
         }
         readers.push_back(std::move(memory_reader));
@@ -369,8 +369,7 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyTableRead::CreateDeduplicateDiskR
     }
     if (schema_plan->NeedsProjection()) {
         reader = std::make_unique<ProjectionBatchReader>(
-            std::move(reader), schema_plan->GetOutputSchema()->field_names(),
-            context_->GetArrowMemoryPool());
+            std::move(reader), context_->GetProjectionFieldNames(), context_->GetArrowMemoryPool());
     }
     return reader;
 }

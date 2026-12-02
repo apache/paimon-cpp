@@ -746,6 +746,9 @@ Status FileStoreScan::SplitAndSetFilter(const std::vector<std::string>& partitio
                 virtual_fields.insert(field.Name());
             }
         }
+        PAIMON_ASSIGN_OR_RAISE(
+            has_virtual_field_filter_,
+            PredicateUtils::ContainAnyField(scan_filters->GetPredicate(), virtual_fields));
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> stats_predicate,
                                PredicateUtils::ExcludePredicateWithFields(
                                    scan_filters->GetPredicate(), virtual_fields));

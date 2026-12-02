@@ -495,6 +495,19 @@ Status InternalReadContext::BindIndexScores() {
     return Status::OK();
 }
 
+std::vector<std::string> InternalReadContext::GetProjectionFieldNames() const {
+    std::vector<std::string> field_names = schema_plan_->GetOutputSchema()->field_names();
+    if (HasVectorOrFullTextSearch()) {
+        const auto& vector_search = GetVectorSearch();
+        std::string score_name = SpecialFields::IndexScoreFieldName(
+            vector_search ? vector_search->field_name : GetFullTextSearch()->field_name);
+        if (std::find(field_names.begin(), field_names.end(), score_name) == field_names.end()) {
+            field_names.push_back(score_name);
+        }
+    }
+    return field_names;
+}
+
 bool InternalReadContext::NeedsScores(const IndexScoreSource& source) const {
     if (source.type == IndexScoreSource::Type::VECTOR_SEARCH) {
         const auto& search = GetVectorSearch();

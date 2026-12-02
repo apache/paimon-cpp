@@ -164,13 +164,18 @@ AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
         return Status::Invalid("file predicate provider is null");
     }
 
+    // Precise evaluation reads predicate fields on demand before materializing output rows.
+    // Keep the full read_schema for predicate mapping and scalar fallback.
+    const auto& materialization_schema = context_->EnablePreciseFileIndexEvaluate()
+                                             ? context_->GetReadSchemaPlan()->GetOutputSchema()
+                                             : read_schema;
     auto create_reader =
         [&](const std::shared_ptr<DataFileMeta>& file) -> Result<RawFileReaderWithMeta> {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> predicate, predicate_provider(file));
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
             FieldMappingBuilder::Create(
-                read_schema, context_->GetPartitionKeys(),
+                materialization_schema, context_->GetPartitionKeys(),
                 context_->EnablePreciseFileIndexEvaluate() ? nullptr : predicate));
         if (context_->EnablePreciseFileIndexEvaluate()) {
             PAIMON_ASSIGN_OR_RAISE(

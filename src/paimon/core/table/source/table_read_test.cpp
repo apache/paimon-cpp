@@ -129,7 +129,7 @@ TEST(TableReadTest, ScanRowTrackingPredicatesKeepCandidatesForReadFiltering) {
                          TableScan::Create(std::move(baseline_context)));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> baseline, baseline_scan->CreatePlan());
     ASSERT_FALSE(baseline->Splits().empty());
-    for (const std::string& name : {"_ROW_ID", "_SEQUENCE_NUMBER"}) {
+    for (const std::string name : {"_ROW_ID", "_SEQUENCE_NUMBER"}) {
         auto system =
             PredicateBuilder::GreaterThan(77, name, FieldType::BIGINT, Literal(int64_t{100}));
         auto impossible = PredicateBuilder::Equal(1, "f1", FieldType::INT, Literal(-999));

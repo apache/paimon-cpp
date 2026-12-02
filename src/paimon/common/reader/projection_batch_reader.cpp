@@ -19,13 +19,10 @@
 
 #include "paimon/common/reader/projection_batch_reader.h"
 
-#include <algorithm>
-
 #include "arrow/array.h"
 #include "arrow/c/bridge.h"
 #include "paimon/common/reader/reader_utils.h"
 #include "paimon/common/table/special_fields.h"
-#include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/scope_guard.h"
@@ -51,13 +48,11 @@ Status ProjectionBatchReader::Project(ReadBatch* batch) const {
     }
     ScopeGuard release([batch]() { ReaderUtils::ReleaseReadBatch(std::move(*batch)); });
     auto& [c_array, c_schema] = *batch;
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Field> root,
-                                      arrow::ImportField(c_schema.get()));
-    if (root->type()->id() != arrow::Type::STRUCT) {
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
+                                      arrow::ImportArray(c_array.get(), c_schema.get()));
+    if (array->type_id() != arrow::Type::STRUCT) {
         return Status::Invalid("projection batch reader requires a struct array");
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
-                                      arrow::ImportArray(c_array.get(), root->type()));
     auto struct_array = checked_pointer_cast<arrow::StructArray>(array);
     const auto& type = *struct_array->struct_type();
     arrow::ArrayVector children;
@@ -80,23 +75,11 @@ Status ProjectionBatchReader::Project(ReadBatch* batch) const {
             PAIMON_RETURN_NOT_OK(append(name));
         }
     }
-    // Root TopK appends its score even when it is not projected. Keep it until the outer TopK
-    // reader has ranked the rows and removes the score according to the output schema.
-    for (const auto& field : type.fields()) {
-        const std::string& name = field->name();
-        if (SpecialFields::ParseIndexScoreFieldName(name) &&
-            std::find(output_fields_.begin(), output_fields_.end(), name) == output_fields_.end()) {
-            PAIMON_RETURN_NOT_OK(append(name));
-        }
-    }
     // Specify the length so that an empty projection still preserves the row count.
     auto output =
         std::make_shared<arrow::StructArray>(arrow::struct_(fields), array->length(), children,
                                              array->null_bitmap(), array->null_count());
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*output, c_array.get()));
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(
-        arrow::ExportField(*root->WithType(output->type()), c_schema.get()));
-    PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(c_array.get(), c_schema.get(), array));
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*output, c_array.get(), c_schema.get()));
     release.Release();
     return Status::OK();
 }

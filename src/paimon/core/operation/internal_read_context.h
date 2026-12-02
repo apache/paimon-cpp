@@ -88,6 +88,8 @@ class InternalReadContext {
     std::shared_ptr<ReadSchemaPlan> GetReadSchemaPlan() const {
         return schema_plan_;
     }
+    std::vector<std::string> GetProjectionFieldNames() const;
+
     const std::shared_ptr<TableSchema>& GetTableSchema() const {
         return table_schema_;
     }

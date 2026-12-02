@@ -206,8 +206,7 @@ Result<std::unique_ptr<BatchReader>> RawFileSplitRead::CreateReader(
         CreateReader(partition, bucket, data_files, dv_factory, local_row_ranges));
     if (context_->GetReadSchemaPlan()->NeedsProjection()) {
         reader = std::make_unique<ProjectionBatchReader>(
-            std::move(reader), context_->GetReadSchemaPlan()->GetOutputSchema()->field_names(),
-            arrow_pool_);
+            std::move(reader), context_->GetProjectionFieldNames(), arrow_pool_);
     }
     return reader;
 }

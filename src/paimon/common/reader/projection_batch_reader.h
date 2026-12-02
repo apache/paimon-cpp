@@ -32,9 +32,7 @@ class MemoryPool;
 
 namespace paimon {
 
-/// Drops dependency columns after filtering/merging, preserving the actual batch fields and
-/// the leading _VALUE_KIND. Retains implicit index scores until the outer TopK reader consumes
-/// them and removes scores absent from the output schema.
+/// Projects the explicitly requested fields.
 class ProjectionBatchReader : public BatchReader {
  public:
     ProjectionBatchReader(std::unique_ptr<BatchReader> reader,

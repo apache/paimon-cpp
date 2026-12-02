@@ -63,21 +63,23 @@ Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> arrow_schema,
                                       arrow::ImportSchema(read_schema));
     read_schema_ = arrow_schema;
-    std::set<std::string> completed_fields;
     int32_t row_id_idx = arrow_schema->GetFieldIndex(SpecialFields::RowId().Name());
     if (row_id_idx != -1 &&
         !ObjectUtils::Contains(file_field_names, SpecialFields::RowId().Name())) {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow_schema, arrow_schema->RemoveField(row_id_idx));
-        completed_fields.insert(SpecialFields::RowId().Name());
     }
     int32_t sequence_id_idx = arrow_schema->GetFieldIndex(SpecialFields::SequenceNumber().Name());
     if (sequence_id_idx != -1 &&
         !ObjectUtils::Contains(file_field_names, SpecialFields::SequenceNumber().Name())) {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow_schema, arrow_schema->RemoveField(sequence_id_idx));
-        completed_fields.insert(SpecialFields::SequenceNumber().Name());
     }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> physical_predicate,
-                           PredicateUtils::ExcludePredicateWithFields(predicate, completed_fields));
+    // Physically present row-tracking fields can also contain nulls that will be completed.
+    // Keep their predicates out of physical pushdown until the logical values are available.
+    std::set<std::string> excluded_predicate_fields = {
+        SpecialFields::RowId().Name(), SpecialFields::SequenceNumber().Name()};
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<Predicate> physical_predicate,
+        PredicateUtils::ExcludePredicateWithFields(predicate, excluded_predicate_fields));
     ArrowSchema c_schema;
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*arrow_schema, &c_schema));
     return reader_->SetReadSchema(&c_schema, physical_predicate, selection_bitmap);
