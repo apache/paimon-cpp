@@ -239,13 +239,18 @@ Result<std::unique_ptr<::ArrowSchema>> VideoFileBatchReader::GetFileSchema() con
 
 Status VideoFileBatchReader::SetReadSchema(::ArrowSchema* schema, const std::shared_ptr<Predicate>&,
                                            const std::optional<RoaringBitmap32>& selection) {
+    if (closed_) {
+        return Status::Invalid("video reader is closed");
+    }
     if (!schema) {
         return Status::Invalid("video read schema is null");
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> arrow_schema,
                                       arrow::ImportSchema(schema));
-    if (arrow_schema->num_fields() != 1 || !BlobUtils::IsBlobField(arrow_schema->field(0))) {
-        return Status::Invalid("video reader requires one scalar BLOB field");
+    if (arrow_schema->num_fields() > 1 ||
+        (arrow_schema->num_fields() == 1 && !BlobUtils::IsBlobField(arrow_schema->field(0)))) {
+        return Status::Invalid(
+            "video reader supports only an empty projection or one scalar BLOB field");
     }
     // Create() bounds row_count_ by INT32_MAX. Seek once to check the entire upper range,
     // including bitmap entries above INT32_MAX, which appear negative when dereferenced.
@@ -257,7 +262,7 @@ Status VideoFileBatchReader::SetReadSchema(::ArrowSchema* schema, const std::sha
     selection_ = selection;
     read_row_count_ = selection ? selection->Cardinality() : row_count_;
     previous_selected_rows_.clear();
-    field_ = arrow_schema->field(0);
+    read_type_ = arrow::struct_(arrow_schema->fields());
     current_ = 0;
     previous_batch_size_ = 0;
     return Status::OK();
@@ -281,10 +286,17 @@ std::shared_ptr<Metrics> VideoFileBatchReader::GetReaderMetrics() const {
 
 void VideoFileBatchReader::Close() {
     closed_ = true;
+    std::vector<VideoRange>().swap(videos_);
+    std::vector<FrameRun>().swap(runs_);
+    std::vector<int32_t>().swap(previous_selected_rows_);
+    selection_.reset();
+    previous_batch_size_ = 0;
+    read_type_.reset();
+    blob_context_.reset();
 }
 
 Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() {
-    if (closed_ || !field_) {
+    if (!read_type_) {
         return Status::Invalid("video reader is closed or read schema is unset");
     }
     if (current_ >= read_row_count_) {
@@ -308,10 +320,29 @@ Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() {
             selected_rows.push_back(*selected);
         }
     }
+    arrow::ArrayVector columns;
+    if (read_type_->num_fields() != 0) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> frames,
+                               ReadFrames(count, selected_rows, !request || request->read_payload));
+        columns.push_back(std::move(frames));
+    }
+    arrow::StructArray array(read_type_, count, columns);
+    auto c_array = std::make_unique<::ArrowArray>();
+    auto c_schema = std::make_unique<::ArrowSchema>();
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(array, c_array.get(), c_schema.get()));
+    PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(c_array.get(), c_schema.get(), arrow_pool_));
+    current_ += count;
+    previous_batch_size_ = count;
+    previous_selected_rows_ = std::move(selected_rows);
+    return std::make_pair(std::move(c_array), std::move(c_schema));
+}
+
+Result<std::shared_ptr<arrow::Array>> VideoFileBatchReader::ReadFrames(
+    uint64_t count, const std::vector<int32_t>& selected_rows, bool read_payload) {
     arrow::LargeBinaryBuilder builder(arrow_pool_.get());
     PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Reserve(count));
     for (uint64_t i = 0; i < count; ++i) {
-        if (request && !request->read_payload) {
+        if (!read_payload) {
             PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.AppendNull());
             continue;
         }
@@ -338,17 +369,8 @@ Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() {
             PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Append(bytes->data(), bytes->size()));
         }
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> values, builder.Finish());
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> array,
-                                      arrow::StructArray::Make({values}, {field_}));
-    auto c_array = std::make_unique<::ArrowArray>();
-    auto c_schema = std::make_unique<::ArrowSchema>();
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*array, c_array.get(), c_schema.get()));
-    PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(c_array.get(), c_schema.get(), arrow_pool_));
-    current_ += count;
-    previous_batch_size_ = count;
-    previous_selected_rows_ = std::move(selected_rows);
-    return std::make_pair(std::move(c_array), std::move(c_schema));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> frames, builder.Finish());
+    return frames;
 }
 
 }  // namespace paimon::blob

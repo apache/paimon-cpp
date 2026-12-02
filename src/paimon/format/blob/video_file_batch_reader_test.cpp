@@ -20,6 +20,7 @@
 #include "paimon/format/blob/video_file_batch_reader.h"
 
 #include <cstring>
+#include <tuple>
 #include <utility>
 
 #include "arrow/api.h"
@@ -33,11 +34,13 @@
 #include "paimon/common/io/offset_input_stream.h"
 #include "paimon/common/reader/blob_read_context.h"
 #include "paimon/common/utils/delta_varint_compressor.h"
+#include "paimon/common/utils/read_ahead_cache.h"
 #include "paimon/data/blob.h"
 #include "paimon/data/blob_descriptor.h"
 #include "paimon/format/file_format.h"
 #include "paimon/format/file_format_factory.h"
 #include "paimon/fs/local/local_file_system.h"
+#include "paimon/io/buffered_input_stream.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/testing/mock/mock_file_system.h"
 #include "paimon/testing/utils/testharness.h"
@@ -205,13 +208,23 @@ TEST(VideoFileBatchReaderTest, ReopensFramesFromContainerSlice) {
     ASSERT_OK(fs->WriteFile(path, "12345" + pack + "suffix", true));
     ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
     ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(4));
-    for (const auto& [prefix, cached] :
-         {std::pair{5, false}, std::pair{2, false}, std::pair{5, true}, std::pair{2, true}}) {
-        SCOPED_TRACE(::testing::Message() << "prefix=" << prefix << ", cached=" << cached);
+    for (const auto& [prefix, buffered, cached] :
+         {std::tuple{5, false, false}, std::tuple{2, false, false}, std::tuple{5, false, true},
+          std::tuple{2, false, true}, std::tuple{5, true, false}, std::tuple{2, true, true}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "prefix=" << prefix << ", buffered=" << buffered << ", cached=" << cached);
         ASSERT_OK_AND_ASSIGN(auto blob, Blob::FromPath(path, prefix, pack.size() + 5 - prefix));
         ASSERT_OK_AND_ASSIGN(auto slice, blob->NewInputStream(fs));
+        if (buffered) {
+            slice =
+                std::make_unique<BufferedInputStream>(std::move(slice), 8, GetDefaultPool().get());
+        }
         if (cached) {
-            slice = std::make_unique<CacheInputStream>(std::move(slice), nullptr);
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> cache_input,
+                                 blob->NewInputStream(fs));
+            auto cache = std::make_shared<ReadAheadCache>(cache_input, CacheConfig(),
+                                                          /*file_size=*/0, GetDefaultPool());
+            slice = std::make_unique<CacheInputStream>(std::move(slice), cache);
         }
         std::shared_ptr<InputStream> input = std::move(slice);
         if (prefix != 5) {
@@ -369,6 +382,28 @@ TEST(VideoFileBatchReaderTest, ReadsDenseSelectionInSmallBatches) {
     }
 }
 
+TEST(VideoFileBatchReaderTest, EmptyProjectionPreservesSelectedFileRows) {
+    auto input = std::make_shared<VideoTailStream>(0, MakeVideoFile(/*placeholder=*/true));
+    ASSERT_OK_AND_ASSIGN(auto reader,
+                         VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr));
+    ::ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*arrow::schema({}), &c_schema).ok());
+    ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, RoaringBitmap32::From({0, 2, 3})));
+    for (const auto& file_rows : {std::vector<uint64_t>{0, 2}, std::vector<uint64_t>{3}}) {
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+        ASSERT_EQ(0, batch.first->n_children);
+        ASSERT_EQ(file_rows.size(), batch.first->length);
+        for (size_t i = 0; i < file_rows.size(); ++i) {
+            ASSERT_OK_AND_ASSIGN(uint64_t row, reader->GetPreviousBatchFileRowId(i));
+            ASSERT_EQ(file_rows[i], row);
+        }
+        ArrowArrayRelease(batch.first.get());
+        ArrowSchemaRelease(batch.second.get());
+    }
+    ASSERT_OK_AND_ASSIGN(auto eof, reader->NextBatch());
+    ASSERT_TRUE(BatchReader::IsEofBatch(eof));
+}
+
 TEST(VideoFileBatchReaderTest, ReadsJavaIndexesWithOneTailRead) {
     ASSERT_OK_AND_ASSIGN(std::string bytes, ReadJavaVideoFixture("video-v1-moov.hex"));
     constexpr int64_t kPayloadSize = 24;
@@ -378,6 +413,9 @@ TEST(VideoFileBatchReaderTest, ReadsJavaIndexesWithOneTailRead) {
     ASSERT_EQ(reader->GetNumberOfRows().value(), 2);
     const std::vector<std::pair<int64_t, int64_t>> expected{{30, 29}, {24, 6}};
     ASSERT_EQ(input->reads, expected);
+    ASSERT_GT(reader->videos_.capacity(), 0u);
+    reader->Close();
+    ASSERT_EQ(reader->videos_.capacity(), 0u);
 }
 
 TEST(VideoFileBatchReaderTest, ReadsEmptyVideoFile) {
@@ -438,6 +476,19 @@ TEST(VideoFileBatchReaderTest, ReadsLargeIndexWithinMemoryBudget) {
                          VideoFileBatchReader::Create(input, 2, GetDefaultPool(), false, nullptr));
     ASSERT_OK_AND_ASSIGN(uint64_t rows, reader->GetNumberOfRows());
     ASSERT_EQ(rows, kRuns);
+    auto schema = arrow::schema({BlobUtils::ToArrowField("video", true)});
+    ::ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, RoaringBitmap32::From({1, 3})));
+    ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+    reader->Close();
+    ASSERT_EQ(0u, reader->runs_.capacity());
+    ASSERT_EQ(0u, reader->previous_selected_rows_.capacity());
+    ASSERT_FALSE(reader->selection_);
+    ASSERT_NOK(reader->GetPreviousBatchFileRowId(0));
+    ASSERT_NOK(reader->NextBatch());
+    auto array = arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
+    ASSERT_EQ(2, array->length());
 }
 
 TEST(VideoFileBatchReaderTest, RejectsMoovRangeOutsideVideo) {

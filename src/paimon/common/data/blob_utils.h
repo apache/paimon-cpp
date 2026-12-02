@@ -98,6 +98,7 @@ class PAIMON_EXPORT BlobUtils {
     static std::vector<std::string> GetVideoFrameFields(
         const std::map<std::string, std::string>& options);
 
+    static bool IsVideoFile(const std::string& file_name);
     static bool IsBlobFile(const std::string& file_name);
     static Result<bool> IsBlobReference(std::string_view bytes);
 

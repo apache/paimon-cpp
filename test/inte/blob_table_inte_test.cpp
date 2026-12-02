@@ -1376,7 +1376,6 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     // Clearing the declaration for a write still permits a projection that excludes video.
     ASSERT_OK_AND_ASSIGN(auto commit_messages,
                          WriteArray(table_path, {}, {"id"}, {id_array}, override));
-    ASSERT_OK(Commit(table_path, commit_messages));
     auto video_array = MakeBlobUpdateArray(fields[1], {"payload"});
     ASSERT_NOK_WITH_MSG(WriteArray(table_path, {}, {"video"}, {video_array}),
                         "writing video-frame-field 'video' is not supported");
@@ -1392,50 +1391,97 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     ASSERT_NOK_WITH_MSG(WriteArray(table_path, {}, {"video"}, {video_array}, override),
                         "writing video-frame-field 'video' is not supported");
 
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, ScanTable(table_path));
-    ASSERT_EQ(plan->Splits().size(), 1);
-    auto main_split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits()[0]);
-    ASSERT_TRUE(main_split);
-    auto files = main_split->DataFiles();
-    ASSERT_EQ(files.size(), 1);
-    const auto& data_file = files[0];
-    ASSERT_TRUE(data_file->first_row_id);
-    const int64_t first_row_id = data_file->first_row_id.value();
-    const int64_t sequence = data_file->max_sequence_number;
+    // Commit the Java-written video with its normal file, then commit a video-only update.
     auto fs = dir_->GetFileSystem();
-
+    ASSERT_EQ(1u, commit_messages.size());
+    auto message = std::dynamic_pointer_cast<CommitMessageImpl>(commit_messages.front());
+    ASSERT_TRUE(message);
+    auto& files = message->data_increment_.new_files_;
+    ASSERT_EQ(1u, files.size());
+    const auto data_file = files.front();
+    auto write_video =
+        [&](const std::string& name, const std::string& bytes, int64_t sequence,
+            std::optional<int64_t> first_row_id) -> Result<std::shared_ptr<DataFileMeta>> {
+        PAIMON_RETURN_NOT_OK(
+            fs->WriteFile(PathUtil::JoinPath(table_path, "bucket-0/" + name), bytes, false));
+        return DataFileMeta::ForAppend(name, bytes.size(), 2, SimpleStats::EmptyStats(), sequence,
+                                       sequence, data_file->schema_id, FileSource::Append(),
+                                       std::nullopt, std::nullopt, first_row_id,
+                                       std::vector<std::string>{"video"});
+    };
     ASSERT_OK_AND_ASSIGN(std::string base, ReadJavaVideoFixture("video-v1-moov.hex"));
+    ASSERT_OK_AND_ASSIGN(auto base_file, write_video("base.video", base,
+                                                     data_file->max_sequence_number, std::nullopt));
+    files.push_back(std::move(base_file));
+    ASSERT_OK(Commit(table_path, commit_messages));
+    ScanContextBuilder scan_builder(table_path);
+    scan_builder.WithStreamingMode(true);
+    ASSERT_OK_AND_ASSIGN(auto scan_context, scan_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(auto initial, scan->CreatePlan());
+    ASSERT_EQ(1u, initial->Splits().size());
+    auto base_split = std::dynamic_pointer_cast<DataSplitImpl>(initial->Splits()[0]);
+    ASSERT_TRUE(base_split);
+    ASSERT_EQ(2u, base_split->DataFiles().size());
+    ASSERT_OK_AND_ASSIGN(int64_t first_row_id, base_split->DataFiles()[0]->NonNullFirstRowId());
     // Two runs with no physical payloads: the first falls back, the second overwrites with NULL.
     constexpr char overlay[] =
         "\x02\x00\x03\x02\x00\x00"  // Run lengths, references, first frames.
         "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         "\x02\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00"
         "IDEO\x01";
+    ASSERT_OK_AND_ASSIGN(
+        auto update,
+        write_video("overlay.video", std::string(overlay, sizeof(overlay) - 1),
+                    base_split->DataFiles()[0]->max_sequence_number + 1, first_row_id));
     ASSERT_OK(
-        fs->WriteFile(PathUtil::JoinPath(main_split->BucketPath(), "base.video"), base, true));
-    ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(main_split->BucketPath(), "overlay.video"),
-                            std::string(overlay, sizeof(overlay) - 1), true));
-    auto make_video_meta = [&](const std::string& name, int64_t file_size, int64_t seq) {
-        return DataFileMeta::ForAppend(name, file_size, /*row_count=*/2, SimpleStats::EmptyStats(),
-                                       seq, seq, /*schema_id=*/0, FileSource::Append(),
-                                       std::nullopt, std::nullopt, first_row_id,
-                                       std::vector<std::string>{"video"});
-    };
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataFileMeta> older,
-                         make_video_meta("base.video", base.size(), sequence + 1));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataFileMeta> newer,
-                         make_video_meta("overlay.video", sizeof(overlay) - 1, sequence + 2));
-    files.push_back(older);
-    files.push_back(newer);
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataSplitImpl> split,
-                         DataSplitImpl::Builder(main_split->Partition(), main_split->Bucket(),
-                                                main_split->BucketPath(), std::move(files))
-                             .WithSnapshot(main_split->SnapshotId())
-                             .WithTotalBuckets(main_split->TotalBuckets())
-                             .RawConvertible(false)
-                             .Build());
-    auto video_plan =
-        std::make_shared<PlanImpl>(plan->SnapshotId(), std::vector<std::shared_ptr<Split>>{split});
+        Commit(table_path, {std::make_shared<CommitMessageImpl>(
+                               message->Partition(), message->Bucket(), message->TotalBuckets(),
+                               DataIncrement({update}, {}, {}), CompactIncrement({}, {}, {}))}));
+    ASSERT_OK_AND_ASSIGN(auto delta, scan->CreatePlan());
+    ASSERT_EQ(1u, delta->Splits().size());
+    auto delta_split = std::dynamic_pointer_cast<DataSplitImpl>(delta->Splits()[0]);
+    ASSERT_TRUE(delta_split);
+    ASSERT_EQ(1u, delta_split->DataFiles().size());
+    ASSERT_EQ("overlay.video", delta_split->DataFiles()[0]->file_name);
+
+    // The delta has no older frame to fall back to. Only the placeholder has sequence -1.
+    ASSERT_OK_AND_ASSIGN(auto delta_values,
+                         ReadTable(table_path, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, delta));
+    auto delta_rows = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(delta_values->chunks()).ValueOrDie());
+    ASSERT_EQ(2, delta_rows->length());
+    ASSERT_EQ(2, delta_rows->GetFieldByName("video")->null_count());
+    auto delta_ids = checked_pointer_cast<arrow::Int64Array>(delta_rows->GetFieldByName("_ROW_ID"));
+    ASSERT_EQ(first_row_id, delta_ids->Value(0));
+    ASSERT_EQ(first_row_id + 1, delta_ids->Value(1));
+    auto sequences =
+        checked_pointer_cast<arrow::Int64Array>(delta_rows->GetFieldByName("_SEQUENCE_NUMBER"));
+    ASSERT_EQ(-1, sequences->Value(0));
+    ASSERT_EQ(delta_split->DataFiles()[0]->max_sequence_number, sequences->Value(1));
+
+    for (const std::string field : {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}) {
+        ASSERT_OK_AND_ASSIGN(auto projected, ReadTable(table_path, {field}, delta));
+        auto projected_rows = checked_pointer_cast<arrow::StructArray>(
+            arrow::Concatenate(projected->chunks()).ValueOrDie());
+        ASSERT_TRUE(
+            projected_rows->GetFieldByName(field)->Equals(delta_rows->GetFieldByName(field)));
+    }
+
+    auto selected_split = std::make_shared<IndexedSplitImpl>(
+        delta_split, std::vector<Range>{Range(first_row_id + 1, first_row_id + 1)});
+    auto selected_plan = std::make_shared<PlanImpl>(
+        delta->SnapshotId(), std::vector<std::shared_ptr<Split>>{selected_split});
+    ASSERT_OK_AND_ASSIGN(auto selected, ReadTable(table_path, {"_ROW_ID"}, selected_plan));
+    auto selected_rows = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(selected->chunks()).ValueOrDie());
+    ASSERT_EQ(1, selected_rows->length());
+    ASSERT_EQ(first_row_id + 1,
+              checked_pointer_cast<arrow::Int64Array>(selected_rows->GetFieldByName("_ROW_ID"))
+                  ->Value(0));
+
+    // A full snapshot includes the base frame for the placeholder and preserves the explicit NULL.
+    ASSERT_OK_AND_ASSIGN(auto video_plan, ScanTable(table_path));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<arrow::ChunkedArray> result,
         ReadTable(table_path, {"id", "video", "_ROW_ID"}, video_plan,

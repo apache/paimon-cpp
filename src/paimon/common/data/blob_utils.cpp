@@ -208,8 +208,12 @@ std::vector<std::string> BlobUtils::GetVideoFrameFields(
     return names;
 }
 
+bool BlobUtils::IsVideoFile(const std::string& file_name) {
+    return StringUtils::EndsWith(file_name, ".video");
+}
+
 bool BlobUtils::IsBlobFile(const std::string& file_name) {
-    return StringUtils::EndsWith(file_name, ".blob") || StringUtils::EndsWith(file_name, ".video");
+    return StringUtils::EndsWith(file_name, ".blob") || IsVideoFile(file_name);
 }
 
 std::shared_ptr<arrow::Field> BlobUtils::ToArrowField(

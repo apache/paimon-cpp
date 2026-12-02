@@ -30,7 +30,8 @@
 #include "paimon/reader/file_batch_reader.h"
 
 namespace arrow {
-class Field;
+class Array;
+class DataType;
 class MemoryPool;
 }  // namespace arrow
 
@@ -84,11 +85,15 @@ class VideoFileBatchReader : public FileBatchReader {
     Status DecodeVideoIndexes(std::string_view data, const std::array<int32_t, 6>& index_lengths,
                               int64_t index_start);
 
+    Result<std::shared_ptr<arrow::Array>> ReadFrames(uint64_t count,
+                                                     const std::vector<int32_t>& selected_rows,
+                                                     bool read_payload);
+
     std::string uri_;
     int32_t batch_size_;
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
-    std::shared_ptr<arrow::Field> field_;
+    std::shared_ptr<arrow::DataType> read_type_;
     std::shared_ptr<Metrics> metrics_;
     bool emit_placeholder_sentinel_;
     std::shared_ptr<BlobReadContext> blob_context_;

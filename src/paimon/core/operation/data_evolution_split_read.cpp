@@ -420,6 +420,8 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::vector<std::shared_ptr<DataFileMeta>>> split_by_row_id,
                            MergeRangesAndSort(std::move(metas)));
 
+    const bool row_id_only = read_schema->num_fields() == 1 &&
+                             read_schema->field(0)->name() == SpecialFields::RowId().Name();
     std::vector<std::unique_ptr<BatchReader>> sub_readers;
     for (const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files : split_by_row_id) {
         PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap32> group_selection,
@@ -443,8 +445,9 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
         DataEvolutionSplitRead group_read(path_factory_, context_, pool_, executor_);
         group_read.file_indexes_evaluated_ = true;
         group_read.group_selection_ = std::move(group_selection);
-        if (need_merge_files.size() == 1) {
-            // No need to merge fields, just create a single file reader
+        // A video-only delta can contain placeholders even when it has just one file.
+        if (need_merge_files.size() == 1 &&
+            (row_id_only || !BlobUtils::IsVideoFile(need_merge_files[0]->file_name))) {
             PAIMON_ASSIGN_OR_RAISE(
                 std::vector<std::unique_ptr<FileBatchReader>> raw_file_readers,
                 group_read.CreateRawFileReaders(split_impl->Partition(), need_merge_files,
@@ -1145,6 +1148,16 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
                 file_batch_readers[file_idx] =
                     std::make_unique<LazyConcatBatchReader>(std::move(sources), arrow_pool_);
             } else if (blob_bunch) {
+                // Fallback needs the value to distinguish placeholders from explicit NULLs
+                // even when only the winning sequence number is projected.
+                if (std::none_of(file_read_schema->fields().begin(),
+                                 file_read_schema->fields().end(), BlobUtils::IsAnyBlobField)) {
+                    PAIMON_ASSIGN_OR_RAISE(DataField blob_field,
+                                           data_schema->GetField(first_file->write_cols->front()));
+                    read_fields_in_file.push_back(std::move(blob_field));
+                    file_read_schema =
+                        DataField::ConvertDataFieldsToArrowSchema(read_fields_in_file);
+                }
                 PAIMON_ASSIGN_OR_RAISE(Range logical_range, blob_bunch->LogicalRange());
                 PAIMON_ASSIGN_OR_RAISE(
                     file_batch_readers[file_idx],
