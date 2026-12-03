@@ -1240,7 +1240,7 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnMainBranc
     FileSystemCatalog catalog(core_options.GetFileSystem(), dir->Str(), options);
     ASSERT_OK(catalog.CreateDatabase("test_db", options, /*ignore_if_exists=*/false));
 
-    // Create external path directory for global index
+    // Create external directories for the global index path list.
     auto global_index_dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(global_index_dir);
     std::string global_index_path = global_index_dir->Str();
@@ -1249,7 +1249,7 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnMainBranc
     ASSERT_TRUE(second_index_dir);
     std::string second_index_path = "FILE://" + second_index_dir->Str();
 
-    // Create a file in external path to simulate global index data
+    // Create a file in each external directory to simulate global index data.
     ASSERT_OK_AND_ASSIGN(auto fs, FileSystemFactory::Get("local", dir->Str(), {}));
     std::string index_file = PathUtil::JoinPath(global_index_path, "index-file.bin");
     ASSERT_OK(fs->WriteFile(index_file, "index data", /*overwrite=*/true));
@@ -1260,7 +1260,7 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnMainBranc
     ASSERT_OK_AND_ASSIGN(bool index_file_exists, fs->Exists(index_file));
     ASSERT_TRUE(index_file_exists);
 
-    // Create table with global index external path on main branch
+    // Create a table with both global index external path options on the main branch.
     arrow::FieldVector fields = {
         arrow::field("f0", arrow::int32()),
         arrow::field("f1", arrow::utf8()),
@@ -1270,8 +1270,14 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnMainBranc
     ASSERT_TRUE(arrow::ExportSchema(typed_schema, &schema).ok());
 
     std::map<std::string, std::string> table_options = options;
-    table_options[Options::GLOBAL_INDEX_EXTERNAL_PATH] =
+    table_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] =
         global_index_path + "," + second_index_path;
+    // A legacy writer may have used the single root even with the newer list in the schema.
+    std::string legacy_path = PathUtil::JoinPath("FILE://" + dir->Str(), "legacy,index");
+    std::string unrelated_path = PathUtil::JoinPath("FILE://" + dir->Str(), "legacy");
+    ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(legacy_path, "index.bin"), "legacy", false));
+    ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(unrelated_path, "keep.bin"), "keep", false));
+    table_options[Options::GLOBAL_INDEX_EXTERNAL_PATH] = legacy_path;
 
     ASSERT_OK(catalog.CreateTable(Identifier("test_db", "tbl_global_index"), &schema, {}, {},
                                   table_options, false));
@@ -1290,19 +1296,23 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnMainBranc
                          catalog.TableExists(Identifier("test_db", "tbl_global_index")));
     ASSERT_FALSE(table_exists);
 
-    // Verify global index external path is also cleaned up
+    // Verify all configured roots are removed and the unrelated directory is preserved.
     ASSERT_OK_AND_ASSIGN(bool global_index_exists, fs->Exists(global_index_path));
     ASSERT_FALSE(global_index_exists);
     ASSERT_OK_AND_ASSIGN(global_index_exists, fs->Exists(second_index_path));
     ASSERT_FALSE(global_index_exists);
+    ASSERT_OK_AND_ASSIGN(global_index_exists, fs->Exists(legacy_path));
+    ASSERT_FALSE(global_index_exists);
+    ASSERT_OK_AND_ASSIGN(global_index_exists, fs->Exists(unrelated_path));
+    ASSERT_TRUE(global_index_exists);
 
     ArrowSchemaRelease(&schema);
 }
 
 TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnBranch) {
     // Copy the real append_table_with_rt_branch.db test data, then patch the
-    // branch-rt schema-1 to include a GLOBAL_INDEX_EXTERNAL_PATH option.
-    // DropTable should discover and clean up that external path.
+    // branch-rt schema-1 to include both external index options.
+    // DropTable should discover and clean up all external paths.
     std::map<std::string, std::string> options;
     options[Options::FILE_SYSTEM] = "local";
     options[Options::FILE_FORMAT] = "orc";
@@ -1315,7 +1325,7 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnBranch) {
     std::string db_path = dir->Str() + "/test_db.db";
     ASSERT_TRUE(TestUtil::CopyDirectory(test_data_path, db_path));
 
-    // Create a temporary external directory that represents branch global index data
+    // Create external directories for the legacy root and the list root on the branch.
     auto branch_external_dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(branch_external_dir);
     std::string branch_external_path = branch_external_dir->Str();
@@ -1324,21 +1334,26 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnBranch) {
     ASSERT_OK_AND_ASSIGN(auto fs, FileSystemFactory::Get("local", dir->Str(), {}));
     ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(branch_external_path, "index.bin"),
                             "branch global index data", /*overwrite=*/true));
+    std::string branch_list_path = "FILE://" + PathUtil::JoinPath(dir->Str(), "branch-list");
+    ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(branch_list_path, "index.bin"),
+                            "branch list index data", /*overwrite=*/true));
 
-    // Patch branch-rt/schema/schema-1: add GLOBAL_INDEX_EXTERNAL_PATH to options
+    // Patch branch-rt/schema/schema-1 with both global index external path options.
     std::string branch_schema_path =
         PathUtil::JoinPath(db_path, "append_table_with_rt_branch/branch/branch-rt/schema/schema-1");
     std::string schema_content;
     ASSERT_OK(fs->ReadFile(branch_schema_path, &schema_content));
 
-    // Insert the global index external path option into the JSON options block.
+    // Insert both global index external path options into the JSON options block.
     // Original: "file.format" : "orc"
     // Patched:  "file.format" : "orc",
-    //           "global-index.external-path" : "<branch_external_path>"
+    //           "global-index.external-path" : "<branch_external_path>",
+    //           "global-index.external-paths" : "<branch_list_path>"
     std::string search_str = R"("file.format" : "orc")";
     std::string replace_str = R"("file.format" : "orc",
                               "global-index.external-path" : ")" +
-                              branch_external_path + R"(")";
+                              branch_external_path + R"(", "global-index.external-paths" : ")" +
+                              branch_list_path + R"(")";
     auto pos = schema_content.rfind(search_str);
     ASSERT_NE(pos, std::string::npos);
     schema_content.replace(pos, search_str.length(), replace_str);
@@ -1360,8 +1375,10 @@ TEST(FileSystemCatalogTest, TestDropTableWithGlobalIndexExternalPathsOnBranch) {
     ASSERT_OK_AND_ASSIGN(table_exists, catalog.TableExists(identifier));
     ASSERT_FALSE(table_exists);
 
-    // Verify the branch global index external path is cleaned up by DropTable
+    // Verify both branch global index external directories are cleaned up by DropTable.
     ASSERT_OK_AND_ASSIGN(external_exists, fs->Exists(branch_external_path));
+    ASSERT_FALSE(external_exists);
+    ASSERT_OK_AND_ASSIGN(external_exists, fs->Exists(branch_list_path));
     ASSERT_FALSE(external_exists);
 }
 
@@ -1554,15 +1571,16 @@ TEST(FileSystemCatalogTest, TestDropTableWithBranchExternalPaths) {
     ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(branch_external_path, "data.orc"),
                             "branch external data", /*overwrite=*/true));
 
-    // Patch branch-rt/schema/schema-1: add DATA_FILE_EXTERNAL_PATHS to options
+    // Patch branch-rt/schema/schema-1 with the external data path and its write strategy.
     std::string branch_schema_path =
         PathUtil::JoinPath(db_path, "append_table_with_rt_branch/branch/branch-rt/schema/schema-1");
     std::string schema_content;
     ASSERT_OK(fs->ReadFile(branch_schema_path, &schema_content));
 
-    // Insert the external path option into the JSON options block.
+    // Insert the external path and strategy options into the JSON options block.
     // Original: "file.format" : "orc"
     // Patched:  "file.format" : "orc",
+    //           "data-file.external-paths.strategy" : "round-robin",
     //           "data-file.external-paths" : "<branch_external_path>"
     std::string search_str = R"("file.format" : "orc")";
     std::string replace_str = R"("file.format" : "orc",

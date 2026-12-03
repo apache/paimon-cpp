@@ -165,6 +165,7 @@ const char Options::BLOB_WRITE_NULL_ON_FETCH_FAILURE[] = "blob-write-null-on-fet
 const char Options::GLOBAL_INDEX_ENABLED[] = "global-index.enabled";
 const char Options::GLOBAL_INDEX_THREAD_NUM[] = "global-index.thread-num";
 const char Options::GLOBAL_INDEX_EXTERNAL_PATH[] = "global-index.external-path";
+const char Options::GLOBAL_INDEX_EXTERNAL_PATHS[] = "global-index.external-paths";
 const char Options::GLOBAL_INDEX_SEARCH_MODE[] = "global-index.search-mode";
 const char Options::FULL_TEXT_INDEX_SEARCH_MODE[] = "full-text-index.search-mode";
 const char Options::SCALAR_INDEX_SEARCH_MODE[] = "scalar-index.search-mode";

@@ -278,6 +278,7 @@ class PAIMON_EXPORT CoreOptions {
     std::string FormatTableFileCompression() const;
 
     bool GlobalIndexEnabled() const;
+    Result<std::optional<std::string>> CreateGlobalIndexExternalPath() const;
     Result<std::vector<std::string>> CreateGlobalIndexExternalPaths() const;
 
     std::optional<std::string> GetScanTagName() const;

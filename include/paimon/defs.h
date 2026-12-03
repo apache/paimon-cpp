@@ -633,10 +633,15 @@ struct PAIMON_EXPORT Options {
     /// "global-index.thread-num" - The maximum number of concurrent scanner for global index. No
     /// default value. By default is the number of processors available to the machine.
     static const char GLOBAL_INDEX_THREAD_NUM[];
-    /// "global-index.external-path" - Comma-separated global index root directories. New files
-    /// and checkpoints use independent round robin. If not set, the global index
-    /// files will be stored under the index directory.
+    /// "global-index.external-path" - A single global index root URI, including literal commas.
+    /// Used when "global-index.external-paths" is absent. If neither option is set, global index
+    /// files are stored under the table index directory.
     static const char GLOBAL_INDEX_EXTERNAL_PATH[];
+    /// "global-index.external-paths" - Comma-separated global index root directories. New files
+    /// and checkpoints use independent round robin. Takes precedence over
+    /// "global-index.external-path", including when empty; an empty value uses the table index
+    /// directory.
+    static const char GLOBAL_INDEX_EXTERNAL_PATHS[];
     /// "global-index.search-mode" - Fallback search mode for global index queries, used when the
     /// search mode of the index family is not set: "fast", "full" or "detail". No default value.
     /// Paimon C++ reads it only for full-text search so far.
