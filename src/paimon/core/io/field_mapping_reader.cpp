@@ -229,73 +229,74 @@ Result<BatchReader::ReadBatchWithBitmap> FieldMappingReader::NextBatchWithBitmap
 Result<std::shared_ptr<arrow::Array>> FieldMappingReader::GenerateSinglePartitionArray(
     int32_t idx, int32_t batch_size) const {
     const auto& type = partition_info_.value().partition_read_schema[idx].Type();
-    if (partition_.IsNullAt(partition_info_.value().idx_in_partition[idx])) {
-        // for null partition value
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-            std::shared_ptr<arrow::Array> null_array,
-            arrow::MakeArrayOfNull(type, batch_size, arrow_pool_.get()));
-        return null_array;
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<arrow::Scalar> scalar,
+        ReadPartitionScalar(partition_, partition_info_->idx_in_partition[idx], type));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+        std::shared_ptr<arrow::Array> arrow_array,
+        arrow::MakeArrayFromScalar(*scalar, batch_size, arrow_pool_.get()));
+    return arrow_array;
+}
+
+Result<std::shared_ptr<arrow::Scalar>> FieldMappingReader::ReadPartitionScalar(
+    const BinaryRow& partition, int32_t index, const std::shared_ptr<arrow::DataType>& type) {
+    if (partition.IsNullAt(index)) {
+        return arrow::MakeNullScalar(type);
     }
     auto type_id = type->id();
     std::shared_ptr<arrow::Scalar> scalar;
     switch (type_id) {
         case arrow::Type::type::BOOL: {
-            bool value = partition_.GetBoolean(partition_info_.value().idx_in_partition[idx]);
+            bool value = partition.GetBoolean(index);
             scalar = std::make_shared<arrow::BooleanScalar>(value);
             break;
         }
         case arrow::Type::type::INT8: {
-            int8_t value = partition_.GetByte(partition_info_.value().idx_in_partition[idx]);
+            int8_t value = partition.GetByte(index);
             scalar = std::make_shared<arrow::Int8Scalar>(value);
             break;
         }
         case arrow::Type::type::INT16: {
-            int16_t value = partition_.GetShort(partition_info_.value().idx_in_partition[idx]);
+            int16_t value = partition.GetShort(index);
             scalar = std::make_shared<arrow::Int16Scalar>(value);
             break;
         }
         case arrow::Type::type::INT32: {
-            int32_t value = partition_.GetInt(partition_info_.value().idx_in_partition[idx]);
+            int32_t value = partition.GetInt(index);
             scalar = std::make_shared<arrow::Int32Scalar>(value);
             break;
         }
         case arrow::Type::type::INT64: {
-            int64_t value = partition_.GetLong(partition_info_.value().idx_in_partition[idx]);
+            int64_t value = partition.GetLong(index);
             scalar = std::make_shared<arrow::Int64Scalar>(value);
             break;
         }
         case arrow::Type::type::STRING: {
-            BinaryString value =
-                partition_.GetString(partition_info_.value().idx_in_partition[idx]);
+            BinaryString value = partition.GetString(index);
             scalar = std::make_shared<arrow::StringScalar>(value.ToString());
             break;
         }
         case arrow::Type::type::BINARY: {
-            auto value = partition_.GetBinary(partition_info_.value().idx_in_partition[idx]);
+            auto value = partition.GetBinary(index);
             std::string value_str(value->data(), value->size());
             scalar = std::make_shared<arrow::BinaryScalar>(value_str);
             break;
         }
         case arrow::Type::type::DATE32: {
-            int32_t value = partition_.GetDate(partition_info_.value().idx_in_partition[idx]);
+            int32_t value = partition.GetDate(index);
             scalar = std::make_shared<arrow::Date32Scalar>(value);
             break;
         }
         case arrow::Type::type::TIME32: {
-            int32_t value = partition_.GetInt(partition_info_.value().idx_in_partition[idx]);
-            scalar = std::make_shared<arrow::Time32Scalar>(
-                value, partition_info_.value().partition_read_schema[idx].Type());
+            int32_t value = partition.GetInt(index);
+            scalar = std::make_shared<arrow::Time32Scalar>(value, type);
             break;
         }
         default:
             return Status::Invalid(
-                fmt::format("Not support arrow type {} for partition",
-                            partition_info_.value().partition_read_schema[idx].Type()->ToString()));
+                fmt::format("Not support arrow type {} for partition", type->ToString()));
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-        std::shared_ptr<arrow::Array> arrow_array,
-        arrow::MakeArrayFromScalar(*scalar, batch_size, arrow_pool_.get()));
-    return arrow_array;
+    return scalar;
 }
 
 Result<std::shared_ptr<arrow::Array>> FieldMappingReader::GeneratePartitionArray(

@@ -254,12 +254,74 @@ TEST(VideoFileBatchReaderTest, ReopensFramesFromContainerSlice) {
     }
 }
 
-TEST(VideoFileBatchReaderTest, RejectsFramesWithoutFileUri) {
-    const auto bytes = MakeVideoFile();
+TEST(VideoFileBatchReaderTest, RequiresUriOnlyWhenEmittingFrames) {
+    ASSERT_OK_AND_ASSIGN(std::string bytes, ReadJavaVideoFixture("video-v1-moov.hex"));
     auto input = std::make_shared<ByteArrayInputStream>(bytes.data(), bytes.size());
     ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
     ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(2));
-    ASSERT_NOK_WITH_MSG(builder->Build(input), "reopenable file URI");
+    ASSERT_OK_AND_ASSIGN(auto reader, builder->Build(input));
+    ASSERT_OK_AND_ASSIGN(uint64_t count, reader->GetNumberOfRows());
+    ASSERT_EQ(2u, count);
+    ::ArrowSchema schema;
+    ASSERT_TRUE(arrow::ExportSchema(*arrow::schema({}), &schema).ok());
+    ASSERT_OK(reader->SetReadSchema(&schema, nullptr, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+    ASSERT_GT(batch.first->length, 0);
+    ArrowArrayRelease(batch.first.get());
+    ArrowSchemaRelease(batch.second.get());
+    ASSERT_OK_AND_ASSIGN(reader, builder->Build(input));
+    ASSERT_TRUE(
+        arrow::ExportSchema(*arrow::schema({BlobUtils::ToArrowField("video", true)}), &schema)
+            .ok());
+    ASSERT_OK(reader->SetReadSchema(&schema, nullptr, std::nullopt));
+    ASSERT_NOK_WITH_MSG(reader->NextBatch(), "reopenable file URI");
+}
+
+TEST(VideoFileBatchReaderTest, ReportsIndexAndFrameAllocationFailures) {
+    class FaultPool final : public MemoryPool {
+     public:
+        bool fail = true;
+        void* Malloc(uint64_t size, uint64_t alignment) override {
+            // Fail the Bytes allocation. Arrow's aligned builders may still allocate.
+            if (fail && alignment == 0) {
+                throw std::bad_alloc();
+            }
+            return GetDefaultPool()->Malloc(size, alignment);
+        }
+        void* Realloc(void* ptr, size_t old_size, size_t new_size, uint64_t alignment) override {
+            return GetDefaultPool()->Realloc(ptr, old_size, new_size, alignment);
+        }
+        void Free(void* ptr, uint64_t size) override {
+            GetDefaultPool()->Free(ptr, size);
+        }
+        uint64_t CurrentUsage() const override {
+            return GetDefaultPool()->CurrentUsage();
+        }
+        uint64_t MaxMemoryUsage() const override {
+            return GetDefaultPool()->MaxMemoryUsage();
+        }
+    };
+    ASSERT_OK_AND_ASSIGN(std::string bytes, ReadJavaVideoFixture("video-v1-moov.hex"));
+    auto input = std::make_shared<VideoTailStream>(0, bytes);
+    auto pool = std::make_shared<FaultPool>();
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(2));
+    builder->WithMemoryPool(pool);
+    ASSERT_TRUE(builder->Build(input).status().IsOutOfMemory());
+    pool->fail = false;
+    ASSERT_OK_AND_ASSIGN(auto reader, builder->Build(input));
+    ::ArrowSchema schema;
+    ASSERT_TRUE(
+        arrow::ExportSchema(*arrow::schema({BlobUtils::ToArrowField("video", true)}), &schema)
+            .ok());
+    ASSERT_OK(reader->SetReadSchema(&schema, nullptr, std::nullopt));
+    pool->fail = true;
+    ASSERT_TRUE(reader->NextBatch().status().IsOutOfMemory());
+    pool->fail = false;
+    ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+    ASSERT_EQ(2, batch.first->length);
+    ArrowArrayRelease(batch.first.get());
+    ArrowSchemaRelease(batch.second.get());
 }
 
 TEST(VideoFileBatchReaderTest, RejectsOverflowingFrameIndex) {

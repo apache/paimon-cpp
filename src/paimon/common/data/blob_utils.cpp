@@ -205,7 +205,9 @@ std::vector<std::string> BlobUtils::GetVideoFrameFields(
     for (auto& name : names) {
         StringUtils::Trim(&name);
     }
-    return names;
+    std::set<std::string> fields(names.begin(), names.end());
+    fields.erase("");
+    return {fields.begin(), fields.end()};
 }
 
 bool BlobUtils::IsVideoFile(const std::string& file_name) {

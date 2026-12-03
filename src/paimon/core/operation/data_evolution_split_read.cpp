@@ -54,6 +54,7 @@
 #include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/core/global_index/indexed_split_impl.h"
+#include "paimon/core/io/field_mapping_reader.h"
 #include "paimon/core/io/file_index_evaluator.h"
 #include "paimon/core/io/file_index_options.h"
 #include "paimon/core/table/format/lazy_concat_batch_reader.h"
@@ -691,6 +692,19 @@ DataEvolutionSplitRead::SplitFieldBunches(
     std::vector<std::shared_ptr<DataEvolutionSplitRead::FieldBunch>> fields_files;
     std::map<int32_t, std::shared_ptr<DataEvolutionSplitRead::BlobBunch>> blob_bunch_map;
     std::optional<Range> expected_row_range;
+    // MergeRangesAndSort supplies one connected group. A dedicated-only update shares
+    // that group's row range across columns, even when each column covers only part of it.
+    if (!need_merge_files.empty() &&
+        std::all_of(need_merge_files.begin(), need_merge_files.end(),
+                    [](const auto& file) { return BlobUtils::IsBlobFile(file->file_name); })) {
+        for (const auto& file : need_merge_files) {
+            PAIMON_ASSIGN_OR_RAISE(Range range, file->NonNullRowIdRange());
+            expected_row_range = expected_row_range
+                                     ? Range(std::min(expected_row_range->from, range.from),
+                                             std::max(expected_row_range->to, range.to))
+                                     : range;
+        }
+    }
     for (const auto& file : need_merge_files) {
         if (BlobUtils::IsBlobFile(file->file_name)) {
             PAIMON_ASSIGN_OR_RAISE(int32_t field_id, blob_field_to_field_id(file));
@@ -1108,6 +1122,15 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
             }
         }
 
+        // If no file supplies a projected column, one aligned bunch supplies the logical
+        // row count. DataEvolutionFileReader fills the missing columns with NULL.
+        if (!has_normal_file && !all_read_fields.empty() && read_fields_in_file.empty() &&
+            file_idx + 1 == static_cast<int32_t>(fields_files.size()) &&
+            std::dynamic_pointer_cast<BlobBunch>(bunch) &&
+            std::all_of(reader_offsets.begin(), reader_offsets.end(),
+                        [](int32_t offset) { return offset < 0; })) {
+            read_fields_in_file.push_back(SpecialFields::RowId());
+        }
         if (!read_fields_in_file.empty()) {
             // create new FieldMappingReader for read partial fields
             auto file_read_schema = DataField::ConvertDataFieldsToArrowSchema(read_fields_in_file);
@@ -1150,8 +1173,10 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
             } else if (blob_bunch) {
                 // Fallback needs the value to distinguish placeholders from explicit NULLs
                 // even when only the winning sequence number is projected.
-                if (std::none_of(file_read_schema->fields().begin(),
-                                 file_read_schema->fields().end(), BlobUtils::IsAnyBlobField)) {
+                const bool placeholder_only =
+                    std::none_of(file_read_schema->fields().begin(),
+                                 file_read_schema->fields().end(), BlobUtils::IsAnyBlobField);
+                if (placeholder_only) {
                     PAIMON_ASSIGN_OR_RAISE(DataField blob_field,
                                            data_schema->GetField(first_file->write_cols->front()));
                     read_fields_in_file.push_back(std::move(blob_field));
@@ -1163,7 +1188,7 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
                     file_batch_readers[file_idx],
                     CreateBlobFallbackReader(partition, blob_bunch->Files(), logical_range,
                                              file_read_schema, row_ranges, data_file_path_factory,
-                                             group_dv_factory, group_dv));
+                                             group_dv_factory, group_dv, placeholder_only));
             } else {
                 PAIMON_ASSIGN_OR_RAISE(
                     std::vector<std::unique_ptr<FileBatchReader>> file_readers,
@@ -1230,7 +1255,7 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
     const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
     const DeletionVector::Factory& group_dv_factory,
-    const std::optional<GroupDeletionVector>& group_dv) const {
+    const std::optional<GroupDeletionVector>& group_dv, bool placeholder_only) const {
     if (files.empty()) {
         return Status::Invalid("Blob bunch should not be empty.");
     }
@@ -1256,7 +1281,8 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
     const auto selected_ranges =
         SelectedRangesInRange(union_first_row_id, union_last_row_id, row_ranges);
     auto open_file =
-        [split_read, partition, file_read_schema, group_dv_factory, data_file_path_factory](
+        [split_read, partition, file_read_schema, group_dv_factory, data_file_path_factory,
+         placeholder_only](
             const std::shared_ptr<DataFileMeta>& file, const std::vector<Range>& ranges,
             std::shared_ptr<BlobReadContext>* context) -> Result<std::unique_ptr<FileBatchReader>> {
         PAIMON_ASSIGN_OR_RAISE(
@@ -1271,6 +1297,7 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
         if (!readers[0].blob_context) {
             return Status::Invalid("Blob fallback file segment needs a blob read context.");
         }
+        readers[0].blob_context->placeholder_only = placeholder_only;
         *context = std::move(readers[0].blob_context);
         return std::move(readers[0].reader);
     };
@@ -1341,10 +1368,20 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobFallbackR
         }
         groups.push_back(std::move(segments));
     }
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<BlobFallbackBatchReader> fallback_reader,
-        BlobFallbackBatchReader::Create(std::move(groups), file_read_schema,
-                                        options_.GetReadBatchSize(), arrow_pool_));
+    std::map<int32_t, std::shared_ptr<arrow::Scalar>> partition_values;
+    const auto& keys = context_->GetPartitionKeys();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const int idx = file_read_schema->GetFieldIndex(keys[i]);
+        if (idx >= 0) {
+            PAIMON_ASSIGN_OR_RAISE(partition_values[idx],
+                                   FieldMappingReader::ReadPartitionScalar(
+                                       partition, i, file_read_schema->field(idx)->type()));
+        }
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BlobFallbackBatchReader> fallback_reader,
+                           BlobFallbackBatchReader::Create(std::move(groups), file_read_schema,
+                                                           options_.GetReadBatchSize(), arrow_pool_,
+                                                           std::move(partition_values)));
     return std::move(fallback_reader);
 }
 

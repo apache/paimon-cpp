@@ -20,6 +20,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -61,7 +62,7 @@ namespace paimon {
 ///    Older groups use a shared BlobReadContext to advance resolved rows without reading their
 ///    payloads and to bound each batch by the current window and unresolved row runs.
 /// 4. A row that is a placeholder in every group degrades to a null blob: it keeps its
-///    _ROW_ID, reports -1 as its _SEQUENCE_NUMBER, and returns null for every other field.
+///    _ROW_ID, reports -1 as its _SEQUENCE_NUMBER, and preserves split partition values.
 class BlobFallbackBatchReader : public BatchReader {
  public:
     /// One piece of a sequence group: either a reader over a single blob file (already wrapped
@@ -89,7 +90,8 @@ class BlobFallbackBatchReader : public BatchReader {
     static Result<std::unique_ptr<BlobFallbackBatchReader>> Create(
         std::vector<std::vector<Segment>>&& sequence_groups,
         const std::shared_ptr<arrow::Schema>& read_schema, int32_t read_batch_size,
-        const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
+        const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+        std::map<int32_t, std::shared_ptr<arrow::Scalar>> partition_values = {});
 
     Result<ReadBatch> NextBatch() override;
 
@@ -157,7 +159,7 @@ class BlobFallbackBatchReader : public BatchReader {
 
     /// Assembles one output column by stitching, per run of rows choosing the same group,
     /// slices of that group's chunks. For rows choosing no group (placeholder in every layer),
-    /// _ROW_ID is kept, _SEQUENCE_NUMBER becomes -1, and every other field becomes null.
+    /// _ROW_ID and partition values are kept and _SEQUENCE_NUMBER becomes -1.
     Result<std::shared_ptr<arrow::Array>> AssembleColumn(
         int32_t field_idx, const std::vector<int32_t>& group_choice,
         const std::vector<std::vector<Chunk>>& group_chunks) const;
@@ -178,6 +180,7 @@ class BlobFallbackBatchReader : public BatchReader {
     const int32_t read_batch_size_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::shared_ptr<Metrics> finished_reader_metrics_;
+    std::map<int32_t, std::shared_ptr<arrow::Scalar>> partition_values_;
     bool closed_ = false;
 };
 

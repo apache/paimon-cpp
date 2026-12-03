@@ -118,7 +118,7 @@ VideoFileBatchReader::VideoFileBatchReader(std::string uri, int32_t batch_size,
 Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
     const std::shared_ptr<InputStream>& input, int32_t batch_size,
     const std::shared_ptr<MemoryPool>& pool, bool emit_placeholder_sentinel,
-    const std::shared_ptr<BlobReadContext>& blob_context) {
+    const std::shared_ptr<BlobReadContext>& blob_context) try {
     if (!input || !pool || batch_size <= 0) {
         return Status::Invalid("invalid video reader input, pool, or batch size");
     }
@@ -130,9 +130,6 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
         return reader->uri_.empty() ? status
                                     : status.WithMessage(status.message(), " (", reader->uri_, ")");
     }
-    if (!reader->videos_.empty() && reader->uri_.empty()) {
-        return Status::Invalid("video frame descriptors require a reopenable file URI");
-    }
     PAIMON_ASSIGN_OR_RAISE(int64_t base, FileOffsetInputStream::GetFileOffset(*input));
     if (base != 0) {
         for (auto& video : reader->videos_) {
@@ -143,6 +140,8 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
         }
     }
     return reader;
+} catch (const std::bad_alloc&) {
+    return Status::OutOfMemory("allocating video indexes");
 }
 
 Status VideoFileBatchReader::ReadVideoIndexes(InputStream* input) {
@@ -295,7 +294,7 @@ void VideoFileBatchReader::Close() {
     blob_context_.reset();
 }
 
-Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() {
+Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() try {
     if (!read_type_) {
         return Status::Invalid("video reader is closed or read schema is unset");
     }
@@ -335,6 +334,8 @@ Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() {
     previous_batch_size_ = count;
     previous_selected_rows_ = std::move(selected_rows);
     return std::make_pair(std::move(c_array), std::move(c_schema));
+} catch (const std::bad_alloc&) {
+    return Status::OutOfMemory("allocating video frame batch");
 }
 
 Result<std::shared_ptr<arrow::Array>> VideoFileBatchReader::ReadFrames(
@@ -358,6 +359,13 @@ Result<std::shared_ptr<arrow::Array>> VideoFileBatchReader::ReadFrames(
             }
             PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Append(BlobDefs::PlaceholderSentinelView()));
         } else {
+            if (blob_context_ && blob_context_->placeholder_only) {
+                PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.AppendNull());
+                continue;
+            }
+            if (uri_.empty()) {
+                return Status::Invalid("video frame descriptors require a reopenable file URI");
+            }
             const auto& video = videos_[run->reference];
             const uint64_t run_start = run == runs_.begin() ? 0 : (run - 1)->end;
             const int64_t frame = run->first_frame + static_cast<int64_t>(row - run_start);

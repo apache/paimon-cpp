@@ -120,7 +120,7 @@ Result<std::unique_ptr<FileStoreWrite>> AppendOnlyFileStoreTable::CreateWrite(
     // A per-write override must not turn a persisted video column into an ordinary blob.
     for (const auto* declaration : {&schema->Options(), &options.ToMap()}) {
         for (const auto& name : BlobUtils::GetVideoFrameFields(*declaration)) {
-            if (write_schema->GetFieldIndex(name) >= 0) {
+            if (!write_schema->GetAllFieldIndices(name).empty()) {
                 return Status::NotImplemented(
                     fmt::format("writing video-frame-field '{}' is not supported", name));
             }

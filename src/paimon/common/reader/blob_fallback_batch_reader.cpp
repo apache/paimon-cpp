@@ -42,7 +42,8 @@ namespace paimon {
 Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create(
     std::vector<std::vector<Segment>>&& sequence_groups,
     const std::shared_ptr<arrow::Schema>& read_schema, int32_t read_batch_size,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+    std::map<int32_t, std::shared_ptr<arrow::Scalar>> partition_values) {
     if (sequence_groups.empty()) {
         return Status::Invalid("Blob fallback needs at least one sequence group.");
     }
@@ -87,9 +88,11 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
         cursor.segments = std::move(segments);
         groups.push_back(std::move(cursor));
     }
-    return std::unique_ptr<BlobFallbackBatchReader>(new BlobFallbackBatchReader(
+    auto reader = std::unique_ptr<BlobFallbackBatchReader>(new BlobFallbackBatchReader(
         std::move(groups), read_schema, blob_field_idx, row_id_field_idx, seq_num_field_idx,
         read_batch_size, arrow_pool));
+    reader->partition_values_ = std::move(partition_values);
+    return reader;
 }
 
 BlobFallbackBatchReader::BlobFallbackBatchReader(
@@ -313,6 +316,13 @@ Result<std::shared_ptr<arrow::Array>> BlobFallbackBatchReader::AssembleColumn(
     int32_t field_idx, const std::vector<int32_t>& group_choice,
     const std::vector<std::vector<Chunk>>& group_chunks) const {
     const auto row_count = static_cast<int64_t>(group_choice.size());
+    auto partition = partition_values_.find(field_idx);
+    if (partition != partition_values_.end()) {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            std::shared_ptr<arrow::Array> values,
+            arrow::MakeArrayFromScalar(*partition->second, row_count, arrow_pool_.get()));
+        return values;
+    }
     arrow::ArrayVector pieces;
     std::vector<ChunkCursor> cursors(group_chunks.size());
     int64_t run_start = 0;
