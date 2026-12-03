@@ -133,7 +133,7 @@ Result<IndexPayloads> ReadExistingIndexes(const std::shared_ptr<DataFileMeta>& f
 
 Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
     const DataFileIndexInput& request, const std::shared_ptr<DataFileMeta>& file,
-    const std::shared_ptr<DataFilePathFactory>& paths, int32_t format_version,
+    const std::shared_ptr<DataFilePathFactory>& path_factory, int32_t format_version,
     const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool,
     std::vector<std::string>* generated) {
     std::optional<std::string> source_path;
@@ -143,14 +143,14 @@ Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
             if (source_path) {
                 return Status::Invalid("Found more than one index file for one data file");
             }
-            source_path = paths->ToAlignedPath(*extra, file);
+            source_path = path_factory->ToAlignedPath(*extra, file);
         } else {
             extras.push_back(extra);
         }
     }
     std::string index_path = source_path
                                  ? DataFilePathFactory::CreateNewFileIndexFilePath(*source_path)
-                                 : paths->ToFileIndexPath(paths->ToPath(file));
+                                 : path_factory->ToFileIndexPath(path_factory->ToPath(file));
     PAIMON_ASSIGN_OR_RAISE(bool use_existing, fs->Exists(index_path));
     extras.emplace_back(PathUtil::GetName(index_path));
     auto indexed_file = file->CopyWithExtraFiles(extras);
@@ -338,7 +338,7 @@ std::vector<std::shared_ptr<DataFileMeta>> ReplaceIndexedFiles(
 Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages(
     const std::vector<std::shared_ptr<CommitMessage>>& messages, const FileIndexRequests& requests,
     const std::map<std::string, IndexTarget>& targets,
-    const std::shared_ptr<FileStorePathFactory>& paths, int32_t format_version,
+    const std::shared_ptr<FileStorePathFactory>& path_factory, int32_t format_version,
     const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& memory_pool) {
     std::vector<std::string> generated;
     ScopeGuard cleanup([&]() {
@@ -348,12 +348,13 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages
     });
     std::map<std::string, std::shared_ptr<DataFileMeta>> replacements;
     for (const auto& [name, target] : targets) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> file_paths,
-                               paths->CreateDataFilePathFactory(target.message->Partition(),
-                                                                target.message->Bucket()));
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFileMeta> indexed_file,
-                               WriteFileIndexes(*requests.at(name), target.file, file_paths,
-                                                format_version, fs, memory_pool, &generated));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> data_file_path_factory,
+                               path_factory->CreateDataFilePathFactory(target.message->Partition(),
+                                                                       target.message->Bucket()));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<DataFileMeta> indexed_file,
+            WriteFileIndexes(*requests.at(name), target.file, data_file_path_factory,
+                             format_version, fs, memory_pool, &generated));
         replacements.emplace(name, std::move(indexed_file));
     }
     std::vector<std::shared_ptr<CommitMessage>> updated;
@@ -410,10 +411,10 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AppendFileIndexWrite::Attach
     FileStore store(table_path, context.options);
     auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(context.schema->Fields());
     PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<FileStorePathFactory> paths,
+        std::shared_ptr<FileStorePathFactory> path_factory,
         store.NewPathFactory(arrow_schema, context.schema->PartitionKeys(),
                              context.options.GetFileFormat()->Identifier(), memory_pool));
-    return WriteIndexesAndBuildMessages(messages, requests, targets, paths,
+    return WriteIndexesAndBuildMessages(messages, requests, targets, path_factory,
                                         context.options.FileIndexFormatVersion(),
                                         context.options.GetFileSystem(), memory_pool);
 }

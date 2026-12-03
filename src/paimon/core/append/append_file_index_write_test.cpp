@@ -393,11 +393,11 @@ class AppendFileIndexWriteTest : public ::testing::Test {
         const auto& schema = *latest;
         PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(schema->Options(), fs_));
         FileStorePathFactoryCache cache(table_path_, schema, options, pool_);
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStorePathFactory> paths,
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStorePathFactory> path_factory,
                                cache.GetOrCreatePathFactory(options.GetFileFormat()->Identifier()));
         PAIMON_ASSIGN_OR_RAISE(BinaryRow partition_row,
-                               paths->ToBinaryRow({{"part", std::to_string(partition)}}));
-        return paths->CreateDataFilePathFactory(partition_row, bucket);
+                               path_factory->ToBinaryRow({{"part", std::to_string(partition)}}));
+        return path_factory->CreateDataFilePathFactory(partition_row, bucket);
     }
 
     Result<std::shared_ptr<InputStream>> OpenIndex(const std::shared_ptr<DataFileMeta>& file,
@@ -407,12 +407,12 @@ class AppendFileIndexWriteTest : public ::testing::Test {
             return std::shared_ptr<InputStream>(std::make_shared<ByteArrayInputStream>(
                 file->embedded_index->data(), file->embedded_index->size()));
         }
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> paths,
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> path_factory,
                                Paths(partition, bucket));
         for (const auto& extra : file->extra_files) {
             if (extra && StringUtils::EndsWith(*extra, ".index")) {
                 PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input,
-                                       fs_->Open(paths->ToAlignedPath(*extra, file)));
+                                       fs_->Open(path_factory->ToAlignedPath(*extra, file)));
                 return input;
             }
         }
@@ -507,9 +507,9 @@ class AppendFileIndexWriteTest : public ::testing::Test {
 
     Status WriteContainer(const std::shared_ptr<DataFileMeta>& file, const std::string& name,
                           const PayloadBytes& payloads, int32_t version = 1) const {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> paths, Paths());
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> path_factory, Paths());
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<OutputStream> output,
-                               fs_->Create(paths->ToAlignedPath(name, file), false));
+                               fs_->Create(path_factory->ToAlignedPath(name, file), false));
         ScopeGuard close([&output]() { [[maybe_unused]] Status ignored = output->Close(); });
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileIndexFormat::Writer> writer,
                                FileIndexFormat::CreateWriter(output, version, pool_));
@@ -692,8 +692,8 @@ TEST_F(AppendFileIndexWriteTest, PreservesOpaqueIndexesAndExtraFiles) {
     const PayloadBytes existing = {
         {"value", {{"unregistered", "opaque bytes"}, {"empty-unregistered", std::nullopt}}}};
     ASSERT_OK(WriteContainer(file, "old.index", existing));
-    ASSERT_OK_AND_ASSIGN(auto paths, Paths());
-    const std::string aux_path = paths->ToAlignedPath("shared.aux", file);
+    ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
+    const std::string aux_path = path_factory->ToAlignedPath("shared.aux", file);
     ASSERT_OK(fs_->WriteFile(aux_path, "auxiliary data", false));
     auto before = file->CopyWithExtraFiles({"old.index", "shared.aux"});
     ASSERT_OK_AND_ASSIGN(written, WithNewFiles(written, {before}));
@@ -711,7 +711,8 @@ TEST_F(AppendFileIndexWriteTest, PreservesOpaqueIndexesAndExtraFiles) {
     ASSERT_EQ(std::nullopt, actual.at("value").at("empty-unregistered"));
     ASSERT_EQ(std::nullopt, actual.at("other").at("opaque"));
     ASSERT_OK(Commit(updates));
-    ASSERT_OK_AND_ASSIGN(bool old_exists, fs_->Exists(paths->ToAlignedPath("old.index", before)));
+    ASSERT_OK_AND_ASSIGN(bool old_exists,
+                         fs_->Exists(path_factory->ToAlignedPath("old.index", before)));
     ASSERT_TRUE(old_exists);
     std::string content;
     ASSERT_OK(fs_->ReadFile(aux_path, &content));
@@ -795,9 +796,10 @@ TEST_F(AppendFileIndexWriteTest, AbortRemovesPendingDataAndIndex) {
     ASSERT_OK_AND_ASSIGN(auto indexed, NewFile(updates));
     ASSERT_EQ(1u, indexed->extra_files.size());
     ASSERT_TRUE(indexed->extra_files[0]);
-    ASSERT_OK_AND_ASSIGN(auto paths, Paths());
+    ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
     const std::vector<std::string> generated = {
-        paths->ToPath(indexed), paths->ToAlignedPath(*indexed->extra_files[0], indexed)};
+        path_factory->ToPath(indexed),
+        path_factory->ToAlignedPath(*indexed->extra_files[0], indexed)};
     for (const auto& path : generated) {
         ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(path));
         ASSERT_TRUE(exists);
@@ -832,13 +834,13 @@ TEST_F(AppendFileIndexWriteTest, AbortIndexUpdatePreservesCommittedData) {
     ASSERT_EQ(file->file_name, indexed->file_name);
     ASSERT_EQ(1u, indexed->extra_files.size());
     ASSERT_TRUE(indexed->extra_files[0]);
-    ASSERT_OK_AND_ASSIGN(auto paths, Paths());
-    const std::string index_path = paths->ToAlignedPath(*indexed->extra_files[0], indexed);
+    ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
+    const std::string index_path = path_factory->ToAlignedPath(*indexed->extra_files[0], indexed);
     ASSERT_OK_AND_ASSIGN(bool index_exists, fs_->Exists(index_path));
     ASSERT_TRUE(index_exists);
     ASSERT_OK(Abort(updates));
     AssertRemoved({index_path});
-    ASSERT_OK_AND_ASSIGN(bool data_exists, fs_->Exists(paths->ToPath(file)));
+    ASSERT_OK_AND_ASSIGN(bool data_exists, fs_->Exists(path_factory->ToPath(file)));
     ASSERT_TRUE(data_exists);
     ASSERT_OK_AND_ASSIGN(Snapshot unchanged, LatestSnapshot());
     ASSERT_EQ(base.Id(), unchanged.Id());
@@ -1084,8 +1086,9 @@ TEST_F(AppendFileIndexWriteTest, OptionalDependenciesAndCallerOverrides) {
                 mask & 1 ? fs : nullptr, mask & 2 ? pool_ : nullptr));
         ASSERT_EQ(creates + ((mask & 1) != 0), fs->created.size());
         ASSERT_OK_AND_ASSIGN(auto indexed, NewFile(updates));
-        ASSERT_OK_AND_ASSIGN(auto paths, Paths());
-        ASSERT_OK(fs_->Delete(paths->ToAlignedPath(*indexed->extra_files[0], indexed), false));
+        ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
+        ASSERT_OK(
+            fs_->Delete(path_factory->ToAlignedPath(*indexed->extra_files[0], indexed), false));
     }
     ASSERT_OK_AND_ASSIGN(
         Messages updates,
@@ -1205,7 +1208,7 @@ TEST_F(AppendFileIndexWriteTest, PublishesCompleteTemporaryIndex) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
-    ASSERT_OK_AND_ASSIGN(auto paths, Paths());
+    ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
     auto payload = std::make_shared<PayloadInput>("new payload");
     for (int32_t version : {1, 2}) {
         auto fs = std::make_shared<IndexFileSystem>();
@@ -1231,7 +1234,7 @@ TEST_F(AppendFileIndexWriteTest, PublishesCompleteTemporaryIndex) {
         ASSERT_EQ(1u, fs->created.size());
         ASSERT_EQ(1u, fs->published.size());
         ASSERT_EQ(1u, fs->rename_attempts.size());
-        ASSERT_EQ(paths->ToFileIndexPath(paths->ToPath(file)), fs->published[0]);
+        ASSERT_EQ(path_factory->ToFileIndexPath(path_factory->ToPath(file)), fs->published[0]);
         ASSERT_EQ(fs->created[0], fs->rename_attempts[0].first);
         ASSERT_EQ(fs->published[0], fs->rename_attempts[0].second);
         AssertRemoved(fs->created);
@@ -1254,8 +1257,8 @@ TEST_F(AppendFileIndexWriteTest, ReusesExistingIndexAndPreparesWholeBatch) {
     }
     ASSERT_OK_AND_ASSIGN(Messages written, WithNewFiles(first_write, {first, second}));
     AssertNoSnapshot();
-    ASSERT_OK_AND_ASSIGN(auto paths, Paths());
-    const std::string target = paths->ToFileIndexPath(paths->ToPath(first));
+    ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
+    const std::string target = path_factory->ToFileIndexPath(path_factory->ToPath(first));
     ASSERT_OK(WriteContainer(first, PathUtil::GetName(target),
                              {{"value", {{"opaque", "existing payload"}}}}));
     std::string existing_bytes;
@@ -1303,8 +1306,8 @@ TEST_F(AppendFileIndexWriteTest, PreparesCommitForTargetsCreatedDuringRename) {
         ASSERT_OK(CreateTable());
         ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
         ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
-        ASSERT_OK_AND_ASSIGN(auto paths, Paths());
-        const std::string target = paths->ToFileIndexPath(paths->ToPath(file));
+        ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
+        const std::string target = path_factory->ToFileIndexPath(path_factory->ToPath(file));
         auto payload = std::make_shared<PayloadInput>("payload");
         auto fs = std::make_shared<IndexFileSystem>();
         fs->fail_delete = true;
@@ -1346,7 +1349,7 @@ TEST_F(AppendFileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
     std::vector<std::shared_ptr<DataFileMeta>> files{first_file, second_file};
     std::sort(files.begin(), files.end(),
               [](const auto& lhs, const auto& rhs) { return lhs->file_name < rhs->file_name; });
-    ASSERT_OK_AND_ASSIGN(auto paths, Paths());
+    ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
     AssertNoSnapshot();
     for (int32_t version : {1, 2}) {
         for (int32_t failure = 0; failure < 4; ++failure) {
@@ -1372,7 +1375,7 @@ TEST_F(AppendFileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
             ASSERT_EQ(0, bad->close_count);
             AssertNoSnapshot();
             for (const auto& file : files) {
-                ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(paths->ToPath(file)));
+                ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(path_factory->ToPath(file)));
                 ASSERT_TRUE(exists);
                 ASSERT_OK_AND_ASSIGN(PayloadBytes original, ReadPayloads(file));
                 ASSERT_EQ(1u, original.at("value").count("bitmap"));
@@ -1456,8 +1459,8 @@ TEST_F(AppendFileIndexWriteTest, RejectsMalformedExistingIndexes) {
         ASSERT_OK(CreateTable());
         ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
         ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
-        ASSERT_OK_AND_ASSIGN(auto paths, Paths());
-        const std::string index_path = paths->ToAlignedPath("old.index", file);
+        ASSERT_OK_AND_ASSIGN(auto path_factory, Paths());
+        const std::string index_path = path_factory->ToAlignedPath("old.index", file);
         if (malformed == 0) {
             ASSERT_OK(fs_->WriteFile(index_path, "invalid container", false));
         } else {
@@ -1479,8 +1482,8 @@ TEST_F(AppendFileIndexWriteTest, RejectsMalformedExistingIndexes) {
             malformed == 2 ? std::vector<std::optional<std::string>>{"old.index", "duplicate.index"}
                            : std::vector<std::optional<std::string>>{"old.index"});
         if (malformed == 2) {
-            ASSERT_OK(
-                fs_->WriteFile(paths->ToAlignedPath("duplicate.index", file), "duplicate", false));
+            ASSERT_OK(fs_->WriteFile(path_factory->ToAlignedPath("duplicate.index", file),
+                                     "duplicate", false));
         }
         ASSERT_OK_AND_ASSIGN(written, WithNewFiles(written, {before}));
         auto fs = std::make_shared<IndexFileSystem>();
@@ -1488,7 +1491,7 @@ TEST_F(AppendFileIndexWriteTest, RejectsMalformedExistingIndexes) {
             table_path_, branch_, {}, written, {{file->file_name, {{"other", "opaque", nullptr}}}},
             fs, pool_));
         ASSERT_TRUE(fs->created.empty());
-        ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(paths->ToPath(file)));
+        ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(path_factory->ToPath(file)));
         ASSERT_TRUE(exists);
     }
 }
