@@ -960,23 +960,23 @@ TEST(CoreOptionsTest, LegacyGlobalIndexExternalPath) {
 
 TEST(CoreOptionsTest, GlobalIndexExternalPathsPrecedence) {
     for (const std::string legacy : {"FILE:///index,archive", "/invalid-legacy-root"}) {
-            std::map<std::string, std::string> raw_options = {
-                {Options::GLOBAL_INDEX_EXTERNAL_PATH, legacy},
-                {Options::GLOBAL_INDEX_EXTERNAL_PATHS, "FILE:///a,FILE:///b"},
-                {Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY, "round-robin"},
-                {Options::DATA_FILE_EXTERNAL_PATHS_WEIGHTS, "1,99"}};
-            ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap(raw_options));
-            ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
-                                 options.CreateGlobalIndexExternalPaths());
-            ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a", "FILE:/b"}));
-            raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "";
-            ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
-            ASSERT_OK_AND_ASSIGN(paths, options.CreateGlobalIndexExternalPaths());
-            ASSERT_TRUE(paths.empty());
-            raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "FILE:///a,/b";
-            ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
-            ASSERT_NOK(options.CreateGlobalIndexExternalPaths());
-        }
+        std::map<std::string, std::string> raw_options = {
+            {Options::GLOBAL_INDEX_EXTERNAL_PATH, legacy},
+            {Options::GLOBAL_INDEX_EXTERNAL_PATHS, "FILE:///a,FILE:///b"},
+            {Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY, "round-robin"},
+            {Options::DATA_FILE_EXTERNAL_PATHS_WEIGHTS, "1,99"}};
+        ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap(raw_options));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                             options.CreateGlobalIndexExternalPaths());
+        ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a", "FILE:/b"}));
+        raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "";
+        ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
+        ASSERT_OK_AND_ASSIGN(paths, options.CreateGlobalIndexExternalPaths());
+        ASSERT_TRUE(paths.empty());
+        raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "FILE:///a,/b";
+        ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
+        ASSERT_NOK(options.CreateGlobalIndexExternalPaths());
+    }
 }
 
 TEST(CoreOptionsTest, ExternalPathWeights) {
@@ -1222,7 +1222,8 @@ TEST(CoreOptionsTest, TestParseIndexSearchMode) {
     };
     const std::vector<IndexFamily> families = {
         {Options::FULL_TEXT_INDEX_SEARCH_MODE, &CoreOptions::GetFullTextIndexSearchMode},
-        {Options::SCALAR_INDEX_SEARCH_MODE, &CoreOptions::GetScalarIndexSearchMode}};
+        {Options::SCALAR_INDEX_SEARCH_MODE, &CoreOptions::GetScalarIndexSearchMode},
+        {Options::VECTOR_INDEX_SEARCH_MODE, &CoreOptions::GetVectorIndexSearchMode}};
     for (const IndexFamily& family : families) {
         SCOPED_TRACE(family.key);
         auto search_mode = [&family](const std::map<std::string, std::string>& options)

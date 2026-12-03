@@ -232,6 +232,8 @@ set(PAIMON_CORE_SRCS
     core/io/arrow_ipc_file.cpp
     core/mergetree/spill_reader.cpp
     core/mergetree/spill_writer.cpp
+    core/append/append_file_compaction.cpp
+    core/append/append_file_compaction_planner.cpp
     core/append/append_only_writer.cpp
     core/append/bucketed_append_compact_manager.cpp
     core/bucket/bucket_select_converter.cpp
@@ -283,6 +285,7 @@ set(PAIMON_CORE_SRCS
     core/deletionvectors/bitmap64_deletion_vector.cpp
     core/deletionvectors/deletion_vectors_index_file.cpp
     core/deletionvectors/deletion_vector_index_file_writer.cpp
+    core/global_index/data_evolution_global_index_coverage.cpp
     core/global_index/global_index_evaluator_impl.cpp
     core/global_index/global_index_live_row_filter.cpp
     core/global_index/global_index_scan.cpp
@@ -451,6 +454,8 @@ set(PAIMON_CORE_SRCS
     core/realtime/realtime_snapshot_offsets.cpp
     core/realtime/realtime_store_read_pipeline.cpp
     core/realtime/realtime_primary_key_writer.cpp
+    core/realtime/realtime_utils.cpp
+    core/realtime/realtime_writer.cpp
     core/postpone/postpone_bucket_writer.cpp
     core/schema/arrow_schema_validator.cpp
     core/schema/schema_manager.cpp
@@ -512,6 +517,7 @@ set(PAIMON_CORE_SRCS
     core/table/source/filtered_row_id_reader.cpp
     core/table/source/full_text_search_builder.cpp
     core/table/source/full_text_search_split.cpp
+    core/table/source/raw_full_text_read_impl.cpp
     core/table/source/primary_key_sorted_index_scan.cpp
     core/table/source/primary_key_sorted_index_result.cpp
     core/table/source/primary_key_index_batch_scan.cpp
@@ -603,6 +609,16 @@ if(PAIMON_BUILD_TESTS)
                         ${GTEST_LINK_TOOLCHAIN})
         target_link_options(paimon-executor-submission-test PRIVATE "LINKER:--wrap=_Znwm")
         set_tests_properties(paimon-executor-submission-test PROPERTIES TIMEOUT 30)
+
+        add_paimon_test(arrow_lifetime_failure_test
+                        SOURCES
+                        common/utils/arrow/arrow_lifetime_failure_test.cpp
+                        STATIC_LINK_LIBS
+                        paimon_static
+                        ${GTEST_LINK_TOOLCHAIN})
+        target_link_options(paimon-arrow-lifetime-failure-test PRIVATE
+                            "LINKER:--wrap=_Znwm")
+        set_tests_properties(paimon-arrow-lifetime-failure-test PROPERTIES TIMEOUT 30)
     endif()
 
     # The shared HTTP client is compiled only for the components that need libcurl,
@@ -849,6 +865,7 @@ if(PAIMON_BUILD_TESTS)
 
     add_paimon_test(core_test
                     SOURCES
+                    core/append/append_file_compaction_planner_test.cpp
                     core/append/append_only_writer_test.cpp
                     core/append/append_compact_coordinator_test.cpp
                     core/append/bucketed_append_compact_manager_test.cpp
@@ -917,6 +934,7 @@ if(PAIMON_BUILD_TESTS)
                     core/io/rolling_blob_file_writer_test.cpp
                     core/io/rolling_vector_file_writer_test.cpp
                     core/global_index/global_index_file_manager_test.cpp
+                    core/global_index/data_evolution_global_index_coverage_test.cpp
                     core/global_index/global_index_evaluator_impl_test.cpp
                     core/global_index/indexed_split_test.cpp
                     core/global_index/live_row_global_index_reader_test.cpp

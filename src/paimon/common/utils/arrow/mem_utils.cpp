@@ -52,6 +52,13 @@ bool HasSameOwner(const std::shared_ptr<void>& lhs, const std::shared_ptr<void>&
     return !lhs.owner_before(rhs) && !rhs.owner_before(lhs);
 }
 
+void ReleaseExportedRoots(ArrowArray* array, ArrowSchema* schema) {
+    ArrowArrayRelease(array);
+    if (schema != nullptr) {
+        ArrowSchemaRelease(schema);
+    }
+}
+
 class ArrowMemPoolAdaptor : public arrow::MemoryPool {
  public:
     explicit ArrowMemPoolAdaptor(const std::shared_ptr<paimon::MemoryPool>& pool)
@@ -61,8 +68,9 @@ class ArrowMemPoolAdaptor : public arrow::MemoryPool {
         uint8_t* new_out = nullptr;
         try {
             new_out = reinterpret_cast<uint8_t*>(pool_.Malloc(size, alignment));
-        } catch (const std::bad_alloc&) {
-            return arrow::Status::OutOfMemory(fmt::format("failed to allocate {} bytes", size));
+        } catch (const std::bad_alloc& e) {
+            return arrow::Status::OutOfMemory(
+                fmt::format("failed to allocate {} bytes: {}", size, e.what()));
         }
         if (size > 0 && new_out == nullptr) {
             return arrow::Status::OutOfMemory(fmt::format("failed to allocate {} bytes", size));
@@ -78,9 +86,10 @@ class ArrowMemPoolAdaptor : public arrow::MemoryPool {
         try {
             new_ptr =
                 reinterpret_cast<uint8_t*>(pool_.Realloc(*ptr, old_size, new_size, alignment));
-        } catch (const std::bad_alloc&) {
+        } catch (const std::bad_alloc& e) {
             return arrow::Status::OutOfMemory(
-                fmt::format("failed to reallocate memory from {} to {} bytes", old_size, new_size));
+                fmt::format("failed to reallocate memory from {} to {} bytes: {}", old_size,
+                            new_size, e.what()));
         }
         if (new_size > 0 && new_ptr == nullptr) {
             return arrow::Status::OutOfMemory(
@@ -136,10 +145,7 @@ Status AddArrowArrayLifetime(ArrowArray* array, ArrowSchema* schema,
         return Status::Invalid("cannot add lifetime to a released ArrowArray");
     }
     if (lifetime.use_count() == 0) {
-        ArrowArrayRelease(array);
-        if (schema != nullptr && schema->release != nullptr) {
-            ArrowSchemaRelease(schema);
-        }
+        ReleaseExportedRoots(array, schema);
         return Status::Invalid("cannot add an empty lifetime to an ArrowArray");
     }
     if (array->release == ReleaseArrowArray) {
@@ -148,10 +154,15 @@ Status AddArrowArrayLifetime(ArrowArray* array, ArrowSchema* schema,
             return Status::OK();
         }
     }
-    std::unique_ptr<ArrowArrayPrivateData> data = std::make_unique<ArrowArrayPrivateData>(
-        ArrowArrayPrivateData{array->release, array->private_data, lifetime});
-    array->release = ReleaseArrowArray;
-    array->private_data = data.release();
+    try {
+        auto data = std::make_unique<ArrowArrayPrivateData>(
+            ArrowArrayPrivateData{array->release, array->private_data, lifetime});
+        array->release = ReleaseArrowArray;
+        array->private_data = data.release();
+    } catch (const std::bad_alloc&) {
+        ReleaseExportedRoots(array, schema);
+        return Status::OutOfMemory("failed to retain exported ArrowArray lifetime");
+    }
     return Status::OK();
 }
 
