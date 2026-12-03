@@ -57,7 +57,9 @@ class LiveRowGlobalIndexReader : public GlobalIndexReader {
     /// only live rows. Each shard reader is wrapped in a LiveRowGlobalIndexReader. When a search
     /// may rank rows of a shard, live rows are loaded on the visiting thread before it fans out to
     /// the shards. Callers must run outside `executor` when loading or searching waits for tasks
-    /// on that executor.
+    /// on that executor. Shards call the supplier again after preloading; these calls must not
+    /// wait for work on `executor`. Use `CacheLiveRows()` for a snapshot-scoped loader so that
+    /// shard calls return cached live rows after successful preloading.
     /// @param shard_readers      Readers of the shards. They take and return global row ids.
     /// @param shard_ranges       The global row id range (both ends inclusive) of each shard.
     /// @param search_ranges      The global row ids each shard ranks in a full-text search, as

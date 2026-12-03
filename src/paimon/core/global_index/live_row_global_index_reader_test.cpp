@@ -391,9 +391,9 @@ TEST_F(LiveRowGlobalIndexReaderTest, TestConcurrentSearch) {
             workers.push_back(std::async(std::launch::async, [reader, ready, thread_id]() {
                 ready.wait();
                 for (int32_t iteration = 0; iteration < 16; ++iteration) {
-                    const int32_t query_id = thread_id * 16 + iteration;
+                    const int32_t query_id = iteration * 4 + thread_id;
                     const int32_t parity = query_id % 2;
-                    const float query_score = static_cast<float>(query_id + 3);
+                    const auto query_score = static_cast<float>(query_id + 3);
                     const RoaringBitmap64 expected_rows =
                         parity == 0 ? RoaringBitmap64::From({100, 102, 200})
                                     : RoaringBitmap64::From({103, 201, 203});

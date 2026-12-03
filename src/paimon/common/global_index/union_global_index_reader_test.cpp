@@ -19,9 +19,12 @@
 
 #include "paimon/common/global_index/union_global_index_reader.h"
 
+#include <chrono>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <stdexcept>
@@ -85,19 +88,30 @@ class FakeSortedFileGlobalIndexReader : public SortedFileGlobalIndexReader {
     std::map<std::string, std::shared_ptr<GlobalIndexReader>> readers_;
 };
 
-// Runs the first task immediately and defers the rest. This makes it possible to verify that
-// queued tasks own their action even if collecting an earlier future throws.
+// Runs the first task immediately and defers the rest to verify draining on exceptional exits.
 class DeferAfterFirstExecutor : public Executor {
  public:
+    explicit DeferAfterFirstExecutor(bool reject_third = false) : reject_third_(reject_third) {}
+
     void Add(std::function<void()> func) override {
-        if (submission_count_++ == 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++submission_count_;
+        if (reject_third_ && submission_count_ == 3) {
+            last_submission_.set_value();
+            throw std::runtime_error("submission exception");
+        }
+        if (submission_count_ == 1) {
             func();
         } else {
             pending_tasks_.push(std::move(func));
+            if (!reject_third_ && submission_count_ == 2) {
+                last_submission_.set_value();
+            }
         }
     }
 
     void ShutdownNow() override {
+        std::lock_guard<std::mutex> lock(mutex_);
         std::queue<std::function<void()>> empty;
         pending_tasks_.swap(empty);
     }
@@ -107,19 +121,33 @@ class DeferAfterFirstExecutor : public Executor {
     }
 
     uint32_t SubmissionCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return submission_count_;
     }
 
+    bool WaitUntilLastSubmission() {
+        return last_submission_.get_future().wait_for(std::chrono::seconds(5)) ==
+               std::future_status::ready;
+    }
+
     void RunPendingTasks() {
-        while (!pending_tasks_.empty()) {
-            std::function<void()> task = std::move(pending_tasks_.front());
-            pending_tasks_.pop();
+        std::queue<std::function<void()>> tasks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tasks.swap(pending_tasks_);
+        }
+        while (!tasks.empty()) {
+            std::function<void()> task = std::move(tasks.front());
+            tasks.pop();
             task();
         }
     }
 
  private:
+    bool reject_third_;
+    mutable std::mutex mutex_;
     uint32_t submission_count_ = 0;
+    std::promise<void> last_submission_;
     std::queue<std::function<void()>> pending_tasks_;
 };
 
@@ -331,22 +359,41 @@ TEST_F(UnionGlobalIndexReaderTest, TestErrorPropagationWithExecutor) {
     ASSERT_NOK_WITH_MSG(union_reader.VisitIsNotNull(), "Unknown error for reader2");
 }
 
-TEST_F(UnionGlobalIndexReaderTest, TestDeferredTaskOwnsActionAfterEarlierFutureThrows) {
-    auto throwing_reader = std::make_shared<MockGlobalIndexReader>();
-    auto deferred_reader = std::make_shared<MockGlobalIndexReader>();
-    throwing_reader->SetThrowException("reader exception");
-    deferred_reader->SetDefaultResult({2});
+TEST_F(UnionGlobalIndexReaderTest, TestDrainsAcceptedTasksBeforeExceptionEscapes) {
+    for (bool reject_submission : {false, true}) {
+        SCOPED_TRACE(reject_submission);
+        auto throwing_reader = std::make_shared<MockGlobalIndexReader>();
+        auto deferred_reader = std::make_shared<MockGlobalIndexReader>();
+        throwing_reader->SetThrowException("reader exception");
+        deferred_reader->SetDefaultResult({2});
 
-    std::vector<std::shared_ptr<GlobalIndexReader>> readers = {throwing_reader, deferred_reader};
-    auto executor = std::make_shared<DeferAfterFirstExecutor>();
-    UnionGlobalIndexReader union_reader(std::move(readers), /*row_ranges=*/{},
-                                        /*search_ranges=*/{}, executor);
-    ASSERT_THROW(
-        { [[maybe_unused]] auto result = union_reader.VisitIsNotNull(); }, std::runtime_error);
-    ASSERT_EQ(deferred_reader->InvocationCount(), 0);
+        std::vector<std::shared_ptr<GlobalIndexReader>> readers = {throwing_reader,
+                                                                   deferred_reader};
+        if (reject_submission) {
+            readers.push_back(std::make_shared<MockGlobalIndexReader>());
+        }
+        auto executor = std::make_shared<DeferAfterFirstExecutor>(reject_submission);
+        UnionGlobalIndexReader union_reader(std::move(readers), /*row_ranges=*/{},
+                                            /*search_ranges=*/{}, executor);
+        auto query = std::async(std::launch::async, [&union_reader]() -> std::string {
+            try {
+                [[maybe_unused]] auto result = union_reader.VisitIsNotNull();
+            } catch (const std::runtime_error& error) {
+                return error.what();
+            }
+            return "";
+        });
+        const bool submitted = executor->WaitUntilLastSubmission();
+        const std::future_status status = query.wait_for(std::chrono::milliseconds(100));
+        // Release pending work before assertions so failures do not leave the query blocked.
+        executor->RunPendingTasks();
+        const std::string error = query.get();
 
-    executor->RunPendingTasks();
-    ASSERT_EQ(deferred_reader->InvocationCount(), 1);
+        ASSERT_TRUE(submitted);
+        ASSERT_EQ(status, std::future_status::timeout);
+        ASSERT_EQ(error, reject_submission ? "submission exception" : "reader exception");
+        ASSERT_EQ(deferred_reader->InvocationCount(), 1);
+    }
 }
 
 TEST_F(UnionGlobalIndexReaderTest, TestVisitEqualUnion) {
