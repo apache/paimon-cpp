@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-#include "paimon/file_index/file_index_write.h"
+#include "paimon/append/append_file_index_write.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -59,7 +59,7 @@ using IndexPayloads =
 
 using FileIndexRequests = std::map<std::string, const DataFileIndexInput*>;
 
-struct FileIndexWriteContext {
+struct AppendFileIndexWriteContext {
     std::shared_ptr<TableSchema> schema;
     CoreOptions options;
 };
@@ -221,7 +221,8 @@ Result<std::map<std::string, IndexTarget>> FindFiles(
     for (const auto& raw : messages) {
         auto message = std::dynamic_pointer_cast<CommitMessageImpl>(raw);
         if (!message) {
-            return Status::Invalid("FileIndexWrite requires non-null CommitMessageImpl messages");
+            return Status::Invalid(
+                "AppendFileIndexWrite requires non-null CommitMessageImpl messages");
         }
         for (const auto* files : {&message->GetNewFilesIncrement().NewFiles(),
                                   &message->GetCompactIncrement().CompactAfter()}) {
@@ -234,7 +235,8 @@ Result<std::map<std::string, IndexTarget>> FindFiles(
                 }
                 if (!message->TotalBuckets() || *message->TotalBuckets() <= 0 ||
                     message->Bucket() < 0 || message->Bucket() >= *message->TotalBuckets()) {
-                    return Status::Invalid("FileIndexWrite requires data files in fixed buckets");
+                    return Status::Invalid(
+                        "AppendFileIndexWrite requires data files in fixed buckets");
                 }
                 if (!targets.emplace(file->file_name, IndexTarget{message, file}).second) {
                     return Status::Invalid(fmt::format(
@@ -253,16 +255,16 @@ Result<std::map<std::string, IndexTarget>> FindFiles(
     return targets;
 }
 
-Result<FileIndexWriteContext> LoadWriteContext(const std::string& table_path,
-                                               const std::string& branch,
-                                               const std::map<std::string, std::string>& options,
-                                               const std::shared_ptr<FileSystem>& file_system) {
+Result<AppendFileIndexWriteContext> LoadWriteContext(
+    const std::string& table_path, const std::string& branch,
+    const std::map<std::string, std::string>& options,
+    const std::shared_ptr<FileSystem>& file_system) {
     if (table_path.empty()) {
-        return Status::Invalid("FileIndexWrite requires a table path");
+        return Status::Invalid("AppendFileIndexWrite requires a table path");
     }
     PAIMON_ASSIGN_OR_RAISE(
         std::string resolved_branch,
-        BranchManager::ResolveBranch(std::nullopt, options, branch, "FileIndexWrite"));
+        BranchManager::ResolveBranch(std::nullopt, options, branch, "AppendFileIndexWrite"));
     std::shared_ptr<FileSystem> fs = file_system;
     if (!fs) {
         PAIMON_ASSIGN_OR_RAISE(CoreOptions initial_options, CoreOptions::FromMap(options));
@@ -272,12 +274,13 @@ Result<FileIndexWriteContext> LoadWriteContext(const std::string& table_path,
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest,
                            schema_manager.Latest());
     if (!latest) {
-        return Status::Invalid("FileIndexWrite requires an existing table schema");
+        return Status::Invalid("AppendFileIndexWrite requires an existing table schema");
     }
     std::shared_ptr<TableSchema> schema = *latest;
     if (!schema->PrimaryKeys().empty() || schema->NumBuckets() <= 0 ||
         ResolveBucketMode(schema->NumBuckets(), schema) != BucketMode::HASH_FIXED) {
-        return Status::Invalid("FileIndexWrite only supports append tables with fixed buckets");
+        return Status::Invalid(
+            "AppendFileIndexWrite only supports append tables with fixed buckets");
     }
     std::map<std::string, std::string> overrides = options;
     overrides[Options::BRANCH] = resolved_branch;
@@ -286,13 +289,13 @@ Result<FileIndexWriteContext> LoadWriteContext(const std::string& table_path,
     PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options,
                            CoreOptions::FromMap(configured_schema->Options(), file_system));
     if (core_options.GetBucket() != schema->NumBuckets()) {
-        return Status::Invalid("FileIndexWrite cannot override the table's bucket count");
+        return Status::Invalid("AppendFileIndexWrite cannot override the table's bucket count");
     }
     int32_t format_version = core_options.FileIndexFormatVersion();
     if (format_version != FileIndexFormat::V_1 && format_version != FileIndexFormat::V_2) {
         return Status::Invalid("Unsupported file index format version");
     }
-    return FileIndexWriteContext{std::move(schema), std::move(core_options)};
+    return AppendFileIndexWriteContext{std::move(schema), std::move(core_options)};
 }
 
 Result<FileIndexRequests> CollectIndexRequests(const std::vector<DataFileIndexInput>& files) {
@@ -357,6 +360,10 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages
     updated.reserve(messages.size());
     for (const auto& raw : messages) {
         const auto* message = dynamic_cast<const CommitMessageImpl*>(raw.get());
+        if (!message) {
+            return Status::Invalid(
+                "AppendFileIndexWrite requires non-null CommitMessageImpl messages");
+        }
         const auto& data = message->GetNewFilesIncrement();
         const auto& compact = message->GetCompactIncrement();
         auto new_files = ReplaceIndexedFiles(data.NewFiles(), replacements);
@@ -385,13 +392,13 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages
 
 }  // namespace
 
-Result<std::vector<std::shared_ptr<CommitMessage>>> FileIndexWrite::PrepareCommit(
+Result<std::vector<std::shared_ptr<CommitMessage>>> AppendFileIndexWrite::AttachIndexes(
     const std::string& table_path, const std::string& branch,
     const std::map<std::string, std::string>& options,
     const std::vector<std::shared_ptr<CommitMessage>>& messages,
     const std::vector<DataFileIndexInput>& files, const std::shared_ptr<FileSystem>& file_system,
     const std::shared_ptr<MemoryPool>& pool) {
-    PAIMON_ASSIGN_OR_RAISE(FileIndexWriteContext context,
+    PAIMON_ASSIGN_OR_RAISE(AppendFileIndexWriteContext context,
                            LoadWriteContext(table_path, branch, options, file_system));
     PAIMON_ASSIGN_OR_RAISE(FileIndexRequests requests, CollectIndexRequests(files));
     std::map<std::string, IndexTarget> targets;

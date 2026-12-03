@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-#include "paimon/file_index/file_index_write.h"
+#include "paimon/append/append_file_index_write.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -250,7 +250,7 @@ class IndexFileSystem : public LocalFileSystem {
 
 }  // namespace
 
-class FileIndexWriteTest : public ::testing::Test {
+class AppendFileIndexWriteTest : public ::testing::Test {
  protected:
     void SetUp() override {
         directory_ = UniqueTestDirectory::Create();
@@ -353,8 +353,8 @@ class FileIndexWriteTest : public ::testing::Test {
     Result<Messages> Prepare(const Messages& messages,
                              const std::vector<DataFileIndexInput>& inputs,
                              const std::map<std::string, std::string>& overrides = {}) const {
-        return FileIndexWrite::PrepareCommit(table_path_, branch_, overrides, messages, inputs, fs_,
-                                             pool_);
+        return AppendFileIndexWrite::AttachIndexes(table_path_, branch_, overrides, messages,
+                                                   inputs, fs_, pool_);
     }
 
     Result<std::shared_ptr<PayloadInput>> MakePayload(
@@ -552,11 +552,11 @@ class FileIndexWriteTest : public ::testing::Test {
 
 // Parameters: old/new container format versions; old index location (0=none, 1=embedded,
 // 2=external).
-class VersionedFileIndexWriteTest
-    : public FileIndexWriteTest,
+class VersionedAppendFileIndexWriteTest
+    : public AppendFileIndexWriteTest,
       public ::testing::WithParamInterface<std::tuple<int32_t, int32_t, int32_t>> {};
 
-TEST_P(VersionedFileIndexWriteTest, MergeAndCommit) {
+TEST_P(VersionedAppendFileIndexWriteTest, MergeAndCommit) {
     const auto& [old_version, new_version, old_location] = GetParam();
     std::map<std::string, std::string> table_options = {
         {Options::FILE_INDEX_FORMAT_VERSION, std::to_string(old_version)}};
@@ -640,11 +640,11 @@ TEST_P(VersionedFileIndexWriteTest, MergeAndCommit) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(AllContainers, VersionedFileIndexWriteTest,
+INSTANTIATE_TEST_SUITE_P(AllContainers, VersionedAppendFileIndexWriteTest,
                          ::testing::Combine(::testing::Values(1, 2), ::testing::Values(1, 2),
                                             ::testing::Values(0, 1, 2)));
 
-TEST_F(FileIndexWriteTest, PreservesMessageOrderAndUnrequestedFiles) {
+TEST_F(AppendFileIndexWriteTest, PreservesMessageOrderAndUnrequestedFiles) {
     ASSERT_OK(CreateTable());
     Messages messages;
     std::vector<DataFileIndexInput> requests;
@@ -685,7 +685,7 @@ TEST_F(FileIndexWriteTest, PreservesMessageOrderAndUnrequestedFiles) {
     ASSERT_EQ(4, std::count(values.begin(), values.end(), 2));
 }
 
-TEST_F(FileIndexWriteTest, PreservesOpaqueIndexesAndExtraFiles) {
+TEST_F(AppendFileIndexWriteTest, PreservesOpaqueIndexesAndExtraFiles) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -718,7 +718,7 @@ TEST_F(FileIndexWriteTest, PreservesOpaqueIndexesAndExtraFiles) {
     ASSERT_EQ("auxiliary data", content);
 }
 
-TEST_F(FileIndexWriteTest, WritesIndexBesideExternalDataFile) {
+TEST_F(AppendFileIndexWriteTest, WritesIndexBesideExternalDataFile) {
     ASSERT_OK(CreateTable({{Options::DATA_FILE_EXTERNAL_PATHS,
                             "file://" + PathUtil::JoinPath(directory_->Str(), "external")},
                            {Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY, "round-robin"}}));
@@ -762,7 +762,7 @@ TEST_F(FileIndexWriteTest, WritesIndexBesideExternalDataFile) {
     ASSERT_EQ(1, payload.use_count());
 }
 
-TEST_F(FileIndexWriteTest, UsesOnlySuppliedCommitMessages) {
+TEST_F(AppendFileIndexWriteTest, UsesOnlySuppliedCommitMessages) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages first_write, WriteData());
     ASSERT_OK_AND_ASSIGN(auto first, NewFile(first_write));
@@ -785,7 +785,7 @@ TEST_F(FileIndexWriteTest, UsesOnlySuppliedCommitMessages) {
     ASSERT_EQ((std::vector<int32_t>{1, 1, 1, 1, 2, 2}), current_values);
 }
 
-TEST_F(FileIndexWriteTest, AbortRemovesPendingDataAndIndex) {
+TEST_F(AppendFileIndexWriteTest, AbortRemovesPendingDataAndIndex) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -807,7 +807,7 @@ TEST_F(FileIndexWriteTest, AbortRemovesPendingDataAndIndex) {
     AssertNoSnapshot();
 }
 
-TEST_F(FileIndexWriteTest, AbortIndexUpdatePreservesCommittedData) {
+TEST_F(AppendFileIndexWriteTest, AbortIndexUpdatePreservesCommittedData) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -846,7 +846,7 @@ TEST_F(FileIndexWriteTest, AbortIndexUpdatePreservesCommittedData) {
     ASSERT_EQ((std::vector<int32_t>{1, 1, 2}), values);
 }
 
-TEST_F(FileIndexWriteTest, IndexesPendingCompactionOutput) {
+TEST_F(AppendFileIndexWriteTest, IndexesPendingCompactionOutput) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages original, WriteData());
     ASSERT_OK_AND_ASSIGN(auto before, NewFile(original));
@@ -876,7 +876,7 @@ TEST_F(FileIndexWriteTest, IndexesPendingCompactionOutput) {
     ASSERT_EQ((std::vector<int32_t>{1, 1}), filtered);
 }
 
-TEST_F(FileIndexWriteTest, PreservesAppendAndCompactionIncrements) {
+TEST_F(AppendFileIndexWriteTest, PreservesAppendAndCompactionIncrements) {
     ASSERT_OK(CreateTable({{Options::DELETION_VECTORS_ENABLED, "true"}}));
     ASSERT_OK_AND_ASSIGN(Messages original, WriteData());
     ASSERT_OK_AND_ASSIGN(auto before, NewFile(original));
@@ -960,7 +960,7 @@ TEST_F(FileIndexWriteTest, PreservesAppendAndCompactionIncrements) {
     ASSERT_EQ((std::vector<int32_t>{1, 1}), filtered);
 }
 
-TEST_F(FileIndexWriteTest, IsolatesBranchCommits) {
+TEST_F(AppendFileIndexWriteTest, IsolatesBranchCommits) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1007,7 +1007,7 @@ TEST_F(FileIndexWriteTest, IsolatesBranchCommits) {
     ASSERT_EQ((std::vector<int32_t>{1, 1, 2}), main_values);
 }
 
-TEST_F(FileIndexWriteTest, UsesOriginalFieldNameAfterRename) {
+TEST_F(AppendFileIndexWriteTest, UsesOriginalFieldNameAfterRename) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1036,7 +1036,7 @@ TEST_F(FileIndexWriteTest, UsesOriginalFieldNameAfterRename) {
     ASSERT_EQ((std::vector<int32_t>{1, 1}), values);
 }
 
-TEST_F(FileIndexWriteTest, PreservesDeletionVectorsAndPhysicalPositions) {
+TEST_F(AppendFileIndexWriteTest, PreservesDeletionVectorsAndPhysicalPositions) {
     ASSERT_OK(CreateTable({{Options::DELETION_VECTORS_ENABLED, "true"}}));
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1067,7 +1067,7 @@ TEST_F(FileIndexWriteTest, PreservesDeletionVectorsAndPhysicalPositions) {
     ASSERT_EQ((std::vector<int32_t>{1}), filtered);
 }
 
-TEST_F(FileIndexWriteTest, OptionalDependenciesAndCallerOverrides) {
+TEST_F(AppendFileIndexWriteTest, OptionalDependenciesAndCallerOverrides) {
     ASSERT_OK(CreateTable({{Options::FILE_INDEX_FORMAT_VERSION, "1"}}));
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1079,9 +1079,9 @@ TEST_F(FileIndexWriteTest, OptionalDependenciesAndCallerOverrides) {
         size_t creates = fs->created.size();
         ASSERT_OK_AND_ASSIGN(
             Messages updates,
-            FileIndexWrite::PrepareCommit(table_path_, "", {}, written,
-                                          {{file->file_name, {{"value", "opaque", payload}}}},
-                                          mask & 1 ? fs : nullptr, mask & 2 ? pool_ : nullptr));
+            AppendFileIndexWrite::AttachIndexes(
+                table_path_, "", {}, written, {{file->file_name, {{"value", "opaque", payload}}}},
+                mask & 1 ? fs : nullptr, mask & 2 ? pool_ : nullptr));
         ASSERT_EQ(creates + ((mask & 1) != 0), fs->created.size());
         ASSERT_OK_AND_ASSIGN(auto indexed, NewFile(updates));
         ASSERT_OK_AND_ASSIGN(auto paths, Paths());
@@ -1089,7 +1089,7 @@ TEST_F(FileIndexWriteTest, OptionalDependenciesAndCallerOverrides) {
     }
     ASSERT_OK_AND_ASSIGN(
         Messages updates,
-        FileIndexWrite::PrepareCommit(
+        AppendFileIndexWrite::AttachIndexes(
             table_path_, "",
             {{Options::FILE_INDEX_FORMAT_VERSION, "2"}, {Options::FILE_SYSTEM, "unregistered-fs"}},
             written, {{file->file_name, {{"value", "opaque", payload}}}}, fs, pool_));
@@ -1106,7 +1106,7 @@ TEST_F(FileIndexWriteTest, OptionalDependenciesAndCallerOverrides) {
     ASSERT_EQ((std::vector<int32_t>{1, 1, 2}), values);
 }
 
-TEST_F(FileIndexWriteTest, EmptyAndInvalidInputs) {
+TEST_F(AppendFileIndexWriteTest, EmptyAndInvalidInputs) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages no_messages, Prepare({}, {}));
     ASSERT_TRUE(no_messages.empty());
@@ -1136,13 +1136,14 @@ TEST_F(FileIndexWriteTest, EmptyAndInvalidInputs) {
     ASSERT_NOK_WITH_MSG(Prepare(written, {valid}, {{Options::BUCKET, "3"}}), "cannot override");
     ASSERT_NOK(Prepare(written, {valid}, {{Options::FILE_INDEX_FORMAT_VERSION, "3"}}));
     ASSERT_NOK(Prepare(written, {valid}, {{Options::BRANCH, "dev"}}));
+    ASSERT_NOK(AppendFileIndexWrite::AttachIndexes(table_path_, "../dev", {}, written, {valid}, fs_,
+                                                   pool_));
     ASSERT_NOK(
-        FileIndexWrite::PrepareCommit(table_path_, "../dev", {}, written, {valid}, fs_, pool_));
-    ASSERT_NOK(FileIndexWrite::PrepareCommit("", "main", {}, written, {valid}, nullptr, nullptr));
+        AppendFileIndexWrite::AttachIndexes("", "main", {}, written, {valid}, nullptr, nullptr));
     ASSERT_EQ(0, payload->close_count);
 }
 
-TEST_F(FileIndexWriteTest, RejectsUnsupportedTableModes) {
+TEST_F(AppendFileIndexWriteTest, RejectsUnsupportedTableModes) {
     for (bool primary_key : {false, true}) {
         ASSERT_OK(CreateTable(
             {{Options::BUCKET, primary_key ? "2" : "-1"}},
@@ -1154,7 +1155,7 @@ TEST_F(FileIndexWriteTest, RejectsUnsupportedTableModes) {
     }
 }
 
-TEST_F(FileIndexWriteTest, RejectsInvalidCommitMessages) {
+TEST_F(AppendFileIndexWriteTest, RejectsInvalidCommitMessages) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1184,7 +1185,7 @@ TEST_F(FileIndexWriteTest, RejectsInvalidCommitMessages) {
     ASSERT_EQ(before_only, passthrough[0]);
 }
 
-TEST_F(FileIndexWriteTest, ShortReadsPreservePayload) {
+TEST_F(AppendFileIndexWriteTest, ShortReadsPreservePayload) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1200,7 +1201,7 @@ TEST_F(FileIndexWriteTest, ShortReadsPreservePayload) {
     ASSERT_OK(Commit(updates));
 }
 
-TEST_F(FileIndexWriteTest, PublishesCompleteTemporaryIndex) {
+TEST_F(AppendFileIndexWriteTest, PublishesCompleteTemporaryIndex) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1223,7 +1224,7 @@ TEST_F(FileIndexWriteTest, PublishesCompleteTemporaryIndex) {
         };
         ASSERT_OK_AND_ASSIGN(
             Messages updates,
-            FileIndexWrite::PrepareCommit(
+            AppendFileIndexWrite::AttachIndexes(
                 table_path_, branch_,
                 {{Options::FILE_INDEX_FORMAT_VERSION, std::to_string(version)}}, written,
                 {{file->file_name, {{"value", "opaque", payload}}}}, fs, pool_));
@@ -1242,7 +1243,7 @@ TEST_F(FileIndexWriteTest, PublishesCompleteTemporaryIndex) {
     }
 }
 
-TEST_F(FileIndexWriteTest, ReusesExistingIndexAndPreparesWholeBatch) {
+TEST_F(AppendFileIndexWriteTest, ReusesExistingIndexAndPreparesWholeBatch) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages first_write, WriteData());
     ASSERT_OK_AND_ASSIGN(Messages second_write, WriteData());
@@ -1264,12 +1265,12 @@ TEST_F(FileIndexWriteTest, ReusesExistingIndexAndPreparesWholeBatch) {
     unused_payload->fail_length = true;
     unused_payload->fail_read = true;
     auto payload = std::make_shared<PayloadInput>("payload");
-    ASSERT_OK_AND_ASSIGN(
-        Messages updates,
-        FileIndexWrite::PrepareCommit(table_path_, branch_, {}, written,
-                                      {{first->file_name, {{"value", "opaque", unused_payload}}},
-                                       {second->file_name, {{"value", "opaque", payload}}}},
-                                      fs, pool_));
+    ASSERT_OK_AND_ASSIGN(Messages updates,
+                         AppendFileIndexWrite::AttachIndexes(
+                             table_path_, branch_, {}, written,
+                             {{first->file_name, {{"value", "opaque", unused_payload}}},
+                              {second->file_name, {{"value", "opaque", payload}}}},
+                             fs, pool_));
     ASSERT_EQ(1, fs->create_attempts);
     ASSERT_EQ(1u, fs->created.size());
     ASSERT_EQ(1u, fs->published.size());
@@ -1295,7 +1296,7 @@ TEST_F(FileIndexWriteTest, ReusesExistingIndexAndPreparesWholeBatch) {
     ASSERT_OK(Commit(updates));
 }
 
-TEST_F(FileIndexWriteTest, PreparesCommitForTargetsCreatedDuringRename) {
+TEST_F(AppendFileIndexWriteTest, PreparesCommitForTargetsCreatedDuringRename) {
     for (const Status& error : {Status::Exist("native exist"), Status::Invalid("native invalid"),
                                 Status::IOError("native IO error")}) {
         SCOPED_TRACE(error.ToString());
@@ -1314,7 +1315,7 @@ TEST_F(FileIndexWriteTest, PreparesCommitForTargetsCreatedDuringRename) {
             return error;
         };
         ASSERT_OK_AND_ASSIGN(Messages updates,
-                             FileIndexWrite::PrepareCommit(
+                             AppendFileIndexWrite::AttachIndexes(
                                  table_path_, branch_, {}, written,
                                  {{file->file_name, {{"value", "opaque", payload}}}}, fs, pool_));
         ASSERT_OK_AND_ASSIGN(auto after, NewFile(updates));
@@ -1335,7 +1336,7 @@ TEST_F(FileIndexWriteTest, PreparesCommitForTargetsCreatedDuringRename) {
     }
 }
 
-TEST_F(FileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
+TEST_F(AppendFileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
     ASSERT_OK(CreateTable({{"file-index.bitmap.columns", "value"},
                            {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "0B"}}));
     ASSERT_OK_AND_ASSIGN(Messages first, WriteData());
@@ -1357,7 +1358,7 @@ TEST_F(FileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
             bad->fail_read = failure == 2;
             bad->early_eof = failure == 3;
             auto fs = std::make_shared<IndexFileSystem>();
-            ASSERT_NOK(FileIndexWrite::PrepareCommit(
+            ASSERT_NOK(AppendFileIndexWrite::AttachIndexes(
                 table_path_, branch_,
                 {{Options::FILE_INDEX_FORMAT_VERSION, std::to_string(version)}},
                 {first[0], second[0]},
@@ -1380,7 +1381,7 @@ TEST_F(FileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
     }
 }
 
-TEST_F(FileIndexWriteTest, OutputFailuresRemovePartialIndexes) {
+TEST_F(AppendFileIndexWriteTest, OutputFailuresRemovePartialIndexes) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages written, WriteData());
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
@@ -1390,7 +1391,7 @@ TEST_F(FileIndexWriteTest, OutputFailuresRemovePartialIndexes) {
                              OutputFailure::CLOSE, OutputFailure::RENAME}) {
             auto fs = std::make_shared<IndexFileSystem>();
             fs->failure = failure;
-            ASSERT_NOK(FileIndexWrite::PrepareCommit(
+            ASSERT_NOK(AppendFileIndexWrite::AttachIndexes(
                 table_path_, branch_,
                 {{Options::FILE_INDEX_FORMAT_VERSION, std::to_string(version)}}, written,
                 {{file->file_name, {{"value", "opaque", payload}}}}, fs, pool_));
@@ -1413,7 +1414,7 @@ TEST_F(FileIndexWriteTest, OutputFailuresRemovePartialIndexes) {
     ASSERT_EQ((std::vector<int32_t>{1, 1, 2}), values);
 }
 
-TEST_F(FileIndexWriteTest, CleanupFailuresPreserveOriginalError) {
+TEST_F(AppendFileIndexWriteTest, CleanupFailuresPreserveOriginalError) {
     ASSERT_OK(CreateTable());
     ASSERT_OK_AND_ASSIGN(Messages first_write, WriteData());
     ASSERT_OK_AND_ASSIGN(Messages second_write, WriteData());
@@ -1427,12 +1428,12 @@ TEST_F(FileIndexWriteTest, CleanupFailuresPreserveOriginalError) {
     bad->fail_read = true;
     auto fs = std::make_shared<IndexFileSystem>();
     fs->fail_delete = true;
-    ASSERT_NOK_WITH_MSG(
-        FileIndexWrite::PrepareCommit(table_path_, branch_, {}, {first_write[0], second_write[0]},
-                                      {{first->file_name, {{"value", "opaque", good}}},
-                                       {second->file_name, {{"value", "opaque", bad}}}},
-                                      fs, pool_),
-        "injected payload read failure");
+    ASSERT_NOK_WITH_MSG(AppendFileIndexWrite::AttachIndexes(
+                            table_path_, branch_, {}, {first_write[0], second_write[0]},
+                            {{first->file_name, {{"value", "opaque", good}}},
+                             {second->file_name, {{"value", "opaque", bad}}}},
+                            fs, pool_),
+                        "injected payload read failure");
     ASSERT_EQ(2u, fs->created.size());
     ASSERT_EQ(1u, fs->published.size());
     const std::vector<std::string> cleanup_paths = {fs->published[0], fs->created[1]};
@@ -1449,7 +1450,7 @@ TEST_F(FileIndexWriteTest, CleanupFailuresPreserveOriginalError) {
     ASSERT_EQ((std::vector<int32_t>{1, 1, 1, 1, 2, 2}), values);
 }
 
-TEST_F(FileIndexWriteTest, RejectsMalformedExistingIndexes) {
+TEST_F(AppendFileIndexWriteTest, RejectsMalformedExistingIndexes) {
     for (int32_t malformed = 0; malformed < 3; ++malformed) {
         SCOPED_TRACE(malformed);
         ASSERT_OK(CreateTable());
@@ -1483,7 +1484,7 @@ TEST_F(FileIndexWriteTest, RejectsMalformedExistingIndexes) {
         }
         ASSERT_OK_AND_ASSIGN(written, WithNewFiles(written, {before}));
         auto fs = std::make_shared<IndexFileSystem>();
-        ASSERT_NOK(FileIndexWrite::PrepareCommit(
+        ASSERT_NOK(AppendFileIndexWrite::AttachIndexes(
             table_path_, branch_, {}, written, {{file->file_name, {{"other", "opaque", nullptr}}}},
             fs, pool_));
         ASSERT_TRUE(fs->created.empty());

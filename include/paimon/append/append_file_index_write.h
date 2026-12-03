@@ -50,10 +50,10 @@ struct PAIMON_EXPORT DataFileIndexInput {
 };
 
 /// Attaches file indexes to pending commits for fixed-bucket append tables.
-class PAIMON_EXPORT FileIndexWrite {
+class PAIMON_EXPORT AppendFileIndexWrite {
  public:
-    FileIndexWrite() = delete;
-    ~FileIndexWrite() = delete;
+    AppendFileIndexWrite() = delete;
+    ~AppendFileIndexWrite() = delete;
 
     /// Writes one external container per file, preserving indexes except supplied field/type pairs.
     /// Ignores the embedding threshold; preserves other extra files and historical index files.
@@ -72,7 +72,7 @@ class PAIMON_EXPORT FileIndexWrite {
     /// @return Messages in input order with updated file metadata; inputs are not modified.
     /// Commit the returned messages instead of the originals. Other increments are preserved.
     /// New index files are cleaned up best-effort on failure; callers handle commit recovery.
-    static Result<std::vector<std::shared_ptr<CommitMessage>>> PrepareCommit(
+    static Result<std::vector<std::shared_ptr<CommitMessage>>> AttachIndexes(
         const std::string& table_path, const std::string& branch,
         const std::map<std::string, std::string>& options,
         const std::vector<std::shared_ptr<CommitMessage>>& messages,

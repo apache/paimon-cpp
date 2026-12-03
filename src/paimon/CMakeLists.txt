@@ -237,6 +237,7 @@ set(PAIMON_CORE_SRCS
     core/bucket/bucket_select_converter.cpp
     core/append/append_compact_task.cpp
     core/append/append_compact_coordinator.cpp
+    core/append/append_file_index_write.cpp
     core/bucket/hive_bucket_function.cpp
     core/bucket/mod_bucket_function.cpp
     core/bucket/bucket_id_calculator.cpp
@@ -407,7 +408,6 @@ set(PAIMON_CORE_SRCS
     core/operation/commit/retry_waiter.cpp
     core/operation/commit_context.cpp
     core/operation/expire_snapshots.cpp
-    core/operation/file_index_write.cpp
     core/operation/file_store_commit.cpp
     core/operation/file_store_commit_impl.cpp
     core/operation/file_store_scan.cpp
@@ -851,6 +851,7 @@ if(PAIMON_BUILD_TESTS)
                     SOURCES
                     core/append/append_only_writer_test.cpp
                     core/append/append_compact_coordinator_test.cpp
+                    core/append/append_file_index_write_test.cpp
                     core/append/bucketed_append_compact_manager_test.cpp
                     core/bucket/bucket_select_converter_test.cpp
                     core/bucket/default_bucket_function_test.cpp
@@ -1027,7 +1028,6 @@ if(PAIMON_BUILD_TESTS)
                     core/operation/commit_metrics_test.cpp
                     core/operation/commit_context_test.cpp
                     core/operation/expire_snapshots_test.cpp
-                    core/operation/file_index_write_test.cpp
                     core/operation/file_store_commit_impl_test.cpp
                     core/operation/file_store_commit_test.cpp
                     core/operation/append_only_file_store_scan_test.cpp

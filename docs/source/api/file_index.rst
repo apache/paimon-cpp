@@ -45,7 +45,7 @@ Interface
 .. doxygenstruct:: paimon::DataFileIndexInput
    :members:
 
-.. doxygenclass:: paimon::FileIndexWrite
+.. doxygenclass:: paimon::AppendFileIndexWrite
    :members:
 
 .. doxygenclass:: paimon::FileIndexReader
