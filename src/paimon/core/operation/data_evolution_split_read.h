@@ -71,8 +71,8 @@ struct DeletionFile;
 ///
 /// A union `SplitRead` to read multiple inner files to merge columns. A single-file row range
 /// group gets both file-index and format-level predicate pushdown. A merged group of normal
-/// files sharing one row-id range shares the intersection of its file-index selections across
-/// all child readers to preserve alignment.
+/// files with the same row-id range shares a selection from file indexes and Parquet row-group
+/// statistics across all child readers to preserve alignment.
 ///
 /// Deletion vectors are supported: a row range group's vector is maintained against the
 /// group's anchor file (DataEvolutionUtils::RetrieveAnchorFile), so its positions are
@@ -184,16 +184,23 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const std::shared_ptr<Predicate>& predicate,
         const std::shared_ptr<arrow::Schema>& read_schema);
 
-    /// Evaluates the winning files' indexes before opening the group's DV or data files. Shared
-    /// bitmap selection is restricted to normal files with the same row-id range; a single-file
-    /// group may always use its bitmap. The bitmap uses file-local positions and is intersected
-    /// with `row_ranges`. Nullopt means no bitmap restriction; an empty bitmap rejects the group.
-    Result<std::optional<RoaringBitmap32>> SelectByFileIndex(
+    using OpenedFileReaders =
+        std::unordered_map<const DataFileMeta*, Result<std::unique_ptr<FileBatchReader>>>;
+
+    /// Intersects candidates from file indexes and Parquet row-group statistics of the newest
+    /// files for the predicate fields. A shared bitmap requires aligned normal data files.
+    /// Nullopt keeps the original row selection; an empty bitmap rejects the group.
+    Result<std::optional<RoaringBitmap32>> SelectGroupRows(
         const std::shared_ptr<Predicate>& predicate,
         const std::vector<std::shared_ptr<DataFileMeta>>& files,
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::optional<std::vector<Range>>& row_ranges,
-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const;
+        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+        OpenedFileReaders* opened_readers = nullptr) const;
+
+    std::optional<RoaringBitmap32> SelectByRowGroupStats(
+        const std::shared_ptr<DataFileMeta>& file, const std::shared_ptr<Predicate>& predicate,
+        const DataFilePathFactory& data_file_path_factory, OpenedFileReaders& opened_readers) const;
 
     /// Builds the deletion vector factory over the split's deletion files, keyed by data file
     /// name. Only anchor files carry one. Returns a null factory when the split has none.
@@ -282,7 +289,7 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         const DeletionVector::Factory& group_dv_factory,
         const std::optional<GroupDeletionVector>& group_dv,
-        const std::shared_ptr<arrow::Schema>& read_schema) const;
+        const std::shared_ptr<arrow::Schema>& read_schema, OpenedFileReaders* opened_readers) const;
 
     Result<std::unique_ptr<BatchReader>> CreateFieldUnionReader(
         const BinaryRow& partition,
@@ -291,7 +298,8 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         const DeletionVector::Factory& group_dv_factory,
         const std::optional<GroupDeletionVector>& group_dv,
-        const std::shared_ptr<arrow::Schema>& read_schema) const;
+        const std::shared_ptr<arrow::Schema>& read_schema,
+        OpenedFileReaders* opened_readers = nullptr) const;
 
     Result<std::unique_ptr<BatchReader>> CreateFieldUnionReader(
         const BinaryRow& partition, const std::vector<std::shared_ptr<FieldBunch>>& fields_files,
@@ -299,7 +307,8 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         const DeletionVector::Factory& group_dv_factory,
         const std::optional<GroupDeletionVector>& group_dv,
-        const std::shared_ptr<arrow::Schema>& read_schema) const;
+        const std::shared_ptr<arrow::Schema>& read_schema,
+        OpenedFileReaders* opened_readers = nullptr) const;
 
     /// Builds the row-level fallback reader for a blob bunch spanning multiple max sequence
     /// number layers: groups the files by max sequence number, pads uncovered row id ranges of
@@ -315,7 +324,7 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const DeletionVector::Factory& group_dv_factory,
         const std::optional<GroupDeletionVector>& group_dv) const;
 
-    /// Set only on a per-group reader after SelectByFileIndex has evaluated its indexes.
+    /// Set only on a per-group reader after SelectGroupRows has evaluated its indexes.
     /// Lazy child readers inherit it so no sidecar is reopened during reader construction.
     bool file_indexes_evaluated_ = false;
 

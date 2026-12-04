@@ -39,6 +39,7 @@
 #include "paimon/format/reader_builder.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/reader/file_batch_reader.h"
 
 namespace arrow {
 class Schema;
@@ -961,6 +962,40 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetReaderMetrics() const {
         result->Merge(readers_[0]->GetReaderMetrics());
     }
 
+    CollectPrefetchMetrics(result);
+    return result;
+}
+
+std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetSkippedReaderMetrics(
+    bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const {
+    const auto* first_filter = dynamic_cast<const RowGroupFilter*>(GetFirstReader());
+    if (first_filter == nullptr) {
+        return GetReaderMetrics();
+    }
+
+    auto result = std::make_shared<MetricsImpl>();
+    CollectPrefetchMetrics(result);
+    if (!storage_read_bytes && cache_) {
+        // Only footer reads have run. The cache counters separate storage fetches from
+        // requests served by the cache and from misses that fell back to a direct read.
+        storage_read_bytes = result->GetCounter(ReadAheadCacheMetrics::IO_BYTES).value() +
+                             result->GetCounter(ReadAheadCacheMetrics::READ_MISS_BYTES).value();
+    }
+    if (storage_read_bytes) {
+        result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups, storage_read_bytes));
+    } else {
+        result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups));
+        for (size_t i = 1; i < readers_.size(); ++i) {
+            if (const auto* filter = dynamic_cast<const RowGroupFilter*>(readers_[i].get())) {
+                result->Merge(filter->GetSkippedReaderMetrics(/*count_row_groups=*/false));
+            }
+        }
+    }
+    return result;
+}
+
+void PrefetchFileBatchReaderImpl::CollectPrefetchMetrics(
+    const std::shared_ptr<Metrics>& result) const {
     auto set_prefetch_counter = [&result](const char* name, const std::atomic<uint64_t>& value) {
         result->SetCounter(name, value.load(kMetricsMemoryOrder));
     };
@@ -996,7 +1031,7 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetReaderMetrics() const {
     }
 
     if (!io_metrics_) {
-        return result;
+        return;
     }
     auto set_io_counter = [&result](const char* name, const std::atomic<uint64_t>& value) {
         result->SetCounter(name, value.load(kMetricsMemoryOrder));
@@ -1016,7 +1051,6 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetReaderMetrics() const {
     set_io_counter(PrefetchIoMetrics::ASYNC_LATENCY_SUM_US, io_metrics_->async_latency_sum_us);
     result->SetGauge(PrefetchIoMetrics::ASYNC_PENDING,
                      static_cast<double>(io_metrics_->async_pending.load(kMetricsMemoryOrder)));
-    return result;
 }
 
 Result<std::unique_ptr<::ArrowSchema>> PrefetchFileBatchReaderImpl::GetFileSchema() const {

@@ -1437,28 +1437,28 @@ TEST_F(DataEvolutionSplitReadTest, TestFileIndexSelectionOnlyPushesDownNormalGro
     for (const auto& other : {blob, vector, different_range}) {
         ASSERT_OK_AND_ASSIGN(
             std::optional<RoaringBitmap32> selection,
-            split_read.SelectByFileIndex(match, {normal, other}, schema, std::nullopt,
-                                         /*data_file_path_factory=*/nullptr));
+            split_read.SelectGroupRows(match, {normal, other}, schema, std::nullopt,
+                                       /*data_file_path_factory=*/nullptr));
         ASSERT_FALSE(selection.has_value());
 
         std::vector<Range> row_ranges = {Range(100, 102)};
-        ASSERT_OK_AND_ASSIGN(
-            selection, split_read.SelectByFileIndex(match, {normal, other}, schema, row_ranges,
-                                                    /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(selection,
+                             split_read.SelectGroupRows(match, {normal, other}, schema, row_ranges,
+                                                        /*data_file_path_factory=*/nullptr));
         ASSERT_FALSE(selection.has_value());
 
         // The normal file can still reject the entire group when its index has no matches.
-        ASSERT_OK_AND_ASSIGN(
-            selection, split_read.SelectByFileIndex(miss, {normal, other}, schema, std::nullopt,
-                                                    /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(selection,
+                             split_read.SelectGroupRows(miss, {normal, other}, schema, std::nullopt,
+                                                        /*data_file_path_factory=*/nullptr));
         ASSERT_TRUE(selection.has_value());
         ASSERT_TRUE(selection->IsEmpty());
     }
     for (const auto& files : {std::vector<std::shared_ptr<DataFileMeta>>{normal},
                               std::vector<std::shared_ptr<DataFileMeta>>{normal, same_range}}) {
         ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> selection,
-                             split_read.SelectByFileIndex(match, files, schema, std::nullopt,
-                                                          /*data_file_path_factory=*/nullptr));
+                             split_read.SelectGroupRows(match, files, schema, std::nullopt,
+                                                        /*data_file_path_factory=*/nullptr));
         ASSERT_EQ(selection, std::optional<RoaringBitmap32>(RoaringBitmap32::From({1})));
 
         // Row ranges use absolute IDs; the returned bitmap keeps file-local positions.
@@ -1472,20 +1472,20 @@ TEST_F(DataEvolutionSplitReadTest, TestFileIndexSelectionOnlyPushesDownNormalGro
             {{Range(103, 103), Range(100, 101), Range(101, 102)}, {1, 3}},
             {{Range(103, 110), Range(99, 101)}, {1, 3}}};
         for (const auto& [row_ranges, expected] : cases) {
-            ASSERT_OK_AND_ASSIGN(
-                selection, split_read.SelectByFileIndex(sparse_match, files, schema, row_ranges,
-                                                        /*data_file_path_factory=*/nullptr));
+            ASSERT_OK_AND_ASSIGN(selection,
+                                 split_read.SelectGroupRows(sparse_match, files, schema, row_ranges,
+                                                            /*data_file_path_factory=*/nullptr));
             ASSERT_EQ(selection, std::optional<RoaringBitmap32>(RoaringBitmap32::From(expected)));
         }
         ASSERT_OK_AND_ASSIGN(selection,
-                             split_read.SelectByFileIndex(/*predicate=*/nullptr, files, schema,
-                                                          std::vector<Range>{Range(100, 102)},
-                                                          /*data_file_path_factory=*/nullptr));
+                             split_read.SelectGroupRows(/*predicate=*/nullptr, files, schema,
+                                                        std::vector<Range>{Range(100, 102)},
+                                                        /*data_file_path_factory=*/nullptr));
         ASSERT_FALSE(selection.has_value());
         ASSERT_OK_AND_ASSIGN(selection,
-                             split_read.SelectByFileIndex(/*predicate=*/nullptr, files, schema,
-                                                          std::vector<Range>{Range(200, 201)},
-                                                          /*data_file_path_factory=*/nullptr));
+                             split_read.SelectGroupRows(/*predicate=*/nullptr, files, schema,
+                                                        std::vector<Range>{Range(200, 201)},
+                                                        /*data_file_path_factory=*/nullptr));
         ASSERT_TRUE(selection.has_value());
         ASSERT_TRUE(selection->IsEmpty());
     }
