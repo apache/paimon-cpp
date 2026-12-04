@@ -172,6 +172,7 @@ std::unique_ptr<AppendOnlyFileStoreWrite> CreateFileStoreWrite(
         /*ignore_previous_files=*/true,
         /*is_streaming_mode=*/false,
         /*ignore_num_bucket_check=*/false,
+        /*enable_multi_thread_spill=*/false,
         /*realtime_context=*/nullptr, executor, pool);
 }
 

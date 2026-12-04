@@ -131,6 +131,8 @@ class PAIMON_EXPORT CoreOptions {
     int64_t GetWriteBufferSize() const;
     bool GetWriteBufferSpillable() const;
     int64_t GetWriteBufferSpillMaxDiskSize() const;
+    bool GetWriteBufferForAppend() const;
+    int32_t GetWriteMaxWritersToSpill() const;
     int32_t GetLocalSortMaxNumFileHandles() const;
     const CompressOptions& GetSpillCompressOptions() const;
 

@@ -98,6 +98,8 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_EQ(256 * 1024 * 1024, core_options.GetWriteBufferSize());
     ASSERT_TRUE(core_options.GetWriteBufferSpillable());
     ASSERT_EQ(std::numeric_limits<int64_t>::max(), core_options.GetWriteBufferSpillMaxDiskSize());
+    ASSERT_FALSE(core_options.GetWriteBufferForAppend());
+    ASSERT_EQ(10, core_options.GetWriteMaxWritersToSpill());
     ASSERT_EQ(128, core_options.GetLocalSortMaxNumFileHandles());
     ASSERT_EQ("zstd", core_options.GetSpillCompressOptions().compress);
     ASSERT_EQ(1, core_options.GetSpillCompressOptions().zstd_level);
@@ -243,6 +245,8 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::WRITE_BATCH_SIZE, "1234"},
         {Options::WRITE_BUFFER_SPILLABLE, "false"},
         {Options::WRITE_BUFFER_SPILL_MAX_DISK_SIZE, "7GB"},
+        {Options::WRITE_BUFFER_FOR_APPEND, "true"},
+        {Options::WRITE_MAX_WRITERS_TO_SPILL, "3"},
         {Options::LOCAL_SORT_MAX_NUM_FILE_HANDLES, "64"},
         {Options::SPILL_COMPRESSION, "lz4"},
         {Options::COMMIT_FORCE_COMPACT, "true"},
@@ -399,6 +403,8 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(16 * 1024 * 1024, core_options.GetWriteBufferSize());
     ASSERT_FALSE(core_options.GetWriteBufferSpillable());
     ASSERT_EQ(7L * 1024 * 1024 * 1024, core_options.GetWriteBufferSpillMaxDiskSize());
+    ASSERT_TRUE(core_options.GetWriteBufferForAppend());
+    ASSERT_EQ(3, core_options.GetWriteMaxWritersToSpill());
     ASSERT_EQ(64, core_options.GetLocalSortMaxNumFileHandles());
     ASSERT_EQ("lz4", core_options.GetSpillCompressOptions().compress);
     ASSERT_EQ(2, core_options.GetSpillCompressOptions().zstd_level);

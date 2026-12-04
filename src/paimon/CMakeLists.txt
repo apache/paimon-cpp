@@ -235,6 +235,7 @@ set(PAIMON_CORE_SRCS
     core/append/append_file_compaction.cpp
     core/append/append_file_compaction_planner.cpp
     core/append/append_only_writer.cpp
+    core/append/append_write_buffer.cpp
     core/append/bucketed_append_compact_manager.cpp
     core/bucket/bucket_select_converter.cpp
     core/append/append_compact_task.cpp
@@ -868,6 +869,7 @@ if(PAIMON_BUILD_TESTS)
                     SOURCES
                     core/append/append_file_compaction_planner_test.cpp
                     core/append/append_only_writer_test.cpp
+                    core/append/append_write_buffer_test.cpp
                     core/append/append_compact_coordinator_test.cpp
                     core/append/append_file_index_write_test.cpp
                     core/append/bucketed_append_compact_manager_test.cpp
