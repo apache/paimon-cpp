@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <set>
 
@@ -6424,6 +6425,122 @@ TEST_P(GlobalIndexTest, TestBTreeWithLumina) {
         ASSERT_OK_AND_ASSIGN(auto scored_result,
                              lumina_readers[0]->VisitVectorSearch(vector_search));
         ASSERT_EQ(scored_result->ToString(), "row ids: {1}, scores: {0.00}");
+    }
+}
+#endif
+
+#if defined(PAIMON_ENABLE_FULL_TEXT) && defined(PAIMON_ENABLE_LUMINA)
+TEST_P(GlobalIndexTest, TestConcurrentTantivyAndLuminaSearch) {
+    arrow::FieldVector fields = {arrow::field("f0", arrow::utf8()),
+                                 arrow::field("f1", arrow::list(arrow::float32()))};
+    auto schema = arrow::schema(fields);
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, file_format_},
+                                                  {Options::FILE_SYSTEM, "local"},
+                                                  {Options::ROW_TRACKING_ENABLED, "true"},
+                                                  {Options::DATA_EVOLUTION_ENABLED, "true"},
+                                                  {Options::DELETION_VECTORS_ENABLED, "true"}};
+    std::map<std::string, std::string> index_options = {
+        {"full-text.tokenizer", "default"},  {"lumina.index.dimension", "4"},
+        {"lumina.index.type", "bruteforce"}, {"lumina.distance.metric", "l2"},
+        {"lumina.encoding.type", "rawf32"},  {"lumina.search.parallel_number", "10"}};
+    CreateTable(/*partition_keys=*/{}, schema, options);
+    const std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields), R"([
+["apple", [0.0, 0.0, 0.0, 0.0]],
+["banana banana banana banana", [1.0, 0.0, 0.0, 0.0]],
+["apple apple", [2.0, 0.0, 0.0, 0.0]],
+["banana", [3.0, 0.0, 0.0, 0.0]],
+["apple apple apple", [4.0, 0.0, 0.0, 0.0]],
+["banana banana", [5.0, 0.0, 0.0, 0.0]],
+["apple apple apple apple", [6.0, 0.0, 0.0, 0.0]],
+["banana banana banana", [7.0, 0.0, 0.0, 0.0]]
+    ])")
+                    .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto commit_msgs, WriteArray(table_path, schema->field_names(), data));
+    ASSERT_OK(Commit(table_path, commit_msgs));
+    for (const Range& range : {Range(0, 3), Range(4, 7)}) {
+        ASSERT_OK(WriteIndex(table_path, {}, "f0", "full-text", index_options, range));
+        ASSERT_OK(WriteIndex(table_path, {}, "f1", "lumina", index_options, range));
+    }
+
+    // Delete rows after indexing so both real backends must apply the snapshot's DV.
+    ASSERT_OK_AND_ASSIGN(auto split, ScanData(table_path, {}));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::string> anchor_files,
+                         DeletionVectorTestHelper::RetrieveAnchorFileNames(split->DataFiles()));
+    ASSERT_EQ(anchor_files.size(), 1u);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CommitMessage> dv_commit_msg,
+                         DeletionVectorTestHelper::CreateDeletionVectorCommitMessage(
+                             dir_->GetFileSystem(), table_path, file_format_, commit_msgs[0],
+                             {{anchor_files[0], /*deleted_positions=*/{1, 6}}}, pool_));
+    ASSERT_OK(Commit(table_path, {dv_commit_msg}));
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Executor> executor,
+                         CreateDefaultExecutor(/*thread_count=*/4));
+    const std::vector<std::string> queries = {R"({"match":{"query":"apple"}})",
+                                              R"({"match":{"query":"banana"}})"};
+    // Let match distinguish the terms; the input filter includes deleted and nonmatching rows.
+    const RoaringBitmap64 all_rows = RoaringBitmap64::From({0, 1, 2, 3, 4, 5, 6, 7});
+    const std::vector<std::vector<int64_t>> live_ids = {{0, 2, 4}, {3, 5, 7}};
+    ASSERT_OK_AND_ASSIGN(
+        auto scan,
+        GlobalIndexScan::Create(table_path, /*snapshot_id=*/std::nullopt,
+                                /*partitions=*/std::nullopt, index_options, fs_, executor, pool_));
+    ASSERT_OK_AND_ASSIGN(auto text_reader, scan->CreateReader("f0", "full-text", std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto vector_reader, scan->CreateReader("f1", "lumina", std::nullopt));
+    ASSERT_TRUE(text_reader);
+    ASSERT_TRUE(vector_reader);
+    ASSERT_TRUE(text_reader->IsThreadSafe());
+    ASSERT_TRUE(vector_reader->IsThreadSafe());
+    auto check_result = [](const std::shared_ptr<ScoredGlobalIndexResult>& result,
+                           const std::vector<int64_t>& expected) {
+        ASSERT_TRUE(result);
+        ASSERT_OK_AND_ASSIGN(auto iter, result->CreateIterator());
+        for (int64_t row_id : expected) {
+            ASSERT_TRUE(iter->HasNext());
+            ASSERT_EQ(iter->Next(), row_id);
+        }
+        ASSERT_FALSE(iter->HasNext());
+    };
+
+    std::promise<void> start;
+    std::shared_future<void> ready = start.get_future().share();
+    auto query_text = [&](int32_t variant) {
+        ready.wait();
+        SCOPED_TRACE(queries[variant]);
+        auto search = std::make_shared<FullTextSearch>("f0", queries[variant],
+                                                       /*limit=*/8, all_rows);
+        for (int32_t iteration = 0; iteration < 16; ++iteration) {
+            SCOPED_TRACE(iteration);
+            ASSERT_OK_AND_ASSIGN(auto result, text_reader->VisitFullTextSearch(search));
+            check_result(result, live_ids[variant]);
+        }
+    };
+    auto query_vector = [&](int32_t variant) {
+        ready.wait();
+        SCOPED_TRACE(variant);
+        const float query_value = variant == 0 ? 0.5f : 8.5f;
+        const std::vector<float> query = {query_value, 0.0f, 0.0f, 0.0f};
+        auto search = std::make_shared<VectorSearch>(
+            "f1", /*limit=*/8, query, [variant](int64_t row_id) { return row_id % 2 == variant; },
+            /*predicate=*/nullptr, /*distance_type=*/std::nullopt, index_options);
+        for (int32_t iteration = 0; iteration < 16; ++iteration) {
+            SCOPED_TRACE(iteration);
+            ASSERT_OK_AND_ASSIGN(auto result, vector_reader->VisitVectorSearch(search));
+            check_result(result, live_ids[variant]);
+        }
+    };
+
+    std::vector<std::future<void>> workers;
+    workers.reserve(4);
+    {
+        ScopeGuard release_workers([&start] { start.set_value(); });
+        workers.push_back(std::async(std::launch::async, query_text, /*variant=*/0));
+        workers.push_back(std::async(std::launch::async, query_text, /*variant=*/1));
+        workers.push_back(std::async(std::launch::async, query_vector, /*variant=*/0));
+        workers.push_back(std::async(std::launch::async, query_vector, /*variant=*/1));
+    }
+    for (auto& worker : workers) {
+        worker.get();
     }
 }
 #endif
