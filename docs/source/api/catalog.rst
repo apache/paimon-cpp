@@ -27,6 +27,9 @@ Interface
 .. doxygenclass:: paimon::Catalog
    :members:
 
+.. doxygenclass:: paimon::CatalogFactory
+   :members:
+
 .. doxygenclass:: paimon::Identifier
    :members:
    :undoc-members:
