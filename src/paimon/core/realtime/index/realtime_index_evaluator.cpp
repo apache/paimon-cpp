@@ -19,6 +19,7 @@
 
 #include "paimon/core/realtime/index/realtime_index_evaluator.h"
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -66,25 +67,39 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexEvaluator::EvaluateCom
     const std::shared_ptr<CompoundPredicate>& compound, const OffsetRange& offset_range,
     const std::shared_ptr<MemoryPool>& pool) {
     const Function::Type function = compound->GetFunction().GetType();
-    std::shared_ptr<RealtimeIndexResult> result;
+    // Materialize into one accumulator so lazy results do not retain every intermediate bitmap.
+    std::optional<RoaringBitmap64> rows;
+    bool is_exact = true;
     for (const std::shared_ptr<Predicate>& child : compound->Children()) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> evaluated,
                                Evaluate(indexes, child, offset_range, pool));
-        if (!result) {
-            result = std::move(evaluated);
-        } else if (function == Function::Type::AND) {
-            PAIMON_ASSIGN_OR_RAISE(result, result->And(evaluated));
-        } else {
-            PAIMON_ASSIGN_OR_RAISE(result, result->Or(evaluated));
+        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
+                               IndexReaderUtils::GetScalarRows(evaluated));
+        is_exact = is_exact && evaluated->IsExact();
+        if (!child_rows) {
+            if (function == Function::Type::OR) {
+                return RealtimeIndexResult::Remain();
+            }
+            continue;
         }
-        PAIMON_ASSIGN_OR_RAISE(bool remain, result->IsRemain());
-        if ((function == Function::Type::AND && !remain) ||
-            (function == Function::Type::OR &&
-             std::dynamic_pointer_cast<RemainIndexResult<RoaringBitmap64>>(result))) {
-            break;
+        if (!rows) {
+            rows = std::move(child_rows);
+        } else if (function == Function::Type::AND) {
+            *rows &= *child_rows;
+        } else {
+            *rows |= *child_rows;
+        }
+        if (function == Function::Type::AND && rows->IsEmpty()) {
+            return RealtimeIndexResult::Skip();
         }
     }
-    return result;
+    if (!rows) {
+        return RealtimeIndexResult::Remain();
+    }
+    if (rows->IsEmpty()) {
+        return RealtimeIndexResult::Skip();
+    }
+    return BitmapResult<RoaringBitmap64>::Create(std::move(*rows), is_exact);
 }
 
 Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexEvaluator::EvaluateLeaf(

@@ -19,6 +19,7 @@
 
 #include "paimon/realtime/index/realtime_index_reader.h"
 
+#include <optional>
 #include <utility>
 
 #include "paimon/common/index/index_reader_utils.h"
@@ -84,29 +85,49 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitGreaterOr
 
 Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitIn(
     const std::vector<Literal>& literals) {
-    std::shared_ptr<RealtimeIndexResult> result = RealtimeIndexResult::Skip();
+    RoaringBitmap64 rows;
+    bool is_exact = true;
     for (const Literal& literal : literals) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> child, VisitEqual(literal));
-        PAIMON_ASSIGN_OR_RAISE(result, result->Or(child));
-        if (std::dynamic_pointer_cast<RemainIndexResult<RoaringBitmap64>>(result)) {
-            return result;
+        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
+                               IndexReaderUtils::GetScalarRows(child));
+        if (!child_rows) {
+            return RealtimeIndexResult::Remain();
         }
+        rows |= *child_rows;
+        is_exact = is_exact && child->IsExact();
     }
-    return result;
+    if (rows.IsEmpty()) {
+        return RealtimeIndexResult::Skip();
+    }
+    return BitmapResult<RoaringBitmap64>::Create(std::move(rows), is_exact);
 }
 
 Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitNotIn(
     const std::vector<Literal>& literals) {
-    std::shared_ptr<RealtimeIndexResult> result;
+    std::optional<RoaringBitmap64> rows;
+    bool is_exact = true;
     for (const Literal& literal : literals) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> child, VisitNotEqual(literal));
-        if (!result) {
-            result = std::move(child);
+        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
+                               IndexReaderUtils::GetScalarRows(child));
+        is_exact = is_exact && child->IsExact();
+        if (!child_rows) {
+            continue;
+        }
+        if (!rows) {
+            rows = std::move(child_rows);
         } else {
-            PAIMON_ASSIGN_OR_RAISE(result, result->And(child));
+            *rows &= *child_rows;
         }
     }
-    return result ? result : RealtimeIndexResult::Remain();
+    if (!rows) {
+        return RealtimeIndexResult::Remain();
+    }
+    if (rows->IsEmpty()) {
+        return RealtimeIndexResult::Skip();
+    }
+    return BitmapResult<RoaringBitmap64>::Create(std::move(*rows), is_exact);
 }
 
 Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitStartsWith(const Literal&) {

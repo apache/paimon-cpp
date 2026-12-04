@@ -136,14 +136,13 @@ Result<std::shared_ptr<RealtimeIndex>> HashRealtimeIndex::Create(
             "real-time hash index requires offset and exactly one indexed field");
     }
     PAIMON_ASSIGN_OR_RAISE(FieldType type, FieldTypeUtils::ConvertToFieldType(schema->field(1)));
+    // Exclude floating-point types: their hashes merge signed zeros, unlike predicate comparison.
     switch (type) {
         case FieldType::BOOLEAN:
         case FieldType::TINYINT:
         case FieldType::SMALLINT:
         case FieldType::INT:
         case FieldType::BIGINT:
-        case FieldType::FLOAT:
-        case FieldType::DOUBLE:
         case FieldType::STRING:
         case FieldType::BINARY:
         case FieldType::DATE:

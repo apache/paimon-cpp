@@ -152,7 +152,7 @@ class IndexReaderUtils {
         if (candidates && candidates->IsEmpty()) {
             return IndexResult<Bitmap>::Skip();
         }
-        std::shared_ptr<IndexResult<Bitmap>> combined = IndexResult<Bitmap>::Remain();
+        std::optional<Bitmap> rows;
         for (const auto& reader : readers) {
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexResult<Bitmap>> result,
                                    reader->Evaluate(predicate, candidates));
@@ -162,13 +162,23 @@ class IndexReaderUtils {
             if (result->IsExact()) {
                 return result;
             }
-            PAIMON_ASSIGN_OR_RAISE(combined, combined->And(result));
-            PAIMON_ASSIGN_OR_RAISE(bool remain, combined->IsRemain());
-            if (!remain) {
+            PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> child_rows, GetScalarRows(result));
+            if (!child_rows) {
+                continue;
+            }
+            if (rows) {
+                *rows &= *child_rows;
+            } else {
+                rows = std::move(child_rows);
+            }
+            if (rows->IsEmpty()) {
                 return IndexResult<Bitmap>::Skip();
             }
         }
-        return combined;
+        if (!rows) {
+            return IndexResult<Bitmap>::Remain();
+        }
+        return BitmapResult<Bitmap>::Create(std::move(*rows), /*is_exact=*/false);
     }
 
     template <typename Reader, typename Bitmap>

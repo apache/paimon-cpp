@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "arrow/api.h"
@@ -196,6 +197,10 @@ TEST_F(RealtimeIndexTest, InAndCompoundPredicatesPreserveConservativeFallback) {
     ASSERT_OK_AND_ASSIGN(candidates, Evaluate(conjunction, OffsetRange(1, 6)));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({1, 5}), *candidates);
+    ASSERT_OK_AND_ASSIGN(
+        auto combined,
+        RealtimeIndexEvaluator::Evaluate(index_, conjunction, OffsetRange(1, 6), GetDefaultPool()));
+    ASSERT_FALSE(combined->IsExact());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> disjunction,
                          PredicateBuilder::Or({in, unsupported}));
     ASSERT_OK_AND_ASSIGN(candidates, Evaluate(disjunction, OffsetRange(1, 6)));
@@ -209,6 +214,9 @@ TEST_F(RealtimeIndexTest, InAndCompoundPredicatesPreserveConservativeFallback) {
     ASSERT_OK_AND_ASSIGN(candidates, Evaluate(conjunction, OffsetRange(1, 6)));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_TRUE(candidates->IsEmpty());
+    ASSERT_OK_AND_ASSIGN(combined, RealtimeIndexEvaluator::Evaluate(
+                                       index_, conjunction, OffsetRange(1, 6), GetDefaultPool()));
+    ASSERT_TRUE(combined->IsExact());
 }
 
 TEST_F(RealtimeIndexTest, ConcurrentReadersRetainPublishedRangesDuringPostingAndDictionaryGrowth) {
@@ -450,8 +458,10 @@ TEST_F(RealtimeIndexTest, IndexesTimeField) {
                         "literal type mismatch: expected TIME, actual INT");
 }
 
-TEST_F(RealtimeIndexTest, RejectsDecimalAndTimestampFields) {
+TEST_F(RealtimeIndexTest, RejectsFloatingPointDecimalAndTimestampFields) {
     const std::vector<std::shared_ptr<arrow::DataType>> types = {
+        arrow::float32(),
+        arrow::float64(),
         arrow::decimal128(10, 2),
         arrow::timestamp(arrow::TimeUnit::SECOND),
         arrow::timestamp(arrow::TimeUnit::MILLI),
