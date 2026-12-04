@@ -283,8 +283,8 @@ Result<std::shared_ptr<ReadSchemaPlan>> InternalReadContext::CreateReadSchemaPla
     const std::shared_ptr<arrow::Schema>& source_schema,
     const std::shared_ptr<arrow::Schema>& output_schema,
     const std::shared_ptr<Predicate>& predicate) {
-    // TODO(lisizhuo.lsz): In non-precise reads without row filtering, avoid materializing fields used
-    // only for predicate pushdown.
+    // TODO(lisizhuo.lsz): In non-precise reads without row filtering, avoid materializing fields
+    // used only for predicate pushdown.
     std::set<std::string> required_names;
     if (predicate) {
         PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &required_names));
