@@ -30,6 +30,7 @@
 #include "fmt/format.h"
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_view_struct.h"
+#include "paimon/common/data/video_frame_descriptor.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -194,8 +195,27 @@ bool BlobUtils::IsBlobMetadata(const std::shared_ptr<const arrow::KeyValueMetada
     return extension_name.ValueUnsafe() == BlobDefs::kExtensionTypeValue;
 }
 
+std::vector<std::string> BlobUtils::GetVideoFrameFields(
+    const std::map<std::string, std::string>& options) {
+    auto it = options.find(BlobDefs::kVideoFrameFieldOption);
+    if (it == options.end()) {
+        return {};
+    }
+    auto names = StringUtils::Split(it->second, ",");
+    for (auto& name : names) {
+        StringUtils::Trim(&name);
+    }
+    std::set<std::string> fields(names.begin(), names.end());
+    fields.erase("");
+    return {fields.begin(), fields.end()};
+}
+
+bool BlobUtils::IsVideoFile(const std::string& file_name) {
+    return StringUtils::EndsWith(file_name, ".video");
+}
+
 bool BlobUtils::IsBlobFile(const std::string& file_name) {
-    return StringUtils::EndsWith(file_name, ".blob");
+    return StringUtils::EndsWith(file_name, ".blob") || IsVideoFile(file_name);
 }
 
 std::shared_ptr<arrow::Field> BlobUtils::ToArrowField(
@@ -204,6 +224,14 @@ std::shared_ptr<arrow::Field> BlobUtils::ToArrowField(
     metadata[BlobDefs::kExtensionTypeKey] = BlobDefs::kExtensionTypeValue;
     return arrow::field(field_name, arrow::large_binary(), nullable,
                         std::make_shared<arrow::KeyValueMetadata>(metadata));
+}
+
+Result<bool> BlobUtils::IsBlobReference(std::string_view bytes) {
+    if (VideoFrameDescriptor::HasMagic(bytes.data(), bytes.size())) {
+        PAIMON_RETURN_NOT_OK(VideoFrameDescriptor::Deserialize(bytes.data(), bytes.size()));
+        return true;
+    }
+    return BlobDescriptor::IsBlobDescriptor(bytes.data(), bytes.size());
 }
 
 Status BlobUtils::ValidateBlobInlineFields(const std::shared_ptr<arrow::StructArray>& struct_array,
@@ -233,7 +261,7 @@ Status BlobUtils::ValidateBlobInlineFields(const std::shared_ptr<arrow::StructAr
             }
             auto value = binary_array->GetView(row);
             Result<bool> valid = is_descriptor
-                                     ? BlobDescriptor::IsBlobDescriptor(value.data(), value.size())
+                                     ? IsBlobReference(value)
                                      : BlobViewStruct::IsBlobViewStruct(value.data(), value.size());
             PAIMON_ASSIGN_OR_RAISE(bool is_valid, std::move(valid));
             if (!is_valid) {

@@ -93,7 +93,7 @@ Result<int64_t> BufferedInputStream::Read(char* buffer, int64_t size) {
 }
 
 Result<int64_t> BufferedInputStream::Read(char* buffer, int64_t size, int64_t offset) {
-    return Status::Invalid("BufferedInputStream does not support Read from offset");
+    return in_->Read(buffer, size, offset);
 }
 
 void BufferedInputStream::ReadAsync(char* buffer, int64_t size, int64_t offset,

@@ -19,13 +19,30 @@
 
 #include "paimon/common/io/offset_input_stream.h"
 
+#include <limits>
 #include <utility>
 
 #include "fmt/format.h"
 #include "paimon/common/utils/math.h"
+#include "paimon/io/buffered_input_stream.h"
 #include "paimon/macros.h"
 
 namespace paimon {
+Result<int64_t> FileOffsetInputStream::GetFileOffset(const InputStream& stream) {
+    if (const auto* view = dynamic_cast<const FileOffsetInputStream*>(&stream)) {
+        PAIMON_ASSIGN_OR_RAISE(int64_t offset, view->GetFileOffset());
+        if (offset < 0) {
+            return Status::Invalid("negative backing file offset");
+        }
+        return offset;
+    }
+    // BufferedInputStream is an existing public wrapper. Preserve its class layout and vtable.
+    if (const auto* buffered = dynamic_cast<const BufferedInputStream*>(&stream)) {
+        return GetFileOffset(*buffered->in_);
+    }
+    return 0;
+}
+
 Result<std::unique_ptr<OffsetInputStream>> OffsetInputStream::Create(
     const std::shared_ptr<InputStream>& wrapped, int64_t length, int64_t offset) {
     if (PAIMON_UNLIKELY(wrapped == nullptr)) {
@@ -124,6 +141,14 @@ Status OffsetInputStream::Close() {
 
 Result<std::string> OffsetInputStream::GetUri() const {
     return wrapped_->GetUri();
+}
+
+Result<int64_t> OffsetInputStream::GetFileOffset() const {
+    PAIMON_ASSIGN_OR_RAISE(int64_t base, FileOffsetInputStream::GetFileOffset(*wrapped_));
+    if (base > std::numeric_limits<int64_t>::max() - offset_) {
+        return Status::Invalid("file slice offset overflows int64");
+    }
+    return base + offset_;
 }
 
 Result<int64_t> OffsetInputStream::GetPos() const {

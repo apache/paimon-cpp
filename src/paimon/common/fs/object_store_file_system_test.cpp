@@ -30,7 +30,10 @@
 #include <utility>
 #include <vector>
 
+#include "paimon/format/file_format.h"
+#include "paimon/format/file_format_factory.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/testing/utils/video_test_utils.h"
 
 namespace paimon::test {
 namespace {
@@ -274,6 +277,28 @@ TEST(ObjectStoreInputStreamTest, TestShortReadFails) {
     char data[4];
     ASSERT_NOK_WITH_MSG(stream->Read(data, sizeof(data)),
                         "range read for s3://bucket/file returned");
+}
+
+TEST(ObjectStoreInputStreamTest, VideoReaderOpensWithTwoRangeRequests) {
+    auto client = std::make_shared<MockObjectStoreClient>();
+    ASSERT_OK_AND_ASSIGN(client->objects_["part.video"], ReadJavaVideoFixture("video-v1-moov.hex"));
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("video", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(2));
+
+    ObjectStoreFileSystem default_fs("s3", client);
+    ObjectStoreFileSystem no_read_ahead_fs("s3", client, 0);
+    for (auto* fs : {&default_fs, &no_read_ahead_fs}) {
+        SCOPED_TRACE(fs == &default_fs ? "default read-ahead" : "no read-ahead budget");
+        client->ranges_.clear();
+        ASSERT_OK_AND_ASSIGN(auto input, fs->Open("s3://bucket/part.video"));
+        ASSERT_OK_AND_ASSIGN(auto reader, builder->Build(std::move(input)));
+        ASSERT_OK_AND_ASSIGN(uint64_t rows, reader->GetNumberOfRows());
+        ASSERT_EQ(rows, 2u);
+        // The Java fixture has 24 bytes of payload, six bytes of indexes and a 29-byte footer.
+        ASSERT_EQ(client->ranges_.size(), 2u);
+        ASSERT_EQ(client->ranges_[0], Range(30, 29));
+        ASSERT_EQ(client->ranges_[1].first, 24);
+    }
 }
 
 TEST(ObjectStoreInputStreamTest, TestSequentialReadAheadGrows) {

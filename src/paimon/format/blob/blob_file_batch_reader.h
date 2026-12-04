@@ -208,7 +208,10 @@ class BlobFileBatchReader : public FileBatchReader {
 
     /// Returns true if the blob at the given index is null (bin_length == kNullBinLength).
     bool IsTargetNull(size_t index) const {
-        return target_blob_lengths_[index] == BlobDefs::kNullBinLength;
+        // A hidden fallback field needs only the footer marker. Represent every resolved
+        // row as NULL so scalar and collection builders skip the payload entirely.
+        return target_blob_lengths_[index] == BlobDefs::kNullBinLength ||
+               (blob_context_ && blob_context_->placeholder_only && !IsTargetPlaceholder(index));
     }
 
     bool IsTargetPlaceholder(size_t index) const {
