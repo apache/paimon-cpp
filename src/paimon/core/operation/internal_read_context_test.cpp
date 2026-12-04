@@ -64,8 +64,7 @@ TEST(InternalReadContext, SystemPredicatesResolveOnlyRequestedFields) {
             ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, {}),
                                 "Predicate on system field");
             const std::map<std::string, std::string> options = {{option, "true"}};
-            if (field.Name() == SpecialFields::RowId().Name() &&
-                option == Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED) {
+            if (option == Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED) {
                 ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options),
                                     "Predicate on system field");
                 continue;

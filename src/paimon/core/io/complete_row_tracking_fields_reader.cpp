@@ -75,8 +75,8 @@ Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     }
     // Physically present row-tracking fields can also contain nulls that will be completed.
     // Keep their predicates out of physical pushdown until the logical values are available.
-    std::set<std::string> excluded_predicate_fields = {
-        SpecialFields::RowId().Name(), SpecialFields::SequenceNumber().Name()};
+    std::set<std::string> excluded_predicate_fields = {SpecialFields::RowId().Name(),
+                                                       SpecialFields::SequenceNumber().Name()};
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<Predicate> physical_predicate,
         PredicateUtils::ExcludePredicateWithFields(predicate, excluded_predicate_fields));

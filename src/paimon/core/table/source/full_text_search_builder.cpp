@@ -26,7 +26,6 @@
 #include "fmt/format.h"
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/predicate/predicate_validator.h"
-#include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/path_util.h"
@@ -231,7 +230,7 @@ Result<SearchFilters> ResolveFilters(const std::vector<std::shared_ptr<Predicate
         PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(filter, &field_names));
     }
     PAIMON_RETURN_NOT_OK(
-        SpecialFields::ValidatePredicateFieldNames(field_names, /*allowed_system_fields=*/{}));
+        PredicateValidator::ValidatePredicateFieldNames(field_names, /*allowed_system_fields=*/{}));
 
     std::map<std::string, int32_t> partition_key_to_idx =
         ObjectUtils::CreateIdentifierToIndexMap(partition_keys);

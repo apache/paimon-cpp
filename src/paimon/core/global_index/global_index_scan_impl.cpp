@@ -31,7 +31,6 @@
 #include "paimon/common/global_index/offset_global_index_reader.h"
 #include "paimon/common/global_index/union_global_index_reader.h"
 #include "paimon/common/predicate/predicate_validator.h"
-#include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/global_index/global_index_evaluator_impl.h"
 #include "paimon/core/global_index/global_index_live_row_filter.h"
@@ -333,7 +332,7 @@ Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexScanImpl::Scan(
         PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &field_names));
     }
     PAIMON_RETURN_NOT_OK(
-        SpecialFields::ValidatePredicateFieldNames(field_names, /*allowed_system_fields=*/{}));
+        PredicateValidator::ValidatePredicateFieldNames(field_names, /*allowed_system_fields=*/{}));
     PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
         *DataField::ConvertDataFieldsToArrowSchema(table_schema_->Fields()), predicate));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexEvaluator> evaluator,

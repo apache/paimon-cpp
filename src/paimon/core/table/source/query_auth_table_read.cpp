@@ -29,8 +29,6 @@
 #include "paimon/common/predicate/predicate_validator.h"
 #include "paimon/common/reader/concat_batch_reader.h"
 #include "paimon/common/reader/predicate_batch_reader.h"
-#include "paimon/common/reader/projection_batch_reader.h"
-#include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -39,6 +37,7 @@
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/casting/casting_utils.h"
 #include "paimon/core/catalog/catalog_utils.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/table/source/query_auth_split.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/read_schema_plan.h"
@@ -278,8 +277,10 @@ Result<std::unique_ptr<TableRead>> QueryAuthTableRead::Create(
                 name));
         }
     }
+    // TODO(lisizhuo.lsz): Support authorized reads of projected system fields as Java does.
     PAIMON_RETURN_NOT_OK(
-        SpecialFields::ValidatePredicateFieldNames(predicate_fields, /*allowed_system_fields=*/{}));
+        PredicateValidator::ValidatePredicateFieldNames(predicate_fields,
+                                                        /*allowed_system_fields=*/{}));
     PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
         *DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields()),
         context->GetPredicate()));

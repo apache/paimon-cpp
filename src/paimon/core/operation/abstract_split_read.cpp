@@ -164,27 +164,19 @@ AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
         return Status::Invalid("file predicate provider is null");
     }
 
-    // Precise evaluation reads predicate fields on demand before materializing output rows.
-    // Keep the full read_schema for predicate mapping and scalar fallback.
-    const auto& materialization_schema = context_->EnablePreciseFileIndexEvaluate()
-                                             ? context_->GetReadSchemaPlan()->GetOutputSchema()
-                                             : read_schema;
     auto create_reader =
         [&](const std::shared_ptr<DataFileMeta>& file) -> Result<RawFileReaderWithMeta> {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> predicate, predicate_provider(file));
-        PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-            FieldMappingBuilder::Create(
-                materialization_schema, context_->GetPartitionKeys(),
-                context_->EnablePreciseFileIndexEvaluate() ? nullptr : predicate));
         if (context_->EnablePreciseFileIndexEvaluate()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::unique_ptr<FileBatchReader> reader,
-                CreatePreciseFileIndexReader(partition, file, read_schema, predicate,
-                                             field_mapping_builder.get(), dv_factory, row_ranges,
-                                             data_file_path_factory, extra_format_options));
+            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
+                                   CreatePreciseFileIndexReader(
+                                       partition, file, read_schema, predicate, dv_factory,
+                                       row_ranges, data_file_path_factory, extra_format_options));
             return RawFileReaderWithMeta{file, std::move(reader)};
         }
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+            FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(), predicate));
         return CreateRawFileReader(partition, file, field_mapping_builder.get(), dv_factory,
                                    row_ranges, data_file_path_factory, extra_format_options,
                                    attach_blob_context);
@@ -367,8 +359,7 @@ Result<AbstractSplitRead::RawFileReaderWithMeta> AbstractSplitRead::CreateRawFil
 Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreatePreciseFileIndexReader(
     const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
     const std::shared_ptr<arrow::Schema>& read_schema, const std::shared_ptr<Predicate>& predicate,
-    const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
-    const std::optional<std::vector<Range>>& row_ranges,
+    DeletionVector::Factory dv_factory, const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& path_factory,
     const std::map<std::string, std::string>& extra_format_options) const {
     return Status::NotImplemented("This read path does not support file predicate evaluation");
@@ -385,7 +376,9 @@ bool AbstractSplitRead::NeedCompleteRowTrackingFields(
 }
 Result<std::unique_ptr<BatchReader>> AbstractSplitRead::ApplyPredicateFilterIfNeeded(
     std::unique_ptr<BatchReader>&& reader, const std::shared_ptr<Predicate>& predicate) const {
-    if (!context_->EnablePredicateFilter() || predicate == nullptr) {
+    // Precise readers already evaluated the full predicate before materializing selected rows.
+    if (context_->EnablePreciseFileIndexEvaluate() || !context_->EnablePredicateFilter() ||
+        predicate == nullptr) {
         return std::move(reader);
     }
     return PredicateBatchReader::Create(std::move(reader), predicate, arrow_pool_);

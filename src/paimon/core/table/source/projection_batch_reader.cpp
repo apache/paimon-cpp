@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#include "paimon/common/reader/projection_batch_reader.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 
 #include "arrow/array.h"
 #include "arrow/c/bridge.h"
@@ -26,8 +26,20 @@
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/core/operation/internal_read_context.h"
 
 namespace paimon {
+
+std::unique_ptr<BatchReader> ProjectionBatchReader::ApplyOutputProjectionIfNeeded(
+    std::unique_ptr<BatchReader> reader, const InternalReadContext& context) {
+    const auto& plan = context.GetReadSchemaPlan();
+    // Root searches can add an implicit score even when the plan has no extra predicate fields.
+    if (!plan->NeedsProjection() && !context.HasVectorOrFullTextSearch()) {
+        return reader;
+    }
+    return std::make_unique<ProjectionBatchReader>(
+        std::move(reader), plan->GetOutputSchema()->field_names(), context.GetArrowMemoryPool());
+}
 
 Result<BatchReader::ReadBatch> ProjectionBatchReader::NextBatch() {
     PAIMON_ASSIGN_OR_RAISE(ReadBatchWithBitmap batch_with_bitmap, NextBatchWithBitmap());

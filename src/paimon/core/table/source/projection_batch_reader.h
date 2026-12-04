@@ -31,10 +31,14 @@ class MemoryPool;
 }  // namespace arrow
 
 namespace paimon {
+class InternalReadContext;
 
 /// Projects the explicitly requested fields.
 class ProjectionBatchReader : public BatchReader {
  public:
+    static std::unique_ptr<BatchReader> ApplyOutputProjectionIfNeeded(
+        std::unique_ptr<BatchReader> reader, const InternalReadContext& context);
+
     ProjectionBatchReader(std::unique_ptr<BatchReader> reader,
                           std::vector<std::string> output_fields,
                           const std::shared_ptr<arrow::MemoryPool>& arrow_pool)

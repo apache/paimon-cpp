@@ -30,7 +30,6 @@
 #include "fmt/format.h"
 #include "paimon/common/reader/complete_row_kind_batch_reader.h"
 #include "paimon/common/reader/concat_batch_reader.h"
-#include "paimon/common/reader/projection_batch_reader.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -441,26 +440,13 @@ Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateReader(
     }
     batch_reader =
         std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), arrow_pool_);
-    if (context_->GetReadSchemaPlan()->NeedsProjection()) {
-        batch_reader = std::make_unique<ProjectionBatchReader>(
-            std::move(batch_reader),
-            context_->GetReadSchemaPlan()->GetOutputSchema()->field_names(), arrow_pool_);
-    }
     return batch_reader;
 }
 
 Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateRealtimeReader(
     const std::vector<std::shared_ptr<Split>>& disk_splits,
     std::vector<std::unique_ptr<KeyValueRecordReader>>&& additional_readers) {
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<BatchReader> reader,
-        RealtimeReaderBuilder::Create(disk_splits, std::move(additional_readers), this));
-    if (context_->GetReadSchemaPlan()->NeedsProjection()) {
-        reader = std::make_unique<ProjectionBatchReader>(
-            std::move(reader), context_->GetReadSchemaPlan()->GetOutputSchema()->field_names(),
-            arrow_pool_);
-    }
-    return reader;
+    return RealtimeReaderBuilder::Create(disk_splits, std::move(additional_readers), this);
 }
 
 void MergeFileSplitRead::SetMergeFunctionWrapper(
@@ -695,14 +681,10 @@ Result<std::shared_ptr<Predicate>> MergeFileSplitRead::GenerateKeyPredicates(
     }
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_key_fields,
                            table_schema.TrimmedPrimaryKeys());
-    std::set<std::string> non_primary_keys;
-    for (const auto& field_name : table_schema.FieldNames()) {
-        auto iter = std::find(trimmed_key_fields.begin(), trimmed_key_fields.end(), field_name);
-        if (iter == trimmed_key_fields.end()) {
-            non_primary_keys.insert(field_name);
-        }
-    }
-    return PredicateUtils::ExcludePredicateWithFields(predicate, non_primary_keys);
+    // Only key predicates are safe before merging. Virtual fields such as _SEQUENCE_NUMBER
+    // are absent from the table schema and must also be excluded from pre-merge filtering.
+    return PredicateUtils::CreatePickedFieldFilter(
+        predicate, ObjectUtils::CreateIdentifierToIndexMap(trimmed_key_fields));
 }
 
 Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateReaderForSection(

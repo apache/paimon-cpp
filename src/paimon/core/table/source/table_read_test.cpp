@@ -48,6 +48,7 @@
 #include "paimon/core/table/source/append_only_table_read.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/table/source/key_value_table_read.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/table/source/topk_batch_reader.h"
 #include "paimon/defs.h"
 #include "paimon/fs/local/local_file_system.h"
@@ -348,10 +349,12 @@ TEST(TableReadTest, TestRootTopKCombinesDifferentFieldNullability) {
         if (project_score) {
             fields.push_back(arrow::field(score_name, arrow::float32()));
         }
-        auto reader = std::make_unique<TopKBatchReader>(
+        std::unique_ptr<BatchReader> reader = std::make_unique<TopKBatchReader>(
             std::make_unique<ConcatBatchReader>(std::move(readers), pool), score_name,
             TopKBatchReader::ScoreOrder::ASCENDING, /*limit=*/3, /*batch_size=*/1,
             arrow::schema(fields), pool);
+        reader = std::make_unique<ProjectionBatchReader>(
+            std::move(reader), arrow::schema(fields)->field_names(), pool);
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
                              ReadResultCollector::CollectResult(std::move(reader)));
         ASSERT_NE(nullptr, actual);

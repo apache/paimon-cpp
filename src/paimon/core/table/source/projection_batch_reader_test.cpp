@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#include "paimon/common/reader/projection_batch_reader.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"

@@ -20,15 +20,19 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "arrow/type.h"
 #include "arrow/util/decimal.h"
 #include "fmt/format.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/field_type_utils.h"
+#include "paimon/core/core_options.h"
+#include "paimon/core/schema/table_schema.h"
 #include "paimon/data/decimal.h"
 #include "paimon/defs.h"
 #include "paimon/predicate/compound_predicate.h"
@@ -36,6 +40,8 @@
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate.h"
+#include "paimon/predicate/predicate_utils.h"
+#include "paimon/result.h"
 #include "paimon/status.h"
 
 namespace paimon {
@@ -43,6 +49,54 @@ class PredicateValidator {
  public:
     PredicateValidator() = delete;
     ~PredicateValidator() = delete;
+
+    /// Checks user predicate names against the system fields supported by the scan/read entry.
+    static Status ValidatePredicateFieldNames(
+        const std::set<std::string>& field_names,
+        const std::vector<std::shared_ptr<arrow::Field>>& allowed_system_fields) {
+        for (const auto& name : field_names) {
+            if (!SpecialFields::IsSystemField(name)) {
+                continue;
+            }
+            bool allowed = false;
+            for (const auto& field : allowed_system_fields) {
+                if (field->name() == name) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) {
+                return Status::Invalid("Predicate on system field '", name, "' are not supported");
+            }
+        }
+        return Status::OK();
+    }
+
+    /// Resolves the schema available to scan/read predicates and checks system-field admission.
+    static Result<std::shared_ptr<arrow::Schema>> ResolvePredicateSchema(
+        const std::shared_ptr<TableSchema>& table_schema,
+        const std::shared_ptr<Predicate>& predicate, const CoreOptions& core_options) {
+        auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
+        if (!predicate) {
+            return arrow_schema;
+        }
+        std::set<std::string> field_names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &field_names));
+        arrow::FieldVector allowed_system_fields;
+        if (core_options.RowTrackingEnabled()) {
+            allowed_system_fields.push_back(
+                DataField::ConvertDataFieldToArrowField(SpecialFields::RowId()));
+        }
+        if (core_options.RowTrackingEnabled() || (!table_schema->PrimaryKeys().empty() &&
+                                                  core_options.KeyValueSequenceNumberEnabled())) {
+            allowed_system_fields.push_back(
+                DataField::ConvertDataFieldToArrowField(SpecialFields::SequenceNumber()));
+        }
+        PAIMON_RETURN_NOT_OK(ValidatePredicateFieldNames(field_names, allowed_system_fields));
+        arrow::FieldVector fields = arrow_schema->fields();
+        fields.insert(fields.end(), allowed_system_fields.begin(), allowed_system_fields.end());
+        return arrow::schema(fields, arrow_schema->metadata());
+    }
 
     static Status ValidatePredicateWithSchema(const arrow::Schema& schema,
                                               const std::shared_ptr<Predicate>& predicate) {

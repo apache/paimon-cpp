@@ -29,7 +29,6 @@
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
 #include "paimon/common/predicate/predicate_validator.h"
-#include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/core/catalog/catalog_utils.h"
@@ -152,7 +151,7 @@ Result<std::unique_ptr<TableScan>> QueryAuthTableScan::Create(
         }
     }
     if (scan_filter && scan_filter->GetPredicate()) {
-        PAIMON_RETURN_NOT_OK(SpecialFields::ValidatePredicateFieldNames(
+        PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateFieldNames(
             user_filter_fields, /*allowed_system_fields=*/{}));
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
             *DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields()),

@@ -88,7 +88,6 @@ class InternalReadContext {
     std::shared_ptr<ReadSchemaPlan> GetReadSchemaPlan() const {
         return schema_plan_;
     }
-    std::vector<std::string> GetProjectionFieldNames() const;
 
     const std::shared_ptr<TableSchema>& GetTableSchema() const {
         return table_schema_;
@@ -192,8 +191,10 @@ class InternalReadContext {
         const std::shared_ptr<Predicate>& predicate);
 
     static std::optional<DataField> TryResolveSpecialFieldById(int32_t field_id,
+                                                               const TableSchema& table_schema,
                                                                const CoreOptions& core_options);
     static std::optional<DataField> TryResolveSpecialFieldByName(const std::string& name,
+                                                                 const TableSchema& table_schema,
                                                                  const CoreOptions& core_options,
                                                                  int32_t output_field_idx);
     static Result<std::shared_ptr<arrow::Field>> AlignReadFieldWithTableFieldIds(

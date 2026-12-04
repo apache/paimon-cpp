@@ -43,7 +43,6 @@
 #include "paimon/common/reader/complete_index_score_batch_reader.h"
 #include "paimon/common/reader/complete_row_kind_batch_reader.h"
 #include "paimon/common/reader/concat_batch_reader.h"
-#include "paimon/common/reader/projection_batch_reader.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -247,11 +246,6 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
         PAIMON_ASSIGN_OR_RAISE(batch_reader,
                                WrapWithBlobViewResolverIfNeeded(data_split, std::move(batch_reader),
                                                                 indexed_split->RowRanges()));
-        if (context_->GetReadSchemaPlan()->NeedsProjection()) {
-            batch_reader = std::make_unique<ProjectionBatchReader>(
-                std::move(batch_reader),
-                context_->GetReadSchemaPlan()->GetOutputSchema()->field_names(), arrow_pool_);
-        }
         return batch_reader;
     } else if (auto data_split = std::dynamic_pointer_cast<DataSplit>(split)) {
         if (HasIndexScoreField(raw_read_schema_)) {
@@ -259,17 +253,12 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
                 "Invalid read schema, read _INDEX_SCORE while split cannot cast to IndexedSplit");
         }
         PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<BatchReader> inner_reader,
+            std::unique_ptr<BatchReader> batch_reader,
             InnerCreateReader(data_split, /*row_ranges=*/std::nullopt, raw_read_schema_));
-        PAIMON_ASSIGN_OR_RAISE(inner_reader,
-                               WrapWithBlobViewResolverIfNeeded(data_split, std::move(inner_reader),
+        PAIMON_ASSIGN_OR_RAISE(batch_reader,
+                               WrapWithBlobViewResolverIfNeeded(data_split, std::move(batch_reader),
                                                                 /*row_ranges=*/std::nullopt));
-        if (context_->GetReadSchemaPlan()->NeedsProjection()) {
-            inner_reader = std::make_unique<ProjectionBatchReader>(
-                std::move(inner_reader),
-                context_->GetReadSchemaPlan()->GetOutputSchema()->field_names(), arrow_pool_);
-        }
-        return inner_reader;
+        return batch_reader;
     }
     return Status::Invalid("Invalid Split, cannot cast to IndexedSplit or DataSplit");
 }

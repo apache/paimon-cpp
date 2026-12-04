@@ -19,7 +19,9 @@
 #include "paimon/common/predicate/predicate_validator.h"
 
 #include "arrow/type_fwd.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/data/decimal.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/predicate/full_text_match.h"
@@ -453,4 +455,33 @@ TEST(PredicateValidatorTest, TestValidateTime) {
             "TIME requires time32[ms]");
     }
 }
+
+TEST(PredicateValidatorTest, PredicateFieldNamesAllowOnlyConfiguredSystemFields) {
+    ASSERT_OK(PredicateValidator::ValidatePredicateFieldNames({"id", "name"}, {}));
+    arrow::FieldVector allowed_fields = {SpecialFields::RowId().ArrowField(),
+                                         SpecialFields::SequenceNumber().ArrowField()};
+    ASSERT_OK(PredicateValidator::ValidatePredicateFieldNames({"id", "_ROW_ID", "_SEQUENCE_NUMBER"},
+                                                              allowed_fields));
+    for (const auto& field : allowed_fields) {
+        ASSERT_OK(PredicateValidator::ValidatePredicateFieldNames({"id", field->name()}, {field}));
+        ASSERT_NOK_WITH_MSG(
+            PredicateValidator::ValidatePredicateFieldNames({field->name()}, {}),
+            fmt::format("Predicate on system field '{}' are not supported", field->name()));
+        ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateFieldNames(
+                                {"_ROW_ID", "_SEQUENCE_NUMBER"}, {field}),
+                            "Predicate on system field");
+    }
+}
+
+TEST(PredicateValidatorTest, PredicateFieldNamesRejectOtherSystemFields) {
+    arrow::FieldVector allowed_fields = {SpecialFields::RowId().ArrowField(),
+                                         SpecialFields::SequenceNumber().ArrowField()};
+    for (const auto& field_name :
+         {"_VALUE_KIND", "rowkind", "_INDEX_SCORE", "_text_INDEX_SCORE", "_KEY_id"}) {
+        ASSERT_NOK_WITH_MSG(
+            PredicateValidator::ValidatePredicateFieldNames({field_name}, allowed_fields),
+            fmt::format("Predicate on system field '{}' are not supported", field_name));
+    }
+}
+
 }  // namespace paimon::test

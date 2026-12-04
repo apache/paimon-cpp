@@ -58,7 +58,7 @@ struct DeletionFile;
 /// If the class name below is enclosed in parentheses, it might be present in the read path;
 /// otherwise, it must be present in the read path.
 ///
-/// Readers Overview: (ConcatBatchReader across splits)->(ProjectionBatchReader)
+/// Readers Overview: (ProjectionBatchReader)->(ConcatBatchReader across splits)
 /// ->(BlobViewResolvingBatchReader)->(CompleteIndexScoreBatchReader)->
 /// CompleteRowKindBatchReader->(PredicateBatchReader)
 /// ->ConcatBatchReader across files->DataEvolutionFileReader

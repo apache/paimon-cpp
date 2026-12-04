@@ -27,7 +27,6 @@
 #include "paimon/common/executor/reader_build_executor.h"
 #include "paimon/common/reader/complete_row_kind_batch_reader.h"
 #include "paimon/common/reader/concat_batch_reader.h"
-#include "paimon/common/reader/projection_batch_reader.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/deletion_vector.h"
@@ -39,6 +38,7 @@
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/core/utils/field_mapping.h"
 #include "paimon/core/utils/file_store_path_factory.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/reader/file_batch_reader.h"
@@ -187,9 +187,7 @@ Result<std::unique_ptr<BatchReader>> RawFileSplitRead::CreateReaderWithPredicate
                                                          arrow_pool_, GetReaderBuildExecutor()));
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<BatchReader> batch_reader,
-        ApplyPredicateFilterIfNeeded(
-            std::move(concat_batch_reader),
-            context_->EnablePreciseFileIndexEvaluate() ? nullptr : residual_predicate));
+        ApplyPredicateFilterIfNeeded(std::move(concat_batch_reader), residual_predicate));
     return std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), arrow_pool_);
 }
 
@@ -201,14 +199,7 @@ Result<std::unique_ptr<BatchReader>> RawFileSplitRead::CreateReader(
     auto dv_factory = DeletionVector::CreateFactory(
         options_.GetFileSystem(), DeletionVector::CreateDeletionFileMap(data_files, deletion_files),
         pool_);
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<BatchReader> reader,
-        CreateReader(partition, bucket, data_files, dv_factory, local_row_ranges));
-    if (context_->GetReadSchemaPlan()->NeedsProjection()) {
-        reader = std::make_unique<ProjectionBatchReader>(
-            std::move(reader), context_->GetProjectionFieldNames(), arrow_pool_);
-    }
-    return reader;
+    return CreateReader(partition, bucket, data_files, dv_factory, local_row_ranges);
 }
 
 Result<bool> RawFileSplitRead::Match(const std::shared_ptr<Split>& split,
@@ -248,14 +239,19 @@ Result<bool> RawFileSplitRead::Match(const std::shared_ptr<Split>& split,
 Result<std::unique_ptr<FileBatchReader>> RawFileSplitRead::CreatePreciseFileIndexReader(
     const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
     const std::shared_ptr<arrow::Schema>& read_schema, const std::shared_ptr<Predicate>& predicate,
-    const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
-    const std::optional<std::vector<Range>>& row_ranges,
+    DeletionVector::Factory dv_factory, const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& path_factory,
     const std::map<std::string, std::string>& extra_format_options) const {
+    // Evaluate against the complete read schema, including scalar fallback dependencies.
+    // Materialization reads only output fields, without pushing the predicate down a second time.
     PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<PreciseFileIndexRead> precise_read,
-        PreciseFileIndexRead::Create(*this, partition, file, read_schema, predicate,
-                                     field_mapping_builder, path_factory, extra_format_options));
+        std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+        FieldMappingBuilder::Create(context_->GetReadSchemaPlan()->GetOutputSchema(),
+                                    context_->GetPartitionKeys(), /*predicate=*/nullptr));
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<PreciseFileIndexRead> precise_read,
+                           PreciseFileIndexRead::Create(*this, partition, file, read_schema,
+                                                        predicate, field_mapping_builder.get(),
+                                                        path_factory, extra_format_options));
     return precise_read->CreateReader(dv_factory, row_ranges);
 }
 

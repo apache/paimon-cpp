@@ -35,8 +35,6 @@
 #include "paimon/common/reader/concat_batch_reader.h"
 #include "paimon/common/reader/data_file_reader_factory.h"
 #include "paimon/common/reader/predicate_batch_reader.h"
-#include "paimon/common/reader/projection_batch_reader.h"
-#include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -48,6 +46,7 @@
 #include "paimon/core/table/format/format_data_split.h"
 #include "paimon/core/table/format/format_path_validation.h"
 #include "paimon/core/table/format/lazy_concat_batch_reader.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/utils/field_mapping.h"
 #include "paimon/core/utils/read_schema_plan.h"
 #include "paimon/format/file_format.h"
@@ -400,7 +399,7 @@ Result<std::unique_ptr<FormatTableRead>> FormatTableRead::CreateInternal(
     std::set<std::string> required_fields;
     if (predicate) {
         PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &required_fields));
-        PAIMON_RETURN_NOT_OK(SpecialFields::ValidatePredicateFieldNames(
+        PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateFieldNames(
             required_fields, /*allowed_system_fields=*/{}));
         PAIMON_RETURN_NOT_OK(
             PredicateValidator::ValidatePredicateWithSchema(*table_schema, predicate));

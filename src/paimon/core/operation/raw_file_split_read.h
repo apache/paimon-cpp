@@ -52,8 +52,8 @@ struct DeletionFile;
 /// If the class name below is enclosed in parentheses, it might be present in the read path;
 /// otherwise, it must be present in the read path.
 ///
-/// Readers Overview: (TopKBatchReader) -> (ConcatBatchReader across splits)
-/// -> (ProjectionBatchReader) -> CompleteRowKindBatchReader -> (PredicateBatchReader)
+/// Readers Overview: (ProjectionBatchReader) -> (TopKBatchReader)
+/// -> (ConcatBatchReader across splits) -> CompleteRowKindBatchReader -> (PredicateBatchReader)
 /// -> ConcatBatchReader across files
 /// -> (CompleteIndexScoreFileBatchReader) -> FieldMappingReader
 /// -> (ApplyDeletionVectorBatchReader) -> (ApplyBitmapIndexBatchReader)
@@ -113,8 +113,7 @@ class RawFileSplitRead : public AbstractSplitRead {
     Result<std::unique_ptr<FileBatchReader>> CreatePreciseFileIndexReader(
         const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
         const std::shared_ptr<arrow::Schema>& read_schema,
-        const std::shared_ptr<Predicate>& predicate,
-        const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
+        const std::shared_ptr<Predicate>& predicate, DeletionVector::Factory dv_factory,
         const std::optional<std::vector<Range>>& row_ranges,
         const std::shared_ptr<DataFilePathFactory>& path_factory,
         const std::map<std::string, std::string>& extra_format_options) const override;

@@ -156,7 +156,6 @@ set(PAIMON_COMMON_SRCS
     common/reader/late_materializing_file_batch_reader.cpp
     common/reader/data_file_reader_factory.cpp
     common/reader/predicate_batch_reader.cpp
-    common/reader/projection_batch_reader.cpp
     common/reader/prefetch_file_batch_reader_impl.cpp
     common/reader/reader_utils.cpp
     common/reader/blob_fallback_batch_reader.cpp
@@ -502,6 +501,7 @@ set(PAIMON_CORE_SRCS
     core/table/source/merge_tree_split_generator.cpp
     core/table/source/data_evolution_split_generator.cpp
     core/table/source/plan_impl.cpp
+    core/table/source/projection_batch_reader.cpp
     core/table/source/query_auth_table_read.cpp
     core/table/source/query_auth_table_scan.cpp
     core/table/source/realtime_table_scan.cpp
@@ -751,7 +751,6 @@ if(PAIMON_BUILD_TESTS)
                     common/reader/data_file_reader_factory_test.cpp
                     common/reader/late_materializing_file_batch_reader_test.cpp
                     common/reader/predicate_batch_reader_test.cpp
-                    common/reader/projection_batch_reader_test.cpp
                     common/reader/prefetch_file_batch_reader_impl_test.cpp
                     common/reader/reader_utils_test.cpp
                     common/reader/complete_row_kind_batch_reader_test.cpp
@@ -1083,6 +1082,7 @@ if(PAIMON_BUILD_TESTS)
                     core/table/sink/commit_message_impl_test.cpp
                     core/table/source/fallback_data_split_test.cpp
                     core/table/source/primary_key_sorted_index_scan_test.cpp
+                    core/table/source/projection_batch_reader_test.cpp
                     core/table/source/query_auth_split_test.cpp
                     core/table/source/query_auth_table_read_test.cpp
                     core/table/source/table_read_test.cpp
