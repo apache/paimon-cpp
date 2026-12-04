@@ -1048,7 +1048,12 @@ TEST_P(FileIndexSearchEvaluatorTest, TestPreservesReaderResultAndExactness) {
                     ASSERT_EQ(result, FileIndexResult::Skip());
                     ASSERT_TRUE(result->IsExact());
                 } else {
-                    ASSERT_EQ(result, state->result);
+                    if (leaf == scalar && !is_exact) {
+                        // Combining inexact scalar results may materialize a new bitmap result.
+                        CheckResult(result, {1, 3});
+                    } else {
+                        ASSERT_EQ(result, state->result);
+                    }
                     ASSERT_EQ(result->IsExact(), is_exact);
                 }
             }

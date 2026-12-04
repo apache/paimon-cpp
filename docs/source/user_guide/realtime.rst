@@ -420,9 +420,8 @@ in append and append deduplicate modes. PK modes are unsupported. For example:
 
 The built-in ``hash`` plugin is **experimental**; its implementation and supported
 capabilities may change. It supports equality and ``IN`` predicates on boolean,
-integer, floating-point, string, binary, and date fields. Decimal, timestamp, and
-nested types are currently unsupported. Use a comma-separated list to index
-multiple fields; indexing ``_REALTIME_OFFSET`` is unsupported.
+integer, string, binary, date, and time fields. Use a comma-separated list to
+index multiple fields; indexing ``_REALTIME_OFFSET`` is unsupported.
 
 Note that this index does not currently handle hash collisions.
 
