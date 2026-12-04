@@ -23,8 +23,8 @@
 #include <new>
 #include <utility>
 
+#include "arrow/c/abi.h"
 #include "gtest/gtest.h"
-#include "paimon/arrow/abi.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 
 namespace {

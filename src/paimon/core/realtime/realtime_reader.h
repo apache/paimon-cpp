@@ -22,7 +22,7 @@
 #include <memory>
 #include <utility>
 
-#include "paimon/arrow/abi.h"
+#include "arrow/c/abi.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/realtime/realtime_store.h"
 #include "paimon/result.h"

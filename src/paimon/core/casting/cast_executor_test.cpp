@@ -1350,19 +1350,10 @@ TEST_F(CastExecutorTest, TestStringToBinaryCastExecutorCastArray) {
                      R"(["foo", "bar", "", "这首歌送给你", null])");
 
     {
-        // invalid utf-8 is not an error for binary
-        std::string invalid_utf8_str =
-            "["
-            R"(
-                       "Hi",
-                       "olá mundo",
-                       "你好世界",
-                       "",
-                       )"
-            "\"\xa0\xa1\""
-            "]";
-        CheckArrayResult(cast_executor, arrow::utf8(), arrow::binary(), invalid_utf8_str,
-                         invalid_utf8_str);
+        const std::vector<std::string> values = {"Hi", "olá mundo", "你好世界", "", "\xa0\xa1"};
+        auto src_array = MakeArrowArray<std::string, arrow::StringBuilder>(arrow::utf8(), values);
+        auto expected = MakeArrowArray<std::string, arrow::BinaryBuilder>(arrow::binary(), values);
+        CheckArrayResult(cast_executor, arrow::binary(), src_array, expected);
     }
 }
 
@@ -1391,19 +1382,10 @@ TEST_F(CastExecutorTest, TestBinaryToStringCastExecutorCastArray) {
                      R"(["foo", "bar", "", "这首歌送给你", null])");
 
     {
-        // invalid utf-8 is not an error for string
-        std::string invalid_utf8_str =
-            "["
-            R"(
-                       "Hi",
-                       "olá mundo",
-                       "你好世界",
-                       "",
-                       )"
-            "\"\xa0\xa1\""
-            "]";
-        CheckArrayResult(cast_executor, arrow::binary(), arrow::utf8(), invalid_utf8_str,
-                         invalid_utf8_str);
+        const std::vector<std::string> values = {"Hi", "olá mundo", "你好世界", "", "\xa0\xa1"};
+        auto src_array = MakeArrowArray<std::string, arrow::BinaryBuilder>(arrow::binary(), values);
+        auto expected = MakeArrowArray<std::string, arrow::StringBuilder>(arrow::utf8(), values);
+        CheckArrayResult(cast_executor, arrow::utf8(), src_array, expected);
     }
 }
 
@@ -1944,14 +1926,14 @@ TEST_F(CastExecutorTest, TestTimestampToNumericPrimitiveCastExecutorCastArray) {
 TEST_F(CastExecutorTest, TestStringToTimestampCastExecutorCastArray) {
     auto cast_executor = std::make_shared<StringToTimestampCastExecutor>();
     {
-        // timestamp ranges from MIN_INT64 ns to MAX_INT64 ns in arrow timestamp array
         auto target_type = arrow::timestamp(arrow::TimeUnit::NANO);
         auto src_array = arrow::ipc::internal::json::ArrayFromJSON(arrow::utf8(),
                                                                    R"([
                     "2024-11-21", "2024-11-21 09:41:56", "2024-11-21 09:41:56.80160",
                     "1970-01-02 00:00:00.000000001", "1970-01-01 00:00:00.000000500",
                     "1969-12-31 00:00:00.000000500", "2023-06-08 00:00:00.000000000",
-                    "1677-09-21 00:12:43.145224192", "2262-04-11 23:47:16.854775807", null])")
+                    "1677-09-21 00:12:44", "1677-09-21 00:12:44.000000001",
+                    "2262-04-11 23:47:16.854775807", null])")
                              .ValueOrDie();
 
         std::vector<int64_t> target_data = {
@@ -1962,12 +1944,18 @@ TEST_F(CastExecutorTest, TestStringToTimestampCastExecutorCastArray) {
             0l * DateTimeUtils::MILLIS_PER_DAY * NANOS_PER_MILLIS + 500,
             -1l * DateTimeUtils::MILLIS_PER_DAY * NANOS_PER_MILLIS + 500,
             19516l * DateTimeUtils::MILLIS_PER_DAY * NANOS_PER_MILLIS,
-            MIN_INT64,
+            -9223372036000000000LL,
+            -9223372035999999999LL,
             MAX_INT64};
         std::shared_ptr<arrow::Array> target_array =
             MakeArrowArray<int64_t, arrow::TimestampBuilder>(target_type, target_data);
 
         CheckArrayResult(cast_executor, target_type, src_array, target_array);
+        for (const char* input :
+             {R"(["1677-09-21 00:12:43.145224191"])", R"(["2262-04-11 23:47:16.854775808"])"}) {
+            ASSERT_FALSE(
+                CheckArrayInvalidResult(cast_executor, arrow::utf8(), target_type, input).empty());
+        }
     }
     {
         auto target_type = arrow::timestamp(arrow::TimeUnit::MICRO, "Asia/Shanghai");

@@ -43,6 +43,7 @@
 #include "paimon/core/stats/simple_stats.h"
 #include "paimon/core/table/sink/commit_message_impl.h"
 #include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/file_store_commit.h"
@@ -1683,91 +1684,86 @@ TEST_P(PkCompactionDvInteTest, DeduplicateNestedTypesWithSequenceField) {
     }
 }
 
-// Test: copy pk_table_with_alter_table (which has schema evolution) to a temp directory,
-// write new data using the latest schema (schema-1), trigger full compact on each partition,
-// and verify the merged result is correct.
-//
-// Strategy:
-//   1. Copy table to temp dir
-//   2. Write new data to partition (1,1) and (0,1) with schema-1 fields
-//   3. Full compact partition (1,1)
-//   4. Full compact partition (0,1)
-//   5. ScanAndVerify all partitions
 TEST_F(PkCompactionInteTest, CompactWithSchemaEvolution) {
-    // Step 1: Copy pk_table_with_alter_table to temp dir.
     std::string src_table_path = paimon::test::GetDataDir() +
                                  "parquet/pk_table_with_alter_table.db/pk_table_with_alter_table";
     std::string table_path = PathUtil::JoinPath(dir_->Str(), "copied_table");
     ASSERT_TRUE(TestUtil::CopyDirectory(src_table_path, table_path));
 
-    // schema-1 field order (the latest schema):
-    //   key1(int), k(string), key_2(int), c(int), d(int,id=8), a(int), key0(int), e(int,id=9)
+    SnapshotManager snapshot_manager(dir_->GetFileSystem(), table_path);
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> base_snapshot, snapshot_manager.LatestSnapshot());
+    ASSERT_TRUE(base_snapshot);
+    int64_t commit_id = base_snapshot->CommitIdentifier() + 1;
+
     arrow::FieldVector fields = {
         arrow::field("key1", arrow::int32()),  arrow::field("k", arrow::utf8()),
         arrow::field("key_2", arrow::int32()), arrow::field("c", arrow::int32()),
         arrow::field("d", arrow::int32()),     arrow::field("a", arrow::int32()),
         arrow::field("key0", arrow::int32()),  arrow::field("e", arrow::int32())};
     auto data_type = arrow::struct_(fields);
-    int64_t commit_id = 4;  // snapshot-6 has commitIdentifier=3, so start from 4
+    const std::map<std::string, std::string> partition_0 = {{"key0", "0"}, {"key1", "1"}};
+    const std::map<std::string, std::string> partition_1 = {{"key0", "1"}, {"key1", "1"}};
 
-    // Step 2: Write new data to both partitions.
-    // Write to partition (key0=0, key1=1): update Alice's c field.
-    // As commit.force-compact = true, write data will force commit.
-    std::vector<std::shared_ptr<CommitMessage>> write_msgs_p0;
     {
         auto array = arrow::ipc::internal::json::ArrayFromJSON(data_type, R"([
             [1, "Alice", 12, 194, 198, 196, 0, 199]
         ])")
                          .ValueOrDie();
-        ASSERT_OK_AND_ASSIGN(write_msgs_p0, WriteArray(table_path, {{"key0", "0"}, {"key1", "1"}},
-                                                       0, array, commit_id, /*is_streaming=*/true,
-                                                       /*row_kinds=*/{}, /*write_only=*/false));
-        ASSERT_FALSE(HasExtraLookupFiles(write_msgs_p0));
-        ASSERT_OK(Commit(table_path, write_msgs_p0));
+        ASSERT_OK_AND_ASSIGN(
+            auto write_msgs,
+            WriteArray(table_path, partition_0, /*bucket=*/0, array, commit_id,
+                       /*is_streaming=*/true, /*row_kinds=*/{}, /*write_only=*/true));
+        ASSERT_OK(Commit(table_path, write_msgs));
         commit_id++;
     }
 
-    // Write to partition (key0=1, key1=1): update Bob and add Frank.
-    // As commit.force-compact = true, write data will force commit
-    std::vector<std::shared_ptr<CommitMessage>> write_msgs_p1;
     {
         auto array = arrow::ipc::internal::json::ArrayFromJSON(data_type, R"([
             [1, "Bob",   22, 124, 128, 126, 1, 129],
             [1, "Frank", 92, 904, 908, 906, 1, 909]
         ])")
                          .ValueOrDie();
-        ASSERT_OK_AND_ASSIGN(write_msgs_p1, WriteArray(table_path, {{"key0", "1"}, {"key1", "1"}},
-                                                       0, array, commit_id, /*is_streaming=*/true,
-                                                       /*row_kinds=*/{}, /*write_only=*/false));
-        ASSERT_FALSE(HasExtraLookupFiles(write_msgs_p1));
-        ASSERT_OK(Commit(table_path, write_msgs_p1));
+        ASSERT_OK_AND_ASSIGN(
+            auto write_msgs,
+            WriteArray(table_path, partition_1, /*bucket=*/0, array, commit_id,
+                       /*is_streaming=*/true, /*row_kinds=*/{}, /*write_only=*/true));
+        ASSERT_OK(Commit(table_path, write_msgs));
         commit_id++;
     }
 
-    // Step 5: Read and verify using DataSplits from CompactAfter in write CommitMessages.
+    const std::map<std::string, std::string> compact_options = {
+        {Options::COMPACTION_FORCE_REWRITE_ALL_FILES, "true"}};
+    ASSERT_OK_AND_ASSIGN(auto compact_msgs_p0,
+                         CompactAndCommit(table_path, partition_0, /*bucket=*/0,
+                                          /*full_compaction=*/true, commit_id++, compact_options));
+    ASSERT_OK_AND_ASSIGN(auto compact_msgs_p1,
+                         CompactAndCommit(table_path, partition_1, /*bucket=*/0,
+                                          /*full_compaction=*/true, commit_id++, compact_options));
+    ASSERT_EQ(compact_msgs_p0.size(), 1);
+    ASSERT_EQ(compact_msgs_p1.size(), 1);
+    ASSERT_FALSE(HasExtraLookupFiles(compact_msgs_p0));
+    ASSERT_FALSE(HasExtraLookupFiles(compact_msgs_p1));
+
     {
         ReadContextBuilder context_builder(table_path);
         context_builder.AddOption(Options::FILE_FORMAT, "parquet");
         ASSERT_OK_AND_ASSIGN(auto read_context, context_builder.Finish());
         ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
 
-        // Use the latest snapshot id for both splits.
-        // The original table has 6 snapshots. Each write with force-compact produces
-        // 2 snapshots (append + compact), so 2 writes => 6 + 4 = 10.
-        int64_t latest_snapshot_id = 10;
-        auto split_p0 = BuildSplit(write_msgs_p0, latest_snapshot_id);
-        auto split_p1 = BuildSplit(write_msgs_p1, latest_snapshot_id);
+        ASSERT_OK_AND_ASSIGN(std::optional<int64_t> snapshot_id,
+                             snapshot_manager.LatestSnapshotId());
+        ASSERT_TRUE(snapshot_id);
+        auto split_p0 = BuildSplit(compact_msgs_p0, *snapshot_id);
+        auto split_p1 = BuildSplit(compact_msgs_p1, *snapshot_id);
+        arrow::FieldVector fields_with_row_kind = fields;
+        fields_with_row_kind.insert(fields_with_row_kind.begin(),
+                                    arrow::field("_VALUE_KIND", arrow::int8()));
+        const auto result_type = arrow::struct_(fields_with_row_kind);
 
-        // Read partition (key0=0, key1=1)
         {
             ASSERT_OK_AND_ASSIGN(auto batch_reader, table_read->CreateReader(split_p0));
             ASSERT_OK_AND_ASSIGN(auto result_array,
                                  ReadResultCollector::CollectResult(std::move(batch_reader)));
-
-            arrow::FieldVector fields_with_row_kind = fields;
-            fields_with_row_kind.insert(fields_with_row_kind.begin(),
-                                        arrow::field("_VALUE_KIND", arrow::int8()));
-            auto result_type = arrow::struct_(fields_with_row_kind);
 
             std::shared_ptr<arrow::ChunkedArray> expected_array;
             auto status = arrow::ipc::internal::json::ChunkedArrayFromJSON(result_type, {R"([
@@ -1781,16 +1777,10 @@ TEST_F(PkCompactionInteTest, CompactWithSchemaEvolution) {
             ASSERT_TRUE(result_array->Equals(*expected_array));
         }
 
-        // Read partition (key0=1, key1=1)
         {
             ASSERT_OK_AND_ASSIGN(auto batch_reader, table_read->CreateReader(split_p1));
             ASSERT_OK_AND_ASSIGN(auto result_array,
                                  ReadResultCollector::CollectResult(std::move(batch_reader)));
-
-            arrow::FieldVector fields_with_row_kind = fields;
-            fields_with_row_kind.insert(fields_with_row_kind.begin(),
-                                        arrow::field("_VALUE_KIND", arrow::int8()));
-            auto result_type = arrow::struct_(fields_with_row_kind);
 
             std::shared_ptr<arrow::ChunkedArray> expected_array;
             auto status = arrow::ipc::internal::json::ChunkedArrayFromJSON(result_type, {R"([

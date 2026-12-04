@@ -46,6 +46,9 @@ TEST(ParquetWriterBuilderTest, DefaultPrepareWriterProperties) {
     ASSERT_EQ(::parquet::ParquetVersion::PARQUET_2_6, properties->version());
     ASSERT_EQ(1024 * 1024, properties->dictionary_pagesize_limit());
     ASSERT_EQ(1024 * 1024, properties->data_pagesize());
+    ASSERT_EQ(std::numeric_limits<int64_t>::max(), properties->max_rows_per_page());
+    ASSERT_EQ(::parquet::SizeStatisticsLevel::None, properties->size_statistics_level());
+    ASSERT_TRUE(properties->page_index_enabled());
     ASSERT_EQ(std::numeric_limits<int64_t>::max(), properties->max_row_group_length());
     ASSERT_EQ(128 * 1024 * 1024, properties->max_row_group_size());
     ASSERT_EQ(1024, properties->write_batch_size());
@@ -62,6 +65,7 @@ TEST(ParquetWriterBuilderTest, PrepareWriterProperties) {
     options[PARQUET_WRITER_VERSION] = "PARQUET_2_0";
     options[PARQUET_COMPRESSION_CODEC_ZSTD_LEVEL] = "3";
     options[PARQUET_BLOCK_SIZE] = "2048";
+    options[PARQUET_WRITE_ENABLE_PAGE_INDEX] = "false";
     options[Options::FILE_FORMAT] = "parquet";
     ParquetWriterBuilder builder(schema, /*batch_size=*/1024 * 1024, options);
     ASSERT_OK_AND_ASSIGN(auto properties, builder.PrepareWriterProperties("zstd"));
@@ -70,6 +74,9 @@ TEST(ParquetWriterBuilderTest, PrepareWriterProperties) {
     ASSERT_EQ(::parquet::ParquetVersion::PARQUET_2_6, properties->version());
     ASSERT_EQ(4096, properties->dictionary_pagesize_limit());
     ASSERT_EQ(1024, properties->data_pagesize());
+    ASSERT_EQ(std::numeric_limits<int64_t>::max(), properties->max_rows_per_page());
+    ASSERT_EQ(::parquet::SizeStatisticsLevel::None, properties->size_statistics_level());
+    ASSERT_FALSE(properties->page_index_enabled());
     ASSERT_EQ(2048, properties->max_row_group_size());
     ASSERT_EQ(1024 * 1024, properties->write_batch_size());
     ASSERT_EQ(3, properties->default_column_properties().compression_level());
