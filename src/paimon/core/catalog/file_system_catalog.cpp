@@ -461,11 +461,6 @@ Result<std::vector<std::string>> FileSystemCatalog::GetSchemaExternalPaths(
         for (const auto& path : index_external_paths) {
             external_paths_set.insert(path);
         }
-        PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> legacy_index_path,
-                               core_options.CreateGlobalIndexExternalPath());
-        if (legacy_index_path) {
-            external_paths_set.insert(legacy_index_path.value());
-        }
     }
     return std::vector<std::string>(external_paths_set.begin(), external_paths_set.end());
 }
