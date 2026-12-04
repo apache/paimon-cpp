@@ -20,6 +20,7 @@
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
 
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <utility>
 
@@ -147,18 +148,30 @@ arrow::Future<std::shared_ptr<arrow::Buffer>> ArrowInputStreamAdapter::ReadAsync
     std::shared_ptr<arrow::Buffer> buffer = std::move(buffer_result).ValueUnsafe();
     buffer = KeepMemoryPoolAlive(std::move(buffer), pool_);
     std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes = storage_read_bytes_;
-    input_stream_->ReadAsync(
-        reinterpret_cast<char*>(buffer->mutable_data()), nbytes, position,
-        [fut, buffer, storage_read_bytes, nbytes](Status callback_status) mutable {
-            if (callback_status.ok()) {
-                if (storage_read_bytes) {
-                    storage_read_bytes->fetch_add(static_cast<uint64_t>(nbytes));
+    char* data = reinterpret_cast<char*>(buffer->mutable_data());
+    try {
+        input_stream_->ReadAsync(
+            data, nbytes, position,
+            [future = fut, buffer = std::move(buffer), storage_read_bytes,
+             nbytes](Status callback_status) mutable {
+                // Drop the callback's future so a retained callback cannot pin the buffer.
+                auto completed = std::move(future);
+                if (callback_status.ok()) {
+                    if (storage_read_bytes) {
+                        storage_read_bytes->fetch_add(static_cast<uint64_t>(nbytes));
+                    }
+                    completed.MarkFinished(std::move(buffer));
+                } else {
+                    buffer.reset();
+                    completed.MarkFinished(ToArrowStatus(callback_status));
                 }
-                fut.MarkFinished(std::move(buffer));
-            } else {
-                fut.MarkFinished(ToArrowStatus(callback_status));
-            }
-        });
+            });
+    } catch (const std::exception& e) {
+        // Report the failed submission through its future so other reads can still be drained.
+        if (!fut.is_finished()) {
+            fut.MarkFinished(arrow::Status::IOError(e.what()));
+        }
+    }
     return fut;
 }
 
