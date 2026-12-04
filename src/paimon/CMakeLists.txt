@@ -239,6 +239,7 @@ set(PAIMON_CORE_SRCS
     core/bucket/bucket_select_converter.cpp
     core/append/append_compact_task.cpp
     core/append/append_compact_coordinator.cpp
+    core/append/append_file_index_write.cpp
     core/bucket/hive_bucket_function.cpp
     core/bucket/mod_bucket_function.cpp
     core/bucket/bucket_id_calculator.cpp
@@ -868,6 +869,7 @@ if(PAIMON_BUILD_TESTS)
                     core/append/append_file_compaction_planner_test.cpp
                     core/append/append_only_writer_test.cpp
                     core/append/append_compact_coordinator_test.cpp
+                    core/append/append_file_index_write_test.cpp
                     core/append/bucketed_append_compact_manager_test.cpp
                     core/bucket/bucket_select_converter_test.cpp
                     core/bucket/default_bucket_function_test.cpp
