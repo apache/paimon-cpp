@@ -64,6 +64,15 @@ exact matching row positions within that file.
 within the candidates used for that evaluation. ``Remain`` is not exact, while
 ``Skip`` is exact. A bitmap alone does not imply exactness. Combining different
 predicates preserves an exact guarantee only when justified by both results.
+Scalar index results never omit matches, but inexact results may contain false
+positives.
+
+For nanosecond timestamp columns, Bitmap and BSI indexes only prune ``IS NULL``
+and ``IS NOT NULL`` predicates. Value predicates retain all candidates and require
+data filtering, even when the query literal is microsecond-aligned, because stored
+index values lose nanosecond precision. This also applies to existing indexes.
+RangeBitmap rejects nanosecond timestamp columns when creating an index writer;
+it supports timestamp precision up to microseconds.
 
 For a root full-text or vector TopK request, predicate filtering, row-range
 restrictions and deletion vectors are applied before the TopK limit. Filtering after
