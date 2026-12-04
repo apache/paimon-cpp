@@ -28,6 +28,7 @@
 #include "paimon/common/executor/future.h"
 #include "paimon/common/global_index/global_index_utils.h"
 #include "paimon/common/predicate/like_optimization.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/utils/roaring_bitmap64.h"
 
@@ -262,6 +263,14 @@ Result<std::shared_ptr<GlobalIndexResult>> SortedFileGlobalIndexReader::VisitSel
     } else {
         std::vector<std::future<ReaderResult>> futures;
         futures.reserve(readers.size());
+        // Keep borrowed query arguments alive until all accepted file visits finish.
+        ScopeGuard drain([&futures] {
+            for (auto& future : futures) {
+                if (future.valid()) {
+                    future.wait();
+                }
+            }
+        });
         for (const std::shared_ptr<GlobalIndexReader>& reader : readers) {
             futures.push_back(
                 Via(executor_.get(), [visitor, reader]() { return visitor(reader); }));

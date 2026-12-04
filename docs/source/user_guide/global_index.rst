@@ -353,16 +353,19 @@ at its cutoff. The merge breaks ties among the returned candidates by ascending 
   shard.
 - With deletion vectors, only the rows live in that snapshot are ranked, as described for
   ``GlobalIndexScan`` above.
-- The shards are searched on the executor given to ``WithExecutor()``. Without an explicit
-  executor, ``global-index.thread-num`` controls outer concurrency and defaults to the CPU count
-  (or 1 if unavailable).
+- After split filtering, a single eligible index search runs on the calling thread. Multiple
+  searches are submitted to the executor given to ``WithExecutor()``, and the caller waits for them.
+  Without an explicit executor, ``global-index.thread-num`` controls outer concurrency and defaults
+  to the CPU count (or 1 if unavailable).
   Each shard returns at most ``limit`` rows. ``GlobalIndexScan`` follows the same policy.
   Bitmap/BTree readers retain independent default 4-thread pools for multi-file reads, regardless
   of ``global-index.thread-num``.
-- Submitting nested tasks to the same thread pool and waiting for them can cause a deadlock.
+- Submitting nested tasks to the same executor and waiting for them can cause a deadlock.
   For example, calling a reader's ``Visit*()`` method from a task on the executor supplied to
   ``GlobalIndexScan`` can submit shard searches to that same executor and wait for them. With
   only one worker, the calling task occupies the worker, so the queued shard searches cannot run.
+  This also applies to ``FullTextSearchBuilder::WithExecutor()``. Even with one split, planning
+  or lower-level reads may submit tasks to the same executor and wait for them.
 - If Paimon C++ is built without the backend of a ``full-text`` or ``lucene-fts`` index, the
   search fails instead of skipping the index and leaving its rows out of the result.
 - A column with a primary-key full-text index (``pk-full-text.index.columns``) cannot be searched

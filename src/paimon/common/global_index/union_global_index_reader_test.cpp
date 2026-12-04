@@ -94,20 +94,22 @@ class DeferAfterFirstExecutor : public Executor {
     explicit DeferAfterFirstExecutor(bool reject_third = false) : reject_third_(reject_third) {}
 
     void Add(std::function<void()> func) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++submission_count_;
-        if (reject_third_ && submission_count_ == 3) {
-            last_submission_.set_value();
-            throw std::runtime_error("submission exception");
-        }
-        if (submission_count_ == 1) {
-            func();
-        } else {
-            pending_tasks_.push(std::move(func));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++submission_count_;
+            if (reject_third_ && submission_count_ == 3) {
+                last_submission_.set_value();
+                throw std::runtime_error("submission exception");
+            }
             if (!reject_third_ && submission_count_ == 2) {
                 last_submission_.set_value();
             }
+            if (submission_count_ != 1 && !released_) {
+                pending_tasks_.push(std::move(func));
+                return;
+            }
         }
+        func();
     }
 
     void ShutdownNow() override {
@@ -134,6 +136,7 @@ class DeferAfterFirstExecutor : public Executor {
         std::queue<std::function<void()>> tasks;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
             tasks.swap(pending_tasks_);
         }
         while (!tasks.empty()) {
@@ -145,6 +148,7 @@ class DeferAfterFirstExecutor : public Executor {
 
  private:
     bool reject_third_;
+    bool released_ = false;
     mutable std::mutex mutex_;
     uint32_t submission_count_ = 0;
     std::promise<void> last_submission_;
