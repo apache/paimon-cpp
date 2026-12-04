@@ -81,8 +81,9 @@ bool DataTableBatchScan::CanPushDownLimit() const {
     if (push_down_limit_ == std::nullopt) {
         return false;
     }
-    if (snapshot_reader_->GetNonPartitionPredicate()) {
-        // a non-partition filter runs while reading, so the metadata count is an upper bound
+    if (snapshot_reader_->HasNonPartitionFilter()) {
+        // Non-partition filters, including virtual fields omitted from statistics pruning,
+        // can drop rows while reading, so the metadata count is only an upper bound.
         return false;
     }
     if (snapshot_reader_->GetRowRangeIndex()) {

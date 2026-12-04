@@ -243,18 +243,22 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
             batch_reader = std::make_unique<CompleteIndexScoreBatchReader>(
                 std::move(batch_reader), std::move(scores_by_row_id), remove_row_id, arrow_pool_);
         }
-        return WrapWithBlobViewResolverIfNeeded(data_split, std::move(batch_reader),
-                                                indexed_split->RowRanges());
+        PAIMON_ASSIGN_OR_RAISE(batch_reader,
+                               WrapWithBlobViewResolverIfNeeded(data_split, std::move(batch_reader),
+                                                                indexed_split->RowRanges()));
+        return batch_reader;
     } else if (auto data_split = std::dynamic_pointer_cast<DataSplit>(split)) {
         if (HasIndexScoreField(raw_read_schema_)) {
             return Status::Invalid(
                 "Invalid read schema, read _INDEX_SCORE while split cannot cast to IndexedSplit");
         }
         PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<BatchReader> inner_reader,
+            std::unique_ptr<BatchReader> batch_reader,
             InnerCreateReader(data_split, /*row_ranges=*/std::nullopt, raw_read_schema_));
-        return WrapWithBlobViewResolverIfNeeded(data_split, std::move(inner_reader),
-                                                /*row_ranges=*/std::nullopt);
+        PAIMON_ASSIGN_OR_RAISE(batch_reader,
+                               WrapWithBlobViewResolverIfNeeded(data_split, std::move(batch_reader),
+                                                                /*row_ranges=*/std::nullopt));
+        return batch_reader;
     }
     return Status::Invalid("Invalid Split, cannot cast to IndexedSplit or DataSplit");
 }

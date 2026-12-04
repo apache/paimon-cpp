@@ -44,6 +44,7 @@
 #include "paimon/core/realtime/realtime_schema_layout.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/source/append_only_table_read.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/table/source/realtime_split.h"
 #include "paimon/core/table/source/topk_batch_reader.h"
 #include "paimon/factories/factory_creator.h"
@@ -179,6 +180,7 @@ class PreciseRealtimeIndexReadTest : public testing::Test {
             PreciseRealtimeIndexRead::CreateReader(
                 context, mode, query_store_ ? query_store_ : store_, view, range));
         reader = TopKBatchReader::ApplyTopkReaderIfNeeded(std::move(reader), *context);
+        reader = ProjectionBatchReader::ApplyOutputProjectionIfNeeded(std::move(reader), *context);
         return ReadResultCollector::CollectResult(std::move(reader));
     }
 

@@ -907,12 +907,13 @@ TEST_F(PreciseFileIndexReadTest, TestPredicateProviderFiltersExtraFieldsBeforeRo
                                  partition, {first, second, unfiltered}, read_schema, provider,
                                  dv_factory, std::nullopt, paths, {}));
         ASSERT_EQ(3, readers.size());
-        const std::vector<std::string> expected{R"([["Emily",0.8,13.1]])", R"([["Tony",0.7,14.1]])",
-                                                R"([["Emily",0.8,13.1]])"};
+        const std::vector<std::string> expected{R"([["Emily",0.8]])", R"([["Tony",0.7]])",
+                                                R"([["Emily",0.8]])"};
         for (size_t i = 0; i < readers.size(); ++i) {
             ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
                                  ReadResultCollector::CollectResult(std::move(readers[i])));
-            CheckSearchResult(result, fields, expected[i]);
+            CheckSearchResult(result, context->GetReadSchemaPlan()->GetOutputSchema()->fields(),
+                              expected[i]);
         }
     }
 }

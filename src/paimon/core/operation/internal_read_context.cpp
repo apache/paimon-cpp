@@ -221,7 +221,7 @@ Result<std::shared_ptr<arrow::Field>> InternalReadContext::AlignReadFieldWithTab
 }
 
 std::optional<DataField> InternalReadContext::TryResolveSpecialFieldById(
-    int32_t field_id, const CoreOptions& core_options) {
+    int32_t field_id, const TableSchema& table_schema, const CoreOptions& core_options) {
     if (field_id == SpecialFields::ValueKind().Id()) {
         return SpecialFields::ValueKind();
     }
@@ -232,7 +232,8 @@ std::optional<DataField> InternalReadContext::TryResolveSpecialFieldById(
         return std::nullopt;
     }
     if (field_id == SpecialFields::SequenceNumber().Id()) {
-        if (core_options.RowTrackingEnabled() || core_options.KeyValueSequenceNumberEnabled()) {
+        if (core_options.RowTrackingEnabled() ||
+            (!table_schema.PrimaryKeys().empty() && core_options.KeyValueSequenceNumberEnabled())) {
             return SpecialFields::SequenceNumber();
         }
         return std::nullopt;
@@ -247,7 +248,8 @@ std::optional<DataField> InternalReadContext::TryResolveSpecialFieldById(
 }
 
 std::optional<DataField> InternalReadContext::TryResolveSpecialFieldByName(
-    const std::string& name, const CoreOptions& core_options, int32_t output_field_idx) {
+    const std::string& name, const TableSchema& table_schema, const CoreOptions& core_options,
+    int32_t output_field_idx) {
     if (SpecialFields::ParseIndexScoreFieldName(name)) {
         // These virtual columns have read-local negative IDs, not persistent table IDs.
         return DataField(-1 - output_field_idx, arrow::field(name, arrow::float32()));
@@ -262,7 +264,8 @@ std::optional<DataField> InternalReadContext::TryResolveSpecialFieldByName(
         return std::nullopt;
     }
     if (name == SpecialFields::SequenceNumber().Name()) {
-        if (core_options.RowTrackingEnabled() || core_options.KeyValueSequenceNumberEnabled()) {
+        if (core_options.RowTrackingEnabled() ||
+            (!table_schema.PrimaryKeys().empty() && core_options.KeyValueSequenceNumberEnabled())) {
             return SpecialFields::SequenceNumber();
         }
         return std::nullopt;
@@ -274,6 +277,19 @@ std::optional<DataField> InternalReadContext::TryResolveSpecialFieldByName(
         return std::nullopt;
     }
     return std::nullopt;
+}
+
+Result<std::shared_ptr<ReadSchemaPlan>> InternalReadContext::CreateReadSchemaPlan(
+    const std::shared_ptr<arrow::Schema>& source_schema,
+    const std::shared_ptr<arrow::Schema>& output_schema,
+    const std::shared_ptr<Predicate>& predicate) {
+    // TODO(lisizhuo.lsz): In non-precise reads without row filtering, avoid materializing fields
+    // used only for predicate pushdown.
+    std::set<std::string> required_names;
+    if (predicate) {
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &required_names));
+    }
+    return ReadSchemaPlan::Create(source_schema, output_schema, required_names);
 }
 
 Result<std::unique_ptr<InternalReadContext>> InternalReadContext::Create(
@@ -328,7 +344,7 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
         // Align special-field validation with read_field_ids/read_field_names branches.
         for (const auto& read_field : read_schema->fields()) {
             if (auto resolved_special_field =
-                    TryResolveSpecialFieldByName(read_field->name(), core_options,
+                    TryResolveSpecialFieldByName(read_field->name(), *table_schema, core_options,
                                                  static_cast<int32_t>(read_data_fields.size()))) {
                 read_data_fields.push_back(*resolved_special_field);
                 continue;
@@ -354,7 +370,8 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
     } else if (!context->GetReadFieldIds().empty()) {
         read_data_fields.reserve(context->GetReadFieldIds().size());
         for (const auto& field_id : context->GetReadFieldIds()) {
-            if (auto resolved_special_field = TryResolveSpecialFieldById(field_id, core_options)) {
+            if (auto resolved_special_field =
+                    TryResolveSpecialFieldById(field_id, *table_schema, core_options)) {
                 read_data_fields.push_back(*resolved_special_field);
                 continue;
             }
@@ -364,8 +381,9 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
     } else if (!context->GetReadFieldNames().empty()) {
         read_data_fields.reserve(context->GetReadFieldNames().size());
         for (const auto& name : context->GetReadFieldNames()) {
-            if (auto resolved_special_field = TryResolveSpecialFieldByName(
-                    name, core_options, static_cast<int32_t>(read_data_fields.size()))) {
+            if (auto resolved_special_field =
+                    TryResolveSpecialFieldByName(name, *table_schema, core_options,
+                                                 static_cast<int32_t>(read_data_fields.size()))) {
                 read_data_fields.push_back(*resolved_special_field);
                 continue;
             }
@@ -391,35 +409,31 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
             "Precise file-index evaluation does not support _INDEX_SCORE; "
             "project _<field>_INDEX_SCORE instead");
     }
-    // validate predicate
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> source_schema,
+                           PredicateValidator::ResolvePredicateSchema(
+                               table_schema, context->GetPredicate(), core_options));
     if (context->GetPredicate()) {
-        std::set<std::string> field_names;
-        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(context->GetPredicate(), &field_names));
-        for (const auto& field_name : field_names) {
-            if (field_name == SpecialFields::IndexScore().Name() ||
-                SpecialFields::ParseIndexScoreFieldName(field_name)) {
-                return Status::Invalid(fmt::format(
-                    "Predicates on virtual index score column '{}' are not supported", field_name));
-            }
-        }
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
-            *read_schema, context->GetPredicate(), /*validate_field_idx=*/true));
+            *source_schema, context->GetPredicate()));
     }
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<ReadSchemaPlan> schema_plan,
+        CreateReadSchemaPlan(source_schema, read_schema, context->GetPredicate()));
     if (!context->GetMemoryPool()) {
         return Status::Invalid("memory pool is null");
     }
     std::shared_ptr<arrow::MemoryPool> arrow_pool = GetArrowPool(context->GetMemoryPool());
-    auto internal_context = std::unique_ptr<InternalReadContext>(
-        new InternalReadContext(context, table_schema, read_schema, core_options, arrow_pool));
+    auto internal_context = std::unique_ptr<InternalReadContext>(new InternalReadContext(
+        context, table_schema, std::move(schema_plan), core_options, arrow_pool));
     PAIMON_RETURN_NOT_OK(internal_context->BindIndexScores());
     return internal_context;
 }
 
 Status InternalReadContext::BindIndexScores() {
     std::map<std::string, int32_t> projected_scores;
-    for (int32_t idx = 0; idx < read_schema_->num_fields(); ++idx) {
+    for (int32_t idx = 0; idx < GetReadSchema()->num_fields(); ++idx) {
         if (auto field_name =
-                SpecialFields::ParseIndexScoreFieldName(read_schema_->field(idx)->name())) {
+                SpecialFields::ParseIndexScoreFieldName(GetReadSchema()->field(idx)->name())) {
             projected_scores.emplace(*field_name, idx);
         }
     }
@@ -467,7 +481,7 @@ Status InternalReadContext::BindIndexScores() {
     for (const auto& [field_name, output_idx] : projected_scores) {
         if (index_score_bindings_.find(output_idx) == index_score_bindings_.end()) {
             return Status::Invalid(fmt::format("Index score field '{}' has no search source",
-                                               read_schema_->field(output_idx)->name()));
+                                               GetReadSchema()->field(output_idx)->name()));
         }
     }
     return Status::OK();
@@ -488,12 +502,12 @@ bool InternalReadContext::NeedsScores(const IndexScoreSource& source) const {
 
 InternalReadContext::InternalReadContext(const std::shared_ptr<ReadContext>& read_context,
                                          const std::shared_ptr<TableSchema>& table_schema,
-                                         const std::shared_ptr<arrow::Schema>& read_schema,
+                                         std::shared_ptr<ReadSchemaPlan> schema_plan,
                                          const CoreOptions& options,
                                          const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : read_context_(read_context),
       table_schema_(table_schema),
-      read_schema_(read_schema),
+      schema_plan_(std::move(schema_plan)),
       arrow_pool_(arrow_pool),
       options_(options),
       fs_scheme_map_(read_context->GetFileSystemSchemeToIdentifierMap()) {}
@@ -507,9 +521,12 @@ Result<std::shared_ptr<InternalReadContext>> InternalReadContext::CreateWithSche
     }
     // Create a new InternalReadContext sharing all properties except read_schema.
     // The new read_schema is the minimal column set for COUNT(*).
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<ReadSchemaPlan> schema_plan,
+        CreateReadSchemaPlan(original->GetReadSchema(), new_read_schema, original->GetPredicate()));
     auto result = std::shared_ptr<InternalReadContext>(
-        new InternalReadContext(original->read_context_, original->table_schema_, new_read_schema,
-                                original->options_, original->arrow_pool_));
+        new InternalReadContext(original->read_context_, original->table_schema_,
+                                std::move(schema_plan), original->options_, original->arrow_pool_));
     result->path_ = original->path_;
     result->fs_scheme_map_ = original->fs_scheme_map_;
     return result;

@@ -633,6 +633,241 @@ TEST_P(ReadInteTest, TestReadOnlyPartitionField) {
     ASSERT_TRUE(result_array->Equals(expected_array)) << result_array->ToString();
 }
 
+TEST(PredicateReadInteTest, TestSequenceNumberFilterAfterPrimaryKeyMerge) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                 arrow::field("val", arrow::int32())};
+    std::map<std::string, std::string> options = {
+        {Options::FILE_SYSTEM, "local"},
+        {Options::FILE_FORMAT, "parquet"},
+        {Options::BUCKET, "1"},
+        {Options::WRITE_ONLY, "true"},
+        {Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED, "true"}};
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestHelper> helper,
+                         TestHelper::Create(dir->Str(), arrow::schema(fields),
+                                            /*partition_keys=*/{}, /*primary_keys=*/{"id"}, options,
+                                            /*is_streaming_mode=*/true));
+    for (int64_t version : {1, 2}) {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RecordBatch> batch,
+                             TestHelper::MakeRecordBatch(arrow::struct_(fields),
+                                                         fmt::format("[[1, {}]]", version * 10),
+                                                         /*partition_map=*/{}, /*bucket=*/0, {}));
+        ASSERT_OK(helper->WriteAndCommit(std::move(batch), version,
+                                         /*expected_commit_messages=*/std::nullopt));
+    }
+    std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> baseline_context,
+                         ScanContextBuilder(table_path).SetOptions(options).Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> baseline_scan,
+                         TableScan::Create(std::move(baseline_context)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> baseline, baseline_scan->CreatePlan());
+    ASSERT_EQ(baseline->Splits().size(), 1);
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(baseline->Splits()[0]);
+    ASSERT_TRUE(split);
+    ASSERT_FALSE(split->IsStreaming());
+    ASSERT_EQ(split->DataFiles().size(), 2);
+    std::vector<int64_t> sequences;
+    for (const auto& file : split->DataFiles()) {
+        ASSERT_EQ(file->row_count, 1);
+        sequences.push_back(file->max_sequence_number);
+    }
+    std::sort(sequences.begin(), sequences.end());
+    ASSERT_LT(sequences[0], sequences[1]);
+    for (int64_t sequence_number : sequences) {
+        auto sequence = PredicateBuilder::Equal(2, "_SEQUENCE_NUMBER", FieldType::BIGINT,
+                                                Literal(sequence_number));
+        auto key = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(1));
+        auto absent_key = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(999));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> conjunction,
+                             PredicateBuilder::And({key, sequence}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> disjunction,
+                             PredicateBuilder::Or({absent_key, sequence}));
+        for (const auto& predicate : {sequence, conjunction, disjunction}) {
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
+                                 ScanContextBuilder(table_path)
+                                     .SetOptions(options)
+                                     .SetPredicate(predicate)
+                                     .Finish());
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
+                                 TableScan::Create(std::move(scan_context)));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+            ASSERT_EQ(plan->Splits().size(), 1);
+            ASSERT_OK_AND_ASSIGN(int64_t file_count, CountDataFiles(plan->Splits()));
+            // Both versions must participate in the merge, including the nonmatching version.
+            ASSERT_EQ(file_count, 2);
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context,
+                                 ReadContextBuilder(table_path)
+                                     .SetOptions(options)
+                                     .SetReadFieldNames({"val"})
+                                     .SetPredicate(predicate)
+                                     .EnablePredicateFilter(true)
+                                     .Finish());
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
+                                 TableRead::Create(std::move(read_context)));
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader,
+                                 read->CreateReader(plan->Splits()));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                                 ReadResultCollector::CollectResult(std::move(reader)));
+            if (sequence_number == sequences.front()) {
+                ASSERT_TRUE(!result || result->length() == 0) << (result ? result->ToString() : "");
+            } else {
+                ASSERT_TRUE(result);
+                auto array = SingleStructChunk(result);
+                ASSERT_EQ(StructFieldNames(array),
+                          (std::vector<std::string>{"_VALUE_KIND", "val"}));
+                AssertStructArrayEqualsJson(array, "[[0, 20]]");
+            }
+        }
+    }
+}
+
+TEST(PredicateReadInteTest, TestAppendSequenceNumberPredicateRequiresRowTracking) {
+    for (bool row_tracking : {false, true}) {
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        arrow::FieldVector fields = {arrow::field("val", arrow::int32())};
+        std::map<std::string, std::string> options = {
+            {Options::FILE_SYSTEM, "local"},
+            {Options::FILE_FORMAT, "parquet"},
+            {Options::BUCKET, "-1"},
+            {Options::ROW_TRACKING_ENABLED, row_tracking ? "true" : "false"}};
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestHelper> helper,
+                             TestHelper::Create(dir->Str(), arrow::schema(fields),
+                                                /*partition_keys=*/{}, /*primary_keys=*/{}, options,
+                                                /*is_streaming_mode=*/false));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RecordBatch> batch,
+                             TestHelper::MakeRecordBatch(arrow::struct_(fields), "[[10]]",
+                                                         /*partition_map=*/{}, /*bucket=*/0, {}));
+        ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0,
+                                         /*expected_commit_messages=*/std::nullopt));
+        std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+        for (bool key_value_sequence : {false, true}) {
+            options[Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED] =
+                key_value_sequence ? "true" : "false";
+            auto predicate = PredicateBuilder::IsNotNull(1, "_SEQUENCE_NUMBER", FieldType::BIGINT);
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
+                                 ScanContextBuilder(table_path)
+                                     .SetOptions(options)
+                                     .SetPredicate(predicate)
+                                     .Finish());
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context,
+                                 ReadContextBuilder(table_path)
+                                     .SetOptions(options)
+                                     .SetReadFieldNames({"val"})
+                                     .SetPredicate(predicate)
+                                     .EnablePredicateFilter(true)
+                                     .Finish());
+            if (!row_tracking) {
+                ASSERT_NOK_WITH_MSG(TableScan::Create(std::move(scan_context)),
+                                    "Predicate on system field '_SEQUENCE_NUMBER'");
+                ASSERT_NOK_WITH_MSG(TableRead::Create(std::move(read_context)),
+                                    "Predicate on system field '_SEQUENCE_NUMBER'");
+                continue;
+            }
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
+                                 TableScan::Create(std::move(scan_context)));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+            ASSERT_EQ(plan->Splits().size(), 1);
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
+                                 TableRead::Create(std::move(read_context)));
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader,
+                                 read->CreateReader(plan->Splits()));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                                 ReadResultCollector::CollectResult(std::move(reader)));
+            ASSERT_TRUE(result);
+            auto array = SingleStructChunk(result);
+            ASSERT_EQ(StructFieldNames(array), (std::vector<std::string>{"_VALUE_KIND", "val"}));
+            AssertStructArrayEqualsJson(array, "[[0, 10]]");
+        }
+    }
+}
+
+TEST(PredicateReadInteTest, TestSequenceNumberProjectionAvailability) {
+    for (bool has_primary_key : {false, true}) {
+        for (bool row_tracking : {false, true}) {
+            if (has_primary_key && row_tracking) {
+                continue;  // Row tracking is only supported for append tables.
+            }
+            auto dir = UniqueTestDirectory::Create();
+            ASSERT_TRUE(dir);
+            arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                         arrow::field("val", arrow::int32())};
+            std::vector<std::string> primary_keys;
+            if (has_primary_key) {
+                primary_keys.push_back("id");
+            }
+            std::map<std::string, std::string> options = {
+                {Options::FILE_SYSTEM, "local"},
+                {Options::FILE_FORMAT, "parquet"},
+                {Options::BUCKET, has_primary_key ? "1" : "-1"},
+                {Options::WRITE_ONLY, "true"},
+                {Options::ROW_TRACKING_ENABLED, row_tracking ? "true" : "false"}};
+            ASSERT_OK_AND_ASSIGN(
+                std::unique_ptr<TestHelper> helper,
+                TestHelper::Create(dir->Str(), arrow::schema(fields), /*partition_keys=*/{},
+                                   primary_keys, options, /*is_streaming_mode=*/false));
+            ASSERT_OK_AND_ASSIGN(
+                std::unique_ptr<RecordBatch> batch,
+                TestHelper::MakeRecordBatch(arrow::struct_(fields), "[[1, 10]]",
+                                            /*partition_map=*/{}, /*bucket=*/0, {}));
+            ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0,
+                                             /*expected_commit_messages=*/std::nullopt));
+            std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
+                                 ScanContextBuilder(table_path).SetOptions(options).Finish());
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
+                                 TableScan::Create(std::move(scan_context)));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+            ASSERT_EQ(plan->Splits().size(), 1);
+            auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits()[0]);
+            ASSERT_TRUE(split);
+            ASSERT_EQ(split->DataFiles().size(), 1);
+            int64_t expected_sequence = split->DataFiles()[0]->max_sequence_number;
+            for (bool key_value_sequence : {false, true}) {
+                options[Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED] =
+                    key_value_sequence ? "true" : "false";
+                for (const std::string projection : {"names", "ids", "schema"}) {
+                    SCOPED_TRACE(
+                        fmt::format("pk={}, row_tracking={}, kv_sequence={}, projection={}",
+                                    has_primary_key, row_tracking, key_value_sequence, projection));
+                    ReadContextBuilder builder(table_path);
+                    builder.SetOptions(options);
+                    if (projection == "names") {
+                        builder.SetReadFieldNames({"val", "_SEQUENCE_NUMBER"});
+                    } else if (projection == "ids") {
+                        builder.SetReadFieldIds({1, SpecialFields::SequenceNumber().Id()});
+                    } else {
+                        auto schema = arrow::schema(
+                            {fields[1], SpecialFields::SequenceNumber().ArrowField()});
+                        auto c_schema = std::make_unique<ArrowSchema>();
+                        ASSERT_TRUE(arrow::ExportSchema(*schema, c_schema.get()).ok());
+                        builder.SetReadSchema(std::move(c_schema));
+                    }
+                    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> context, builder.Finish());
+                    if (!row_tracking && !(has_primary_key && key_value_sequence)) {
+                        ASSERT_NOK_WITH_MSG(TableRead::Create(std::move(context)),
+                                            "not exist in table schema");
+                        continue;
+                    }
+                    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
+                                         TableRead::Create(std::move(context)));
+                    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader,
+                                         read->CreateReader(plan->Splits()));
+                    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                                         ReadResultCollector::CollectResult(std::move(reader)));
+                    ASSERT_TRUE(result);
+                    auto array = SingleStructChunk(result);
+                    ASSERT_EQ(StructFieldNames(array),
+                              (std::vector<std::string>{"_VALUE_KIND", "val", "_SEQUENCE_NUMBER"}));
+                    AssertStructArrayEqualsJson(array,
+                                                fmt::format("[[0, 10, {}]]", expected_sequence));
+                }
+            }
+        }
+    }
+}
+
 TEST(SystemTableReadInteTest, TestReadOptionsSystemTable) {
     std::map<std::string, std::string> options = {{Options::FILE_SYSTEM, "local"},
                                                   {Options::FILE_FORMAT, "orc"},
@@ -2309,6 +2544,28 @@ TEST_P(ReadInteTest, TestAppendReadWithPredicate) {
                                                                          &expected_array);
     ASSERT_TRUE(array_status.ok());
     ASSERT_TRUE(result_array->Equals(*expected_array));
+    // Neither the data predicate nor the partition predicate is in the output.
+    ReadContextBuilder projected_builder(path);
+    projected_builder.SetReadFieldNames({"f0"})
+        .SetPredicate(predicate)
+        .EnablePredicateFilter(true)
+        .SetReadAheadCacheEnabled(param.read_ahead_cache_enabled)
+        .EnablePrefetch(param.enable_prefetch)
+        .AddOption(Options::FILE_FORMAT, param.file_format)
+        .AddOption(Options::READ_BATCH_SIZE, "2")
+        .AddOption("test.enable-adaptive-prefetch-strategy",
+                   param.enable_adaptive_prefetch_strategy);
+    ASSERT_OK_AND_ASSIGN(read_context, projected_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(table_read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(batch_reader, table_read->CreateReader(data_splits));
+    ASSERT_OK_AND_ASSIGN(result_array, ReadResultCollector::CollectResult(batch_reader.get()));
+    ASSERT_TRUE(arrow::ipc::internal::json::ChunkedArrayFromJSON(
+                    arrow::struct_({arrow::field("_VALUE_KIND", arrow::int8()),
+                                    arrow::field("f0", arrow::utf8())}),
+                    {R"([[0,"Emily"],[0,"Alex"],[0,"David"],[0,"Lily"],[0,"Lucy"],[0,"Paul"]])"},
+                    &expected_array)
+                    .ok());
+    ASSERT_TRUE(result_array->Equals(*expected_array));
     if (param.file_format == "orc") {
         // test metrics
         ASSERT_TRUE(read_metrics);
@@ -3723,6 +3980,28 @@ TEST_P(ReadInteTest, TestPkReadSnapshot6WithSchemaEvolutionWithPredicateFilter) 
 ])"},
                                                                          &expected_array);
     ASSERT_TRUE(array_status.ok());
+    ASSERT_TRUE(result_array->Equals(*expected_array)) << result_array->ToString();
+
+    // Merge and schema evolution must still evaluate unprojected partition/value fields.
+    ReadContextBuilder projected_builder(path);
+    projected_builder.SetReadFieldNames({"k"})
+        .SetPredicate(predicate)
+        .EnablePredicateFilter(true)
+        .SetReadAheadCacheEnabled(param.read_ahead_cache_enabled)
+        .EnablePrefetch(param.enable_prefetch)
+        .AddOption(Options::FILE_FORMAT, param.file_format)
+        .AddOption(Options::READ_BATCH_SIZE, "2")
+        .AddOption("test.enable-adaptive-prefetch-strategy",
+                   param.enable_adaptive_prefetch_strategy);
+    ASSERT_OK_AND_ASSIGN(read_context, projected_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(table_read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(batch_reader, table_read->CreateReader(data_splits));
+    ASSERT_OK_AND_ASSIGN(result_array, ReadResultCollector::CollectResult(std::move(batch_reader)));
+    auto projected_type =
+        DataField::ConvertDataFieldsToArrowStructType({SpecialFields::ValueKind(), read_fields[1]});
+    ASSERT_TRUE(arrow::ipc::internal::json::ChunkedArrayFromJSON(
+                    projected_type, {R"([[0, "Paul"]])"}, &expected_array)
+                    .ok());
     ASSERT_TRUE(result_array->Equals(*expected_array)) << result_array->ToString();
 }
 

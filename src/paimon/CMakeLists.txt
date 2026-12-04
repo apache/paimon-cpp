@@ -504,6 +504,7 @@ set(PAIMON_CORE_SRCS
     core/table/source/merge_tree_split_generator.cpp
     core/table/source/data_evolution_split_generator.cpp
     core/table/source/plan_impl.cpp
+    core/table/source/projection_batch_reader.cpp
     core/table/source/query_auth_table_read.cpp
     core/table/source/query_auth_table_scan.cpp
     core/table/source/realtime_table_scan.cpp
@@ -1086,6 +1087,7 @@ if(PAIMON_BUILD_TESTS)
                     core/table/sink/commit_message_impl_test.cpp
                     core/table/source/fallback_data_split_test.cpp
                     core/table/source/primary_key_sorted_index_scan_test.cpp
+                    core/table/source/projection_batch_reader_test.cpp
                     core/table/source/query_auth_split_test.cpp
                     core/table/source/query_auth_table_read_test.cpp
                     core/table/source/table_read_test.cpp
