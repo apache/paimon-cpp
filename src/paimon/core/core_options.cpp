@@ -407,6 +407,7 @@ struct CoreOptions::Impl {
     std::optional<std::string> data_file_external_paths;
     std::optional<std::string> data_file_external_paths_weights;
     std::optional<std::string> changelog_file_compression;
+    std::optional<std::string> global_index_external_path;
     std::optional<std::string> global_index_external_paths;
     std::optional<std::string> scan_tag_name;
     CompressOptions lookup_compress_options{"zstd", 1};
@@ -952,9 +953,12 @@ struct CoreOptions::Impl {
         // Parse global-index.filter.refine-from-data, default false
         PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA,
                                                 &global_index_filter_refine_from_data));
-        // Parse global-index.external-path - global index root directories
+        // Parse global-index.external-path, the legacy single external global index root directory
         PAIMON_RETURN_NOT_OK(
-            parser.Parse(Options::GLOBAL_INDEX_EXTERNAL_PATH, &global_index_external_paths));
+            parser.Parse(Options::GLOBAL_INDEX_EXTERNAL_PATH, &global_index_external_path));
+        // Parse global-index.external-paths, external global index root directories
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse(Options::GLOBAL_INDEX_EXTERNAL_PATHS, &global_index_external_paths));
         return Status::OK();
     }
 
@@ -1989,10 +1993,30 @@ std::optional<std::string> CoreOptions::GetGlobalIndexExternalPaths() const {
     return impl_->global_index_external_paths;
 }
 
+Result<std::optional<std::string>> CoreOptions::CreateGlobalIndexExternalPath() const {
+    if (!impl_->global_index_external_path || impl_->global_index_external_path->empty()) {
+        return std::optional<std::string>();
+    }
+    std::string value = impl_->global_index_external_path.value();
+    StringUtils::Trim(&value);
+    PAIMON_ASSIGN_OR_RAISE(Path path, PathUtil::ToPath(value));
+    if (path.scheme.empty()) {
+        return Status::Invalid(fmt::format("scheme is null, path is {}", value));
+    }
+    return std::optional<std::string>(path.ToString());
+}
+
 Result<std::vector<std::string>> CoreOptions::CreateGlobalIndexExternalPaths() const {
     std::vector<std::string> external_paths;
     std::optional<std::string> global_index_external_paths = GetGlobalIndexExternalPaths();
-    if (!global_index_external_paths || global_index_external_paths->empty()) {
+    if (!global_index_external_paths) {
+        PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> path, CreateGlobalIndexExternalPath());
+        if (path) {
+            external_paths.push_back(path.value());
+        }
+        return external_paths;
+    }
+    if (global_index_external_paths->empty()) {
         return external_paths;
     }
     for (auto tmp_path : StringUtils::Split(global_index_external_paths.value(), ",")) {

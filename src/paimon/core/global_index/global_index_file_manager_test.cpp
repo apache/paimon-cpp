@@ -345,7 +345,7 @@ TEST_F(GlobalIndexFileManagerTest, LatestCheckpointIgnoresDuplicateOlderIds) {
 TEST_F(GlobalIndexFileManagerTest, TaskCleanupVisitsAllRootsAfterAnError) {
     std::string root_a = "file:" + PathUtil::JoinPath(dir_->Str(), "a");
     std::string root_b = "file:" + PathUtil::JoinPath(dir_->Str(), "b");
-    ASSERT_OK(CreateSchema({{Options::GLOBAL_INDEX_EXTERNAL_PATH, root_a + "," + root_b}}));
+    ASSERT_OK(CreateSchema({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, root_a + "," + root_b}}));
     std::string directory_a = PathUtil::JoinPath(root_a, "checkpoint/task-1");
     std::string directory_b = PathUtil::JoinPath(root_b, "checkpoint/task-1");
     ASSERT_OK(fs_->WriteFile(PathUtil::JoinPath(directory_a, "unfinished"), "x", false));
@@ -540,7 +540,7 @@ TEST_F(GlobalIndexFileManagerTest, TestDeleteExternalTaskCheckpointFromSchemaAnd
         ASSERT_OK(fs_->WriteFile(path, "retained", /*overwrite=*/false));
     }
     std::map<std::string, std::string> overrides = {
-        {Options::GLOBAL_INDEX_EXTERNAL_PATH, " " + override_path + "/ "}};
+        {Options::GLOBAL_INDEX_EXTERNAL_PATHS, " " + override_path + "/ "}};
     ASSERT_OK(GlobalIndexWriteTask::DeleteCheckpoint(dir_->Str(), "task-1", overrides, fs_));
     ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(override_directory));
     ASSERT_FALSE(exists);
@@ -563,7 +563,7 @@ TEST_F(GlobalIndexFileManagerTest, TestDeleteExternalTaskCheckpointFromSchemaAnd
     }
 
     ASSERT_OK(GlobalIndexWriteTask::DeleteCheckpoint(
-        dir_->Str(), "task-1", {{Options::GLOBAL_INDEX_EXTERNAL_PATH, ""}}, fs_));
+        dir_->Str(), "task-1", {{Options::GLOBAL_INDEX_EXTERNAL_PATHS, ""}}, fs_));
     ASSERT_OK_AND_ASSIGN(exists, fs_->Exists(local_directory));
     ASSERT_FALSE(exists);
 }
