@@ -1,0 +1,47 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_data_file_index_input" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::DataFileIndexInput</compoundname>
+    <includes refid="append__file__index__write_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_data_file_index_input_1ade919aff8466c0bfe9eff64279698fbb" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::DataFileIndexInput::data_file_name</definition>
+        <argsstring></argsstring>
+        <name>data_file_name</name>
+        <qualifiedname>paimon::DataFileIndexInput::data_file_name</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="48" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="48" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_data_file_index_input_1a444683658857192123fdc8d5fcb21550" prot="public" static="no" mutable="no">
+        <type>std::vector&lt; <ref refid="structpaimon_1_1_file_index_input" kindref="compound">FileIndexInput</ref> &gt;</type>
+        <definition>std::vector&lt;FileIndexInput&gt; paimon::DataFileIndexInput::indexes</definition>
+        <argsstring></argsstring>
+        <name>indexes</name>
+        <qualifiedname>paimon::DataFileIndexInput::indexes</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="49" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="49" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Index updates for one data file added by the supplied commit messages. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="47" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="47" bodyend="50"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_data_file_index_input_1ade919aff8466c0bfe9eff64279698fbb" prot="public" virt="non-virtual"><scope>paimon::DataFileIndexInput</scope><name>data_file_name</name></member>
+      <member refid="structpaimon_1_1_data_file_index_input_1a444683658857192123fdc8d5fcb21550" prot="public" virt="non-virtual"><scope>paimon::DataFileIndexInput</scope><name>indexes</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>
