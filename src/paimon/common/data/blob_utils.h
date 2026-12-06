@@ -95,8 +95,6 @@ class PAIMON_EXPORT BlobUtils {
     /// BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, DATE, DECIMAL, CHAR/VARCHAR and BINARY/VARBINARY.
     static bool IsSupportedMapBlobKeyType(const arrow::DataType& key_type);
     static bool IsBlobMetadata(const std::shared_ptr<const arrow::KeyValueMetadata>& metadata);
-    static std::vector<std::string> GetVideoFrameFields(
-        const std::map<std::string, std::string>& options);
 
     static bool IsVideoFile(const std::string& file_name);
     static bool IsBlobFile(const std::string& file_name);

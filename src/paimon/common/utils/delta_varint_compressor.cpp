@@ -56,27 +56,8 @@ Result<std::vector<int64_t>> DeltaVarintCompressor::Decompress(const std::vector
 }
 
 Result<std::vector<int64_t>> DeltaVarintCompressor::Decompress(const char* data, size_t size) {
-    if (size == 0) {
-        return std::vector<int64_t>();
-    }
-
-    // 1. Decode ZigZag + Varint → delta
-    std::vector<int64_t> deltas;
-    deltas.reserve(size);
-    size_t pos = 0;
-    while (pos < size) {
-        PAIMON_ASSIGN_OR_RAISE(int64_t delta, DecodeVarint(data, size, &pos));
-        deltas.push_back(delta);
-    }
-
-    // 2. Delta decoding (use unsigned addition to avoid signed overflow UB)
-    std::vector<int64_t> result(deltas.size());
-    result[0] = deltas[0];
-    for (size_t i = 1; i < result.size(); i++) {
-        uint64_t reconstructed =
-            static_cast<uint64_t>(result[i - 1]) + static_cast<uint64_t>(deltas[i]);
-        result[i] = static_cast<int64_t>(reconstructed);
-    }
+    std::vector<int64_t> result;
+    PAIMON_RETURN_NOT_OK(DecompressInto(data, size, &result));
     return result;
 }
 

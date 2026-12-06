@@ -342,9 +342,9 @@ current Java writer. Regenerate stored frame descriptors and verify row counts,
 frame ordinals and row alignment before switching to the new files.
 
 Non-null rows return frame descriptors even with ``blob-as-descriptor=false``.
-Open them with ``Blob::FromDescriptor()``. Use ``FrameIndex()`` for the zero-based
-frame ordinal, ``NewInputStream()`` for the encoded payload, and ``MoovOffset()``
-and ``MoovLength()`` for the optional MP4 ``moov`` range.
+Use ``VideoFrameDescriptor::Deserialize()`` for the frame index and MP4 moov range.
+Open the encoded video with ``Blob::FromPath()`` using the URI, offset and length
+from ``Payload()``.
 
 Use Java Paimon to write video columns. C++ rejects writes to
 ``video-frame-field`` columns and rejects frame descriptors in ordinary BLOB

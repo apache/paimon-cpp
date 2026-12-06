@@ -936,7 +936,7 @@ Status SchemaValidation::ValidateBlobFields(const TableSchema& schema, const Cor
     const auto& configured_blob_names = options.GetBlobFields();
     const auto& blob_descriptor_names = options.GetBlobDescriptorFields();
     const auto& blob_view_names = options.GetBlobViewFields();
-    const auto video_frame_names = BlobUtils::GetVideoFrameFields(schema.Options());
+    const auto video_frame_names = CoreOptions::GetVideoFrameFields(schema.Options());
     if (configured_blob_names.empty() && blob_descriptor_names.empty() && blob_view_names.empty() &&
         video_frame_names.empty()) {
         return Status::OK();
@@ -979,7 +979,7 @@ Status SchemaValidation::ValidateBlobFields(const TableSchema& schema, const Cor
     PAIMON_RETURN_NOT_OK(
         validate_blob_fields(blob_descriptor_names, Options::BLOB_DESCRIPTOR_FIELD));
     PAIMON_RETURN_NOT_OK(validate_blob_fields(blob_view_names, Options::BLOB_VIEW_FIELD));
-    PAIMON_RETURN_NOT_OK(validate_blob_fields(video_frame_names, BlobDefs::kVideoFrameFieldOption));
+    PAIMON_RETURN_NOT_OK(validate_blob_fields(video_frame_names, Options::VIDEO_FRAME_FIELD));
     if (!video_frame_names.empty() && !schema.PrimaryKeys().empty()) {
         return Status::Invalid("video-frame-field only supports append-only tables");
     }

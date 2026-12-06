@@ -27,6 +27,7 @@
 #include <string_view>
 #include <vector>
 
+#include "arrow/stl_allocator.h"
 #include "paimon/reader/file_batch_reader.h"
 
 namespace arrow {
@@ -48,8 +49,8 @@ class VideoFileBatchReader : public FileBatchReader {
  public:
     static Result<std::unique_ptr<VideoFileBatchReader>> Create(
         const std::shared_ptr<InputStream>& input, int32_t batch_size,
-        const std::shared_ptr<MemoryPool>& pool, bool emit_placeholder_sentinel,
-        const std::shared_ptr<BlobReadContext>& blob_context);
+        bool emit_placeholder_sentinel, const std::shared_ptr<BlobReadContext>& blob_context,
+        const std::shared_ptr<MemoryPool>& pool);
 
     Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const override;
     Status SetReadSchema(::ArrowSchema* schema, const std::shared_ptr<Predicate>& predicate,
@@ -97,8 +98,8 @@ class VideoFileBatchReader : public FileBatchReader {
     std::shared_ptr<Metrics> metrics_;
     bool emit_placeholder_sentinel_;
     std::shared_ptr<BlobReadContext> blob_context_;
-    std::vector<VideoRange> videos_;
-    std::vector<FrameRun> runs_;
+    std::vector<VideoRange, arrow::stl::allocator<VideoRange>> videos_;
+    std::vector<FrameRun, arrow::stl::allocator<FrameRun>> runs_;
     std::optional<RoaringBitmap32> selection_;
     std::vector<int32_t> previous_selected_rows_;
     uint64_t row_count_ = 0;

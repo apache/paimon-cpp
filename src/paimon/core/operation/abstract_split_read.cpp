@@ -459,6 +459,13 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
                            CreateFileBatchReader(file_format_identifier, data_file_path,
                                                  file_meta->file_size, std::move(reader_builder)));
+    if (BlobUtils::IsVideoFile(file_meta->file_name)) {
+        PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
+        if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
+            return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
+                                               data_file_path, file_meta->row_count, actual));
+        }
+    }
     if (VectorFileBatchReader::ContainsVector(read_schema)) {
         file_reader = std::make_unique<VectorFileBatchReader>(std::move(file_reader), arrow_pool_);
     }

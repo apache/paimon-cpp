@@ -421,8 +421,6 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::vector<std::shared_ptr<DataFileMeta>>> split_by_row_id,
                            MergeRangesAndSort(std::move(metas)));
 
-    const bool row_id_only = read_schema->num_fields() == 1 &&
-                             read_schema->field(0)->name() == SpecialFields::RowId().Name();
     std::vector<std::unique_ptr<BatchReader>> sub_readers;
     for (const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files : split_by_row_id) {
         PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap32> group_selection,
@@ -443,31 +441,44 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
                 continue;
             }
         }
-        DataEvolutionSplitRead group_read(path_factory_, context_, pool_, executor_);
-        group_read.file_indexes_evaluated_ = true;
-        group_read.group_selection_ = std::move(group_selection);
-        // A video-only delta can contain placeholders even when it has just one file.
-        if (need_merge_files.size() == 1 &&
-            (row_id_only || !BlobUtils::IsVideoFile(need_merge_files[0]->file_name))) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::vector<std::unique_ptr<FileBatchReader>> raw_file_readers,
-                group_read.CreateRawFileReaders(split_impl->Partition(), need_merge_files,
-                                                read_schema, push_down_predicate, group_dv_factory,
-                                                row_ranges, data_file_path_factory,
-                                                /*extra_format_options=*/{}));
-            if (raw_file_readers.empty()) {
-                continue;
+        auto group_read =
+            std::make_shared<DataEvolutionSplitRead>(path_factory_, context_, pool_, executor_);
+        group_read->file_indexes_evaluated_ = true;
+        group_read->group_selection_ = std::move(group_selection);
+        if (need_merge_files.size() == 1) {
+            auto open = [group_read, partition = split_impl->Partition(),
+                         file = need_merge_files.front(), read_schema, push_down_predicate,
+                         group_dv_factory, row_ranges,
+                         data_file_path_factory]() -> Result<std::unique_ptr<BatchReader>> {
+                PAIMON_ASSIGN_OR_RAISE(
+                    std::vector<std::unique_ptr<FileBatchReader>> readers,
+                    group_read->CreateRawFileReaders(partition, {file}, read_schema,
+                                                     push_down_predicate, group_dv_factory,
+                                                     row_ranges, data_file_path_factory, {}));
+                if (readers.empty()) {
+                    return std::unique_ptr<BatchReader>();
+                }
+                if (readers.size() != 1) {
+                    return Status::Invalid(
+                        "Single-file data evolution group created multiple readers");
+                }
+                return std::move(readers.front());
+            };
+            if (BlobUtils::IsVideoFile(need_merge_files.front()->file_name)) {
+                std::vector<LazyConcatBatchReader::Source> sources;
+                sources.push_back({need_merge_files.front()->file_name, std::move(open)});
+                sub_readers.push_back(
+                    std::make_unique<LazyConcatBatchReader>(std::move(sources), arrow_pool_));
+            } else {
+                PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader, open());
+                if (reader) sub_readers.push_back(std::move(reader));
             }
-            if (raw_file_readers.size() != 1) {
-                return Status::Invalid("Single-file data evolution group created multiple readers");
-            }
-            sub_readers.push_back(std::move(raw_file_readers[0]));
         } else {
             PAIMON_ASSIGN_OR_RAISE(
                 std::unique_ptr<BatchReader> evolution_reader,
-                group_read.CreateUnionReader(split_impl->Partition(), need_merge_files, row_ranges,
-                                             data_file_path_factory, group_dv_factory, group_dv,
-                                             read_schema));
+                group_read->CreateUnionReader(split_impl->Partition(), need_merge_files, row_ranges,
+                                              data_file_path_factory, group_dv_factory, group_dv,
+                                              read_schema));
             sub_readers.push_back(std::move(evolution_reader));
         }
     }
@@ -1084,6 +1095,12 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
             return DataEvolutionUtils::IsNormalFile(bunch->Files()[0]->file_name);
         });
 
+    const bool merge_blob_sequences =
+        fields_files.size() > 1 &&
+        std::all_of(fields_files.begin(), fields_files.end(), [](const auto& bunch) {
+            return BlobUtils::IsBlobFile(bunch->Files()[0]->file_name);
+        });
+    std::vector<std::pair<int32_t, int32_t>> sequence_columns;
     for (int32_t file_idx = 0; file_idx < static_cast<int32_t>(fields_files.size()); file_idx++) {
         const auto& bunch = fields_files[file_idx];
         const auto& first_file = bunch->Files()[0];
@@ -1100,7 +1117,10 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
         for (int32_t read_field_idx = 0;
              read_field_idx < static_cast<int32_t>(read_field_ids.size()); read_field_idx++) {
             // -1 indicates that the read fields are not matched
-            if (reader_offsets[read_field_idx] != -1) {
+            const bool collect_sequence =
+                merge_blob_sequences &&
+                read_field_ids[read_field_idx] == SpecialFields::SequenceNumber().Id();
+            if (!collect_sequence && reader_offsets[read_field_idx] != -1) {
                 continue;
             }
             // Java takes sequence numbers from normal files before dedicated column files.
@@ -1116,6 +1136,9 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
                     // is the offset the that row
                     reader_offsets[read_field_idx] = file_idx;
                     field_offsets[read_field_idx] = read_fields_in_file.size();
+                    if (collect_sequence) {
+                        sequence_columns.emplace_back(file_idx, field_offsets[read_field_idx]);
+                    }
                     read_fields_in_file.push_back(all_read_fields[read_field_idx]);
                     break;
                 }
@@ -1225,7 +1248,7 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
         std::unique_ptr<BatchReader> reader,
         DataEvolutionFileReader::Create(std::move(file_batch_readers), read_schema,
                                         options_.GetReadBatchSize(), reader_offsets, field_offsets,
-                                        arrow_pool_));
+                                        arrow_pool_, std::move(sequence_columns)));
     return reader;
 }
 

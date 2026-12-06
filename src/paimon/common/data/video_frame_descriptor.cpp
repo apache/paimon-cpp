@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#include "paimon/common/data/video_frame_descriptor.h"
+#include "paimon/data/video_frame_descriptor.h"
 
 #include <algorithm>
 #include <limits>

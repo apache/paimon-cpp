@@ -32,13 +32,13 @@
 #include "gtest/gtest.h"
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
-#include "paimon/common/data/video_frame_descriptor.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/stream_utils.h"
 #include "paimon/data/blob.h"
 #include "paimon/data/blob_descriptor.h"
+#include "paimon/data/video_frame_descriptor.h"
 #include "paimon/format/blob/blob_file_batch_reader.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/testing/utils/read_result_collector.h"
@@ -731,16 +731,19 @@ TEST_F(BlobFormatWriterWriteNullTest, TestRejectVideoFrameDescriptor) {
                         "video frame descriptors cannot be written to .blob files");
 }
 
-TEST_F(BlobFormatWriterWriteNullTest, WritesRawBytesWithVideoMagicAndDifferentVersion) {
-    const std::string bytes = "xMRFOEDIV";
+TEST_F(BlobFormatWriterWriteNullTest, WritesRawBytesWithOnlyVideoHeader) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<BlobFormatWriter> writer, CreateDefaultWriter());
-    ASSERT_OK_AND_ASSIGN(auto array, MakeBlobArrayFromBytes(bytes));
-    ASSERT_OK(AddBatchOnce(writer, array));
+    const std::vector<std::string> headers = {"xMRFOEDIV", "\x01MRFOEDIV"};
+    for (const auto& bytes : headers) {
+        ASSERT_OK_AND_ASSIGN(auto array, MakeBlobArrayFromBytes(bytes));
+        ASSERT_OK(AddBatchOnce(writer, array));
+    }
     ASSERT_OK(writer->Finish());
     ASSERT_OK_AND_ASSIGN(auto rows, ReadBackAsData());
     auto values = checked_pointer_cast<arrow::LargeBinaryArray>(rows->field(0));
-    ASSERT_EQ(values->length(), 1);
-    ASSERT_EQ(values->GetView(0), bytes);
+    ASSERT_EQ(values->length(), 2);
+    ASSERT_EQ(values->GetView(0), headers[0]);
+    ASSERT_EQ(values->GetView(1), headers[1]);
 }
 
 TEST_F(BlobFormatWriterWriteNullTest, TestWriteNullOnMissingFile) {

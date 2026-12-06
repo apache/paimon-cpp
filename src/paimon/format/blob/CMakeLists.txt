@@ -19,6 +19,7 @@ set(PAIMON_BLOB_FILE_FORMAT
     blob_file_format_factory.cpp
     blob_format_writer.cpp
     blob_stats_extractor.cpp
+    video_file_format_factory.cpp
     video_file_batch_reader.cpp)
 
 add_paimon_lib(paimon_blob_file_format

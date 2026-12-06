@@ -30,12 +30,12 @@
 #include "fmt/format.h"
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_view_struct.h"
-#include "paimon/common/data/video_frame_descriptor.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/data/blob_descriptor.h"
+#include "paimon/data/video_frame_descriptor.h"
 namespace arrow {
 class Array;
 }
@@ -193,21 +193,6 @@ bool BlobUtils::IsBlobMetadata(const std::shared_ptr<const arrow::KeyValueMetada
         return false;
     }
     return extension_name.ValueUnsafe() == BlobDefs::kExtensionTypeValue;
-}
-
-std::vector<std::string> BlobUtils::GetVideoFrameFields(
-    const std::map<std::string, std::string>& options) {
-    auto it = options.find(BlobDefs::kVideoFrameFieldOption);
-    if (it == options.end()) {
-        return {};
-    }
-    auto names = StringUtils::Split(it->second, ",");
-    for (auto& name : names) {
-        StringUtils::Trim(&name);
-    }
-    std::set<std::string> fields(names.begin(), names.end());
-    fields.erase("");
-    return {fields.begin(), fields.end()};
 }
 
 bool BlobUtils::IsVideoFile(const std::string& file_name) {

@@ -62,6 +62,7 @@
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/data/blob.h"
 #include "paimon/data/blob_descriptor.h"
+#include "paimon/data/video_frame_descriptor.h"
 #include "paimon/defs.h"
 #include "paimon/file_store_write.h"
 #include "paimon/format/mosaic/mosaic_format_defs.h"
@@ -1341,7 +1342,7 @@ TEST_P(BlobTableInteTest, ValidateVideoFrameFieldsOnCreateTable) {
         std::map<std::string, std::string> options = {{Options::FILE_FORMAT, GetParam()},
                                                       {Options::ROW_TRACKING_ENABLED, "true"},
                                                       {Options::DATA_EVOLUTION_ENABLED, "true"},
-                                                      {BlobDefs::kVideoFrameFieldOption, fields}};
+                                                      {Options::VIDEO_FRAME_FIELD, fields}};
         if (!other_option.empty()) {
             options[other_option] = "video";
         }
@@ -1366,16 +1367,16 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     const arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
                                        BlobUtils::ToArrowField("video", /*nullable=*/true)};
     const std::map<std::string, std::string> options = {
-        {Options::FILE_FORMAT, GetParam()},          {Options::FILE_SYSTEM, "local"},
-        {Options::ROW_TRACKING_ENABLED, "true"},     {Options::DATA_EVOLUTION_ENABLED, "true"},
-        {BlobDefs::kVideoFrameFieldOption, "video"},
+        {Options::FILE_FORMAT, GetParam()},      {Options::FILE_SYSTEM, "local"},
+        {Options::ROW_TRACKING_ENABLED, "true"}, {Options::DATA_EVOLUTION_ENABLED, "true"},
+        {Options::VIDEO_FRAME_FIELD, "video"},
     };
     CreateTable(fields, /*partition_keys=*/{}, options);
     const std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
     auto id_array =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({fields[0]}), "[[10], [20]]")
             .ValueOrDie();
-    const std::map<std::string, std::string> override = {{BlobDefs::kVideoFrameFieldOption, ""}};
+    const std::map<std::string, std::string> override = {{Options::VIDEO_FRAME_FIELD, ""}};
     // Clearing the declaration for a write still permits a projection that excludes video.
     ASSERT_OK_AND_ASSIGN(auto commit_messages,
                          WriteArray(table_path, {}, {"id"}, {id_array}, override));
@@ -1416,7 +1417,7 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
                                        std::nullopt, std::nullopt, first_row_id,
                                        std::vector<std::string>{"video"});
     };
-    ASSERT_OK_AND_ASSIGN(std::string base, ReadJavaVideoFixture("video-v1-moov.hex"));
+    ASSERT_OK_AND_ASSIGN(std::string base, ReadVideoFixture("video-v1-moov.hex"));
     ASSERT_OK_AND_ASSIGN(auto base_file, write_video("base.video", base,
                                                      data_file->max_sequence_number, std::nullopt));
     files.push_back(std::move(base_file));
@@ -1478,29 +1479,8 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
         }
     }
 
-    // The delta has no older frame to fall back to. Only the placeholder has sequence -1.
-    ASSERT_OK_AND_ASSIGN(auto delta_values,
-                         ReadTable(table_path, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, delta));
-    auto delta_rows = checked_pointer_cast<arrow::StructArray>(
-        arrow::Concatenate(delta_values->chunks()).ValueOrDie());
-    ASSERT_EQ(2, delta_rows->length());
-    ASSERT_EQ(2, delta_rows->GetFieldByName("video")->null_count());
-    auto delta_ids = checked_pointer_cast<arrow::Int64Array>(delta_rows->GetFieldByName("_ROW_ID"));
-    ASSERT_EQ(first_row_id, delta_ids->Value(0));
-    ASSERT_EQ(first_row_id + 1, delta_ids->Value(1));
-    auto sequences =
-        checked_pointer_cast<arrow::Int64Array>(delta_rows->GetFieldByName("_SEQUENCE_NUMBER"));
-    ASSERT_EQ(-1, sequences->Value(0));
-    ASSERT_EQ(delta_split->DataFiles()[0]->max_sequence_number, sequences->Value(1));
-
-    for (const std::string field : {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}) {
-        ASSERT_OK_AND_ASSIGN(auto projected, ReadTable(table_path, {field}, delta));
-        auto projected_rows = checked_pointer_cast<arrow::StructArray>(
-            arrow::Concatenate(projected->chunks()).ValueOrDie());
-        ASSERT_TRUE(
-            projected_rows->GetFieldByName(field)->Equals(delta_rows->GetFieldByName(field)));
-    }
-
+    ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, delta),
+                        "placeholder");
     auto selected_split = std::make_shared<IndexedSplitImpl>(
         delta_split, std::vector<Range>{Range(first_row_id + 1, first_row_id + 1)});
     auto selected_plan = std::make_shared<PlanImpl>(
@@ -1533,13 +1513,15 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     ASSERT_TRUE(video->IsNull(1));
     ASSERT_FALSE(video->IsNull(0));
     const std::string_view bytes = video->GetView(0);
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Blob> frame,
-                         Blob::FromDescriptor(bytes.data(), bytes.size()));
-    ASSERT_TRUE(frame->IsVideoFrame());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VideoFrameDescriptor> frame,
+                         VideoFrameDescriptor::Deserialize(bytes.data(), bytes.size()));
     ASSERT_EQ(frame->FrameIndex(), 7);
     ASSERT_EQ(frame->MoovOffset(), 16);
     ASSERT_EQ(frame->MoovLength(), 8);
-    ASSERT_OK_AND_ASSIGN(auto payload, frame->ToData(fs, pool_));
+    const auto& range = frame->Payload();
+    ASSERT_OK_AND_ASSIGN(auto encoded_video,
+                         Blob::FromPath(range.Uri(), range.Offset(), range.Length()));
+    ASSERT_OK_AND_ASSIGN(auto payload, encoded_video->ToData(fs, pool_));
     ASSERT_EQ(std::string_view(payload->data(), payload->size()),
               std::string_view(base).substr(0, 24));
 }
@@ -1552,7 +1534,7 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
                 {{Options::FILE_FORMAT, GetParam()},
                  {Options::ROW_TRACKING_ENABLED, "true"},
                  {Options::DATA_EVOLUTION_ENABLED, "true"},
-                 {BlobDefs::kVideoFrameFieldOption, "a,b"}});
+                 {Options::VIDEO_FRAME_FIELD, "a,b"}});
     const auto path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
     auto ids =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({fields[0]}), "[[10], [20]]")
@@ -1569,13 +1551,13 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
     ASSERT_OK_AND_ASSIGN(int64_t first, anchor->NonNullFirstRowId());
     const int64_t seq = anchor->max_sequence_number + 1;
 
-    // a has a placeholder and an explicit NULL. b supplies a frame only for the second row.
+    // a has a placeholder and an explicit NULL. b supplies a frame only for the first row.
     constexpr char overlay[] =
         "\x02\x00\x03\x02\x00\x00"
         "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         "\x02\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00"
         "IDEO\x01";
-    ASSERT_OK_AND_ASSIGN(std::string frame, ReadJavaVideoFixture("video-v1-moov.hex"));
+    ASSERT_OK_AND_ASSIGN(std::string frame, ReadVideoFixture("video-v1-moov.hex"));
     frame[27] = 2;  // Zigzag-encoded run length 1.
     auto add_file = [&](const std::string& column, const std::string& bytes, int64_t row,
                         int64_t count) -> Result<std::shared_ptr<DataFileMeta>> {
@@ -1588,13 +1570,20 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
     };
     ASSERT_OK_AND_ASSIGN(auto a,
                          add_file("a", std::string(overlay, sizeof(overlay) - 1), first, 2));
-    ASSERT_OK_AND_ASSIGN(auto b, add_file("b", frame, first + 1, 1));
+    ASSERT_OK_AND_ASSIGN(auto b, add_file("b", frame, first, 1));
     ASSERT_OK(Commit(path, {std::make_shared<CommitMessageImpl>(
                                split->Partition(), split->Bucket(), split->TotalBuckets(),
                                DataIncrement({a, b}, {}, {}), CompactIncrement({}, {}, {}))}));
     ASSERT_OK_AND_ASSIGN(auto delta, scan->CreatePlan());
+    ASSERT_EQ(1u, delta->Splits().size());
+    auto committed = checked_pointer_cast<DataSplitImpl>(delta->Splits()[0]);
+    ASSERT_EQ(2u, committed->DataFiles().size());
+    const auto update_sequence = committed->DataFiles().front()->max_sequence_number;
     for (const std::vector<std::string>& projection : std::vector<std::vector<std::string>>{
-             {"a", "b", "_ROW_ID", "part", "id"}, {"part"}, {"id"}}) {
+             {"a", "b", "_ROW_ID", "part", "id", "_SEQUENCE_NUMBER"},
+             {"part"},
+             {"id"},
+             {"_SEQUENCE_NUMBER"}}) {
         ASSERT_OK_AND_ASSIGN(auto result, ReadTable(path, projection, delta));
         auto rows = checked_pointer_cast<arrow::StructArray>(
             arrow::Concatenate(result->chunks()).ValueOrDie());
@@ -1606,9 +1595,14 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
         if (auto id = rows->GetFieldByName("id")) {
             ASSERT_EQ(2, id->null_count());
         }
+        if (auto numbers = rows->GetFieldByName("_SEQUENCE_NUMBER")) {
+            auto values = checked_pointer_cast<arrow::Int64Array>(numbers);
+            ASSERT_EQ(update_sequence, values->Value(0));
+            ASSERT_EQ(update_sequence, values->Value(1));
+        }
         if (auto videos = rows->GetFieldByName("b")) {
-            ASSERT_TRUE(videos->IsNull(0));
-            ASSERT_FALSE(videos->IsNull(1));
+            ASSERT_FALSE(videos->IsNull(0));
+            ASSERT_TRUE(videos->IsNull(1));
             ASSERT_EQ(2, rows->GetFieldByName("a")->null_count());
             auto row_ids = checked_pointer_cast<arrow::Int64Array>(rows->GetFieldByName("_ROW_ID"));
             ASSERT_EQ(first, row_ids->Value(0));
@@ -1624,7 +1618,7 @@ TEST_P(BlobTableInteTest, TestOpenVideoFilesByRowRange) {
                 {{Options::FILE_FORMAT, GetParam()},
                  {Options::ROW_TRACKING_ENABLED, "true"},
                  {Options::DATA_EVOLUTION_ENABLED, "true"},
-                 {BlobDefs::kVideoFrameFieldOption, "video"}});
+                 {Options::VIDEO_FRAME_FIELD, "video"}});
     const std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
     auto ids = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({fields[0]}),
                                                          "[[0], [1], [2], [3]]")
@@ -1639,7 +1633,7 @@ TEST_P(BlobTableInteTest, TestOpenVideoFilesByRowRange) {
     ASSERT_EQ(1u, files.size());
     ASSERT_OK_AND_ASSIGN(int64_t first, files.front()->NonNullFirstRowId());
     const int64_t seq = files.front()->max_sequence_number + 1;
-    ASSERT_OK_AND_ASSIGN(std::string video, ReadJavaVideoFixture("video-v1-moov.hex"));
+    ASSERT_OK_AND_ASSIGN(std::string video, ReadVideoFixture("video-v1-moov.hex"));
     for (int i = 0; i < 2; ++i) {
         const std::string name = std::to_string(i) + ".video";
         ASSERT_OK(dir_->GetFileSystem()->WriteFile(PathUtil::JoinPath(split->BucketPath(), name),
@@ -1658,6 +1652,30 @@ TEST_P(BlobTableInteTest, TestOpenVideoFilesByRowRange) {
                              .WithTotalBuckets(split->TotalBuckets())
                              .RawConvertible(false)
                              .Build());
+
+    auto packs = video_split->DataFiles();
+    packs.erase(packs.begin());
+    ASSERT_OK_AND_ASSIGN(auto only_video,
+                         DataSplitImpl::Builder(split->Partition(), split->Bucket(),
+                                                split->BucketPath(), std::move(packs))
+                             .WithSnapshot(split->SnapshotId())
+                             .WithTotalBuckets(split->TotalBuckets())
+                             .RawConvertible(false)
+                             .Build());
+    {
+        auto fs = std::make_shared<CountingReaderFileSystem>(".video");
+        ReadContextBuilder builder(table_path);
+        builder.SetReadFieldNames({"_ROW_ID"}).WithFileSystem(fs);
+        ASSERT_OK_AND_ASSIGN(auto ctx, builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(ctx)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(only_video));
+        ASSERT_EQ(0u, fs->counts->opens.load());
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+        ASSERT_EQ(2, batch.first->length);
+        ReaderUtils::ReleaseReadBatch(std::move(batch));
+        reader->Close();
+        ASSERT_EQ(1u, fs->counts->opens.load());
+    }
 
     auto open_reader = [&](const std::shared_ptr<CountingReaderFileSystem>& fs)
         -> Result<std::unique_ptr<BatchReader>> {
@@ -1706,6 +1724,16 @@ TEST_P(BlobTableInteTest, TestOpenVideoFilesByRowRange) {
     ASSERT_NOK_WITH_MSG(reader->NextBatch(), "cannot open second video");
     ASSERT_EQ(1u, fs->counts->opens.load());
     reader->Close();
+
+    only_video->DataFiles().front()->row_count = 1;
+    auto mismatch = std::make_shared<PlanImpl>(plan->SnapshotId(),
+                                               std::vector<std::shared_ptr<Split>>{only_video});
+    for (const auto& projection :
+         {std::vector<std::string>{"_ROW_ID"}, std::vector<std::string>{"video", "_ROW_ID"}}) {
+        auto result = ReadTable(table_path, projection, mismatch);
+        ASSERT_NOK_WITH_MSG(result, "0.video");
+        ASSERT_NOK_WITH_MSG(result, "manifest row count 1, video row count 2");
+    }
 }
 
 TEST_P(BlobTableInteTest, TestDataEvolutionBlobPartialUpdateFallback) {
@@ -3925,7 +3953,7 @@ TEST_P(BlobTableInteTest, RoundTripsInlineVideoFrameDescriptor) {
                  {Options::DATA_EVOLUTION_ENABLED, "true"},
                  {Options::BLOB_DESCRIPTOR_FIELD, "ref"}});
     const auto path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
-    ASSERT_OK_AND_ASSIGN(std::string bytes, ReadJavaVideoFixture("video-frame-descriptor-v1.hex"));
+    ASSERT_OK_AND_ASSIGN(std::string bytes, ReadVideoFixture("video-frame-descriptor-v1.hex"));
     auto ids = arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[1]").ValueOrDie();
     auto write = [&](const std::string& descriptor) {
         auto refs = MakeBlobUpdateArray(fields[1], {descriptor});
@@ -3942,8 +3970,8 @@ TEST_P(BlobTableInteTest, RoundTripsInlineVideoFrameDescriptor) {
     auto refs = checked_pointer_cast<arrow::LargeBinaryArray>(rows->GetFieldByName("ref"));
     const auto stored = refs->GetView(0);
     ASSERT_EQ(stored, bytes);
-    ASSERT_OK_AND_ASSIGN(auto frame, Blob::FromDescriptor(stored.data(), stored.size()));
-    ASSERT_TRUE(frame->IsVideoFrame());
+    ASSERT_OK_AND_ASSIGN(auto frame,
+                         VideoFrameDescriptor::Deserialize(stored.data(), stored.size()));
     ASSERT_EQ(frame->FrameIndex(), 42);
 }
 
@@ -4990,7 +5018,7 @@ TEST_P(BlobTableInteTest, TestBlobViewFieldWithUpstreamVideo) {
         {Options::BUCKET, "-1"},
         {Options::ROW_TRACKING_ENABLED, "true"},
         {Options::DATA_EVOLUTION_ENABLED, "true"},
-        {BlobDefs::kVideoFrameFieldOption, "video"}};
+        {Options::VIDEO_FRAME_FIELD, "video"}};
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Catalog> catalog, Catalog::Create(dir_->Str(), {}));
     ArrowSchema upstream_schema;
     ASSERT_TRUE(arrow::ExportSchema(*arrow::schema(upstream_fields), &upstream_schema).ok());
@@ -5010,7 +5038,7 @@ TEST_P(BlobTableInteTest, TestBlobViewFieldWithUpstreamVideo) {
     ASSERT_EQ(new_files.size(), 1);
 
     // Attach a Java-written video alongside the data file so the upstream catalog scan sees it.
-    ASSERT_OK_AND_ASSIGN(std::string video, ReadJavaVideoFixture("video-v1-moov.hex"));
+    ASSERT_OK_AND_ASSIGN(std::string video, ReadVideoFixture("video-v1-moov.hex"));
     const std::string video_name = "frames.video";
     auto fs = dir_->GetFileSystem();
     ASSERT_OK(fs->WriteFile(PathUtil::JoinPath(upstream_path, "bucket-0/" + video_name), video,
@@ -5049,13 +5077,15 @@ TEST_P(BlobTableInteTest, TestBlobViewFieldWithUpstreamVideo) {
     for (int64_t row = 0; row < views->length(); ++row) {
         ASSERT_FALSE(views->IsNull(row));
         const std::string_view bytes = views->GetView(row);
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<Blob> frame,
-                             Blob::FromDescriptor(bytes.data(), bytes.size()));
-        ASSERT_TRUE(frame->IsVideoFrame());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<VideoFrameDescriptor> frame,
+                             VideoFrameDescriptor::Deserialize(bytes.data(), bytes.size()));
         ASSERT_EQ(frame->FrameIndex(), 8 - row);
         ASSERT_EQ(frame->MoovOffset(), 16);
         ASSERT_EQ(frame->MoovLength(), 8);
-        ASSERT_OK_AND_ASSIGN(auto payload, frame->ToData(fs, pool_));
+        const auto& range = frame->Payload();
+        ASSERT_OK_AND_ASSIGN(auto encoded_video,
+                             Blob::FromPath(range.Uri(), range.Offset(), range.Length()));
+        ASSERT_OK_AND_ASSIGN(auto payload, encoded_video->ToData(fs, pool_));
         ASSERT_EQ(std::string_view(payload->data(), payload->size()),
                   std::string_view(video).substr(0, 24));
     }

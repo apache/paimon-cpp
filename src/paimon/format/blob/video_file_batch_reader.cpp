@@ -27,12 +27,12 @@
 #include "arrow/c/bridge.h"
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
-#include "paimon/common/data/video_frame_descriptor.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/reader/blob_read_context.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/delta_varint_compressor.h"
+#include "paimon/data/video_frame_descriptor.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/io/data_input_stream.h"
@@ -54,16 +54,11 @@ using IndexLengths = std::array<int32_t, 6>;
 
 Status ReadAtFully(InputStream* input, int64_t offset, char* data, int64_t size) {
     for (int64_t read = 0; read < size;) {
-        const Result<int64_t> n = input->Read(data + read, size - read, offset + read);
-        if (!n.ok()) {
-            return n.status().IsInvalid()
-                       ? Status::IOError("failed to read video file. ", n.status().ToString())
-                       : n.status();
-        }
-        if (n.value() <= 0) {
+        PAIMON_ASSIGN_OR_RAISE(int64_t n, input->Read(data + read, size - read, offset + read));
+        if (n <= 0) {
             return Status::IOError("truncated video file");
         }
-        read += n.value();
+        read += n;
     }
     return Status::OK();
 }
@@ -72,21 +67,18 @@ Result<int64_t> ComputeIndexStart(const IndexLengths& lengths, int64_t footer_st
                                   uint64_t video_entry_size, uint64_t run_entry_size) {
     int64_t start = footer_start;
     uint64_t decoded_bytes = 0;
-    uint64_t peak = 0;
     for (int32_t length : lengths) {
         if (length < 0 || length > start) {
             return Status::Invalid("video indexes exceed the file size");
         }
         start -= length;
-        // A varint can be one byte. The decoder holds both deltas and decoded values.
-        const uint64_t index_bytes = static_cast<uint64_t>(length) * sizeof(int64_t);
-        peak = std::max(peak, decoded_bytes + 2 * index_bytes);
-        decoded_bytes += index_bytes;
+        // At most one decoded int64 per encoded byte.
+        decoded_bytes += static_cast<uint64_t>(length) * sizeof(int64_t);
     }
     // Each materialized group has equal entry counts, bounded by its shortest index.
     const uint64_t videos = std::min({lengths[0], lengths[1], lengths[2]});
     const uint64_t runs = std::min({lengths[3], lengths[4], lengths[5]});
-    peak = std::max(peak, decoded_bytes + videos * video_entry_size + runs * run_entry_size);
+    const uint64_t peak = decoded_bytes + videos * video_entry_size + runs * run_entry_size;
     if (peak + (footer_start - start) > kMaxIndexMemoryBytes) {
         return Status::CapacityError("video indexes exceed the memory budget of ",
                                      kMaxIndexMemoryBytes, " bytes");
@@ -113,12 +105,14 @@ VideoFileBatchReader::VideoFileBatchReader(std::string uri, int32_t batch_size,
       arrow_pool_(GetArrowPool(pool_)),
       metrics_(std::make_shared<MetricsImpl>()),
       emit_placeholder_sentinel_(emit_placeholder_sentinel),
-      blob_context_(blob_context) {}
+      blob_context_(blob_context),
+      videos_(arrow::stl::allocator<VideoRange>(arrow_pool_.get())),
+      runs_(arrow::stl::allocator<FrameRun>(arrow_pool_.get())) {}
 
 Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
-    const std::shared_ptr<InputStream>& input, int32_t batch_size,
-    const std::shared_ptr<MemoryPool>& pool, bool emit_placeholder_sentinel,
-    const std::shared_ptr<BlobReadContext>& blob_context) try {
+    const std::shared_ptr<InputStream>& input, int32_t batch_size, bool emit_placeholder_sentinel,
+    const std::shared_ptr<BlobReadContext>& blob_context,
+    const std::shared_ptr<MemoryPool>& pool) try {
     if (!input || !pool || batch_size <= 0) {
         return Status::Invalid("invalid video reader input, pool, or batch size");
     }
@@ -176,10 +170,13 @@ Status VideoFileBatchReader::ReadVideoIndexes(InputStream* input) {
 Status VideoFileBatchReader::DecodeVideoIndexes(std::string_view data,
                                                 const IndexLengths& index_lengths,
                                                 int64_t index_start) {
-    std::array<std::vector<int64_t>, 6> indexes;
-    for (size_t i = 0; i < indexes.size(); ++i) {
-        PAIMON_ASSIGN_OR_RAISE(indexes[i],
-                               DeltaVarintCompressor::Decompress(data.data(), index_lengths[i]));
+    using Index = std::vector<int64_t, arrow::stl::allocator<int64_t>>;
+    std::vector<Index> indexes;
+    indexes.reserve(index_lengths.size());
+    for (size_t i = 0; i < index_lengths.size(); ++i) {
+        indexes.emplace_back(arrow::stl::allocator<int64_t>(arrow_pool_.get()));
+        PAIMON_RETURN_NOT_OK(
+            DeltaVarintCompressor::DecompressInto(data.data(), index_lengths[i], &indexes.back()));
         data.remove_prefix(index_lengths[i]);
     }
 
@@ -285,8 +282,8 @@ std::shared_ptr<Metrics> VideoFileBatchReader::GetReaderMetrics() const {
 
 void VideoFileBatchReader::Close() {
     closed_ = true;
-    std::vector<VideoRange>().swap(videos_);
-    std::vector<FrameRun>().swap(runs_);
+    decltype(videos_)(videos_.get_allocator()).swap(videos_);
+    decltype(runs_)(runs_.get_allocator()).swap(runs_);
     std::vector<int32_t>().swap(previous_selected_rows_);
     selection_.reset();
     previous_batch_size_ = 0;

@@ -22,9 +22,9 @@
 #include <utility>
 
 #include "fmt/format.h"
-#include "paimon/common/data/video_frame_descriptor.h"
 #include "paimon/common/io/memory_segment_output_stream.h"
 #include "paimon/common/memory/memory_segment_utils.h"
+#include "paimon/data/video_frame_descriptor.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/io/byte_order.h"
 #include "paimon/io/data_input_stream.h"
@@ -78,7 +78,8 @@ Result<std::unique_ptr<BlobDescriptor>> BlobDescriptor::Deserialize(const char* 
         return Status::Invalid("empty blob descriptor");
     }
     if (VideoFrameDescriptor::HasMagic(buffer, size)) {
-        return Status::Invalid("video frame descriptors must be opened with Blob::FromDescriptor");
+        return Status::Invalid(
+            "video frame descriptors must be opened with VideoFrameDescriptor::Deserialize");
     }
     auto input_stream = std::make_shared<ByteArrayInputStream>(buffer, size);
     DataInputStream in(std::move(input_stream));
