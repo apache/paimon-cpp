@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <utility>
 
@@ -159,17 +160,28 @@ arrow::Future<std::shared_ptr<arrow::Buffer>> ArrowInputStreamAdapter::ReadAsync
     auto* read_data = reinterpret_cast<char*>(buffer->mutable_data());
     auto future = ReadFuture::Make();
     // Keep shared Arrow files open while an asynchronous read is pending.
-    input_stream_->ReadAsync(
-        read_data, read_size, position,
-        [file = weak_from_this().lock(), future, buffer = std::move(buffer),
-         storage_read_bytes = storage_read_bytes_, read_size](Status callback_status) mutable {
-            if (!callback_status.ok()) {
-                future.MarkFinished(ToArrowStatus(callback_status));
-                return;
-            }
-            storage_read_bytes->fetch_add(static_cast<uint64_t>(read_size));
-            future.MarkFinished(std::move(buffer));
-        });
+    try {
+        input_stream_->ReadAsync(
+            read_data, read_size, position,
+            [file = weak_from_this().lock(), future, buffer = std::move(buffer),
+             storage_read_bytes = storage_read_bytes_, read_size](Status callback_status) mutable {
+                // Drop callback-owned handles so a retained callback cannot pin the file or buffer.
+                auto retained_file = std::move(file);
+                auto completed = std::move(future);
+                if (!callback_status.ok()) {
+                    buffer.reset();
+                    completed.MarkFinished(ToArrowStatus(callback_status));
+                    return;
+                }
+                storage_read_bytes->fetch_add(static_cast<uint64_t>(read_size));
+                completed.MarkFinished(std::move(buffer));
+            });
+    } catch (const std::exception& e) {
+        // Report the failed submission through its future so other reads can still be drained.
+        if (!future.is_finished()) {
+            future.MarkFinished(arrow::Status::IOError(e.what()));
+        }
+    }
     return future;
 }
 
