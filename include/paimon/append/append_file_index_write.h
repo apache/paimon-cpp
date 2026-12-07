@@ -45,6 +45,7 @@ struct PAIMON_EXPORT FileIndexInput {
 
 /// Index updates for one data file added by the supplied commit messages.
 struct PAIMON_EXPORT DataFileIndexInput {
+    /// Use SimpleDataFileMeta::file_name from CommitMessage::GetAddedDataFiles().
     std::string data_file_name;
     std::vector<FileIndexInput> indexes;
 };

@@ -24,15 +24,26 @@ Attach indexes before committing data files
 ``AppendFileIndexWrite::AttachIndexes`` supports managed append tables with fixed buckets.
 It takes pending commit messages, merges serialized payloads into one external index
 file per requested data file, and returns updated messages. No snapshot is required.
-Inputs use original file field names and physical row positions,
-including DV-deleted rows. Given a serialized bitmap stream ``payload``:
+Set ``file-index.write.enabled=false`` to skip building configured file indexes
+while writing or compacting data files. The default is ``true``. ``AttachIndexes``
+requires the effective value to be ``true`` after applying caller overrides. Real-time
+deduplication requires ``file-index.write.enabled=true`` and an exact index
+on ``_REALTIME_OFFSET``.
+
+Inputs use the original field names and physical row positions, including DV-deleted
+rows. This example assumes one pending message adding one file and a serialized
+bitmap stream ``payload`` for that file. Pass the bucket directory for that message
+as ``bucket_path``, for example ``/warehouse/t/part=10/bucket-0``.
 
 .. code-block:: cpp
 
    #include "paimon/append/append_file_index_write.h"
 
+   PAIMON_ASSIGN_OR_RAISE(
+       std::vector<paimon::SimpleDataFileMeta> files,
+       messages.front()->GetAddedDataFiles(bucket_path));
    std::vector<paimon::DataFileIndexInput> inputs = {
-       {"data-example.parquet", {{"original_field_name", "bitmap", payload}}}};
+       {files.front().file_name, {{"original_field_name", "bitmap", payload}}}};
    PAIMON_ASSIGN_OR_RAISE(
        std::vector<std::shared_ptr<paimon::CommitMessage>> indexed_messages,
        paimon::AppendFileIndexWrite::AttachIndexes(
