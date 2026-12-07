@@ -26,10 +26,11 @@
 #include <string>
 #include <vector>
 
-#include "paimon/arrow/abi.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
 #include "paimon/visibility.h"
+
+struct ArrowSchema;
 
 namespace paimon {
 

@@ -20,8 +20,18 @@
 #include <limits>
 #include <string>
 
-#include "paimon/status.h"
+#include "paimon/api.h"
+#include "paimon/data/shredding/map_shared_shredding_schema_utils.h"
+#include "paimon/schema/schema.h"
 #include "paimon/utils/special_field_ids.h"
+
+#ifdef ARROW_C_DATA_INTERFACE
+#error "Paimon API headers must leave the choice of Arrow C Data definitions to the consumer"
+#endif
+
+static_assert(__cplusplus == 201703L, "The installed public API must compile as C++17");
+
+bool CheckArrowSchemaExchange();
 
 int main() {
     const paimon::Status status = paimon::Status::Invalid("install smoke test");
@@ -29,5 +39,9 @@ int main() {
     const bool valid_status =
         !status.ok() && status.ToString().find("install smoke test") != std::string::npos;
     const bool valid_row_id = *row_id == std::numeric_limits<int32_t>::max() - 5;
-    return valid_status && valid_row_id ? 0 : 1;
+
+    paimon::ReadContextBuilder builder("install-smoke-table");
+    auto context = builder.Finish();
+    const bool valid_context = context.ok() && !context.value()->HasReadSchema();
+    return valid_status && valid_row_id && valid_context && CheckArrowSchemaExchange() ? 0 : 1;
 }

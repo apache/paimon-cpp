@@ -117,8 +117,8 @@ class FileReaderWrapper {
 
     /// Prepare for lazy reading of the specified row groups and columns.
     /// Actual reader initialization is deferred until the first Next() call.
-    Status PrepareForReadingLazy(const std::vector<TargetRowGroup>& target_row_groups,
-                                 const std::vector<int32_t>& column_indices);
+    Status PrepareForReadingLazy(TargetRowGroups target_row_groups,
+                                 std::vector<int32_t> column_indices);
 
     /// Prepare for immediate reading of the specified row groups and columns.
     /// Initializes the reader and starts pre-buffering I/O.
@@ -156,7 +156,7 @@ class FileReaderWrapper {
 
  private:
     FileReaderWrapper(std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
-                      const std::vector<std::pair<uint64_t, uint64_t>>& all_row_group_ranges,
+                      std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges,
                       uint64_t num_rows, int64_t batch_size,
                       std::shared_ptr<::arrow::MemoryPool> pool);
 
@@ -190,6 +190,8 @@ class FileReaderWrapper {
 
     /// Dispatch a single PreBufferRanges call with merged ranges.
     void DispatchPreBuffer(std::vector<::arrow::io::ReadRange> ranges);
+
+    void EraseEmptyRowGroups(TargetRowGroups* target_row_groups) const;
 
     std::unique_ptr<::parquet::arrow::FileReader> file_reader_;
     std::unique_ptr<arrow::RecordBatchReader> batch_reader_;

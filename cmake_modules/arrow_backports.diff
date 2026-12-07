@@ -1,0 +1,209 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Upstream Apache Arrow commits backported onto Arrow 26.0.1.
+# Kept separate from Paimon-specific Arrow modifications in arrow.diff so these
+# hunks can be dropped when upgrading to an Arrow release that includes them.
+
+# Backport from upstream Apache Arrow:
+# Commit: 9a18992678f86f140c6c76f427678031aee7d493
+# PR: https://github.com/apache/arrow/pull/50749
+# Subject: GH-47774: [C++] Force-inline Status::~Status() to improve reading performance
+diff --git a/cpp/src/arrow/status.cc b/cpp/src/arrow/status.cc
+--- a/cpp/src/arrow/status.cc
++++ b/cpp/src/arrow/status.cc
+@@ -32,9 +32,7 @@ Status::Status(StatusCode code, std::string msg, std::shared_ptr<StatusDetail> d
+
+ void Status::CopyFrom(const Status& s) {
+   if (ARROW_PREDICT_FALSE(state_ != NULL)) {
+-    if (!state_->is_constant) {
+-      DeleteState();
+-    }
++    DeleteState();
+   }
+   if (s.state_ == nullptr) {
+     state_ = nullptr;
+diff --git a/cpp/src/arrow/status.h b/cpp/src/arrow/status.h
+--- a/cpp/src/arrow/status.h
++++ b/cpp/src/arrow/status.h
+@@ -148,11 +148,12 @@ class ARROW_EXPORT [[nodiscard]] Status : public util::EqualityComparable<Status
+  public:
+   // Create a success status.
+   constexpr Status() noexcept : state_(NULLPTR) {}
+-  ~Status() noexcept {
++
++  // GH-47774: force-inline the Status destructor's hot path
++  // and keep it as lean as possible.
++  ARROW_FORCE_INLINE ~Status() noexcept {
+     if (ARROW_PREDICT_FALSE(state_ != NULL)) {
+-      if (!state_->is_constant) {
+-        DeleteState();
+-      }
++      DeleteState();
+     }
+   }
+
+@@ -409,7 +410,9 @@ class ARROW_EXPORT [[nodiscard]] Status : public util::EqualityComparable<Status
+   void DeleteState() noexcept {
+     // ARROW-2400: On certain compilers, splitting off the slow path improves
+     // performance significantly.
+-    delete state_;
++    if (!state_->is_constant) {
++      delete state_;
++    }
+   }
+   void CopyFrom(const Status& s);
+   inline void MoveFrom(Status& s);
+@@ -419,9 +422,7 @@ class ARROW_EXPORT [[nodiscard]] Status : public util::EqualityComparable<Status
+
+ void Status::MoveFrom(Status& s) {
+   if (ARROW_PREDICT_FALSE(state_ != NULL)) {
+-    if (!state_->is_constant) {
+-      DeleteState();
+-    }
++    DeleteState();
+   }
+   state_ = s.state_;
+   s.state_ = NULLPTR;
+
+# Backport from upstream Apache Arrow:
+# Commit: 461158a29e64a7eb2559f52a979d0c5f7bfae071
+# PR: https://github.com/apache/arrow/pull/55897
+# Subject: GH-55896: [C++][Parquet] Restore a fast path for null-free dictionary-encoded BYTE_ARRAY batches
+diff --git a/cpp/src/parquet/decoder.cc b/cpp/src/parquet/decoder.cc
+--- a/cpp/src/parquet/decoder.cc
++++ b/cpp/src/parquet/decoder.cc
+@@ -1298,14 +1298,8 @@ class DictByteArrayDecoderImpl : public DictDecoderImpl<ByteArrayType> {
+                   int64_t valid_bits_offset,
+                   typename EncodingTraits<ByteArrayType>::Accumulator* out) override {
+     int result = 0;
+-    if (null_count == 0) {
+-      PARQUET_THROW_NOT_OK(DecodeArrowDense(num_values, null_count,
+-                                            /*valid_bits=*/nullptr, valid_bits_offset,
+-                                            out, &result));
+-    } else {
+-      PARQUET_THROW_NOT_OK(DecodeArrowDense(num_values, null_count, valid_bits,
+-                                            valid_bits_offset, out, &result));
+-    }
++    PARQUET_THROW_NOT_OK(DecodeArrowDense(num_values, null_count, valid_bits,
++                                          valid_bits_offset, out, &result));
+     return result;
+   }
+
+@@ -1322,30 +1316,48 @@ class DictByteArrayDecoderImpl : public DictDecoderImpl<ByteArrayType> {
+       const int values_to_decode = num_values - null_count;
+       int values_decoded = 0;
+       int num_indices = 0;
+-      int pos_indices = 0;
++      auto refill_indices = [&]() {
++        const int batch_size =
++            std::min<int>(kBufferSize, values_to_decode - values_decoded);
++        num_indices = idx_decoder_.GetBatch(indices, batch_size);
++        if (ARROW_PREDICT_FALSE(num_indices < 1)) {
++          return Status::Invalid("Invalid number of indices: ", num_indices);
++        }
++        return Status::OK();
++      };
++      auto append_indices = [&](const int32_t* batch, int length) {
++        for (int i = 0; i < length; ++i) {
++          const auto index = batch[i];
++          RETURN_NOT_OK(IndexInBounds(index));
++          const auto& val = dict_values[index];
++          RETURN_NOT_OK(helper->AppendValue(val.ptr, static_cast<int32_t>(val.len)));
++        }
++        values_decoded += length;
++        return Status::OK();
++      };
+
++      if (null_count == 0) {
++        while (values_decoded < num_values) {
++          RETURN_NOT_OK(refill_indices());
++          RETURN_NOT_OK(append_indices(indices, num_indices));
++        }
++        *out_num_values = values_decoded;
++        return Status::OK();
++      }
++
++      int pos_indices = 0;
+       auto visit_bit_run = [&](int64_t position, int64_t length, bool valid) {
+         if (valid) {
+           while (length > 0) {
+             if (num_indices == pos_indices) {
+-              // Refill indices buffer
+-              const auto max_batch_size =
+-                  std::min<int32_t>(kBufferSize, values_to_decode - values_decoded);
+-              num_indices = idx_decoder_.GetBatch(indices, max_batch_size);
+-              if (ARROW_PREDICT_FALSE(num_indices < 1)) {
+-                return Status::Invalid("Invalid number of indices: ", num_indices);
+-              }
++              RETURN_NOT_OK(refill_indices());
+               pos_indices = 0;
+-            }
+-            const auto batch_size = std::min<int64_t>(num_indices - pos_indices, length);
+-            for (int64_t j = 0; j < batch_size; ++j) {
+-              const auto index = indices[pos_indices++];
+-              RETURN_NOT_OK(IndexInBounds(index));
+-              const auto& val = dict_values[index];
+-              RETURN_NOT_OK(helper->AppendValue(val.ptr, static_cast<int32_t>(val.len)));
+             }
+-            values_decoded += static_cast<int32_t>(batch_size);
+-            length -= static_cast<int32_t>(batch_size);
++            const int batch_size =
++                std::min(num_indices - pos_indices, static_cast<int>(length));
++            RETURN_NOT_OK(append_indices(indices + pos_indices, batch_size));
++            pos_indices += batch_size;
++            length -= batch_size;
+           }
+         } else {
+           for (int64_t i = 0; i < length; ++i) {
+
+# Backport from upstream Apache Arrow:
+# Commit: 33480b9764f2623b510219f4711b4bbcb7fab61a
+# PR: https://github.com/apache/arrow/pull/55940
+# Subject: GH-55939: [C++][Parquet] Keep chunk rollover out of the BYTE_ARRAY append loop
+diff --git a/cpp/src/parquet/decoder.cc b/cpp/src/parquet/decoder.cc
+--- a/cpp/src/parquet/decoder.cc
++++ b/cpp/src/parquet/decoder.cc
+@@ -104,10 +104,9 @@ struct ArrowBinaryHelper<ByteArrayType, ::arrow::BinaryType> {
+     DCHECK_GT(entries_remaining_, 0);
+
+     if (ARROW_PREDICT_FALSE(!CanFit(length))) {
+-      // This element would exceed the capacity of a chunk
+-      RETURN_NOT_OK(PushChunk());
+-      // Reserve entries and data in new chunk
+-      RETURN_NOT_OK(ReserveInitialChunkData(estimated_remaining_data_length));
++      // NOTE: Keep chunk rollover out of line so AppendValue can inline into the decode
++      // loop.
++      RETURN_NOT_OK(StartNewChunk(estimated_remaining_data_length));
+     }
+     chunk_space_remaining_ -= length;
+     --entries_remaining_;
+@@ -133,11 +132,12 @@ struct ArrowBinaryHelper<ByteArrayType, ::arrow::BinaryType> {
+   }
+
+  private:
+-  Status PushChunk() {
++  ARROW_NOINLINE Status
++  StartNewChunk(std::optional<int64_t> estimated_remaining_data_length) {
+     ARROW_ASSIGN_OR_RAISE(auto chunk, acc_->builder->Finish());
+     acc_->chunks.push_back(std::move(chunk));
+     chunk_space_remaining_ = ::arrow::kBinaryMemoryLimit;
+-    return Status::OK();
++    return ReserveInitialChunkData(estimated_remaining_data_length);
+   }
+
+   Status ReserveInitialChunkData(std::optional<int64_t> estimated_remaining_data_length) {
