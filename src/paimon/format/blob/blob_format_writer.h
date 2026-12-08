@@ -44,6 +44,7 @@ class MapArray;
 struct ArrowArray;
 
 namespace paimon {
+class BlobConsumer;
 class BlobDescriptor;
 class FileSystem;
 class InputStream;
@@ -71,7 +72,7 @@ class BlobMetrics {
 // The single field of a blob file is BLOB, ARRAY<BLOB> or MAP<..., BLOB>. An ARRAY<BLOB> or
 // MAP<..., BLOB> entry stores the nested payload of the Paimon BLOB file spec, where a null element
 // or value has length -1.
-class BlobFormatWriter : public FormatWriter {
+class BlobFormatWriter : public FileAwareFormatWriter {
  public:
     /// `write_null_on_missing_file` converts a descriptor whose referenced file does not exist
     /// (as reported by FileSystem::Exists) to a NULL element, and `write_null_on_fetch_failure`
@@ -96,6 +97,19 @@ class BlobFormatWriter : public FormatWriter {
         const std::shared_ptr<OutputStream>& out, const std::shared_ptr<arrow::DataType>& data_type,
         bool write_null_on_missing_file, bool write_null_on_fetch_failure,
         const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool);
+    static Result<std::unique_ptr<BlobFormatWriter>> Create(
+        const std::shared_ptr<OutputStream>& out, const std::shared_ptr<arrow::DataType>& data_type,
+        bool write_null_on_missing_file, bool write_null_on_fetch_failure,
+        const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool,
+        const std::shared_ptr<BlobConsumer>& blob_consumer);
+
+    void SetFile(const std::string& path) override {
+        uri_ = path;
+    }
+
+    bool DeleteFileUponAbort() const override {
+        return blob_consumer_ == nullptr;
+    }
 
     Status AddBatch(ArrowArray* batch) override;
 
@@ -115,8 +129,8 @@ class BlobFormatWriter : public FormatWriter {
     BlobFormatWriter(const std::shared_ptr<OutputStream>& out, const std::string& uri,
                      const std::shared_ptr<arrow::DataType>& data_type,
                      bool write_null_on_missing_file, bool write_null_on_fetch_failure,
-                     const std::shared_ptr<FileSystem>& fs,
-                     const std::shared_ptr<MemoryPool>& pool);
+                     const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool,
+                     const std::shared_ptr<BlobConsumer>& blob_consumer);
 
     void UpdateMetrics();
 
@@ -241,6 +255,7 @@ class BlobFormatWriter : public FormatWriter {
     std::shared_ptr<OutputStream> out_;
     /// Path of the blob file being written, not of any referenced blob.
     std::string uri_;
+    std::shared_ptr<BlobConsumer> blob_consumer_;
     PAIMON_UNIQUE_PTR<Bytes> tmp_buffer_;
     PAIMON_UNIQUE_PTR<Bytes> magic_number_bytes_;
     PAIMON_UNIQUE_PTR<Bytes> array_magic_number_bytes_;

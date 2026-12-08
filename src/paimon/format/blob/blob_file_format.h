@@ -33,6 +33,7 @@ struct ArrowSchema;
 
 namespace paimon {
 
+class BlobConsumer;
 class WriterBuilder;
 class ReaderBuilder;
 class FormatStatsExtractor;
@@ -48,6 +49,10 @@ class BlobFileFormat : public FileFormat {
         return identifier_;
     }
 
+    void SetWriteConsumer(const std::shared_ptr<BlobConsumer>& blob_consumer) {
+        blob_consumer_ = blob_consumer;
+    }
+
     Result<std::unique_ptr<ReaderBuilder>> CreateReaderBuilder(int32_t batch_size) const override {
         return std::make_unique<BlobReaderBuilder>(batch_size, options_);
     }
@@ -57,7 +62,7 @@ class BlobFileFormat : public FileFormat {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> typed_schema,
                                           arrow::ImportSchema(schema));
         auto data_type = arrow::struct_(typed_schema->fields());
-        return std::make_unique<BlobWriterBuilder>(data_type, options_);
+        return std::make_unique<BlobWriterBuilder>(data_type, options_, blob_consumer_);
     }
 
     Result<std::unique_ptr<FormatStatsExtractor>> CreateStatsExtractor(
@@ -70,6 +75,7 @@ class BlobFileFormat : public FileFormat {
  private:
     std::string identifier_;
     std::map<std::string, std::string> options_;
+    std::shared_ptr<BlobConsumer> blob_consumer_;
 };
 
 }  // namespace blob

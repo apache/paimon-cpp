@@ -39,6 +39,7 @@
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/delta_varint_compressor.h"
 #include "paimon/common/utils/math.h"
+#include "paimon/data/blob_consumer.h"
 #include "paimon/data/blob_descriptor.h"
 #include "paimon/data/decimal.h"
 #include "paimon/fs/file_system.h"
@@ -130,9 +131,11 @@ BlobFormatWriter::BlobFormatWriter(const std::shared_ptr<OutputStream>& out, con
                                    bool write_null_on_missing_file,
                                    bool write_null_on_fetch_failure,
                                    const std::shared_ptr<FileSystem>& fs,
-                                   const std::shared_ptr<MemoryPool>& pool)
+                                   const std::shared_ptr<MemoryPool>& pool,
+                                   const std::shared_ptr<BlobConsumer>& blob_consumer)
     : out_(out),
       uri_(uri),
+      blob_consumer_(blob_consumer),
       data_type_(data_type),
       fs_(fs),
       pool_(pool),
@@ -155,6 +158,15 @@ Result<std::unique_ptr<BlobFormatWriter>> BlobFormatWriter::Create(
     const std::shared_ptr<OutputStream>& out, const std::shared_ptr<arrow::DataType>& data_type,
     bool write_null_on_missing_file, bool write_null_on_fetch_failure,
     const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool) {
+    return Create(out, data_type, write_null_on_missing_file, write_null_on_fetch_failure, fs, pool,
+                  nullptr);
+}
+
+Result<std::unique_ptr<BlobFormatWriter>> BlobFormatWriter::Create(
+    const std::shared_ptr<OutputStream>& out, const std::shared_ptr<arrow::DataType>& data_type,
+    bool write_null_on_missing_file, bool write_null_on_fetch_failure,
+    const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool,
+    const std::shared_ptr<BlobConsumer>& blob_consumer) {
     if (out == nullptr) {
         return Status::Invalid("blob format writer create failed. out is nullptr");
     }
@@ -176,6 +188,9 @@ Result<std::unique_ptr<BlobFormatWriter>> BlobFormatWriter::Create(
         return Status::Invalid(
             fmt::format("field {} is not BLOB, ARRAY<BLOB> or MAP<..., BLOB>", field->ToString()));
     }
+    if (blob_consumer != nullptr && !BlobUtils::IsBlobField(field)) {
+        return Status::NotImplemented("blob consumers support BLOB fields only");
+    }
     if (BlobUtils::IsMapBlobField(field)) {
         const auto& map_type = checked_cast<const arrow::MapType&>(*field->type());
         if (!BlobUtils::IsSupportedMapBlobKeyType(*map_type.key_type())) {
@@ -187,8 +202,9 @@ Result<std::unique_ptr<BlobFormatWriter>> BlobFormatWriter::Create(
         }
     }
     PAIMON_ASSIGN_OR_RAISE(std::string uri, out->GetUri());
-    return std::unique_ptr<BlobFormatWriter>(new BlobFormatWriter(
-        out, uri, data_type, write_null_on_missing_file, write_null_on_fetch_failure, fs, pool));
+    return std::unique_ptr<BlobFormatWriter>(
+        new BlobFormatWriter(out, uri, data_type, write_null_on_missing_file,
+                             write_null_on_fetch_failure, fs, pool, blob_consumer));
 }
 
 Status BlobFormatWriter::AddBatch(ArrowArray* batch) {
@@ -211,6 +227,9 @@ Status BlobFormatWriter::AddBatch(ArrowArray* batch) {
     }
     // Child-level null: record kNullBinLength, skip data writing (aligned with Java)
     if (child_array->IsNull(0)) {
+        if (blob_consumer_ != nullptr) {
+            return Status::Invalid("BlobFormatWriter only supports non-null BLOB with a consumer");
+        }
         bin_lengths_.push_back(BlobDefs::kNullBinLength);
         return Status::OK();
     }
@@ -250,9 +269,7 @@ Status BlobFormatWriter::AddBatch(ArrowArray* batch) {
         bin_lengths_.push_back(BlobDefs::kPlaceholderBinLength);
         return Status::OK();
     }
-    PAIMON_RETURN_NOT_OK(WriteBlob(blob_data));
-    PAIMON_RETURN_NOT_OK(Flush());
-    return Status::OK();
+    return WriteBlob(blob_data);
 }
 
 void BlobFormatWriter::UpdateMetrics() {
@@ -301,8 +318,17 @@ Status BlobFormatWriter::WriteBlob(std::string_view blob_data) {
         return Status::OK();
     }
     PAIMON_ASSIGN_OR_RAISE(int64_t entry_pos, BeginEntry());
-    PAIMON_RETURN_NOT_OK(WriteBlobData(source, /*element_index=*/std::nullopt));
-    return FinishEntry(entry_pos);
+    PAIMON_ASSIGN_OR_RAISE(int64_t blob_position, out_->GetPos());
+    PAIMON_ASSIGN_OR_RAISE(int64_t blob_length,
+                           WriteBlobData(source, /*element_index=*/std::nullopt));
+    PAIMON_RETURN_NOT_OK(FinishEntry(entry_pos));
+    if (blob_consumer_ == nullptr) {
+        return Status::OK();
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BlobDescriptor> descriptor,
+                           BlobDescriptor::Create(uri_, blob_position, blob_length));
+    PAIMON_ASSIGN_OR_RAISE(bool flush, blob_consumer_->Accept(*descriptor));
+    return flush ? Flush() : Status::OK();
 }
 
 Status BlobFormatWriter::WriteArrayBlob(const arrow::ListArray& list_array) {

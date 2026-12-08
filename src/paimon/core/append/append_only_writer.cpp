@@ -57,6 +57,7 @@
 #include "paimon/core/manifest/file_source.h"
 #include "paimon/core/operation/blob_file_context.h"
 #include "paimon/core/utils/commit_increment.h"
+#include "paimon/data/blob_consumer.h"
 #include "paimon/logging.h"
 #include "paimon/macros.h"
 #include "paimon/metrics.h"
@@ -73,6 +74,19 @@ AppendOnlyWriter::AppendOnlyWriter(
     const std::shared_ptr<CompactManager>& compact_manager, bool use_write_buffer,
     const std::shared_ptr<IOManager>& io_manager, bool enable_multi_thread_spill,
     const FilesReaderFactory& files_reader_factory, const std::shared_ptr<MemoryPool>& memory_pool)
+    : AppendOnlyWriter(options, schema_id, write_schema, write_cols, max_sequence_number,
+                       path_factory, compact_manager, use_write_buffer, io_manager,
+                       enable_multi_thread_spill, files_reader_factory, memory_pool, nullptr) {}
+
+AppendOnlyWriter::AppendOnlyWriter(
+    const CoreOptions& options, int64_t schema_id,
+    const std::shared_ptr<arrow::Schema>& write_schema,
+    const std::optional<std::vector<std::string>>& write_cols, int64_t max_sequence_number,
+    const std::shared_ptr<DataFilePathFactory>& path_factory,
+    const std::shared_ptr<CompactManager>& compact_manager, bool use_write_buffer,
+    const std::shared_ptr<IOManager>& io_manager, bool enable_multi_thread_spill,
+    const FilesReaderFactory& files_reader_factory, const std::shared_ptr<MemoryPool>& memory_pool,
+    const std::shared_ptr<BlobConsumer>& blob_consumer)
     : options_(options),
       schema_id_(schema_id),
       write_schema_(write_schema),
@@ -83,6 +97,7 @@ AppendOnlyWriter::AppendOnlyWriter(
       enable_multi_thread_spill_(enable_multi_thread_spill),
       files_reader_factory_(files_reader_factory),
       memory_pool_(memory_pool),
+      blob_consumer_(blob_consumer),
       metrics_(std::make_shared<MetricsImpl>()),
       logger_(Logger::GetLogger("AppendOnlyWriter")) {
     if (!options_.GetVectorFileFormat()) {
@@ -462,7 +477,7 @@ AppendOnlyWriter::WriterFactory AppendOnlyWriter::GetBlobFileWriterFactory(
     std::shared_ptr<DataFilePathFactory> path_factory = path_factory_;
     return std::make_shared<BlobDataFileWriterFactory>(options_, schema_id_, single_field_schema,
                                                        write_cols, seq_num_counter_, path_factory,
-                                                       memory_pool_);
+                                                       memory_pool_, blob_consumer_);
 }
 
 AppendOnlyWriter::RollingFileWriterResult AppendOnlyWriter::CreateRollingBlobWriter(

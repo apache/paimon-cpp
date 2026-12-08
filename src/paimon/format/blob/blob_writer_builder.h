@@ -39,6 +39,7 @@ namespace arrow {
 class DataType;
 }  // namespace arrow
 namespace paimon {
+class BlobConsumer;
 class FileSystem;
 class OutputStream;
 }  // namespace paimon
@@ -48,8 +49,12 @@ namespace paimon::blob {
 class BlobWriterBuilder : public SpecificFSWriterBuilder {
  public:
     BlobWriterBuilder(const std::shared_ptr<arrow::DataType>& data_type,
-                      const std::map<std::string, std::string>& options)
-        : pool_(GetDefaultPool()), data_type_(data_type), options_(options) {
+                      const std::map<std::string, std::string>& options,
+                      const std::shared_ptr<BlobConsumer>& blob_consumer = nullptr)
+        : pool_(GetDefaultPool()),
+          data_type_(data_type),
+          options_(options),
+          blob_consumer_(blob_consumer) {
         assert(data_type_);
     }
 
@@ -76,7 +81,7 @@ class BlobWriterBuilder : public SpecificFSWriterBuilder {
                                OptionsUtils::GetValueFromMap<bool>(
                                    options_, Options::BLOB_WRITE_NULL_ON_FETCH_FAILURE, false));
         return BlobFormatWriter::Create(out, data_type_, write_null_on_missing_file,
-                                        write_null_on_fetch_failure, fs_, pool_);
+                                        write_null_on_fetch_failure, fs_, pool_, blob_consumer_);
     }
 
  private:
@@ -84,6 +89,7 @@ class BlobWriterBuilder : public SpecificFSWriterBuilder {
     std::shared_ptr<arrow::DataType> data_type_;
     std::map<std::string, std::string> options_;
     std::shared_ptr<FileSystem> fs_;
+    std::shared_ptr<BlobConsumer> blob_consumer_;
 };
 
 }  // namespace paimon::blob

@@ -18,7 +18,24 @@
 
 #include "paimon/file_store_write.h"
 
+#include <utility>
+
+#include "paimon/core/operation/append_only_file_store_write.h"
+#include "paimon/core/table/format/format_table_file_store_write.h"
+#include "paimon/write_context.h"
+
 namespace paimon {
+
+Result<std::unique_ptr<FileStoreWrite>> FileStoreWrite::Create(
+    std::unique_ptr<WriteContext> context, const std::shared_ptr<BlobConsumer>& blob_consumer) {
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileStoreWrite> write, Create(std::move(context)));
+    if (auto* append_write = dynamic_cast<AppendOnlyFileStoreWrite*>(write.get())) {
+        append_write->SetBlobConsumer(blob_consumer);
+    } else if (dynamic_cast<FormatTableFileStoreWrite*>(write.get()) != nullptr) {
+        return Status::NotImplemented("format table writes do not support blob consumers");
+    }
+    return write;
+}
 
 Result<std::vector<RealtimeCommitProgress>> FileStoreWrite::PrepareCommitWithProgress(int64_t) {
     return Status::Invalid("prepare commit with progress requires a real-time writer");

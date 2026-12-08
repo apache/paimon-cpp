@@ -122,7 +122,7 @@ class SingleFileWriter : public FileWriter<T, R> {
     virtual Result<bool> ReachTargetSize(bool suggested_check, int64_t target_size);
 
     virtual Result<AbortExecutor> GetAbortExecutor() const {
-        if (closed_ == false) {
+        if (!closed_) {
             return Status::Invalid("Writer should be closed!");
         }
         return AbortExecutor(delete_file_upon_abort_ ? fs_ : nullptr, path_);

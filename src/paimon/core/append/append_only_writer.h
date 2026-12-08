@@ -47,6 +47,7 @@ namespace paimon {
 
 class AppendWriteBuffer;
 class BatchReader;
+class BlobConsumer;
 class CommitIncrement;
 class IOManager;
 class RecordBatch;
@@ -84,6 +85,16 @@ class AppendOnlyWriter : public BatchWriter {
                      const std::shared_ptr<IOManager>& io_manager, bool enable_multi_thread_spill,
                      const FilesReaderFactory& files_reader_factory,
                      const std::shared_ptr<MemoryPool>& memory_pool);
+    AppendOnlyWriter(const CoreOptions& options, int64_t schema_id,
+                     const std::shared_ptr<arrow::Schema>& write_schema,
+                     const std::optional<std::vector<std::string>>& write_cols,
+                     int64_t max_sequence_number,
+                     const std::shared_ptr<DataFilePathFactory>& path_factory,
+                     const std::shared_ptr<CompactManager>& compact_manager, bool use_write_buffer,
+                     const std::shared_ptr<IOManager>& io_manager, bool enable_multi_thread_spill,
+                     const FilesReaderFactory& files_reader_factory,
+                     const std::shared_ptr<MemoryPool>& memory_pool,
+                     const std::shared_ptr<BlobConsumer>& blob_consumer);
 
     ~AppendOnlyWriter() override;
 
@@ -171,6 +182,7 @@ class AppendOnlyWriter : public BatchWriter {
     const bool enable_multi_thread_spill_;
     FilesReaderFactory files_reader_factory_;
     std::shared_ptr<MemoryPool> memory_pool_;
+    std::shared_ptr<BlobConsumer> blob_consumer_;
     std::shared_ptr<Metrics> metrics_;
 
     std::vector<std::shared_ptr<DataFileMeta>> new_files_;

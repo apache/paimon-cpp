@@ -63,6 +63,7 @@ template <typename T, typename R>
 class SingleFileWriterFactory;
 class MetricsImpl;
 class BinaryRow;
+class BlobConsumer;
 class CoreOptions;
 class Executor;
 class Logger;
@@ -91,6 +92,10 @@ class AppendOnlyFileStoreWrite : public AbstractFileStoreWrite {
     ~AppendOnlyFileStoreWrite() override;
 
     Status RefreshCommittedSnapshot(int64_t snapshot_id) override;
+
+    void SetBlobConsumer(const std::shared_ptr<BlobConsumer>& blob_consumer) {
+        blob_consumer_ = blob_consumer;
+    }
 
     /// Rewrites the given files into new compacted files.
     ///
@@ -200,6 +205,7 @@ class AppendOnlyFileStoreWrite : public AbstractFileStoreWrite {
     bool require_blob_file_writer_ = false;
     const bool enable_multi_thread_spill_;
     std::shared_ptr<RealtimeContext> realtime_context_;
+    std::shared_ptr<BlobConsumer> blob_consumer_;
     std::unique_ptr<Logger> logger_;
 };
 

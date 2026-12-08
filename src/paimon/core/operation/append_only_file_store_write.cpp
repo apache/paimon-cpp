@@ -378,7 +378,7 @@ Result<std::shared_ptr<BatchWriter>> AppendOnlyFileStoreWrite::CreateWriter(
     auto writer = std::make_shared<AppendOnlyWriter>(
         options_, table_schema_->Id(), write_schema_, write_cols_, restore_max_seq_number,
         data_file_path_factory, compact_manager, use_write_buffer, spill_io_manager,
-        enable_multi_thread_spill_, files_reader_factory, pool_);
+        enable_multi_thread_spill_, files_reader_factory, pool_, blob_consumer_);
     if (!realtime_context_) {
         return std::shared_ptr<BatchWriter>(std::move(writer));
     }

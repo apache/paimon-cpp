@@ -37,6 +37,7 @@ class Schema;
 
 namespace paimon {
 
+class BlobConsumer;
 class CoreOptions;
 class DataFilePathFactory;
 class LongCounter;
@@ -52,6 +53,13 @@ class BlobDataFileWriterFactory
                               const std::shared_ptr<LongCounter>& seq_num_counter,
                               const std::shared_ptr<DataFilePathFactory>& path_factory,
                               const std::shared_ptr<MemoryPool>& pool);
+    BlobDataFileWriterFactory(const CoreOptions& options, int64_t schema_id,
+                              const std::shared_ptr<arrow::Schema>& file_schema,
+                              const std::optional<std::vector<std::string>>& write_cols,
+                              const std::shared_ptr<LongCounter>& seq_num_counter,
+                              const std::shared_ptr<DataFilePathFactory>& path_factory,
+                              const std::shared_ptr<MemoryPool>& pool,
+                              const std::shared_ptr<BlobConsumer>& blob_consumer);
 
     Result<std::unique_ptr<SingleFileWriter<::ArrowArray*, std::shared_ptr<DataFileMeta>>>>
     CreateWriter() const override;
@@ -61,6 +69,7 @@ class BlobDataFileWriterFactory
     std::optional<std::vector<std::string>> write_cols_;
     std::shared_ptr<LongCounter> seq_num_counter_;
     std::shared_ptr<DataFilePathFactory> path_factory_;
+    std::shared_ptr<BlobConsumer> blob_consumer_;
 };
 
 }  // namespace paimon

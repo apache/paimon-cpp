@@ -27,6 +27,7 @@
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/data_file_path_factory.h"
 #include "paimon/core/manifest/file_source.h"
+#include "paimon/format/blob/blob_file_format.h"
 #include "paimon/format/file_format.h"
 #include "paimon/format/file_format_factory.h"
 #include "paimon/fs/file_system.h"
@@ -40,11 +41,22 @@ BlobDataFileWriterFactory::BlobDataFileWriterFactory(
     const std::shared_ptr<LongCounter>& seq_num_counter,
     const std::shared_ptr<DataFilePathFactory>& path_factory,
     const std::shared_ptr<MemoryPool>& pool)
+    : BlobDataFileWriterFactory(options, schema_id, file_schema, write_cols, seq_num_counter,
+                                path_factory, pool, nullptr) {}
+
+BlobDataFileWriterFactory::BlobDataFileWriterFactory(
+    const CoreOptions& options, int64_t schema_id,
+    const std::shared_ptr<arrow::Schema>& file_schema,
+    const std::optional<std::vector<std::string>>& write_cols,
+    const std::shared_ptr<LongCounter>& seq_num_counter,
+    const std::shared_ptr<DataFilePathFactory>& path_factory,
+    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<BlobConsumer>& blob_consumer)
     : DataFileWriterFactory(options, schema_id, pool),
       file_schema_(file_schema),
       write_cols_(write_cols),
       seq_num_counter_(seq_num_counter),
-      path_factory_(path_factory) {}
+      path_factory_(path_factory),
+      blob_consumer_(blob_consumer) {}
 
 Result<std::unique_ptr<SingleFileWriter<::ArrowArray*, std::shared_ptr<DataFileMeta>>>>
 BlobDataFileWriterFactory::CreateWriter() const {
@@ -52,6 +64,11 @@ BlobDataFileWriterFactory::CreateWriter() const {
         options_.DataEvolutionEnabled() ? std::make_shared<LongCounter>(0) : seq_num_counter_;
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileFormat> format,
                            FileFormatFactory::Get("blob", options_.ToMap()));
+    auto* blob_format = dynamic_cast<blob::BlobFileFormat*>(format.get());
+    if (blob_format == nullptr) {
+        return Status::Invalid("blob format factory returned an incompatible format");
+    }
+    blob_format->SetWriteConsumer(blob_consumer_);
     PAIMON_ASSIGN_OR_RAISE(WriterResources resources,
                            CreateWriterResources(*format, file_schema_,
                                                  /*create_stats_extractor=*/true));

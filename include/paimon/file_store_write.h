@@ -37,6 +37,7 @@
 #include "paimon/visibility.h"
 
 namespace paimon {
+class BlobConsumer;
 class RecordBatch;
 class WriteContext;
 
@@ -52,6 +53,18 @@ class PAIMON_EXPORT FileStoreWrite {
     ///
     /// @return A Result containing a unique pointer to the `FileStoreWrite` instance.
     static Result<std::unique_ptr<FileStoreWrite>> Create(std::unique_ptr<WriteContext> context);
+
+    /// Creates a writer with a consumer for descriptors of BLOBs it writes. Append-only tables
+    /// support the callback; format tables reject it and other table types ignore it. After the
+    /// blob format writer is initialized, Paimon does not delete its file on later failures,
+    /// including a payload failure before the first descriptor is delivered; the caller owns
+    /// cleanup. A failure while opening the format writer retains the normal Paimon cleanup.
+    ///
+    /// @param context Write configuration and table identity.
+    /// @param blob_consumer Consumer that receives each newly written blob descriptor.
+    /// @return A configured writer, or an error if this table type does not support blob consumers.
+    static Result<std::unique_ptr<FileStoreWrite>> Create(
+        std::unique_ptr<WriteContext> context, const std::shared_ptr<BlobConsumer>& blob_consumer);
 
     virtual ~FileStoreWrite() = default;
 

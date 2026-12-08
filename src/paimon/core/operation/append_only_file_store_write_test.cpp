@@ -59,6 +59,8 @@
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/sink/commit_message_impl.h"
 #include "paimon/core/utils/snapshot_manager.h"
+#include "paimon/data/blob_consumer.h"
+#include "paimon/data/blob_descriptor.h"
 #include "paimon/file_store_commit.h"
 #include "paimon/file_store_write.h"
 #include "paimon/format/file_format.h"
@@ -77,6 +79,22 @@
 #include "paimon/write_context.h"
 
 namespace paimon::test {
+
+class FileStoreBlobConsumer : public BlobConsumer {
+ public:
+    struct Descriptor {
+        std::string uri;
+        int64_t offset;
+        int64_t length;
+    };
+
+    Result<bool> Accept(const BlobDescriptor& descriptor) override {
+        descriptors.push_back({descriptor.Uri(), descriptor.Offset(), descriptor.Length()});
+        return false;
+    }
+
+    std::vector<Descriptor> descriptors;
+};
 
 class AppendOnlyFileStoreWriteTest : public testing::Test {
  public:
@@ -1256,6 +1274,43 @@ TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillAtDefaultThreshold) {
             ASSERT_EQ(0, write->GetActiveWriterCountLocked());
         }
     }
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestBlobConsumerThroughPublicApi) {
+    auto schema = arrow::schema({BlobUtils::ToArrowField("blob", false)});
+    const std::map<std::string, std::string> options = {{Options::FILE_FORMAT, "orc"},
+                                                        {Options::BUCKET, "-1"}};
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    CreateTable(dir->Str(), schema, options);
+    const std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+    WriteContextBuilder builder(table_path, commit_user_);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> context,
+                         builder.SetOptions(options).Finish());
+    auto consumer = std::make_shared<FileStoreBlobConsumer>();
+    ASSERT_OK_AND_ASSIGN(auto writer, FileStoreWrite::Create(std::move(context), consumer));
+
+    arrow::LargeBinaryBuilder blob_builder;
+    ASSERT_TRUE(blob_builder.Append("a", 1).ok());
+    ASSERT_TRUE(blob_builder.Append("bb", 2).ok());
+    std::shared_ptr<arrow::Array> blobs = blob_builder.Finish().ValueOrDie();
+    auto rows = arrow::StructArray::Make({blobs}, schema->fields()).ValueOrDie();
+    ::ArrowArray c_rows;
+    ASSERT_TRUE(arrow::ExportArray(*rows, &c_rows).ok());
+    RecordBatchBuilder batch_builder(&c_rows);
+    ASSERT_OK(writer->Write(batch_builder.SetBucket(0).Finish().value()));
+    ASSERT_OK_AND_ASSIGN(auto messages, writer->PrepareCommit(/*wait_compaction=*/false, 1));
+    ASSERT_FALSE(messages.empty());
+    ASSERT_OK(writer->Close());
+
+    ASSERT_EQ(2, consumer->descriptors.size());
+    ASSERT_EQ(consumer->descriptors[0].uri, consumer->descriptors[1].uri);
+    ASSERT_TRUE(BlobUtils::IsBlobFile(consumer->descriptors[0].uri));
+    ASSERT_EQ(4, consumer->descriptors[0].offset);
+    ASSERT_EQ(1, consumer->descriptors[0].length);
+    ASSERT_EQ(21, consumer->descriptors[1].offset);
+    ASSERT_EQ(2, consumer->descriptors[1].length);
 }
 
 TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillWithBlobFields) {

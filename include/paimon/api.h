@@ -22,6 +22,8 @@
 
 #include "paimon/append/append_file_compaction.h"  // IWYU pragma: export
 #include "paimon/commit_context.h"                 // IWYU pragma: export
+#include "paimon/data/blob_consumer.h"             // IWYU pragma: export
+#include "paimon/data/blob_descriptor.h"           // IWYU pragma: export
 #include "paimon/defs.h"                           // IWYU pragma: export
 #include "paimon/factories/factory.h"              // IWYU pragma: export
 #include "paimon/file_store_commit.h"              // IWYU pragma: export

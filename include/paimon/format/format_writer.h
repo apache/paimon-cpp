@@ -82,8 +82,10 @@ class PAIMON_EXPORT FileAwareFormatWriter : public FormatWriter {
  public:
     ~FileAwareFormatWriter() override = default;
 
+    /// Receives the physical data-file path after construction and before the first AddBatch().
     virtual void SetFile(const std::string& path) = 0;
 
+    /// Returns whether SingleFileWriter owns deletion of the file after an abort.
     virtual bool DeleteFileUponAbort() const = 0;
 };
 
