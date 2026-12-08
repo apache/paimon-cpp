@@ -26,6 +26,7 @@
 #include "arrow/util/type_fwd.h"
 #include "fmt/format.h"
 #include "paimon/common/options/memory_size.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/options_utils.h"
@@ -96,8 +97,11 @@ Result<std::shared_ptr<::parquet::WriterProperties>> ParquetWriterBuilder::Prepa
     builder.data_pagesize(page_size);
     // Arrow 26 caps rows per page by default. Preserve byte-based sizing.
     builder.max_rows_per_page(std::numeric_limits<int64_t>::max());
-    // Omit size statistics to match Arrow 17 writes.
-    builder.set_size_statistics_level(::parquet::SizeStatisticsLevel::None);
+    // Omit size statistics to match Arrow 17 writes, except for geospatial tables where Arrow 26
+    // omits column-chunk statistics for SortOrder::UNKNOWN (Arrow GH-46205).
+    builder.set_size_statistics_level(GeospatialType::ContainsGeospatial(schema_->fields())
+                                          ? ::parquet::SizeStatisticsLevel::ColumnChunk
+                                          : ::parquet::SizeStatisticsLevel::None);
     PAIMON_ASSIGN_OR_RAISE(bool enable_dictionary, OptionsUtils::GetValueFromMap<bool>(
                                                        options_, PARQUET_ENABLE_DICTIONARY,
                                                        ::parquet::DEFAULT_IS_DICTIONARY_ENABLED));

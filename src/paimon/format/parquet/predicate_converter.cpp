@@ -27,6 +27,7 @@
 #include "arrow/type_fwd.h"
 #include "arrow/util/decimal.h"
 #include "fmt/format.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/data/decimal.h"
 #include "paimon/defs.h"
 #include "paimon/format/parquet/floating_point_predicate_utils.h"
@@ -187,6 +188,10 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
     const auto& literals = leaf_predicate->Literals();
     const auto& function = leaf_predicate->GetFunction();
     auto function_type = function.GetType();
+    if (GeospatialType::IsGeospatial(leaf_predicate->GetFieldType()) &&
+        function_type != Function::Type::IS_NULL && function_type != Function::Type::IS_NOT_NULL) {
+        return AlwaysTrue();
+    }
     if (FloatingPointPredicateUtils::IsType(leaf_predicate->GetFieldType()) &&
         FloatingPointPredicateUtils::IsComparison(function_type)) {
         return ConvertFloatingPointLeaf(leaf_predicate);

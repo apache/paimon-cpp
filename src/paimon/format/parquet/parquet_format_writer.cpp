@@ -32,6 +32,7 @@
 #include "arrow/util/base64.h"
 #include "arrow/util/key_value_metadata.h"
 #include "paimon/common/metrics/metrics_impl.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/arrow_output_stream_adapter.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -39,8 +40,10 @@
 #include "paimon/core/casting/casting_utils.h"
 #include "paimon/format/format_stats_extractor.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
+#include "paimon/format/parquet/parquet_schema_util.h"
 #include "paimon/format/parquet/parquet_stats_extractor.h"
 #include "parquet/arrow/writer.h"
+#include "parquet/file_writer.h"
 #include "parquet/metadata.h"
 #include "parquet/properties.h"
 
@@ -64,10 +67,22 @@ Result<std::unique_ptr<ParquetFormatWriter>> ParquetFormatWriter::Create(
     ::parquet::ArrowWriterProperties::Builder arrow_properties_builder;
     auto arrow_writer_properties =
         arrow_properties_builder.enable_deprecated_int96_timestamps()->build();
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-        std::unique_ptr<::parquet::arrow::FileWriter> file_writer,
-        ::parquet::arrow::FileWriter::Open(*schema, pool.get(), out, writer_properties,
-                                           arrow_writer_properties));
+    std::unique_ptr<::parquet::arrow::FileWriter> file_writer;
+    if (GeospatialType::ContainsGeospatial(schema->fields())) {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<::parquet::SchemaDescriptor> parquet_schema,
+            ToParquetSchemaWithGeospatial(*schema, *writer_properties, *arrow_writer_properties));
+        auto schema_node =
+            checked_pointer_cast<::parquet::schema::GroupNode>(parquet_schema->schema_root());
+        std::unique_ptr<::parquet::ParquetFileWriter> base_writer =
+            ::parquet::ParquetFileWriter::Open(out, schema_node, writer_properties);
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(::parquet::arrow::FileWriter::Make(
+            pool.get(), std::move(base_writer), schema, arrow_writer_properties, &file_writer));
+    } else {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            file_writer, ::parquet::arrow::FileWriter::Open(
+                             *schema, pool.get(), out, writer_properties, arrow_writer_properties));
+    }
     return std::unique_ptr<ParquetFormatWriter>(
         new ParquetFormatWriter(std::move(file_writer), out, schema, max_memory_use, pool));
 }
