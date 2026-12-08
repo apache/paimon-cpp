@@ -34,12 +34,13 @@ Result<std::shared_ptr<ScoredIndexResult<Bitmap>>> ScoredIndexResult<Bitmap>::Cr
     Bitmap row_positions, std::vector<float> scores, bool is_exact) {
     for (auto iter = row_positions.Begin(); iter != row_positions.End(); ++iter) {
         if (*iter < 0) {
-            return Status::Invalid("Index result returned a negative row position");
+            return Status::Invalid("Scored index result returned a negative row position");
         }
     }
     if (static_cast<size_t>(row_positions.Cardinality()) != scores.size()) {
-        return Status::Invalid(fmt::format("Vector search returned {} row positions but {} scores",
-                                           row_positions.Cardinality(), scores.size()));
+        return Status::Invalid(
+            fmt::format("Vector search or full-text search returned {} row positions but {} scores",
+                        row_positions.Cardinality(), scores.size()));
     }
     return std::shared_ptr<ScoredIndexResult<Bitmap>>(
         new ScoredIndexResult<Bitmap>(std::move(row_positions), std::move(scores), is_exact));

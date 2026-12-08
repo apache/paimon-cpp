@@ -57,7 +57,7 @@ TEST(FileIndexReaderWrapperTest, TestToGlobalIndexResult) {
             ++supplier_calls;
             return RoaringBitmap32::From({1, 4, 2147483647});
         };
-        auto file_result = std::make_shared<BitmapIndexResult>(bitmap_supplier);
+        auto file_result = std::make_shared<BitmapIndexResult>(bitmap_supplier, /*is_exact=*/false);
         ASSERT_OK_AND_ASSIGN(auto global_result,
                              FileIndexReaderWrapper::ToGlobalIndexResult(file_result));
         ASSERT_EQ(supplier_calls, 1);

@@ -27,9 +27,9 @@
 namespace paimon::test {
 
 TEST(ScoredFileIndexResultTest, TestCreate) {
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<ScoredFileIndexResult> result,
-        ScoredFileIndexResult::Create(RoaringBitmap32::From({2, 5}), {0.25f, 0.75f}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
+                         ScoredFileIndexResult::Create(RoaringBitmap32::From({2, 5}),
+                                                       {0.25f, 0.75f}, /*is_exact=*/false));
     EXPECT_FALSE(result->IsEmpty());
     EXPECT_EQ(RoaringBitmap32::From({2, 5}), result->GetRowPositions());
     EXPECT_EQ(std::vector<float>({0.25f, 0.75f}), result->GetScores());
@@ -38,24 +38,25 @@ TEST(ScoredFileIndexResultTest, TestCreate) {
     EXPECT_EQ("row positions: {2,5}, scores: {0.25,0.75}", result->ToString());
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> empty,
-                         ScoredFileIndexResult::Create(RoaringBitmap32(), {}));
+                         ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/false));
     EXPECT_TRUE(empty->IsEmpty());
     ASSERT_OK_AND_ASSIGN(remain, empty->IsRemain());
     EXPECT_FALSE(remain);
 }
 
 TEST(ScoredFileIndexResultTest, TestRejectMismatchedScores) {
-    ASSERT_NOK_WITH_MSG(ScoredFileIndexResult::Create(RoaringBitmap32::From({1, 3}), {0.5f}),
-                        "2 row positions but 1 scores");
+    ASSERT_NOK_WITH_MSG(
+        ScoredFileIndexResult::Create(RoaringBitmap32::From({1, 3}), {0.5f}, /*is_exact=*/false),
+        "2 row positions but 1 scores");
     ASSERT_NOK_WITH_MSG(
         ScoredFileIndexResult::Create(RoaringBitmap32::From({1, 3}), {0.5f}, /*is_exact=*/true),
         "2 row positions but 1 scores");
 }
 
 TEST(ScoredFileIndexResultTest, TestExactnessDoesNotMutateScoresOrSources) {
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<ScoredFileIndexResult> candidate,
-        ScoredFileIndexResult::Create(RoaringBitmap32::From({2, 5}), {0.25f, 0.75f}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> candidate,
+                         ScoredFileIndexResult::Create(RoaringBitmap32::From({2, 5}),
+                                                       {0.25f, 0.75f}, /*is_exact=*/false));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<ScoredFileIndexResult> exact,
         ScoredFileIndexResult::Create(RoaringBitmap32::From({2, 5}), {0.25f, 0.75f},

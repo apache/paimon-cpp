@@ -488,7 +488,8 @@ TEST_F(PreciseRealtimeIndexReadTest, PinnedSegmentsContributeToGlobalTopK) {
 }
 
 TEST_F(PreciseRealtimeIndexReadTest, RejectsMisalignedScores) {
-    ASSERT_NOK_WITH_MSG(ScoredRealtimeIndexResult::Create(RoaringBitmap64::From({10, 20}), {1.0f}),
+    ASSERT_NOK_WITH_MSG(ScoredRealtimeIndexResult::Create(RoaringBitmap64::From({10, 20}), {1.0f},
+                                                          /*is_exact=*/false),
                         "2 row positions but 1 scores");
 }
 

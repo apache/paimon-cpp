@@ -34,7 +34,7 @@ class PAIMON_EXPORT ScoredIndexResult : public IndexResult<Bitmap> {
  public:
     static Result<std::shared_ptr<ScoredIndexResult<Bitmap>>> Create(Bitmap rows,
                                                                      std::vector<float> scores,
-                                                                     bool is_exact = false);
+                                                                     bool is_exact);
 
     bool IsEmpty() const {
         return row_positions_.IsEmpty();

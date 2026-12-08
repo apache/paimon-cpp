@@ -33,7 +33,8 @@ class BitmapIndexResultTest : public ::testing::Test {
 
     std::shared_ptr<BitmapIndexResult> CreateResult(const std::vector<int32_t>& values) const {
         return std::make_shared<BitmapIndexResult>(
-            [=]() -> Result<RoaringBitmap32> { return RoaringBitmap32::From(values); });
+            [=]() -> Result<RoaringBitmap32> { return RoaringBitmap32::From(values); },
+            /*is_exact=*/false);
     }
 
     void CheckResult(const std::shared_ptr<FileIndexResult>& result,

@@ -35,7 +35,7 @@ class PAIMON_EXPORT BitmapResult : public IndexResult<Bitmap> {
     /// Construct a materialized result, rejecting negative row positions.
     static Result<std::shared_ptr<BitmapResult<Bitmap>>> Create(Bitmap rows, bool is_exact);
 
-    explicit BitmapResult(BitmapSupplier bitmap_supplier, bool is_exact = false);
+    BitmapResult(BitmapSupplier bitmap_supplier, bool is_exact);
 
     Result<bool> IsRemain() const override;
 
