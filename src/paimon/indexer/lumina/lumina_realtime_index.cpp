@@ -170,7 +170,7 @@ Result<std::shared_ptr<ScoredRealtimeIndexResult>> LuminaRealtimeIndexReader::Vi
         ::lumina::api::SearchOptions options,
         LuminaIndexOptions::CreateSearchOptions(*vector_search, index_->index_info_));
     if (offset_range_.Empty()) {
-        return ScoredRealtimeIndexResult::Create(RoaringBitmap64(), {});
+        return ScoredRealtimeIndexResult::Create(RoaringBitmap64(), {}, /*is_exact=*/true);
     }
     auto filter = [range = offset_range_,
                    user_filter = vector_search->pre_filter](::lumina::core::vector_id_t offset) {
@@ -203,7 +203,8 @@ Result<std::shared_ptr<ScoredRealtimeIndexResult>> LuminaRealtimeIndexReader::Vi
         scores.push_back(hit.distance);
         previous = offset;
     }
-    return ScoredRealtimeIndexResult::Create(std::move(offsets), std::move(scores));
+    return ScoredRealtimeIndexResult::Create(std::move(offsets), std::move(scores),
+                                             /*is_exact=*/true);
 }
 
 // TODO(xinyu.lxy): Dump the memory index with offset-to-(file, row-id) remapping when Lumina

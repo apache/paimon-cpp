@@ -123,6 +123,7 @@ TEST(LuminaFileIndexTest, RoundTripUsesFileLocalRowPositions) {
         std::map<std::string, std::string>{});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
                          reader->VisitVectorSearch(search));
+    EXPECT_TRUE(result->IsExact());
     EXPECT_EQ(RoaringBitmap32::From({2}), result->GetRowPositions());
     ASSERT_EQ(1, result->GetScores().size());
     EXPECT_FLOAT_EQ(0.0f, result->GetScores()[0]);
