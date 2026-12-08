@@ -19,30 +19,29 @@
 # plus cbindgen required by Lance.
 #
 # The dev container (see .devcontainer/) already has these preinstalled;
-# this script is for the GitHub Actions runners and is called before ci/scripts/build_paimon.sh.
+# CI runners use this script before building Paimon.
 #
 # Idempotent: a second invocation is a no-op when the tools already exist.
 
-set -eux
+set -euo pipefail
 
-RUSTUP_VERSION=${RUSTUP_VERSION:-1.29.0}
+export RUSTUP_VERSION=${RUSTUP_VERSION:-1.29.0}
 RUST_VERSION=1.100.0
 CBINDGEN_VERSION=${CBINDGEN_VERSION:-0.29.2}
 PROTOC_VERSION=27.4
 
-# Install rustup + default toolchain if cargo isn't on PATH yet.
-if ! command -v cargo >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal --no-modify-path
+# Use the rustup shims under the CI job's CARGO_HOME.
+cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+export PATH="${cargo_bin}:${PATH}"
+echo "${cargo_bin}" >> "${GITHUB_PATH:-/dev/null}" || true
+
+if [[ ! -x "${cargo_bin}/rustup" ]]; then
+    curl --proto '=https' --tlsv1.2 -sSf --retry 2 --connect-timeout 15 --max-time 60 \
+        https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
 fi
 
-# Export for the remainder of the CI job.
-export PATH="${HOME}/.cargo/bin:${PATH}"
-echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH:-/dev/null}" || true
-
-rustup toolchain install "${RUST_VERSION}" --profile minimal
+rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt --component clippy
 rustup default "${RUST_VERSION}"
-rustup component add --toolchain "${RUST_VERSION}" rustfmt clippy
 
 export RUSTUP_TOOLCHAIN="${RUST_VERSION}" RUSTUP_AUTO_INSTALL=0
 printf 'RUSTUP_TOOLCHAIN=%s\nRUSTUP_AUTO_INSTALL=0\n' "${RUST_VERSION}" >> "${GITHUB_ENV:-/dev/null}"
