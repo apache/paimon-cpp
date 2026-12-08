@@ -54,6 +54,7 @@ class ResolvingFileSystem : public FileSystem {
     Status ListFileStatus(const std::string& path,
                           std::vector<FileStatus>* file_status_list) const override;
     Result<bool> Exists(const std::string& path) const override;
+    Status OverwriteHintFile(const std::string& path, const std::string& content) override;
 
  private:
     Result<std::shared_ptr<FileSystem>> GetRealFileSystem(const std::string& uri) const;
