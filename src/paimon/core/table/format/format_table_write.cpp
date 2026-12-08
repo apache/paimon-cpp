@@ -217,7 +217,7 @@ Result<std::unique_ptr<FormatTableWrite>> FormatTableWrite::Create(
     PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options,
                            CoreOptions::FromMap(table->Options(), table->GetFileSystem()));
 
-    // parquet and orc record their compression inside the file, so the name keeps the plain
+    // parquet, orc and nimble record their compression inside the file, so the name keeps the plain
     // `.parquet` unless `file.suffix.include.compression` asks for `data-<uuid>-0.snappy.parquet`.
     const std::string compression_extension = CompressionFileExtension(impl->file_compression);
     std::string extension = impl->format_identifier;

@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <limits>
+#include <random>
 #include <set>
 
 #include "arrow/compute/api.h"
@@ -234,6 +235,34 @@ class PrefetchFileBatchReaderImplTest : public ::testing::Test,
         return array;
     }
 
+    /// Like PrepareArray(), with random values that compress poorly, for files larger than what a
+    /// reader reads of their end when it opens them.
+    std::shared_ptr<arrow::Array> PrepareRandomArray(int32_t length) {
+        arrow::StructBuilder struct_builder(
+            data_type_, arrow::default_memory_pool(),
+            {std::make_shared<arrow::StringBuilder>(), std::make_shared<arrow::Int64Builder>(),
+             std::make_shared<arrow::BooleanBuilder>()});
+        auto string_builder = checked_cast<arrow::StringBuilder*>(struct_builder.field_builder(0));
+        auto big_int_builder = checked_cast<arrow::Int64Builder*>(struct_builder.field_builder(1));
+        auto bool_builder = checked_cast<arrow::BooleanBuilder*>(struct_builder.field_builder(2));
+        static constexpr char kAlphabet[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::mt19937_64 random(42);
+        for (int32_t i = 0; i < length; ++i) {
+            std::string value(48, ' ');
+            for (char& c : value) {
+                c = kAlphabet[random() % 64];
+            }
+            EXPECT_TRUE(struct_builder.Append().ok());
+            EXPECT_TRUE(string_builder->Append(value).ok());
+            EXPECT_TRUE(big_int_builder->Append(static_cast<int64_t>(random())).ok());
+            EXPECT_TRUE(bool_builder->Append(random() % 2 == 0).ok());
+        }
+        std::shared_ptr<arrow::Array> array;
+        EXPECT_TRUE(struct_builder.Finish(&array).ok());
+        return array;
+    }
+
     void PrepareTestData(const std::string& file_format_str,
                          const std::shared_ptr<arrow::Array>& array, int32_t stripe_row_count,
                          int32_t row_index_stride) const {
@@ -247,7 +276,8 @@ class PrefetchFileBatchReaderImplTest : public ::testing::Test,
             FileFormatFactory::Get(
                 file_format_str,
                 {{"parquet.write.max-row-group-length", std::to_string(row_index_stride)},
-                 {"orc.row.index.stride", std::to_string(row_index_stride)}}));
+                 {"orc.row.index.stride", std::to_string(row_index_stride)},
+                 {"nimble.write.stripe-max-rows", std::to_string(row_index_stride)}}));
 
         ASSERT_OK_AND_ASSIGN(auto writer_builder,
                              file_format->CreateWriterBuilder(&c_schema, 1024));
@@ -376,6 +406,10 @@ std::vector<TestParam> PrepareTestParam() {
 #ifdef PAIMON_ENABLE_ORC
     values.emplace_back(TestParam{"orc", /*read_ahead_cache_enabled=*/true});
     values.emplace_back(TestParam{"orc", /*read_ahead_cache_enabled=*/false});
+#endif
+#ifdef PAIMON_ENABLE_NIMBLE
+    values.emplace_back(TestParam{"nimble", /*read_ahead_cache_enabled=*/true});
+    values.emplace_back(TestParam{"nimble", /*read_ahead_cache_enabled=*/false});
 #endif
     return values;
 }
@@ -1277,6 +1311,16 @@ TEST_P(PrefetchFileBatchReaderImplTest, TestPrefetchWithPredicatePushdownWithCom
                          metrics->GetCounter(PrefetchIoMetrics::ASYNC_PHYSICAL_BYTES));
     ASSERT_GT(sync_requests + async_requests, 0);
     ASSERT_GT(sync_physical_bytes + async_physical_bytes, 0);
+    if (file_format == "nimble") {
+        // The counters of the three readers are summed, and each counts only the stripe of its
+        // read range, so the file's three stripes and the two left after pruning count once.
+        ASSERT_OK_AND_ASSIGN(uint64_t stripes_total,
+                             metrics->GetCounter("nimble.read.stripes.total"));
+        ASSERT_EQ(stripes_total, 3);
+        ASSERT_OK_AND_ASSIGN(uint64_t stripes_after_filter,
+                             metrics->GetCounter("nimble.read.stripes.after-filter"));
+        ASSERT_EQ(stripes_after_filter, 2);
+    }
 }
 
 /// There are three stripes: [0,30), [30,60), [60,90). Each stripe has 3 row groups.
@@ -1470,10 +1514,17 @@ TEST_P(PrefetchFileBatchReaderImplTest, TestWarmupLevelRaw) {
     // The decoder never started, so no decode thread exists and no batch has been produced yet.
     ASSERT_FALSE(DecodeThreadStarted(reader.get()));
     if (read_ahead_cache_enabled) {
-        // The cache was warmed synchronously on the caller's thread, so prefetch IO was issued.
+        // The cache was warmed synchronously on the caller's thread, so prefetch IO was issued -
+        // except for Nimble, whose reader already holds a file this small: it reads the end of a
+        // file when it opens it and asks the cache for nothing it holds.
+        // TestNimbleWarmupFetchesDataBeyondTheTail covers a larger Nimble file.
         ASSERT_OK_AND_ASSIGN(uint64_t io_count,
                              metrics->GetCounter(ReadAheadCacheMetrics::IO_COUNT));
-        ASSERT_GT(io_count, 0);
+        if (file_format == "nimble") {
+            ASSERT_EQ(io_count, 0);
+        } else {
+            ASSERT_GT(io_count, 0);
+        }
     }
     ASSERT_OK_AND_ASSIGN(uint64_t produced_batches,
                          metrics->GetCounter(PrefetchMetrics::PRODUCED_BATCHES));
@@ -1494,6 +1545,10 @@ TEST_P(PrefetchFileBatchReaderImplTest, TestWarmupCacheRearmsForNewReadRangeGene
     auto [file_format, read_ahead_cache_enabled] = GetParam();
     if (!read_ahead_cache_enabled) {
         GTEST_SKIP() << "there is no read-ahead cache to rearm";
+    }
+    if (file_format == "nimble") {
+        GTEST_SKIP() << "a Nimble reader holds a file this small from opening it, so no warmup "
+                        "issues IO; TestNimbleWarmupFetchesDataBeyondTheTail covers Nimble";
     }
     auto data_array = PrepareArray(90);
     PrepareTestData(file_format, data_array, /*stripe_row_count=*/30, /*row_index_stride=*/10);
@@ -1525,6 +1580,99 @@ TEST_P(PrefetchFileBatchReaderImplTest, TestWarmupCacheRearmsForNewReadRangeGene
     auto expected_array = std::make_shared<arrow::ChunkedArray>(data_array);
     ASSERT_TRUE(expected_array->Equals(array_and_row_ids.first));
 }
+
+#ifdef PAIMON_ENABLE_NIMBLE
+// A Nimble reader reads the end of a file, 64 KiB and the metadata sections, when it opens it and
+// pre-buffers only what that does not cover. In a file whose data runs well past it, a RAW warmup
+// fetches the stripes of every parallel reader through the shared cache, and each new read-range
+// generation warms again.
+TEST_F(PrefetchFileBatchReaderImplTest, TestNimbleWarmupFetchesDataBeyondTheTail) {
+    auto data_array = PrepareRandomArray(60000);
+    PrepareTestData("nimble", data_array, /*stripe_row_count=*/20000, /*row_index_stride=*/20000);
+    auto schema = arrow::schema(fields_);
+    auto reader = PreparePrefetchReader("nimble", schema.get(), /*predicate=*/nullptr,
+                                        /*selection_bitmap=*/std::nullopt, /*batch_size=*/1024,
+                                        /*prefetch_max_parallel_num=*/3,
+                                        /*read_ahead_cache_enabled=*/true, WarmupLevel::RAW);
+
+    ASSERT_OK(reader->RefreshReadRanges());
+    reader->Warmup();
+    ASSERT_OK_AND_ASSIGN(uint64_t first_io_count,
+                         reader->GetReaderMetrics()->GetCounter(ReadAheadCacheMetrics::IO_COUNT));
+    ASSERT_GT(first_io_count, 0);
+
+    ASSERT_OK(reader->RefreshReadRanges());
+    ASSERT_OK_AND_ASSIGN(uint64_t reset_io_count,
+                         reader->GetReaderMetrics()->GetCounter(ReadAheadCacheMetrics::IO_COUNT));
+    ASSERT_EQ(reset_io_count, 0);
+    reader->Warmup();
+    ASSERT_OK_AND_ASSIGN(uint64_t second_io_count,
+                         reader->GetReaderMetrics()->GetCounter(ReadAheadCacheMetrics::IO_COUNT));
+    ASSERT_GT(second_io_count, 0);
+
+    ASSERT_OK_AND_ASSIGN(auto array_and_row_ids, CollectResultAndRowIds(reader.get()));
+    auto expected_array = std::make_shared<arrow::ChunkedArray>(data_array);
+    ASSERT_TRUE(expected_array->Equals(array_and_row_ids.first));
+}
+
+// The stripe counters of a Nimble file are the file's whatever the parallelism. The prefetch reader
+// drops the read ranges a selection bitmap leaves no row in before splitting the rest between its
+// readers, so no reader holds the stripes it dropped, and they still count towards the total, also
+// when the bitmap selects no row and every reader is left without a range.
+TEST_F(PrefetchFileBatchReaderImplTest, TestNimbleStripeCountersWithSelectionBitmap) {
+    auto data_array = PrepareArray(90);
+    PrepareTestData("nimble", data_array, /*stripe_row_count=*/30, /*row_index_stride=*/30);
+    auto schema = arrow::schema(fields_);
+    struct Case {
+        std::string name;
+        RoaringBitmap32 bitmap;
+        /// The first selected row and the number of rows, which the bitmap selects contiguously.
+        int64_t first_row;
+        int64_t rows;
+        uint64_t stripes_after_filter;
+    };
+    std::vector<Case> cases;
+    // No row of the stripes [0,30), [30,60), [60,90).
+    cases.push_back({"empty", RoaringBitmap32(), 0, 0, 0});
+    // One row of the middle stripe.
+    RoaringBitmap32 partial;
+    partial.Add(45);
+    cases.push_back({"partial", partial, 45, 1, 1});
+    RoaringBitmap32 full;
+    full.AddRange(0, 90);
+    cases.push_back({"full", full, 0, 90, 3});
+    for (const Case& test_case : cases) {
+        // Two readers leave one without a stripe, and three give each a stripe the bitmap may drop.
+        for (int32_t prefetch_max_parallel_num : {2, 3}) {
+            SCOPED_TRACE(test_case.name + ", parallelism " +
+                         std::to_string(prefetch_max_parallel_num));
+            auto reader = PreparePrefetchReader(
+                "nimble", schema.get(), /*predicate=*/nullptr, test_case.bitmap,
+                /*batch_size=*/10, prefetch_max_parallel_num,
+                /*read_ahead_cache_enabled=*/true, WarmupLevel::DECODED);
+            ASSERT_OK_AND_ASSIGN(auto array_and_row_ids, CollectResultAndRowIds(reader.get()));
+            if (test_case.rows == 0) {
+                ASSERT_EQ(nullptr, array_and_row_ids.first);
+                ASSERT_TRUE(array_and_row_ids.second.empty());
+            } else {
+                auto expected_array = std::make_shared<arrow::ChunkedArray>(
+                    data_array->Slice(test_case.first_row, test_case.rows));
+                ASSERT_TRUE(expected_array->Equals(array_and_row_ids.first));
+                ASSERT_EQ(static_cast<uint64_t>(test_case.first_row + test_case.rows - 1),
+                          array_and_row_ids.second.back());
+            }
+
+            std::shared_ptr<Metrics> metrics = reader->GetReaderMetrics();
+            ASSERT_OK_AND_ASSIGN(uint64_t stripes_total,
+                                 metrics->GetCounter("nimble.read.stripes.total"));
+            ASSERT_EQ(stripes_total, 3);
+            ASSERT_OK_AND_ASSIGN(uint64_t stripes_after_filter,
+                                 metrics->GetCounter("nimble.read.stripes.after-filter"));
+            ASSERT_EQ(stripes_after_filter, test_case.stripes_after_filter);
+        }
+    }
+}
+#endif
 
 // WarmupLevel::DECODED (the default) starts the background decode loop during Warmup(). Reading
 // returns every row and reports produced batches, matching the behavior from before warmup levels

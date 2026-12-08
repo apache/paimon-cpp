@@ -60,6 +60,7 @@ class PAIMON_EXPORT FormatTable : public Table {
     enum class Format {
         PARQUET,
         ORC,
+        NIMBLE,
     };
 
     /// Parses the `file.format` option, case-insensitively. A format this library has no reader

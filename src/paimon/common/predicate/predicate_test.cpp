@@ -638,6 +638,9 @@ TEST_F(PredicateTest, TestIsNull) {
     // with stats
     ASSERT_FALSE(StatsCheck(*predicate, 3ll, {FieldStats(6ll, 7ll, 0ll)}));
     ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(5ll, 7ll, 1ll)}));
+    // A known null count prunes without bounds.
+    ASSERT_FALSE(StatsCheck(*predicate, 3ll, {FieldStats(std::nullopt, std::nullopt, 0ll)}));
+    ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(std::nullopt, std::nullopt, 2ll)}));
 }
 
 TEST_F(PredicateTest, TestIsNotNull) {
@@ -668,7 +671,9 @@ TEST_F(PredicateTest, TestIsNotNull) {
     // with stats
     ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(6ll, 7ll, 0ll)}));
     ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(5ll, 7ll, 1ll)}));
+    // A known null count prunes without bounds.
     ASSERT_FALSE(StatsCheck(*predicate, 3ll, {FieldStats(std::nullopt, std::nullopt, 3ll)}));
+    ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(std::nullopt, std::nullopt, 1ll)}));
 }
 
 TEST_F(PredicateTest, TestIn) {

@@ -35,9 +35,12 @@ class BenchmarkHelpers {
  public:
     using ReadOnceFn = std::function<Result<int64_t>()>;
     using SkipFn = void (*)(::benchmark::State&, const std::string&);
+    using FailFn = void (*)(::benchmark::State&, const std::string&);
 
-    static bool ValidateFileFormatOrSkip(::benchmark::State& state, const std::string& file_format,
-                                         bool is_supported, SkipFn skip);
+    /// Fails the run when the table file format is not in this build: the format is only ever
+    /// one the caller asked for, so measuring nothing must not pass as success.
+    static bool ValidateFileFormatOrFail(::benchmark::State& state, const std::string& file_format,
+                                         bool is_supported, FailFn fail);
 
     static bool ValidateSourcePresenceOrSkip(::benchmark::State& state,
                                              const std::string& source_path,

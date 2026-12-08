@@ -190,6 +190,8 @@ minimum for each enabled component.
 * ``-DPAIMON_ENABLE_VORTEX=ON``: Vortex file format support. Requires Rust 1.95
   or newer. The upstream toolchain file defaults rustup builds to Rust 1.99.1.
   To use another compatible version, set ``RUSTUP_TOOLCHAIN`` before building.
+* ``-DPAIMON_ENABLE_NIMBLE=ON``: Nimble file format support, implemented natively in C++
+  and compatible with the reference Nimble implementation. It needs no extra toolchain.
 * ``-DPAIMON_ENABLE_JINDO=ON``: Support for Alibaba Jindo filesystems
 * ``-DPAIMON_ENABLE_OSS=ON``: Support for Alibaba Cloud OSS through OSS SDK V2
 * ``-DPAIMON_ENABLE_S3=ON``: Support for Amazon S3-compatible filesystems

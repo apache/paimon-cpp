@@ -43,6 +43,14 @@ if(UNIX AND NOT APPLE)
     endif()
 endif()
 
+# Formats only the table-level benchmark reaches through file.format. The format benchmarks link
+# their own plugin, which must not be linked twice.
+set(PAIMON_READ_WRITE_BENCHMARK_FORMAT_LIBS)
+if(PAIMON_ENABLE_NIMBLE)
+    list(APPEND PAIMON_READ_WRITE_BENCHMARK_FORMAT_LIBS
+         ${PAIMON_NIMBLE_FILE_FORMAT_STATIC_LINK_LIBS})
+endif()
+
 if(PAIMON_BUILD_BENCHMARKS)
     if(PAIMON_ENABLE_ORC)
         add_paimon_benchmark(sequential_reader_benchmark
@@ -76,12 +84,26 @@ if(PAIMON_BUILD_BENCHMARKS)
                          arrow
                          parquet
                          ${PAIMON_BENCHMARK_STATIC_LINK_LIBS}
+                         ${PAIMON_READ_WRITE_BENCHMARK_FORMAT_LIBS}
                          test_utils_static
                          Threads::Threads
                          ${PAIMON_BENCHMARK_PLATFORM_LINK_LIBS}
                          ${PAIMON_BENCHMARK_LINK_TOOLCHAIN}
                          EXTRA_INCLUDES
                          ${CMAKE_SOURCE_DIR})
+
+    if(PAIMON_BUILD_TESTS)
+        # A table file format this build lacks fails the run with exit code 1 and names the
+        # format, rather than skipping every case and exiting 0. No source file is needed: the
+        # format is checked first.
+        add_test(NAME paimon-read-write-benchmark-unsupported-format
+                 COMMAND sh -c
+                         "out=$(\"$0\" --paimon_option=file.format:unsupported --benchmark_filter=BM_Write 2>&1); code=$?; printf '%s\\n' \"$out\"; test \"$code\" -eq 1 && printf '%s\\n' \"$out\" | grep -q 'file format is not supported in this build: unsupported'"
+                         $<TARGET_FILE:paimon-read-write-benchmark>)
+        set_property(TEST paimon-read-write-benchmark-unsupported-format
+                     APPEND
+                     PROPERTY LABELS "benchmark;paimon-benchmarks")
+    endif()
 
     add_paimon_benchmark(parquet_format_benchmark
                          SOURCES
@@ -96,6 +118,22 @@ if(PAIMON_BUILD_BENCHMARKS)
                          ${PAIMON_BENCHMARK_LINK_TOOLCHAIN}
                          EXTRA_INCLUDES
                          ${CMAKE_SOURCE_DIR})
+
+    if(PAIMON_ENABLE_NIMBLE)
+        add_paimon_benchmark(nimble_format_benchmark
+                             SOURCES
+                             nimble_format_benchmark.cpp
+                             STATIC_LINK_LIBS
+                             arrow
+                             ${PAIMON_BENCHMARK_STATIC_LINK_LIBS}
+                             ${PAIMON_NIMBLE_FILE_FORMAT_STATIC_LINK_LIBS}
+                             test_utils_static
+                             Threads::Threads
+                             ${PAIMON_BENCHMARK_PLATFORM_LINK_LIBS}
+                             ${PAIMON_BENCHMARK_LINK_TOOLCHAIN}
+                             EXTRA_INCLUDES
+                             ${CMAKE_SOURCE_DIR})
+    endif()
 endif()
 
 if(PAIMON_BUILD_TESTS)
@@ -122,4 +160,20 @@ if(PAIMON_BUILD_TESTS)
                     ${PAIMON_BENCHMARK_STATIC_LINK_LIBS}
                     test_utils_static
                     ${GTEST_LINK_TOOLCHAIN})
+
+    if(PAIMON_ENABLE_NIMBLE)
+        # Guards the format-layer assumptions nimble_format_benchmark.cpp is built on, linking the
+        # same libraries as the benchmark itself.
+        add_paimon_test(nimble_format_benchmark_test
+                        SOURCES
+                        nimble_format_benchmark_test.cpp
+                        EXTRA_INCLUDES
+                        ${CMAKE_SOURCE_DIR}
+                        STATIC_LINK_LIBS
+                        arrow
+                        ${PAIMON_BENCHMARK_STATIC_LINK_LIBS}
+                        ${PAIMON_NIMBLE_FILE_FORMAT_STATIC_LINK_LIBS}
+                        test_utils_static
+                        ${GTEST_LINK_TOOLCHAIN})
+    endif()
 endif()

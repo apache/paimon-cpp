@@ -76,7 +76,13 @@ class LeafPredicateImpl : public LeafPredicate, public PredicateFilter {
         std::optional<int64_t> null_count = null_counts.IsNullAt(field_index_)
                                                 ? std::optional<int64_t>()
                                                 : null_counts.GetLong(field_index_);
-        if (null_count == std::nullopt || row_count != null_count.value()) {
+        // IS NULL and IS NOT NULL test only the row and null counts, so a known null count prunes
+        // without bounds, such as for a column whose format records none.
+        const Function::Type type = leaf_function_.GetType();
+        const bool tests_null_count_only =
+            type == Function::Type::IS_NULL || type == Function::Type::IS_NOT_NULL;
+        if (!tests_null_count_only &&
+            (null_count == std::nullopt || row_count != null_count.value())) {
             // not all null
             // min or max is null
             // unknown stats

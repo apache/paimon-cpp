@@ -575,7 +575,7 @@ Result<int64_t> WriteParquetFile(const std::shared_ptr<FileSystem>& fs, const st
 struct ReadStats {
     int64_t rows = 0;
     double first_batch_ns = 0;
-    int64_t peak_memory_bytes = 0;
+    int64_t peak_arrow_memory_bytes = 0;
     // Reader-side counterpart of file size: makes pruning and skipping visible apart from CPU.
     uint64_t storage_bytes = 0;
     // Without these a filtered case shows only that it got faster, not that pruning is why.
@@ -647,7 +647,7 @@ Result<ReadStats> ReadParquetFile(const std::shared_ptr<FileSystem>& fs, const s
                            ReadCounter(metrics, paimon::parquet::ParquetMetrics::READ_BATCH_COUNT));
     reader->Close();
     stats.storage_bytes = storage_read_bytes->load();
-    stats.peak_memory_bytes = read_pool->max_memory();
+    stats.peak_arrow_memory_bytes = read_pool->max_memory();
     return stats;
 }
 
@@ -1214,7 +1214,7 @@ void RunReadBenchmark(::benchmark::State& state, const ReadFixture& fixture,
 
     ReadStats stats;
     double first_batch_ns = 0;
-    int64_t peak_memory_bytes = 0;
+    int64_t peak_arrow_memory_bytes = 0;
     Timer timer;
     for (auto _ : state) {
         Result<ReadStats> result =
@@ -1225,7 +1225,7 @@ void RunReadBenchmark(::benchmark::State& state, const ReadFixture& fixture,
         }
         stats = result.value();
         first_batch_ns += stats.first_batch_ns;
-        peak_memory_bytes = std::max(peak_memory_bytes, stats.peak_memory_bytes);
+        peak_arrow_memory_bytes = std::max(peak_arrow_memory_bytes, stats.peak_arrow_memory_bytes);
     }
     if (stats.rows < expected.min || stats.rows > expected.max) {
         FailBenchmark(state, Status::Invalid("read " + std::to_string(stats.rows) +
@@ -1257,8 +1257,8 @@ void RunReadBenchmark(::benchmark::State& state, const ReadFixture& fixture,
     state.counters["batches"] = ::benchmark::Counter(static_cast<double>(stats.batches));
     state.counters["first_batch_ns"] =
         ::benchmark::Counter(first_batch_ns / static_cast<double>(state.iterations()));
-    state.counters["peak_memory_bytes"] =
-        ::benchmark::Counter(static_cast<double>(peak_memory_bytes));
+    state.counters["peak_arrow_memory_bytes"] =
+        ::benchmark::Counter(static_cast<double>(peak_arrow_memory_bytes));
 }
 
 // Sparse lookup into a large row group of 1 KiB values. Page size controls how much
@@ -1392,6 +1392,29 @@ void BM_ParquetRead_SkipHeavy(::benchmark::State& state) {
     state.counters["selected_rows"] = ::benchmark::Counter(static_cast<double>(selected));
     RunReadBenchmark(state, FlatFixture(), FlatSchema(), /*predicate=*/nullptr, bitmap,
                      /*options=*/{}, kReadBatchSize, RowExpectation{selected, kRowsPerFile});
+}
+
+// arg: whole row groups selected out of the four of the file, spread evenly: 1 selects the
+// first, 2 the first and third, 4 all of them. The paired counterpart of
+// BM_NimbleRead_GroupSelection, whose stripes are the same 25'000 rows: both formats then read the
+// same groups and return the same rows, so their times compare the same work, unlike
+// BM_ParquetRead_SkipHeavy, where Parquet returns the pages of the selected rows and Nimble the
+// selected rows alone.
+void BM_ParquetRead_GroupSelection(::benchmark::State& state) {
+    const int64_t groups = state.range(0);
+    constexpr int64_t kGroups = kRowsPerFile / kRowGroupLength;
+    RoaringBitmap32 bitmap;
+    for (int64_t group = 0; group < kGroups; ++group) {
+        if ((group * groups) % kGroups != 0) {
+            continue;
+        }
+        bitmap.AddRange(static_cast<int32_t>(group * kRowGroupLength),
+                        static_cast<int32_t>((group + 1) * kRowGroupLength));
+    }
+    const int64_t selected = bitmap.Cardinality();
+    state.counters["selected_rows"] = ::benchmark::Counter(static_cast<double>(selected));
+    RunReadBenchmark(state, FlatFixture(), FlatSchema(), /*predicate=*/nullptr, bitmap,
+                     /*options=*/{}, kReadBatchSize, RowExpectation{selected, selected});
 }
 
 // arg: percentage of nulls, the read side of BM_ParquetWrite_Nulls: definition levels have to be
@@ -1644,6 +1667,13 @@ BENCHMARK(BM_ParquetRead_FilteredBatchSize)
     ->Args({1024, 0})
     ->Args({4096, 1})
     ->Args({4096, 0})
+    ->Unit(benchmark::kMillisecond)
+    ->UseRealTime();
+BENCHMARK(BM_ParquetRead_GroupSelection)
+    ->ArgName("groups")
+    ->Arg(1)
+    ->Arg(2)
+    ->Arg(4)
     ->Unit(benchmark::kMillisecond)
     ->UseRealTime();
 BENCHMARK(BM_ParquetRead_SkipHeavy)

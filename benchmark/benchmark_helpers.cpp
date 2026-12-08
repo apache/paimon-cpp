@@ -26,11 +26,11 @@
 
 namespace paimon::benchmark {
 
-bool BenchmarkHelpers::ValidateFileFormatOrSkip(::benchmark::State& state,
+bool BenchmarkHelpers::ValidateFileFormatOrFail(::benchmark::State& state,
                                                 const std::string& file_format, bool is_supported,
-                                                SkipFn skip) {
+                                                FailFn fail) {
     if (!is_supported) {
-        skip(state, fmt::format("file format is not supported in this build: {}", file_format));
+        fail(state, fmt::format("file format is not supported in this build: {}", file_format));
         return false;
     }
     return true;
