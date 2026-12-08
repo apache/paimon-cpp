@@ -48,6 +48,7 @@
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/common/utils/math.h"
 #include "paimon/common/utils/options_utils.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/common/utils/string_utils.h"
@@ -296,6 +297,23 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
 
         PAIMON_ASSIGN_OR_RAISE(::parquet::ArrowReaderProperties arrow_reader_properties,
                                CreateArrowReaderProperties(pool, options, batch_size, hints));
+        PAIMON_ASSIGN_OR_RAISE(int64_t prefetch_budget,
+                               OptionsUtils::GetValueFromMap<int64_t>(
+                                   options, PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT,
+                                   DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT));
+        PAIMON_RETURN_NOT_OK(
+            ValidateValueNonNegative(prefetch_budget, PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT));
+        PAIMON_ASSIGN_OR_RAISE(int64_t prefetch_row_groups,
+                               OptionsUtils::GetValueFromMap<int64_t>(
+                                   options, PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS,
+                                   DEFAULT_PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS));
+        PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(
+            prefetch_row_groups, PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS));
+        if (!arrow_reader_properties.pre_buffer()) {
+            prefetch_budget = 0;
+        }
+        // Keep Arrow from pre-buffering outside the wrapper's window.
+        arrow_reader_properties.set_pre_buffer(false);
 
         ::parquet::arrow::FileReaderBuilder file_reader_builder;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(
@@ -322,7 +340,8 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileReaderWrapper> reader,
             FileReaderWrapper::Create(std::move(file_reader), static_cast<int64_t>(batch_size),
-                                      enable_offset_index_cache, pool));
+                                      enable_offset_index_cache, prefetch_budget,
+                                      prefetch_row_groups, pool));
         // Arrow silently ignores set_read_dictionary for leaves it cannot read as dictionaries,
         // so take the columns it really emits that way from the schema it just derived.
         std::set<std::string> dictionary_fields;
@@ -464,7 +483,8 @@ Status ParquetFileBatchReader::SetReadSchema(
                              target_row_groups.size());
 
         PAIMON_RETURN_NOT_OK(UpdateAllTargetRowRanges(target_row_groups));
-        PAIMON_RETURN_NOT_OK(reader_->PrepareForReadingLazy(target_row_groups, column_indices));
+        PAIMON_RETURN_NOT_OK(reader_->PrepareForReadingLazy(std::move(target_row_groups),
+                                                            std::move(column_indices)));
         PAIMON_RETURN_NOT_OK(reader_->ApplyReadRanges(read_ranges_));
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("ParquetFileBatchReader::SetReadSchema")

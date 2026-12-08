@@ -41,8 +41,8 @@ Description
 - It runs as an independent task: construct a ``CleanContext`` and
   launch an ``OrphanFilesCleaner``.
 - It covers table-local index manifests and payloads as well as data files,
-  preserving files referenced by retained snapshots. It does not enumerate a
-  potentially shared ``global-index.external-path``.
+  preserving files referenced by retained snapshots. It does not enumerate
+  potentially shared ``global-index.external-path`` or ``global-index.external-paths`` roots.
 - Tables with tags or branches, or snapshots with a changelog manifest list,
   are rejected with ``NotImplemented``. Tag retention during snapshot expiration
   is supported separately, as described below.
@@ -127,7 +127,7 @@ Description
 - Data files, index manifests and index payloads referenced by retained
   snapshots or current-branch tags are preserved. Retired index payloads are
   deleted before their index manifests, including payloads stored under
-  ``global-index.external-path``.
+  ``global-index.external-path`` or ``global-index.external-paths``.
 - Expiration on a branch other than main, or on a table with such a branch under
   ``branch/branch-<name>``, is not supported: branches share the table's data
   files, so expiration returns ``NotImplemented`` before deleting anything.

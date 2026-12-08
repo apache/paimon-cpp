@@ -295,6 +295,11 @@ and `Arrow DataTypes <https://arrow.apache.org/docs/format/Columnar.html#data-ty
        values 0 (seconds), 3 (milliseconds), 6 (microseconds), and 9
        (nanoseconds). If no precision is specified, p is equal to 6.
 
+       String casts to ``TIMESTAMP(9)`` use Arrow's nanosecond parser. Arrow
+       26 accepts strings from ``1677-09-21 00:12:44`` through
+       ``2262-04-11 23:47:16.854775807``. It checks the whole-second value
+       before adding fractional nanoseconds.
+
    * - ``TIMESTAMP WITH LOCAL TIME ZONE``
 
        ``TIMESTAMP(p) WITH LOCAL TIME ZONE``

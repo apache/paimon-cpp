@@ -39,6 +39,7 @@ namespace paimon {
 class InternalReadContext;
 
 /// Selects and sorts the global TopK from all rows produced by the input reader.
+/// Keeps input columns, including scores, for the final output projection.
 class TopKBatchReader : public BatchReader {
  public:
     static std::unique_ptr<BatchReader> ApplyTopkReaderIfNeeded(std::unique_ptr<BatchReader> reader,
@@ -76,7 +77,6 @@ class TopKBatchReader : public BatchReader {
     int32_t limit_;
     int32_t batch_size_;
     std::shared_ptr<arrow::DataType> read_type_;
-    bool remove_score_;
 
     bool initialized_ = false;
     std::shared_ptr<arrow::StructArray> output_;

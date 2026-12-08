@@ -26,6 +26,7 @@
 #include "paimon/common/executor/future.h"
 #include "paimon/common/global_index/global_index_utils.h"
 #include "paimon/common/global_index/scored_global_index_result_utils.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/global_index/bitmap_scored_global_index_result.h"
 #include "paimon/predicate/full_text_search.h"
 #include "paimon/utils/roaring_bitmap64.h"
@@ -301,6 +302,14 @@ std::vector<R> UnionGlobalIndexReader::ExecuteAllReadersWithIndex(
     // Parallel: submit all tasks to executor, then collect results in submission order
     std::vector<std::future<R>> futures;
     futures.reserve(readers_.size());
+    // Wait for accepted tasks before unwinding if submission or result collection throws.
+    ScopeGuard drain([&futures] {
+        for (auto& future : futures) {
+            if (future.valid()) {
+                future.wait();
+            }
+        }
+    });
     for (size_t index = 0; index < readers_.size(); ++index) {
         futures.push_back(Via(executor_.get(), [action, index, reader = readers_[index]]() -> R {
             return action(index, reader);

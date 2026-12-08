@@ -19,8 +19,14 @@ project(paimon_install_smoke LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Paimon CONFIG REQUIRED)
 
-add_executable(paimon_install_smoke main.cpp)
+add_executable(paimon_install_smoke main.cpp arrow_schema.cpp)
+if(PAIMON_ARROW_C_ABI_INCLUDE_DIR)
+    set_source_files_properties(arrow_schema.cpp
+                                PROPERTIES INCLUDE_DIRECTORIES
+                                           "${PAIMON_ARROW_C_ABI_INCLUDE_DIR}")
+endif()
 target_link_libraries(paimon_install_smoke PRIVATE Paimon::paimon_shared)

@@ -1129,6 +1129,7 @@ macro(build_boost)
         string(APPEND BOOST_CXX_FLAGS " -isysroot '${CMAKE_OSX_SYSROOT}'")
     endif()
 
+    # Lucene++'s Boost 1.66 dependency uses C++ APIs removed in C++20.
     externalproject_add(boost_ep
                         URL ${BOOST_SOURCE_URL}
                         URL_HASH "SHA256=${PAIMON_BOOST_BUILD_SHA256_CHECKSUM}"
@@ -1142,8 +1143,7 @@ macro(build_boost)
                                       -sZLIB_LIBRARY_PATH=${ZLIB_PREFIX}/lib
                                       runtime-link=shared threading=multi variant=release
                                       --user-config=${BOOST_USER_CONFIG}
-                                      toolset=${BOOST_TOOLSET}
-                                      cxxstd=${CMAKE_CXX_STANDARD}
+                                      toolset=${BOOST_TOOLSET} cxxstd=17
                                       cxxflags=${BOOST_CXX_FLAGS}
                                       linkflags=${BOOST_CXX_FLAGS} install
                         INSTALL_COMMAND ""
@@ -1549,13 +1549,6 @@ endmacro()
 macro(build_vortex)
     message(STATUS "Building Vortex Rust FFI (static) from source")
     find_program(PAIMON_CARGO_EXECUTABLE cargo REQUIRED)
-    # Vortex compiles FlatBuffers schemas at build time; flatc must match the flatbuffers crate
-    # version Vortex uses. Allow a FLATC env override, else require flatc on PATH.
-    if(DEFINED ENV{FLATC})
-        set(VORTEX_FLATC "$ENV{FLATC}")
-    else()
-        find_program(VORTEX_FLATC flatc REQUIRED)
-    endif()
 
     set(VORTEX_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/vortex_ep-install")
     set(VORTEX_INCLUDE_DIR "${VORTEX_PREFIX}/include")
@@ -1572,7 +1565,9 @@ macro(build_vortex)
     # neither of which can go through paimon's filesystem. `callback_io.rs` adds an entry point
     # backed by host callbacks; it is maintained in this repository and injected into the Vortex
     # source tree. The patch declares the module.
-    set(VORTEX_PATCH_FILE "${CMAKE_CURRENT_LIST_DIR}/vortex.diff")
+    # The edition API must be available before applying the Paimon integration patch.
+    set(VORTEX_PATCH_FILES "${CMAKE_CURRENT_LIST_DIR}/vortex-0.93.0-enable-edition.diff"
+                           "${CMAKE_CURRENT_LIST_DIR}/vortex.diff")
     paimon_patch_command(vortex_ep PATCH_COMMAND)
     set(VORTEX_CALLBACK_IO_SRC
         "${CMAKE_SOURCE_DIR}/crates/vortex_callback_io/callback_io.rs")
@@ -1593,8 +1588,7 @@ macro(build_vortex)
                                       "${VORTEX_CALLBACK_IO_SRC}"
                                       "<SOURCE_DIR>/vortex-ffi/src/callback_io.rs"
                         COMMAND ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> ${CMAKE_COMMAND} -E
-                                env "FLATC=${VORTEX_FLATC}" "RUSTUP_TOOLCHAIN=stable"
-                                "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
+                                env "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
                                 "CARGO_TARGET_DIR=<BINARY_DIR>"
                                 "RUSTFLAGS=-Crelocation-model=pic"
                                 ${PAIMON_CARGO_EXECUTABLE} rustc --locked --package
@@ -1611,7 +1605,7 @@ macro(build_vortex)
                                     VERSION
                                     "${PAIMON_VORTEX_BUILD_VERSION}"
                                     PATCHES
-                                    "${VORTEX_PATCH_FILE}"
+                                    ${VORTEX_PATCH_FILES}
                                     INPUTS
                                     "${VORTEX_CALLBACK_IO_SRC}"
                                     INSTALL_DIR
@@ -2045,11 +2039,6 @@ macro(build_arrow)
     get_target_property(ARROW_RE2_INCLUDE_DIR re2::re2 INTERFACE_INCLUDE_DIRECTORIES)
     get_filename_component(ARROW_RE2_ROOT "${ARROW_RE2_INCLUDE_DIR}" DIRECTORY)
 
-    set(ARROW_CMAKE_CXX_FLAGS "${EP_CXX_FLAGS}")
-    # Fix for thrift Mutex.h missing #include <cstdint> (GCC 15 strictness)
-    # Use -include to force include cstdint for all C++ files
-    string(APPEND ARROW_CMAKE_CXX_FLAGS " -include cstdint")
-
     set(ARROW_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/arrow_ep-install")
     set(ARROW_HOME "${ARROW_PREFIX}")
     set(ARROW_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/arrow_ep-prefix/src/arrow_ep")
@@ -2079,7 +2068,8 @@ macro(build_arrow)
     set(ARROW_CMAKE_ARGS
         ${EP_COMMON_CMAKE_ARGS}
         "-DCMAKE_INSTALL_PREFIX=${ARROW_PREFIX}"
-        "-DCMAKE_CXX_FLAGS=${ARROW_CMAKE_CXX_FLAGS}"
+        -DCMAKE_CXX_STANDARD=${CMAKE_CXX_STANDARD}
+        -DPAIMON_ARROW_STATIC_COMPUTE=ON
         -DARROW_DEPENDENCY_SOURCE=BUNDLED
         -DARROW_DEPENDENCY_USE_SHARED=OFF
         -DARROW_BUILD_SHARED=OFF
@@ -2088,6 +2078,7 @@ macro(build_arrow)
         -DARROW_BUILD_BENCHMARKS=OFF
         -DARROW_BUILD_EXAMPLES=OFF
         -DARROW_JEMALLOC=OFF
+        -DARROW_MIMALLOC=OFF
         -DARROW_WITH_RE2=ON
         -DARROW_WITH_UTF8PROC=OFF
         -DARROW_ORC=OFF
@@ -2115,10 +2106,11 @@ macro(build_arrow)
         -DSnappy_ROOT=${ARROW_SNAPPY_ROOT}
         -DLZ4_ROOT=${ARROW_LZ4_ROOT}
         -Dre2_ROOT=${ARROW_RE2_ROOT}
-        -DBUILD_WARNING_LEVEL=PRODUCTION) # ignore warnings under gcc8
+        -DBUILD_WARNING_LEVEL=PRODUCTION)
 
     set(ARROW_CONFIGURE SOURCE_SUBDIR "cpp" CMAKE_ARGS ${ARROW_CMAKE_ARGS})
-    set(PATCH_FILE "${CMAKE_CURRENT_LIST_DIR}/arrow.diff")
+    set(ARROW_BACKPORTS_PATCH_FILE "${CMAKE_CURRENT_LIST_DIR}/arrow_backports.diff")
+    set(ARROW_PATCH_FILE "${CMAKE_CURRENT_LIST_DIR}/arrow.diff")
     paimon_patch_command(arrow_ep PATCH_COMMAND)
     externalproject_add(arrow_ep
                         URL ${ARROW_SOURCE_URL}
@@ -2142,7 +2134,8 @@ macro(build_arrow)
                                     VERSION
                                     "${PAIMON_ARROW_BUILD_VERSION}"
                                     PATCHES
-                                    "${PATCH_FILE}"
+                                    "${ARROW_BACKPORTS_PATCH_FILE}"
+                                    "${ARROW_PATCH_FILE}"
                                     INSTALL_DIR
                                     "${ARROW_PREFIX}"
                                     VERSION_VARIABLES

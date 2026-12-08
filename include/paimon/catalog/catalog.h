@@ -57,6 +57,10 @@ class PAIMON_EXPORT Catalog : public std::enable_shared_from_this<Catalog> {
 
     /// %Factory method for creating a `Catalog` instance.
     ///
+    /// Dispatches through `CatalogFactory` using `CatalogOptions::METASTORE` (default
+    /// `"filesystem"`), lowercased before lookup so custom catalogs registered with
+    /// `REGISTER_PAIMON_FACTORY` can be selected via options.
+    ///
     /// @param root_path Path to the root directory where the catalog is located. For the
     ///                  REST catalog (`CatalogOptions::METASTORE` set to "rest") this is
     ///                  instead the warehouse (instance) name registered on the server.
@@ -70,6 +74,7 @@ class PAIMON_EXPORT Catalog : public std::enable_shared_from_this<Catalog> {
     ///                    tokens, keeps routing each scheme to its backend. Ignored when
     ///                    `file_system` is supplied, which serves every scheme itself.
     /// @return A result containing a unique pointer to a `Catalog` instance, or an error status.
+    /// @see CatalogFactory
     static Result<std::unique_ptr<Catalog>> Create(
         const std::string& root_path, const std::map<std::string, std::string>& options,
         const std::shared_ptr<FileSystem>& file_system = nullptr,

@@ -235,10 +235,12 @@ set(PAIMON_CORE_SRCS
     core/append/append_file_compaction.cpp
     core/append/append_file_compaction_planner.cpp
     core/append/append_only_writer.cpp
+    core/append/append_write_buffer.cpp
     core/append/bucketed_append_compact_manager.cpp
     core/bucket/bucket_select_converter.cpp
     core/append/append_compact_task.cpp
     core/append/append_compact_coordinator.cpp
+    core/append/append_file_index_write.cpp
     core/bucket/hive_bucket_function.cpp
     core/bucket/mod_bucket_function.cpp
     core/bucket/bucket_id_calculator.cpp
@@ -274,6 +276,7 @@ set(PAIMON_CORE_SRCS
     core/casting/timestamp_to_timestamp_cast_executor.cpp
     core/casting/casting_utils.cpp
     core/catalog/catalog.cpp
+    core/catalog/catalog_factory.cpp
     core/catalog/catalog_utils.cpp
     core/catalog/file_system_catalog.cpp
     core/catalog/identifier.cpp
@@ -455,6 +458,7 @@ set(PAIMON_CORE_SRCS
     core/realtime/realtime_store_read_pipeline.cpp
     core/realtime/realtime_primary_key_writer.cpp
     core/realtime/realtime_utils.cpp
+    core/realtime/realtime_writer.cpp
     core/postpone/postpone_bucket_writer.cpp
     core/schema/arrow_schema_validator.cpp
     core/schema/schema_manager.cpp
@@ -501,6 +505,7 @@ set(PAIMON_CORE_SRCS
     core/table/source/merge_tree_split_generator.cpp
     core/table/source/data_evolution_split_generator.cpp
     core/table/source/plan_impl.cpp
+    core/table/source/projection_batch_reader.cpp
     core/table/source/query_auth_table_read.cpp
     core/table/source/query_auth_table_scan.cpp
     core/table/source/realtime_table_scan.cpp
@@ -866,7 +871,9 @@ if(PAIMON_BUILD_TESTS)
                     SOURCES
                     core/append/append_file_compaction_planner_test.cpp
                     core/append/append_only_writer_test.cpp
+                    core/append/append_write_buffer_test.cpp
                     core/append/append_compact_coordinator_test.cpp
+                    core/append/append_file_index_write_test.cpp
                     core/append/bucketed_append_compact_manager_test.cpp
                     core/bucket/bucket_select_converter_test.cpp
                     core/bucket/default_bucket_function_test.cpp
@@ -882,6 +889,7 @@ if(PAIMON_BUILD_TESTS)
                     core/catalog/commit_table_request_test.cpp
                     core/catalog/renaming_snapshot_commit_test.cpp
                     core/catalog/file_system_catalog_test.cpp
+                    core/catalog/catalog_factory_test.cpp
                     core/catalog/catalog_test.cpp
                     core/catalog/identifier_test.cpp
                     core/catalog/table_query_auth_result_test.cpp
@@ -1081,6 +1089,7 @@ if(PAIMON_BUILD_TESTS)
                     core/table/sink/commit_message_impl_test.cpp
                     core/table/source/fallback_data_split_test.cpp
                     core/table/source/primary_key_sorted_index_scan_test.cpp
+                    core/table/source/projection_batch_reader_test.cpp
                     core/table/source/query_auth_split_test.cpp
                     core/table/source/query_auth_table_read_test.cpp
                     core/table/source/table_read_test.cpp

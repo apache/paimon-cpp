@@ -66,6 +66,10 @@ class PAIMON_EXPORT FileStoreWrite {
     /// @note A failure while writing or flushing a real-time batch invalidates the writer and its
     ///       `RealtimeContext`. Recreate both and let upstream replay input from the durable
     ///       recovery offset persisted in the snapshot; retrying the failed writer is unsupported.
+    /// @note For an append-only table with write buffers, an I/O error from `Write()`, e.g. while
+    ///       spilling, may leave this writer unable to commit the rows it accepted exactly once,
+    ///       and later calls then return the error. Close it and write the rows since the last
+    ///       commit again with a new one.
     virtual Status Write(std::unique_ptr<RecordBatch>&& batch) = 0;
 
     /// Slices the current in-memory real-time data into a sealed segment so it can be reclaimed

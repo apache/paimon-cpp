@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include "arrow/io/caching.h"
+#include "arrow/io/interfaces.h"
 #include "arrow/memory_pool.h"
 #include "arrow/record_batch.h"
 #include "arrow/type.h"
@@ -50,10 +50,6 @@ class PageFilteredRowGroupReader {
     /// Read a row group with page-level filtering.
     /// @param target_row_group Target row group with index and row ranges
     /// @param column_indices Leaf column indices to read
-    /// @param cache_options Cache options for PreBuffer
-    /// @param pre_buffered If true, assumes PreBuffer was already called externally
-    ///        and only waits via WhenBuffered (no redundant PreBuffer).
-    /// @param page_ranges If non-empty, wait via WhenBufferedRanges instead of WhenBuffered
     /// @param max_chunksize Positive per-batch row cap for the returned reader.
     /// @param row_group_page_index_reader Reusable page-index reader for the target row group
     /// @param pool Memory pool
@@ -61,8 +57,7 @@ class PageFilteredRowGroupReader {
     /// @return A RecordBatchReader streaming the filtered rows.
     static Result<std::unique_ptr<arrow::RecordBatchReader>> ReadFilteredRowGroup(
         const TargetRowGroup& target_row_group, const std::vector<int32_t>& column_indices,
-        const ::arrow::io::CacheOptions& cache_options, bool pre_buffered,
-        const std::vector<::arrow::io::ReadRange>& page_ranges, int64_t max_chunksize,
+        int64_t max_chunksize,
         const std::shared_ptr<::parquet::RowGroupPageIndexReader>& row_group_page_index_reader,
         std::shared_ptr<::arrow::MemoryPool> pool, ::parquet::arrow::FileReader* arrow_file_reader);
 
@@ -87,15 +82,6 @@ class PageFilteredRowGroupReader {
     static std::pair<int64_t, int64_t> GetPageRowRange(
         const std::vector<::parquet::PageLocation>& page_locations, int32_t page_idx,
         int64_t row_group_row_count);
-
-    /// Wait for pre-buffered data to become available before reading.
-    static Status WaitForPreBuffer(int32_t row_group_index,
-                                   const std::vector<int32_t>& column_indices,
-                                   const ::arrow::io::CacheOptions& cache_options,
-                                   bool pre_buffered,
-                                   const std::vector<::arrow::io::ReadRange>& page_ranges,
-                                   std::shared_ptr<::arrow::MemoryPool> pool,
-                                   ::parquet::ParquetFileReader* parquet_reader);
 
     /// Build a direct data page read plan for a column based on RowRanges + OffsetIndex.
     /// The returned first data page offset and all page offsets are relative to the

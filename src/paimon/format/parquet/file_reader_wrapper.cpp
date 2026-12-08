@@ -24,6 +24,7 @@
 #include <limits>
 
 #include "arrow/io/interfaces.h"
+#include "arrow/io/util_internal.h"
 #include "arrow/record_batch.h"
 #include "arrow/util/range.h"
 #include "fmt/format.h"
@@ -72,87 +73,108 @@ class CachedRowGroupPageIndexReader : public ::parquet::RowGroupPageIndexReader 
     std::map<int32_t, std::shared_ptr<::parquet::OffsetIndex>> offset_indexes_;
 };
 
-// Merge overlapping or adjacent ReadRanges into a minimal set of non-overlapping ranges.
-// PreBufferRanges requires non-overlapping ranges, so this is necessary when combining
-// ranges from multiple sources (page-level ranges, column chunk ranges, etc.).
+// Merge overlapping ReadRanges into non-overlapping ranges while keeping adjacent
+// ranges separate so downstream CoalesceReadRanges still enforces hole_size_limit
+// and range_size_limit. Arrow's coalescer requires non-overlapping ranges, so this
+// is necessary when combining ranges from multiple sources.
 std::vector<::arrow::io::ReadRange> MergeOverlappingRanges(
     std::vector<::arrow::io::ReadRange> ranges) {
-    if (ranges.empty()) {
+    if (ranges.size() <= 1) {
         return ranges;
     }
 
-    // Sort by offset
-    std::sort(ranges.begin(), ranges.end(),
-              [](const ::arrow::io::ReadRange& a, const ::arrow::io::ReadRange& b) {
-                  return a.offset < b.offset;
-              });
+    // Sort by offset only when needed; column chunks are normally in file order.
+    auto by_offset = [](const ::arrow::io::ReadRange& a, const ::arrow::io::ReadRange& b) {
+        return a.offset < b.offset;
+    };
+    if (!std::is_sorted(ranges.begin(), ranges.end(), by_offset)) {
+        std::sort(ranges.begin(), ranges.end(), by_offset);
+    }
 
-    std::vector<::arrow::io::ReadRange> merged;
-    merged.push_back(ranges[0]);
-
+    size_t write_idx = 0;
     for (size_t i = 1; i < ranges.size(); ++i) {
-        auto& last = merged.back();
+        auto& last = ranges[write_idx];
         const auto& curr = ranges[i];
-        // Check if current range overlaps or is adjacent to the last merged range
         int64_t last_end = last.offset + last.length;
-        if (curr.offset <= last_end) {
+        // Merge only strictly overlapping ranges; leave adjacent ranges separate for
+        // CoalesceReadRanges to coalesce within range_size_limit.
+        if (curr.offset < last_end) {
             // Merge: extend the last range if current extends beyond it
             int64_t curr_end = curr.offset + curr.length;
             if (curr_end > last_end) {
                 last.length = curr_end - last.offset;
             }
         } else {
-            // No overlap, add as new range
-            merged.push_back(curr);
+            // No overlap, keep as next range
+            ranges[++write_idx] = curr;
         }
     }
+    ranges.resize(write_idx + 1);
+    return ranges;
+}
 
-    return merged;
+// Ranges come from signed parquet metadata; a corrupt footer may hold negative or
+// overflowing values. Validate before converting to uint64_t or coalescing, since
+// downstream range coalescing does unchecked offset + length arithmetic on them.
+Status ValidateReadRange(const ::arrow::io::ReadRange& range) {
+    PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(range.offset, "pre-buffer range offset"));
+    PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(range.length, "pre-buffer range length"));
+    if (range.offset > std::numeric_limits<int64_t>::max() - range.length) {
+        return Status::Invalid(fmt::format("pre-buffer range overflows: offset={}, length={}",
+                                           range.offset, range.length));
+    }
+    return Status::OK();
 }
 
 }  // namespace
 
 Result<std::unique_ptr<FileReaderWrapper>> FileReaderWrapper::Create(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader, int64_t batch_size,
-    bool enable_offset_index_cache, std::shared_ptr<::arrow::MemoryPool> pool) {
+    bool enable_offset_index_cache, int64_t prefetch_budget, int64_t prefetch_row_groups,
+    std::shared_ptr<::arrow::MemoryPool> pool) {
     try {
         if (file_reader == nullptr) {
             return Status::Invalid("file reader wrapper create failed. file reader is nullptr");
         }
+        if (file_reader->properties().pre_buffer() || prefetch_budget < 0 ||
+            prefetch_row_groups < 0) {
+            return Status::Invalid("FileReaderWrapper requires explicit, bounded pre-buffering");
+        }
+        const auto metadata = file_reader->parquet_reader()->metadata();
+        const int32_t row_group_count = metadata->num_row_groups();
         std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges;
-        auto meta_data = file_reader->parquet_reader()->metadata();
-        // prepare [start_row_idx, end_row_idx) for all row groups
+        all_row_group_ranges.reserve(row_group_count);
+        TargetRowGroups all_target_row_groups;
+        all_target_row_groups.reserve(row_group_count);
         uint64_t start_row_idx = 0;
-        for (int32_t i = 0; i < meta_data->num_row_groups(); i++) {
-            uint64_t end_row_idx = start_row_idx + meta_data->RowGroup(i)->num_rows();
+        for (int32_t i = 0; i < row_group_count; i++) {
+            const uint64_t end_row_idx = start_row_idx + metadata->RowGroup(i)->num_rows();
             all_row_group_ranges.emplace_back(start_row_idx, end_row_idx);
+            if (start_row_idx < end_row_idx) {
+                all_target_row_groups.emplace_back(i, /*is_partially_matched=*/false, RowRanges());
+            }
             start_row_idx = end_row_idx;
         }
-        uint64_t num_rows = file_reader->parquet_reader()->metadata()->num_rows();
+        const uint64_t num_rows = metadata->num_rows();
         if (start_row_idx != num_rows) {
             assert(false);
             return Status::Invalid(fmt::format(
                 "unexpected error. row group ranges not match with num rows {}", num_rows));
         }
-        std::vector<int32_t> columns_indices =
-            arrow::internal::Iota(file_reader->parquet_reader()->metadata()->num_columns());
+        std::vector<int32_t> column_indices = arrow::internal::Iota(metadata->num_columns());
         auto file_reader_wrapper = std::unique_ptr<FileReaderWrapper>(new FileReaderWrapper(
-            std::move(file_reader), all_row_group_ranges, num_rows, batch_size, pool));
+            std::move(file_reader), std::move(all_row_group_ranges), num_rows, batch_size,
+            prefetch_budget, prefetch_row_groups, std::move(pool)));
         file_reader_wrapper->enable_offset_index_cache_ = enable_offset_index_cache;
-        std::vector<TargetRowGroup> all_target_row_groups;
-        for (int32_t i = 0; i < file_reader_wrapper->GetNumberOfRowGroups(); i++) {
-            all_target_row_groups.emplace_back(/*rg_index=*/i, /*is_partially_matched=*/false,
-                                               /*ranges=*/RowRanges());
-        }
-        PAIMON_RETURN_NOT_OK(
-            file_reader_wrapper->PrepareForReadingLazy(all_target_row_groups, columns_indices));
+        PAIMON_RETURN_NOT_OK(file_reader_wrapper->PrepareForReadingLazy(
+            std::move(all_target_row_groups), std::move(column_indices)));
         return file_reader_wrapper;
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::Create")
 }
 
 FileReaderWrapper::~FileReaderWrapper() {
-    WaitForPendingPreBuffer();
+    ResetPrefetchWindow();
 }
 
 Result<std::shared_ptr<arrow::Schema>> FileReaderWrapper::GetSchema() const {
@@ -166,6 +188,13 @@ Result<std::shared_ptr<arrow::Schema>> FileReaderWrapper::GetSchema() const {
 
 Status FileReaderWrapper::Close() {
     try {
+        ScopeGuard reset([this]() { ResetPrefetchWindow(); });
+        SetCurrentRowGroup(target_row_groups_.size());
+        pending_seek_row_group_idx_.reset();
+        reader_initialized_ = true;
+        if (current_page_filtered_reader_) {
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(current_page_filtered_reader_->Close());
+        }
         if (batch_reader_) {
             PAIMON_RETURN_NOT_OK_FROM_ARROW(batch_reader_->Close());
         }
@@ -176,54 +205,90 @@ Status FileReaderWrapper::Close() {
 
 FileReaderWrapper::FileReaderWrapper(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
-    const std::vector<std::pair<uint64_t, uint64_t>>& all_row_group_ranges, uint64_t num_rows,
-    int64_t batch_size, std::shared_ptr<::arrow::MemoryPool> pool)
+    std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges, uint64_t num_rows,
+    int64_t batch_size, int64_t prefetch_budget, int64_t prefetch_row_groups,
+    std::shared_ptr<::arrow::MemoryPool> pool)
     : file_reader_(std::move(file_reader)),
-      all_row_group_ranges_(all_row_group_ranges),
+      all_row_group_ranges_(std::move(all_row_group_ranges)),
       pool_(std::move(pool)),
       batch_size_(batch_size),
+      prefetch_budget_(prefetch_budget),
+      max_prefetch_row_groups_(prefetch_row_groups),
       num_rows_(num_rows) {}
 
-void FileReaderWrapper::WaitForPendingPreBuffer() {
-    if (!prebuffered_ranges_.empty() && file_reader_) {
-        // Wait for all outstanding PreBuffer async reads to complete before destruction.
-        // Without this, JindoSDK async pread callbacks may fire after the underlying
-        // buffers and memory pool are freed, causing use-after-free crashes.
-        auto status =
-            file_reader_->parquet_reader()->WhenBufferedRanges(prebuffered_ranges_).status();
-        (void)status;  // Best-effort; ignore errors during cleanup
-        prebuffered_ranges_.clear();
+void FileReaderWrapper::RetirePrefetchedRowGroupsBefore(uint64_t index) {
+    while (!prefetched_row_groups_.empty() && prefetched_row_groups_.front().target_index < index) {
+        const auto& group = prefetched_row_groups_.front();
+        // Wait for all submitted async reads for this group to finish before releasing the
+        // cache and its reservation. Without this, async pread callbacks (e.g., JindoSDK)
+        // may fire after the underlying buffers and memory pool are freed.
+        group.cache->WaitForInFlight();
+        reserved_prefetch_bytes_ -= group.bytes;
+        prefetched_row_groups_.pop_front();
     }
 }
 
+void FileReaderWrapper::ResetRowGroupReaders() {
+    batch_reader_.reset();
+    current_page_filtered_reader_.reset();
+    current_row_group_opened_ = false;
+    file_reader_->parquet_reader()->SetPreBufferCache(nullptr);
+}
+
+void FileReaderWrapper::ResetPrefetchWindow() {
+    ResetRowGroupReaders();
+    RetirePrefetchedRowGroupsBefore(target_row_groups_.size());
+    pending_prefetch_plan_.reset();
+    next_prefetch_row_group_idx_ = current_row_group_idx_;
+}
+
+uint64_t FileReaderWrapper::NextReadableRowGroup(uint64_t index) const {
+    for (; index < target_row_groups_.size(); ++index) {
+        const auto& target = target_row_groups_[index];
+        if (!target.IsExcludedByReadRange()) {
+            const auto& range = all_row_group_ranges_[target.GetRowGroupIndex()];
+            if (range.first != range.second) {
+                break;
+            }
+        }
+    }
+    return index;
+}
+
+void FileReaderWrapper::SetCurrentRowGroup(uint64_t index) {
+    current_row_group_idx_ = index;
+    filtered_row_offset_ = 0;
+    next_row_to_read_ =
+        index < target_row_groups_.size()
+            ? all_row_group_ranges_[target_row_groups_[index].GetRowGroupIndex()].first
+            : num_rows_;
+}
+
 void FileReaderWrapper::AdvanceToNextRowGroup() {
-    current_row_group_idx_++;
-    // Skip row groups excluded by read range.
-    while (current_row_group_idx_ < target_row_groups_.size() &&
-           target_row_groups_[current_row_group_idx_].IsExcludedByReadRange()) {
-        current_row_group_idx_++;
-    }
+    current_page_filtered_reader_.reset();
+    current_row_group_opened_ = false;
+    file_reader_->parquet_reader()->SetPreBufferCache(nullptr);
+    SetCurrentRowGroup(NextReadableRowGroup(current_row_group_idx_ + 1));
     if (current_row_group_idx_ >= target_row_groups_.size()) {
-        next_row_to_read_ = num_rows_;
-    } else {
-        next_row_to_read_ =
-            all_row_group_ranges_[target_row_groups_[current_row_group_idx_].GetRowGroupIndex()]
-                .first;
+        batch_reader_.reset();
     }
+    RetirePrefetchedRowGroupsBefore(current_row_group_idx_);
+}
+
+void FileReaderWrapper::InitializeReadPosition() {
+    SetCurrentRowGroup(NextReadableRowGroup(pending_seek_row_group_idx_.value_or(0)));
+    next_prefetch_row_group_idx_ = current_row_group_idx_;
+    pending_seek_row_group_idx_.reset();
+    previous_first_row_ = std::numeric_limits<uint64_t>::max();
+    reader_initialized_ = true;
 }
 
 Status FileReaderWrapper::SeekToRow(uint64_t row_number) {
     try {
-        current_page_filtered_reader_.reset();
-        filtered_global_offset_ = 0;
-
-        for (uint64_t i = 0; i < target_row_groups_.size(); i++) {
-            if (target_row_groups_[i].IsExcludedByReadRange()) {
-                continue;
-            }
+        uint64_t i = NextReadableRowGroup(0);
+        for (; i < target_row_groups_.size(); i = NextReadableRowGroup(i + 1)) {
             int32_t rg_id = target_row_groups_[i].GetRowGroupIndex();
-            uint64_t rg_start = all_row_group_ranges_[rg_id].first;
-            uint64_t rg_end = all_row_group_ranges_[rg_id].second;
+            auto [rg_start, rg_end] = all_row_group_ranges_[rg_id];
             if (row_number > rg_start && row_number < rg_end) {
                 return Status::Invalid(
                     fmt::format("seek to row failed. row number {} should not be in the middle of "
@@ -231,44 +296,19 @@ Status FileReaderWrapper::SeekToRow(uint64_t row_number) {
                                 row_number));
             }
             if (rg_start >= row_number) {
-                current_row_group_idx_ = i;
-                next_row_to_read_ = rg_start;
-
-                if (!reader_initialized_) {
-                    // PrepareForReading (first Next()) will build batch_reader_, so just
-                    // record the seeked start for it. Building batch_reader_ here would be
-                    // discarded by PrepareForReading, and the arrow GetRecordBatchReader
-                    // eagerly reads every column chunk, so building twice doubles the
-                    // requested bytes.
-                    pending_start_idx_ = i;
-                    batch_reader_.reset();
-                    return Status::OK();
-                }
-
-                // Rebuild batch_reader_ for non-page-filtered RGs at/after seek position.
-                std::vector<int32_t> fully_matched_indices;
-                for (uint64_t j = i; j < target_row_groups_.size(); j++) {
-                    if (!target_row_groups_[j].IsExcludedByReadRange() &&
-                        !target_row_groups_[j].IsPartiallyMatched()) {
-                        fully_matched_indices.push_back(target_row_groups_[j].GetRowGroupIndex());
-                    }
-                }
-                if (!fully_matched_indices.empty()) {
-                    PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_->GetRecordBatchReader(
-                        fully_matched_indices, target_column_indices_, &batch_reader_));
-                } else {
-                    batch_reader_.reset();
-                }
-                return Status::OK();
+                break;
             }
         }
-        next_row_to_read_ = num_rows_;
-        current_row_group_idx_ = target_row_groups_.size();
+        const bool reuse_window = i >= current_row_group_idx_ && i <= next_prefetch_row_group_idx_;
+        SetCurrentRowGroup(i);
+        if (reuse_window) {
+            ResetRowGroupReaders();
+            RetirePrefetchedRowGroupsBefore(i);
+        } else {
+            ResetPrefetchWindow();
+        }
         if (!reader_initialized_) {
-            // Seek past the last row group before initialization: the deferred
-            // PrepareForReading must start at EOF as well.
-            pending_start_idx_ = target_row_groups_.size();
-            batch_reader_.reset();
+            pending_seek_row_group_idx_ = i;
         }
         return Status::OK();
     }
@@ -276,61 +316,30 @@ Status FileReaderWrapper::SeekToRow(uint64_t row_number) {
 }
 
 Result<std::shared_ptr<arrow::RecordBatch>> FileReaderWrapper::NextPageFiltered() {
-    int32_t rg_id = target_row_groups_[current_row_group_idx_].GetRowGroupIndex();
-
-    // Construct the per-RG streaming reader on demand.
-    if (!current_page_filtered_reader_) {
-        const auto& target_rg = target_row_groups_[current_row_group_idx_];
-        auto row_group_page_index_reader = GetRowGroupPageIndexReader(rg_id);
-        auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
-            target_rg, target_column_indices_, row_group_page_index_reader,
-            file_reader_->parquet_reader());
-        bool pre_buffered = !prebuffered_ranges_.empty();
-        int64_t max_chunksize = batch_size_ > 0 ? batch_size_ : std::numeric_limits<int64_t>::max();
-        PAIMON_ASSIGN_OR_RAISE(
-            current_page_filtered_reader_,
-            PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                target_rg, target_column_indices_, file_reader_->properties().cache_options(),
-                pre_buffered, page_ranges, max_chunksize, row_group_page_index_reader, pool_,
-                file_reader_.get()));
-        current_filtered_row_ranges_ = target_rg.GetRowRanges();
-        current_filtered_rg_start_ = all_row_group_ranges_[rg_id].first;
-        filtered_global_offset_ = 0;
-    }
+    const auto& target = target_row_groups_[current_row_group_idx_];
+    const uint64_t rg_start = all_row_group_ranges_[target.GetRowGroupIndex()].first;
+    const auto& row_ranges = target.GetRowRanges();
 
     std::shared_ptr<arrow::RecordBatch> record_batch;
     PAIMON_RETURN_NOT_OK_FROM_ARROW(current_page_filtered_reader_->ReadNext(&record_batch));
-
     if (record_batch) {
-        auto original_row =
-            current_filtered_row_ranges_.MapFilteredIndexToOriginalRow(filtered_global_offset_);
-        previous_first_row_ = original_row.has_value() ? current_filtered_rg_start_ +
-                                                             static_cast<uint64_t>(*original_row)
-                                                       : current_filtered_rg_start_;
-        filtered_global_offset_ += record_batch->num_rows();
-        // Advance to the next row that survives filtering, or to the row group end when the
-        // filtered ranges are exhausted, so that next_row_to_read_ tracks the streaming position.
-        auto next_original_row =
-            current_filtered_row_ranges_.MapFilteredIndexToOriginalRow(filtered_global_offset_);
-        next_row_to_read_ =
-            next_original_row.has_value()
-                ? current_filtered_rg_start_ + static_cast<uint64_t>(*next_original_row)
-                : all_row_group_ranges_[rg_id].second;
+        auto original_row = row_ranges.MapFilteredIndexToOriginalRow(filtered_row_offset_);
+        previous_first_row_ = rg_start + static_cast<uint64_t>(original_row.value_or(0));
+        filtered_row_offset_ += record_batch->num_rows();
+        auto next_original_row = row_ranges.MapFilteredIndexToOriginalRow(filtered_row_offset_);
+        if (next_original_row.has_value()) {
+            next_row_to_read_ = rg_start + static_cast<uint64_t>(*next_original_row);
+        } else {
+            AdvanceToNextRowGroup();
+        }
         return record_batch;
     }
 
-    // RG exhausted — reset and advance.
-    current_page_filtered_reader_.reset();
-    filtered_global_offset_ = 0;
     AdvanceToNextRowGroup();
     return std::shared_ptr<arrow::RecordBatch>();
 }
 
 Result<std::shared_ptr<arrow::RecordBatch>> FileReaderWrapper::NextFullyMatched() {
-    if (!batch_reader_) {
-        return std::shared_ptr<arrow::RecordBatch>();
-    }
-
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::RecordBatch> record_batch,
                                       batch_reader_->Next());
     if (!record_batch) {
@@ -386,10 +395,14 @@ std::shared_ptr<::parquet::RowGroupPageIndexReader> FileReaderWrapper::GetRowGro
 Result<std::shared_ptr<arrow::RecordBatch>> FileReaderWrapper::Next() {
     try {
         if (PAIMON_UNLIKELY(!reader_initialized_)) {
-            PAIMON_RETURN_NOT_OK(PrepareForReading(target_row_groups_, target_column_indices_));
+            InitializeReadPosition();
         }
 
         while (current_row_group_idx_ < target_row_groups_.size()) {
+            if (!current_row_group_opened_) {
+                PAIMON_RETURN_NOT_OK(FillPrefetchWindow());
+                PAIMON_RETURN_NOT_OK(OpenCurrentRowGroup());
+            }
             bool is_partially_matched =
                 target_row_groups_[current_row_group_idx_].IsPartiallyMatched();
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::RecordBatch> batch,
@@ -397,11 +410,8 @@ Result<std::shared_ptr<arrow::RecordBatch>> FileReaderWrapper::Next() {
             if (batch) {
                 return batch;
             } else if (!is_partially_matched) {
-                // Null from fully-matched path means batch_reader_ is globally exhausted.
                 break;
             }
-            // current_row_group_idx_ has been advanced in NextPageFiltered() or NextFullyMatched(),
-            // loop to try next RG.
         }
 
         previous_first_row_ = next_row_to_read_;
@@ -423,169 +433,213 @@ Result<std::vector<std::pair<uint64_t, uint64_t>>> FileReaderWrapper::GetRowGrou
     return row_group_ranges;
 }
 
-Status FileReaderWrapper::PrepareForReadingLazy(
-    const std::vector<TargetRowGroup>& target_row_groups,
-    const std::vector<int32_t>& column_indices) {
-    target_row_groups_ = target_row_groups;
-    target_column_indices_ = column_indices;
+void FileReaderWrapper::EraseEmptyRowGroups(TargetRowGroups* target_row_groups) const {
+    // Arrow skips empty row groups when producing batches.
+    std::erase_if(*target_row_groups, [this](const TargetRowGroup& target_rg) {
+        const int32_t rg_idx = target_rg.GetRowGroupIndex();
+        if (rg_idx < 0 || static_cast<size_t>(rg_idx) >= all_row_group_ranges_.size()) {
+            return false;
+        }
+        const auto& range = all_row_group_ranges_[rg_idx];
+        return range.first >= range.second;
+    });
+}
+
+Status FileReaderWrapper::PrepareForReadingLazy(TargetRowGroups target_row_groups,
+                                                std::vector<int32_t> column_indices) {
+    ResetPrefetchWindow();
+    EraseEmptyRowGroups(&target_row_groups);
+    target_row_groups_ = std::move(target_row_groups);
+    target_column_indices_ = std::move(column_indices);
     reader_initialized_ = false;
-    pending_start_idx_.reset();
+    pending_seek_row_group_idx_.reset();
     return Status::OK();
 }
 
-Result<std::vector<::arrow::io::ReadRange>> FileReaderWrapper::CollectPreBufferRanges(
-    const std::vector<int32_t>& column_indices, uint64_t start_idx) {
-    return DoCollectPreBufferRanges(column_indices, /*skip_read_range_excluded=*/true, start_idx);
-}
-
-Result<std::vector<::arrow::io::ReadRange>> FileReaderWrapper::DoCollectPreBufferRanges(
-    const std::vector<int32_t>& column_indices, bool skip_read_range_excluded, uint64_t start_idx) {
+Result<std::vector<::arrow::io::ReadRange>> FileReaderWrapper::CollectRowGroupRanges(
+    const TargetRowGroup& target) {
     try {
+        auto* parquet_reader = file_reader_->parquet_reader();
+        int32_t rg_index = target.GetRowGroupIndex();
         std::vector<::arrow::io::ReadRange> ranges;
-        auto file_metadata = file_reader_->parquet_reader()->metadata();
-
-        for (uint64_t idx = start_idx; idx < target_row_groups_.size(); idx++) {
-            const auto& trg = target_row_groups_[idx];
-            if (skip_read_range_excluded && trg.IsExcludedByReadRange()) {
-                continue;
-            }
-
-            if (trg.IsPartiallyMatched()) {
-                // Page-filtered RGs: only matching page byte ranges.
-                auto row_group_page_index_reader =
-                    GetRowGroupPageIndexReader(trg.GetRowGroupIndex());
-                auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
-                    trg, column_indices, row_group_page_index_reader,
-                    file_reader_->parquet_reader());
-                ranges.insert(ranges.end(), std::make_move_iterator(page_ranges.begin()),
-                              std::make_move_iterator(page_ranges.end()));
-            } else {
-                // Fully-matched RGs: entire column chunk ranges.
-                auto rg_metadata = file_metadata->RowGroup(trg.GetRowGroupIndex());
-                for (int32_t col_idx : column_indices) {
-                    auto col_chunk = rg_metadata->ColumnChunk(col_idx);
-                    int64_t offset = col_chunk->data_page_offset();
-                    if (col_chunk->has_dictionary_page() &&
-                        col_chunk->dictionary_page_offset() > 0 &&
-                        offset > col_chunk->dictionary_page_offset()) {
-                        offset = col_chunk->dictionary_page_offset();
-                    }
-                    ranges.push_back({offset, col_chunk->total_compressed_size()});
+        if (target.IsPartiallyMatched()) {
+            // Page-filtered RGs: only matching page byte ranges.
+            ranges = PageFilteredRowGroupReader::ComputePageRanges(
+                target, target_column_indices_, GetRowGroupPageIndexReader(rg_index),
+                parquet_reader);
+        } else {
+            // Fully-matched RGs: entire column chunk ranges.
+            auto rg_metadata = parquet_reader->metadata()->RowGroup(rg_index);
+            ranges.reserve(target_column_indices_.size());
+            for (int32_t col_idx : target_column_indices_) {
+                auto col_chunk = rg_metadata->ColumnChunk(col_idx);
+                int64_t offset = col_chunk->data_page_offset();
+                if (col_chunk->has_dictionary_page() && col_chunk->dictionary_page_offset() > 0) {
+                    offset = std::min(offset, col_chunk->dictionary_page_offset());
                 }
+                ranges.push_back({offset, col_chunk->total_compressed_size()});
             }
+        }
+        for (const auto& range : ranges) {
+            PAIMON_RETURN_NOT_OK(ValidateReadRange(range));
         }
         return ranges;
     }
-    PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::DoCollectPreBufferRanges")
+    PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::CollectRowGroupRanges")
 }
 
 Result<std::vector<std::pair<uint64_t, uint64_t>>> FileReaderWrapper::GetPreBufferRanges() {
-    PAIMON_ASSIGN_OR_RAISE(std::vector<::arrow::io::ReadRange> ranges,
-                           DoCollectPreBufferRanges(target_column_indices_,
-                                                    /*skip_read_range_excluded=*/false,
-                                                    /*start_idx=*/0));
     std::vector<std::pair<uint64_t, uint64_t>> pre_buffer_ranges;
-    pre_buffer_ranges.reserve(ranges.size());
-    for (const auto& range : ranges) {
-        // Ranges come from signed parquet metadata; a corrupt footer may hold negative or
-        // overflowing values. Validate before converting to uint64_t, since downstream
-        // range coalescing does unchecked offset + length arithmetic on them.
-        PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(range.offset, "pre-buffer range offset"));
-        PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(range.length, "pre-buffer range length"));
-        if (range.offset > std::numeric_limits<int64_t>::max() - range.length) {
-            return Status::Invalid(fmt::format("pre-buffer range overflows: offset={}, length={}",
-                                               range.offset, range.length));
+    for (const auto& target : target_row_groups_) {
+        PAIMON_ASSIGN_OR_RAISE(std::vector<::arrow::io::ReadRange> ranges,
+                               CollectRowGroupRanges(target));
+        for (const auto& range : ranges) {
+            pre_buffer_ranges.emplace_back(static_cast<uint64_t>(range.offset),
+                                           static_cast<uint64_t>(range.length));
         }
-        pre_buffer_ranges.emplace_back(static_cast<uint64_t>(range.offset),
-                                       static_cast<uint64_t>(range.length));
     }
     return pre_buffer_ranges;
 }
 
-void FileReaderWrapper::DispatchPreBuffer(std::vector<::arrow::io::ReadRange> ranges) {
-    const auto& cache_opts = file_reader_->properties().cache_options();
-    ::arrow::io::IOContext io_ctx(pool_.get());
-    auto merged_ranges = MergeOverlappingRanges(std::move(ranges));
-    try {
-        file_reader_->parquet_reader()->PreBufferRanges(merged_ranges, io_ctx, cache_opts);
-        prebuffered_ranges_ = std::move(merged_ranges);
-    } catch (const std::exception&) {
-        prebuffered_ranges_.clear();
+Result<FileReaderWrapper::PrefetchPlan> FileReaderWrapper::PlanRowGroupPrefetch(
+    const TargetRowGroup& target) {
+    PAIMON_ASSIGN_OR_RAISE(std::vector<::arrow::io::ReadRange> ranges,
+                           CollectRowGroupRanges(target));
+    ranges = MergeOverlappingRanges(std::move(ranges));
+    int64_t bytes = 0;
+    for (const auto& range : ranges) {
+        if (range.length > std::numeric_limits<int64_t>::max() - bytes) {
+            return Status::Invalid("pre-buffer range total bytes overflows int64");
+        }
+        bytes += range.length;
     }
+    if (bytes == 0) {
+        return PrefetchPlan{{}, 0};
+    }
+
+    const auto& options = file_reader_->properties().cache_options();
+    if (options.hole_size_limit == 0) {
+        return PrefetchPlan{std::move(ranges), bytes};
+    }
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+        std::vector<::arrow::io::ReadRange> coalesced,
+        ::arrow::io::internal::CoalesceReadRanges(ranges, options.hole_size_limit,
+                                                  options.range_size_limit));
+    int64_t coalesced_bytes = 0;
+    bool coalesced_overflow = false;
+    for (const auto& range : coalesced) {
+        if (range.length > std::numeric_limits<int64_t>::max() - coalesced_bytes) {
+            coalesced_overflow = true;
+            break;
+        }
+        coalesced_bytes += range.length;
+    }
+    // Coalesce if within budget, or for oversized groups prefetched only as the current group.
+    if (!coalesced_overflow && (coalesced_bytes <= prefetch_budget_ || bytes > prefetch_budget_)) {
+        return PrefetchPlan{std::move(coalesced), coalesced_bytes};
+    }
+    return PrefetchPlan{std::move(ranges), bytes};
+}
+
+Status FileReaderWrapper::FillPrefetchWindow() {
+    if (prefetch_budget_ == 0 || target_column_indices_.empty()) {
+        return Status::OK();
+    }
+
+    auto* parquet_reader = file_reader_->parquet_reader();
+    auto options = file_reader_->properties().cache_options();
+    // Prevent the cache from adding gaps beyond the byte reservation.
+    options.hole_size_limit = 0;
+    ::arrow::io::IOContext io_context(pool_.get());
+
+    while (next_prefetch_row_group_idx_ < target_row_groups_.size()) {
+        const bool is_current = next_prefetch_row_group_idx_ == current_row_group_idx_;
+        if (!is_current) {
+            const bool current_is_prefetched =
+                !prefetched_row_groups_.empty() &&
+                prefetched_row_groups_.front().target_index == current_row_group_idx_;
+            const int64_t prefetched_lookahead =
+                static_cast<int64_t>(prefetched_row_groups_.size()) -
+                (current_is_prefetched ? 1 : 0);
+            if (prefetched_lookahead >= max_prefetch_row_groups_ ||
+                reserved_prefetch_bytes_ >= prefetch_budget_) {
+                break;
+            }
+        }
+        if (!pending_prefetch_plan_) {
+            auto plan = PlanRowGroupPrefetch(target_row_groups_[next_prefetch_row_group_idx_]);
+            if (!plan.ok() && !is_current) {
+                // An error in a future group must not interrupt the current group.
+                break;
+            }
+            PAIMON_ASSIGN_OR_RAISE(pending_prefetch_plan_, std::move(plan));
+        }
+        const int64_t bytes = pending_prefetch_plan_->bytes;
+        if (!is_current && (bytes == 0 || bytes > prefetch_budget_ - reserved_prefetch_bytes_)) {
+            break;
+        }
+        if (bytes > 0) {
+            auto cache = parquet_reader->MakePreBufferCache(io_context, options);
+            prefetched_row_groups_.push_back({next_prefetch_row_group_idx_, bytes, cache});
+            reserved_prefetch_bytes_ += bytes;
+            // A range cache miss or I/O error can be served by the underlying file.
+            [[maybe_unused]] auto status = cache->Cache(std::move(pending_prefetch_plan_->ranges));
+        }
+        pending_prefetch_plan_.reset();
+        next_prefetch_row_group_idx_ = NextReadableRowGroup(next_prefetch_row_group_idx_ + 1);
+    }
+    return Status::OK();
+}
+
+Status FileReaderWrapper::OpenCurrentRowGroup() {
+    auto* parquet_reader = file_reader_->parquet_reader();
+    const auto& target = target_row_groups_[current_row_group_idx_];
+    const bool page_filtered = target.IsPartiallyMatched();
+    if (!prefetched_row_groups_.empty() &&
+        prefetched_row_groups_.front().target_index == current_row_group_idx_) {
+        parquet_reader->SetPreBufferCache(prefetched_row_groups_.front().cache);
+    } else if (page_filtered && !target_column_indices_.empty()) {
+        // Positional I/O lets the decoder skip unselected page bodies.
+        parquet_reader->SetPreBufferCache(parquet_reader->MakePreBufferCache(
+            ::arrow::io::IOContext(pool_.get()), file_reader_->properties().cache_options()));
+    } else {
+        parquet_reader->SetPreBufferCache(nullptr);
+    }
+
+    if (!page_filtered) {
+        if (!batch_reader_) {
+            std::vector<int32_t> fully_matched_row_groups;
+            for (uint64_t i = current_row_group_idx_; i < target_row_groups_.size();
+                 i = NextReadableRowGroup(i + 1)) {
+                if (!target_row_groups_[i].IsPartiallyMatched()) {
+                    fully_matched_row_groups.push_back(target_row_groups_[i].GetRowGroupIndex());
+                }
+            }
+            PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+                batch_reader_, file_reader_->GetRecordBatchReader(fully_matched_row_groups,
+                                                                  target_column_indices_));
+        }
+        current_row_group_opened_ = true;
+        return Status::OK();
+    }
+    const int32_t row_group_index = target.GetRowGroupIndex();
+    const int64_t max_chunk_size =
+        batch_size_ > 0 ? batch_size_ : std::numeric_limits<int64_t>::max();
+    PAIMON_ASSIGN_OR_RAISE(
+        current_page_filtered_reader_,
+        PageFilteredRowGroupReader::ReadFilteredRowGroup(
+            target, target_column_indices_, max_chunk_size,
+            GetRowGroupPageIndexReader(row_group_index), pool_, file_reader_.get()));
+    current_row_group_opened_ = true;
+    return Status::OK();
 }
 
 Status FileReaderWrapper::PrepareForReading(const std::vector<TargetRowGroup>& target_row_groups,
                                             const std::vector<int32_t>& column_indices) {
     try {
-        current_page_filtered_reader_.reset();
-        filtered_global_offset_ = 0;
-        target_row_groups_ = target_row_groups;
-        target_column_indices_ = column_indices;
-
-        // Find the first row group to read: skip read-range-excluded ones, and honor a
-        // seek issued while the reader was still uninitialized (SeekToRow defers reader
-        // construction to here).
-        uint64_t first_active_idx = 0;
-        while (first_active_idx < target_row_groups_.size() &&
-               target_row_groups_[first_active_idx].IsExcludedByReadRange()) {
-            first_active_idx++;
-        }
-        if (pending_start_idx_.has_value()) {
-            first_active_idx = std::max(first_active_idx, pending_start_idx_.value());
-            pending_start_idx_.reset();
-        }
-
-        // Partition into fully-matched and page-filtered row groups, skipping excluded ones.
-        std::vector<int32_t> fully_matched_row_groups;
-        uint64_t active_count = 0;
-        for (uint64_t i = first_active_idx; i < target_row_groups_.size(); i++) {
-            const auto& trg = target_row_groups_[i];
-            if (trg.IsExcludedByReadRange()) {
-                continue;
-            }
-            active_count++;
-            if (!trg.IsPartiallyMatched()) {
-                fully_matched_row_groups.push_back(trg.GetRowGroupIndex());
-            }
-        }
-
-        bool has_partially_matched = fully_matched_row_groups.size() != active_count;
-
-        WaitForPendingPreBuffer();
-
-        // TODO(Yonghao Fang): Neither Paimon nor Arrow manage the size and lifecycle of prebuffered
-        // caches. So when a lot of row is needed, there is possibility of OOM due to too much
-        // prebuffering. Also, DispatchPreBuffer will drop previous prebuffered ranges by
-        // GetRecordBatchReader, which cause IO wastes.
-
-        // Create standard reader for fully-matched row groups.
-        if (!fully_matched_row_groups.empty()) {
-            PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_->GetRecordBatchReader(
-                fully_matched_row_groups, column_indices, &batch_reader_));
-        } else {
-            batch_reader_.reset();
-        }
-
-        // When page-filtered RGs exist, issue a single PreBuffer covering both kinds.
-        // Otherwise GetRecordBatchReader already issued PreBuffer internally.
-        if (has_partially_matched) {
-            PAIMON_ASSIGN_OR_RAISE(std::vector<::arrow::io::ReadRange> all_ranges,
-                                   CollectPreBufferRanges(column_indices, first_active_idx));
-            DispatchPreBuffer(std::move(all_ranges));
-        }
-
-        // Reset read state to the first row group that will be read.
-        if (first_active_idx >= target_row_groups_.size()) {
-            next_row_to_read_ = num_rows_;
-        } else {
-            next_row_to_read_ =
-                all_row_group_ranges_[target_row_groups_[first_active_idx].GetRowGroupIndex()]
-                    .first;
-        }
-        previous_first_row_ = std::numeric_limits<uint64_t>::max();
-        current_row_group_idx_ = first_active_idx;
-        reader_initialized_ = true;
-        return Status::OK();
+        PAIMON_RETURN_NOT_OK(PrepareForReadingLazy(target_row_groups, column_indices));
+        InitializeReadPosition();
+        return FillPrefetchWindow();
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::PrepareForReading")
 }
@@ -593,26 +647,13 @@ Status FileReaderWrapper::PrepareForReading(const std::vector<TargetRowGroup>& t
 Status FileReaderWrapper::ApplyReadRanges(
     const std::vector<std::pair<uint64_t, uint64_t>>& read_ranges) {
     // A read-range change invalidates any seek recorded before initialization.
-    pending_start_idx_.reset();
-    if (read_ranges.empty()) {
-        for (auto& trg : target_row_groups_) {
-            trg.SetExcludedByReadRange(true);
-        }
-        reader_initialized_ = false;
-        return Status::OK();
-    }
-    // Build a set of row group indices whose range matches one of the read ranges.
-    std::set<int32_t> matching_rg_indices;
-    for (const auto& read_range : read_ranges) {
-        for (size_t i = 0; i < all_row_group_ranges_.size(); i++) {
-            if (all_row_group_ranges_[i] == read_range) {
-                matching_rg_indices.insert(static_cast<int32_t>(i));
-            }
-        }
-    }
-    // Mark each target row group as excluded or not based on the matching set.
-    for (auto& trg : target_row_groups_) {
-        trg.SetExcludedByReadRange(matching_rg_indices.count(trg.GetRowGroupIndex()) == 0);
+    pending_seek_row_group_idx_.reset();
+    ResetPrefetchWindow();
+    const std::set<std::pair<uint64_t, uint64_t>> selected_ranges(read_ranges.begin(),
+                                                                  read_ranges.end());
+    for (auto& target : target_row_groups_) {
+        const auto& row_group_range = all_row_group_ranges_[target.GetRowGroupIndex()];
+        target.SetExcludedByReadRange(selected_ranges.count(row_group_range) == 0);
     }
     reader_initialized_ = false;
     return Status::OK();

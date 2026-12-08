@@ -25,7 +25,6 @@
 #include <string>
 #include <vector>
 
-#include "arrow/c/abi.h"
 #include "paimon/cache/cache.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/predicate/predicate.h"
@@ -33,6 +32,8 @@
 #include "paimon/type_fwd.h"
 #include "paimon/utils/prefetch_cache_config.h"
 #include "paimon/visibility.h"
+
+struct ArrowSchema;
 
 namespace paimon {
 class Catalog;
@@ -192,9 +193,7 @@ class PAIMON_EXPORT ReadContext {
     }
 
     /// Whether a read schema (C ArrowSchema) for nested column pruning was provided.
-    bool HasReadSchema() const {
-        return read_schema_ != nullptr && read_schema_->release != nullptr;
-    }
+    bool HasReadSchema() const;
 
     /// Get the read schema as a mutable C ArrowSchema pointer.
     /// ImportSchema will consume (release) the schema content.
@@ -358,13 +357,12 @@ class PAIMON_EXPORT ReadContextBuilder {
     /// It can significantly improve performance by reducing the amount of data
     /// that needs to be read and processed.
     ///
-    /// All referenced fields, including full-text match fields, must be projected in the read
-    /// schema.
-    /// TODO(lisizhuo.lsz): Align with Java Paimon so fields referenced by predicates no longer need
-    /// to appear in the projection.
+    /// Referenced fields, including full-text match fields, need not be projected.
+    /// Predicate fields are resolved by name; supplied field_index values are not validated,
+    /// and execution indices are rebound internally.
     /// Full-text matches can be combined with scalar predicates using PredicateBuilder::And/Or.
-    /// Predicates on virtual index score columns (_INDEX_SCORE or _<field>_INDEX_SCORE) are not
-    /// supported.
+    /// Among system fields, only _ROW_ID and _SEQUENCE_NUMBER support user predicates, subject
+    /// to their option requirements.
     ///
     /// @param predicate Shared pointer to the predicate for data filtering.
     /// @return Reference to this builder for method chaining.

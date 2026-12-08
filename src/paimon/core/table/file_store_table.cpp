@@ -90,6 +90,7 @@
 #include "paimon/file_store_write.h"
 #include "paimon/format/file_format.h"
 #include "paimon/fs/file_system.h"
+#include "paimon/predicate/predicate_utils.h"
 #include "paimon/read_context.h"
 #include "paimon/realtime/realtime_context.h"
 #include "paimon/result.h"
@@ -505,9 +506,12 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
 
     auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
     if (context->GetScanFilters() && context->GetScanFilters()->GetPredicate()) {
-        PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
-            *arrow_schema, context->GetScanFilters()->GetPredicate(),
-            /*validate_field_idx=*/false));
+        const auto& predicate = context->GetScanFilters()->GetPredicate();
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<arrow::Schema> validation_schema,
+            PredicateValidator::ResolvePredicateSchema(table_schema, predicate, core_options));
+        PAIMON_RETURN_NOT_OK(
+            PredicateValidator::ValidatePredicateWithSchema(*validation_schema, predicate));
     }
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStorePathFactory> path_factory,
                            file_store.NewPathFactory(arrow_schema, table_schema->PartitionKeys(),
