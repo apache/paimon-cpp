@@ -100,6 +100,55 @@ class ProbeWriterBuilder : public WriterBuilder {
     bool* stream_usable_;
 };
 
+class FileAwareProbeWriter final : public FileAwareFormatWriter {
+ public:
+    explicit FileAwareProbeWriter(std::string* path) : path_(path) {}
+
+    void SetFile(const std::string& path) override {
+        *path_ = path;
+    }
+    bool DeleteFileUponAbort() const override {
+        return false;
+    }
+    Status AddBatch(::ArrowArray*) override {
+        return Status::OK();
+    }
+    Status Flush() override {
+        return Status::OK();
+    }
+    Status Finish() override {
+        return Status::OK();
+    }
+    Result<bool> ReachTargetSize(bool, int64_t) const override {
+        return false;
+    }
+    std::shared_ptr<Metrics> GetWriterMetrics() const override {
+        return nullptr;
+    }
+    Status AddMetadata(const std::map<std::string, std::string>&) override {
+        return Status::OK();
+    }
+
+ private:
+    std::string* path_;
+};
+
+class FileAwareProbeWriterBuilder final : public WriterBuilder {
+ public:
+    explicit FileAwareProbeWriterBuilder(std::string* path) : path_(path) {}
+
+    WriterBuilder* WithMemoryPool(const std::shared_ptr<MemoryPool>&) override {
+        return this;
+    }
+    Result<std::unique_ptr<FormatWriter>> Build(const std::shared_ptr<OutputStream>&,
+                                                const std::string&) override {
+        return std::make_unique<FileAwareProbeWriter>(path_);
+    }
+
+ private:
+    std::string* path_;
+};
+
 }  // namespace
 
 // A format writer driving a background task must be destroyed while the stream is still usable.
@@ -115,6 +164,26 @@ TEST(SingleFileWriterTest, AbortDestroysFormatWriterBeforeClosingStream) {
                           std::make_shared<ProbeWriterBuilder>(&stream_usable)));
     writer.Abort();
     ASSERT_TRUE(stream_usable);
+}
+
+TEST(SingleFileWriterTest, FileAwareWriterReceivesPathAndControlsAbortDeletion) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    std::string file_path = dir->Str() + "/file-aware";
+    std::string observed_path;
+    SimpleSingleFileWriter writer("none", nullptr);
+    ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                         CoreOptions::FromMap({{Options::FILE_FORMAT, "orc"}}));
+    ASSERT_OK(writer.Init(options.GetFileSystem(), file_path,
+                          std::make_shared<FileAwareProbeWriterBuilder>(&observed_path)));
+    ASSERT_EQ(observed_path, file_path);
+
+    ASSERT_OK(writer.Close());
+    ASSERT_OK_AND_ASSIGN(auto abort_executor, writer.GetAbortExecutor());
+    abort_executor.Abort();
+    writer.Abort();
+    ASSERT_OK_AND_ASSIGN(bool exists, options.GetFileSystem()->Exists(file_path));
+    ASSERT_TRUE(exists);
 }
 
 TEST(SingleFileWriterTest, TestSimple) {

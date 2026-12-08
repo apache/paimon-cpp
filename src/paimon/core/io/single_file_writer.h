@@ -125,7 +125,7 @@ class SingleFileWriter : public FileWriter<T, R> {
         if (closed_ == false) {
             return Status::Invalid("Writer should be closed!");
         }
-        return AbortExecutor(fs_, path_);
+        return AbortExecutor(delete_file_upon_abort_ ? fs_ : nullptr, path_);
     }
 
     virtual std::string GetPath() const {
@@ -170,6 +170,7 @@ class SingleFileWriter : public FileWriter<T, R> {
     std::shared_ptr<FileSystem> fs_;
     std::shared_ptr<OutputStream> out_;  // nullptr for DirectWriterBuilder
     bool closed_ = false;
+    bool delete_file_upon_abort_ = true;
     std::string path_;
     std::function<Status()> completion_callback_;
 
@@ -191,6 +192,7 @@ Status SingleFileWriter<T, R>::Init(const std::shared_ptr<FileSystem>& fs, const
     });
     path_ = path;
     fs_ = fs;
+    delete_file_upon_abort_ = true;
 
     if (auto specific_fs_writer_builder =
             std::dynamic_pointer_cast<SpecificFSWriterBuilder>(writer_builder)) {
@@ -205,6 +207,10 @@ Status SingleFileWriter<T, R>::Init(const std::shared_ptr<FileSystem>& fs, const
         assert(out_);
     }
     assert(writer_);
+    if (auto* file_aware_writer = dynamic_cast<FileAwareFormatWriter*>(writer_.get())) {
+        file_aware_writer->SetFile(path);
+        delete_file_upon_abort_ = file_aware_writer->DeleteFileUponAbort();
+    }
     record_count_ = 0;
     closed_ = false;
     guard.Release();
@@ -311,7 +317,7 @@ void SingleFileWriter<T, R>::Abort() {
                             status.ToString().c_str());
         }
     }
-    if (fs_) {
+    if (fs_ && delete_file_upon_abort_) {
         auto status = fs_->Delete(path_);
         if (!status.ok()) {
             PAIMON_LOG_WARN(logger_, "Exception occurs when closing %s: %s", path_.c_str(),

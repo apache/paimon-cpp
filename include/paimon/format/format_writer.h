@@ -77,4 +77,14 @@ class PAIMON_EXPORT FormatWriter {
     virtual Status AddMetadata(const std::map<std::string, std::string>& metadata) = 0;
 };
 
+/// Optional capability for format writers that need the physical data-file path.
+class PAIMON_EXPORT FileAwareFormatWriter : public FormatWriter {
+ public:
+    ~FileAwareFormatWriter() override = default;
+
+    virtual void SetFile(const std::string& path) = 0;
+
+    virtual bool DeleteFileUponAbort() const = 0;
+};
+
 }  // namespace paimon
