@@ -146,6 +146,41 @@ index d457f6f..f6c6afc 100644
  // Built-in scalar / elementwise functions
  void RegisterScalarArithmetic(FunctionRegistry* registry);
  void RegisterScalarBoolean(FunctionRegistry* registry);
+diff --git a/cpp/src/arrow/io/caching.cc b/cpp/src/arrow/io/caching.cc
+--- a/cpp/src/arrow/io/caching.cc
++++ b/cpp/src/arrow/io/caching.cc
+@@ -338,7 +338,15 @@ Future<> ReadRangeCache::Wait() { return impl_->Wait(); }
+ Future<> ReadRangeCache::WaitFor(std::vector<ReadRange> ranges) {
+   return impl_->WaitFor(std::move(ranges));
+ }
+-
++
++void ReadRangeCache::WaitForInFlight() {
++  for (const auto& entry : impl_->entries) {
++    if (entry.future.is_valid()) {
++      entry.future.Wait();
++    }
++  }
++}
++
+ }  // namespace internal
+ }  // namespace io
+ }  // namespace arrow
+diff --git a/cpp/src/arrow/io/caching.h b/cpp/src/arrow/io/caching.h
+--- a/cpp/src/arrow/io/caching.h
++++ b/cpp/src/arrow/io/caching.h
+@@ -142,6 +142,10 @@ class ARROW_EXPORT ReadRangeCache {
+   /// \brief Wait until all given ranges have been cached.
+   Future<> WaitFor(std::vector<ReadRange> ranges);
+-
++
++  /// Wait for submitted reads without initiating I/O for untouched lazy ranges.
++  /// Call only after all users of this cache have stopped issuing reads.
++  void WaitForInFlight();
++
+  protected:
+   struct Impl;
+   struct LazyImpl;
 diff --git a/cpp/src/arrow/io/interfaces.h b/cpp/src/arrow/io/interfaces.h
 index 8cb9824..41e61d6 100644
 --- a/cpp/src/arrow/io/interfaces.h
@@ -163,7 +198,15 @@ diff --git a/cpp/src/parquet/arrow/reader.cc b/cpp/src/parquet/arrow/reader.cc
 index 5d75f09..d3d9198 100644
 --- a/cpp/src/parquet/arrow/reader.cc
 +++ b/cpp/src/parquet/arrow/reader.cc
-@@ -265,6 +265,11 @@ class FileReaderImpl : public FileReader {
+@@ -127,6 +127,7 @@ class ColumnReaderImpl : public ColumnReader {
+   virtual ::arrow::Status BuildArray(int64_t length_upper_bound,
+                                      std::shared_ptr<::arrow::ChunkedArray>* out) = 0;
+   virtual bool IsOrHasRepeatedChild() const = 0;
++  virtual void ReleaseCurrentRowGroup() {}
+ };
+
+ namespace {
+@@ -265,6 +266,11 @@ class FileReaderImpl : public FileReader {
      return GetColumn(i, AllRowGroupsFactory(), out);
    }
 
@@ -175,7 +218,17 @@ index 5d75f09..d3d9198 100644
    Status GetSchema(std::shared_ptr<::arrow::Schema>* out) override {
      return FromParquetSchema(reader_->metadata()->schema(), reader_properties_,
                               reader_->metadata()->key_value_metadata(), out);
-@@ -532,10 +537,44 @@ class LeafReader : public ColumnReaderImpl {
+@@ -504,5 +510,9 @@ class LeafReader : public ColumnReaderImpl {
+     // Pre-allocation gives much better performance for flat columns
+     record_reader_->Reserve(records_to_read);
++    if (next_row_group_pending_) {
++      next_row_group_pending_ = false;
++      NextRowGroup();
++    }
+     const bool should_load_statistics = ctx_->reader_properties->should_load_statistics();
+     int64_t num_target_row_groups = 0;
+     while (records_to_read > 0) {
+@@ -532,24 +542,65 @@ class LeafReader : public ColumnReaderImpl {
 
    ::arrow::Status BuildArray(int64_t length_upper_bound,
                               std::shared_ptr<::arrow::ChunkedArray>* out) final {
@@ -190,6 +243,12 @@ index 5d75f09..d3d9198 100644
      return Status::OK();
    }
 
++  void ReleaseCurrentRowGroup() final {
++    out_.reset();
++    record_reader_->SetPageReader(nullptr);
++    next_row_group_pending_ = true;
++  }
++
 +  std::vector<int> LeafColumnIndices() const final {
 +    return {input_->column_index()};
 +  }
@@ -220,10 +279,29 @@ index 5d75f09..d3d9198 100644
    const std::shared_ptr<Field> field() override { return field_; }
 
   private:
-@@ -571,6 +610,25 @@ class ExtensionReader : public ColumnReaderImpl {
+   std::shared_ptr<ChunkedArray> out_;
+   void NextRowGroup() {
+     std::unique_ptr<PageReader> page_reader = input_->NextChunk();
+     record_reader_->SetPageReader(std::move(page_reader));
+   }
+
+   std::shared_ptr<ReaderContext> ctx_;
+   std::shared_ptr<Field> field_;
+   std::unique_ptr<FileColumnIterator> input_;
+   const ColumnDescriptor* descr_;
+   std::shared_ptr<RecordReader> record_reader_;
++  bool next_row_group_pending_ = false;
+ };
+
+ // Column reader for extension arrays
+@@ -571,6 +621,29 @@ class ExtensionReader : public ColumnReaderImpl {
      return storage_reader_->LoadBatch(number_of_records);
    }
 
++  void ReleaseCurrentRowGroup() final {
++    storage_reader_->ReleaseCurrentRowGroup();
++  }
++
 +  std::vector<int> LeafColumnIndices() const final {
 +    return storage_reader_->LeafColumnIndices();
 +  }
@@ -246,10 +324,14 @@ index 5d75f09..d3d9198 100644
    Status BuildArray(int64_t length_upper_bound,
                      std::shared_ptr<ChunkedArray>* out) override {
      std::shared_ptr<ChunkedArray> storage;
-@@ -615,6 +673,25 @@ class ListReader : public ColumnReaderImpl {
+@@ -615,6 +688,29 @@ class ListReader : public ColumnReaderImpl {
      return item_reader_->LoadBatch(number_of_records);
    }
 
++  void ReleaseCurrentRowGroup() final {
++    item_reader_->ReleaseCurrentRowGroup();
++  }
++
 +  std::vector<int> LeafColumnIndices() const final {
 +    return item_reader_->LeafColumnIndices();
 +  }
@@ -272,10 +354,16 @@ index 5d75f09..d3d9198 100644
    virtual ::arrow::Result<std::shared_ptr<ChunkedArray>> AssembleArray(
        std::shared_ptr<ArrayData> data) {
      if (field_->type()->id() == ::arrow::Type::MAP) {
-@@ -830,6 +907,42 @@ class PARQUET_NO_EXPORT StructReader : public ColumnReaderImpl {
+@@ -830,6 +926,48 @@ class PARQUET_NO_EXPORT StructReader : public ColumnReaderImpl {
      }
      return Status::OK();
    }
++
++  void ReleaseCurrentRowGroup() override {
++    for (const std::unique_ptr<ColumnReaderImpl>& reader : children_) {
++      reader->ReleaseCurrentRowGroup();
++    }
++  }
 +
 +  std::vector<int> LeafColumnIndices() const override {
 +    std::vector<int> indices;
@@ -315,7 +403,7 @@ index 5d75f09..d3d9198 100644
    Status BuildArray(int64_t length_upper_bound,
                      std::shared_ptr<ChunkedArray>* out) override;
    Status GetDefLevels(const int16_t** data, int64_t* length) override;
-@@ -1149,9 +1262,10 @@ Result<std::unique_ptr<RecordBatchReader>> FileReaderImpl::GetRecordBatchReader(
+@@ -1149,9 +1287,10 @@ Result<std::unique_ptr<RecordBatchReader>> FileReaderImpl::GetRecordBatchReader(
          ::arrow::MakeVectorIterator(std::move(batches)), std::move(batch_schema));
    }
 
@@ -328,7 +416,7 @@ index 5d75f09..d3d9198 100644
    }
 
    using ::arrow::RecordBatchIterator;
-@@ -1161,13 +1275,19 @@ Result<std::unique_ptr<RecordBatchReader>> FileReaderImpl::GetRecordBatchReader(
+@@ -1161,17 +1300,30 @@ Result<std::unique_ptr<RecordBatchReader>> FileReaderImpl::GetRecordBatchReader(
    // `this` is a non-owning pointer so we are relying on the parent FileReader outliving
    // this RecordBatchReader.
    ::arrow::Iterator<RecordBatchIterator> batches = ::arrow::MakeFunctionIterator(
@@ -349,10 +437,22 @@ index 5d75f09..d3d9198 100644
 +        const int64_t batch_size =
 +            std::min(properties().batch_size(), num_rows[row_group_idx]);
 +        num_rows[row_group_idx] -= batch_size;
++        const bool row_group_finished = (num_rows[row_group_idx] == 0);
 
          RETURN_NOT_OK(::arrow::internal::OptionalParallelFor(
              reader_properties_.use_threads(), static_cast<int>(readers.size()),
-@@ -1359,6 +1479,24 @@ Status FileReaderImpl::GetColumn(int i, FileColumnIteratorFactory iterator_facto
+-            [&](int i) { return readers[i]->NextBatch(batch_size, &columns[i]); }));
++            [&](int i) {
++              RETURN_NOT_OK(readers[i]->NextBatch(batch_size, &columns[i]));
++              if (row_group_finished) {
++                readers[i]->ReleaseCurrentRowGroup();
++              }
++              return Status::OK();
++            }));
+
+         for (const auto& column : columns) {
+           if (column == nullptr || column->length() == 0) {
+@@ -1359,6 +1510,24 @@ Status FileReaderImpl::GetColumn(int i, FileColumnIteratorFactory iterator_facto
    return Status::OK();
  }
 
@@ -733,7 +833,15 @@ index 56c65fd..76eb428 100644
        ++page_ordinal_;
        const format::DataPageHeaderV2& header = current_page_header_.data_page_header_v2;
 
-@@ -2149,6 +2234,25 @@ class ByteArrayChunkedRecordReader final : public TypedRecordReader<ByteArrayTyp
+@@ -1819,6 +1904,7 @@ class TypedRecordReader : public TypedColumnReaderImpl<DType>,
+   void SetPageReader(std::unique_ptr<PageReader> reader) override {
+     at_record_start_ = true;
+     this->pager_ = std::move(reader);
++    this->current_page_.reset();
+     ResetDecoders();
+   }
+
+@@ -2149,6 +2235,25 @@ class ByteArrayChunkedRecordReader final : public TypedRecordReader<ByteArrayTyp
      PARQUET_THROW_NOT_OK(accumulator_.builder->Reserve(extra_values));
    }
 
@@ -840,11 +948,11 @@ diff --git a/cpp/src/parquet/file_reader.cc b/cpp/src/parquet/file_reader.cc
 index 9214f7b..d376698 100644
 --- a/cpp/src/parquet/file_reader.cc
 +++ b/cpp/src/parquet/file_reader.cc
-@@ -212,6 +212,102 @@ namespace {
+@@ -212,6 +212,101 @@ namespace {
    return {col_start, col_length};
  }
 
-+// Reads pre-buffered page ranges and falls back to the file for cache misses.
++// Reads cached ranges and falls back to positional file I/O on cache misses.
 +class CachedInputStream : public ::arrow::io::InputStream {
 + public:
 +  CachedInputStream(
@@ -878,26 +986,18 @@ index 9214f7b..d376698 100644
 +      ARROW_ASSIGN_OR_RAISE(peek_buffer_,
 +                            source_->ReadAt(range.offset, range.length));
 +    }
++    peek_offset_ = range.offset;
 +    return std::string_view(
 +        reinterpret_cast<const char*>(peek_buffer_->data()),
 +        static_cast<size_t>(peek_buffer_->size()));
 +  }
 +
 +  ::arrow::Result<int64_t> Read(int64_t nbytes, void* out) override {
-+    int64_t to_read = std::min(nbytes, length_ - position_);
-+    if (to_read <= 0) return 0;
-+    ::arrow::io::ReadRange range{base_offset_ + position_, to_read};
-+    auto result = cache_->Read(range);
-+    if (result.ok()) {
-+      auto& buf = *result;
-+      memcpy(out, buf->data(), static_cast<size_t>(buf->size()));
-+      position_ += buf->size();
-+      return buf->size();
++    ARROW_ASSIGN_OR_RAISE(auto buffer, Read(nbytes));
++    if (buffer->size() > 0) {
++      memcpy(out, buffer->data(), static_cast<size_t>(buffer->size()));
 +    }
-+    ARROW_ASSIGN_OR_RAISE(auto buf, source_->ReadAt(range.offset, range.length));
-+    memcpy(out, buf->data(), static_cast<size_t>(buf->size()));
-+    position_ += buf->size();
-+    return buf->size();
++    return buffer->size();
 +  }
 +
 +  ::arrow::Result<std::shared_ptr<::arrow::Buffer>> Read(int64_t nbytes) override {
@@ -906,6 +1006,12 @@ index 9214f7b..d376698 100644
 +      return std::make_shared<::arrow::Buffer>(nullptr, 0);
 +    }
 +    ::arrow::io::ReadRange range{base_offset_ + position_, to_read};
++    // The header peek may already cover the page body.
++    if (peek_buffer_ &&
++        ::arrow::io::ReadRange{peek_offset_, peek_buffer_->size()}.Contains(range)) {
++      position_ += to_read;
++      return ::arrow::SliceBuffer(peek_buffer_, range.offset - peek_offset_, to_read);
++    }
 +    auto result = cache_->Read(range);
 +    if (result.ok()) {
 +      position_ += (*result)->size();
@@ -913,7 +1019,7 @@ index 9214f7b..d376698 100644
 +    }
 +    ARROW_ASSIGN_OR_RAISE(auto buf, source_->ReadAt(range.offset, range.length));
 +    position_ += buf->size();
-+    return std::shared_ptr<::arrow::Buffer>(std::move(buf));
++    return buf;
 +  }
 +
 +  // The base implementation reads the bytes before discarding them.
@@ -937,66 +1043,63 @@ index 9214f7b..d376698 100644
 +  int64_t length_;
 +  int64_t position_ = 0;
 +  bool closed_ = false;
++  int64_t peek_offset_ = 0;
 +  std::shared_ptr<::arrow::Buffer> peek_buffer_;
 +};
 +
  }  // namespace
 
  // RowGroupReader::Contents implementation for the Parquet file specification
-@@ -250,6 +346,9 @@ class SerializedRowGroup : public RowGroupReader::Contents {
+@@ -250,6 +343,14 @@ class SerializedRowGroup : public RowGroupReader::Contents {
        // segments.
        PARQUET_ASSIGN_OR_THROW(auto buffer, cached_source_->Read(col_range));
        stream = std::make_shared<::arrow::io::BufferReader>(buffer);
 +    } else if (cached_source_) {
-+      stream = std::make_shared<CachedInputStream>(
-+          cached_source_, source_, col_range.offset, col_range.length);
++      auto buffer_result = cached_source_->Read(col_range);
++      if (buffer_result.ok()) {
++        stream = std::make_shared<::arrow::io::BufferReader>(std::move(*buffer_result));
++      } else {
++        stream = std::make_shared<CachedInputStream>(
++            cached_source_, source_, col_range.offset, col_range.length);
++      }
      } else {
        stream = properties_.GetStream(source_, col_range.offset, col_range.length);
      }
-@@ -433,6 +532,25 @@ class SerializedFile : public ParquetFileReader::Contents {
+@@ -433,6 +534,17 @@ class SerializedFile : public ParquetFileReader::Contents {
      return cached_source_->WaitFor(ranges);
    }
 
-+  void PreBufferRanges(const std::vector<::arrow::io::ReadRange>& ranges,
-+                       const ::arrow::io::IOContext& ctx,
-+                       const ::arrow::io::CacheOptions& options) {
-+    cached_source_ =
-+        std::make_shared<::arrow::io::internal::ReadRangeCache>(source_, ctx, options);
-+    // Clear the full-column markers so page readers use the range cache.
-+    prebuffered_column_chunks_.clear();
-+    PARQUET_THROW_NOT_OK(cached_source_->Cache(ranges));
++  std::shared_ptr<::arrow::io::internal::ReadRangeCache> MakePreBufferCache(
++      const ::arrow::io::IOContext& ctx,
++      const ::arrow::io::CacheOptions& options) const {
++    return std::make_shared<::arrow::io::internal::ReadRangeCache>(source_, ctx, options);
 +  }
 +
-+  ::arrow::Future<> WhenBufferedRanges(
-+      const std::vector<::arrow::io::ReadRange>& ranges) const {
-+    if (!cached_source_) {
-+      return ::arrow::Status::Invalid(
-+          "Must call PreBufferRanges before WhenBufferedRanges");
-+    }
-+    return cached_source_->WaitFor(ranges);
++  void SetPreBufferCache(std::shared_ptr<::arrow::io::internal::ReadRangeCache> cache) {
++    cached_source_ = std::move(cache);
++    prebuffered_column_chunks_.clear();
 +  }
 +
    // Metadata/footer parsing. Divided up to separate sync/async paths, and to use
    // exceptions for error handling (with the async path converting to Future/Status).
 
-@@ -924,6 +1042,22 @@ Future<> ParquetFileReader::WhenBuffered(const std::vector<int>& row_groups,
+@@ -924,6 +1036,21 @@ Future<> ParquetFileReader::WhenBuffered(const std::vector<int>& row_groups,
    return file->WhenBuffered(row_groups, column_indices);
  }
 
-+void ParquetFileReader::PreBufferRanges(
-+    const std::vector<::arrow::io::ReadRange>& ranges,
++std::shared_ptr<::arrow::io::internal::ReadRangeCache> ParquetFileReader::MakePreBufferCache(
 +    const ::arrow::io::IOContext& ctx,
-+    const ::arrow::io::CacheOptions& options) {
-+  SerializedFile* file =
-+      ::arrow::internal::checked_cast<SerializedFile*>(contents_.get());
-+  file->PreBufferRanges(ranges, ctx, options);
++    const ::arrow::io::CacheOptions& options) const {
++  const auto* file =
++      ::arrow::internal::checked_cast<const SerializedFile*>(contents_.get());
++  return file->MakePreBufferCache(ctx, options);
 +}
 +
-+::arrow::Future<> ParquetFileReader::WhenBufferedRanges(
-+    const std::vector<::arrow::io::ReadRange>& ranges) const {
++void ParquetFileReader::SetPreBufferCache(
++    std::shared_ptr<::arrow::io::internal::ReadRangeCache> cache) {
 +  SerializedFile* file =
 +      ::arrow::internal::checked_cast<SerializedFile*>(contents_.get());
-+  return file->WhenBufferedRanges(ranges);
++  file->SetPreBufferCache(std::move(cache));
 +}
 +
  // ----------------------------------------------------------------------
@@ -1006,20 +1109,17 @@ diff --git a/cpp/src/parquet/file_reader.h b/cpp/src/parquet/file_reader.h
 index c421632..03bfe6b 100644
 --- a/cpp/src/parquet/file_reader.h
 +++ b/cpp/src/parquet/file_reader.h
-@@ -236,6 +236,17 @@ class PARQUET_EXPORT ParquetFileReader {
+@@ -236,6 +236,14 @@ class PARQUET_EXPORT ParquetFileReader {
    ::arrow::Future<> WhenBuffered(const std::vector<int>& row_groups,
                                   const std::vector<int>& column_indices) const;
 
-+  /// Pre-buffer arbitrary byte ranges (e.g., page-level ranges from OffsetIndex).
-+  /// Unlike PreBuffer(), this does NOT set the column bitmap, so
-+  /// GetColumnPageReader will use CachedInputStream (page-level cache path).
-+  void PreBufferRanges(const std::vector<::arrow::io::ReadRange>& ranges,
-+                       const ::arrow::io::IOContext& ctx,
-+                       const ::arrow::io::CacheOptions& options);
++  /// Create a range cache without changing the cache used by column readers.
++  std::shared_ptr<::arrow::io::internal::ReadRangeCache> MakePreBufferCache(
++      const ::arrow::io::IOContext& ctx, const ::arrow::io::CacheOptions& options) const;
 +
-+  /// Wait for arbitrary byte ranges to be pre-buffered.
-+  ::arrow::Future<> WhenBufferedRanges(
-+      const std::vector<::arrow::io::ReadRange>& ranges) const;
++  /// Set the cache for subsequently opened column readers. With an empty cache,
++  /// the readers use positional I/O and can skip page ranges without reading them.
++  void SetPreBufferCache(std::shared_ptr<::arrow::io::internal::ReadRangeCache> cache);
 +
   private:
    // Holds a pointer to an instance of Contents implementation

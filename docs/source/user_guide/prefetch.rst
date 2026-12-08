@@ -47,20 +47,39 @@ Below we detail how these strategies are applied to Parquet and ORC.
 Parquet
 ========
 
-Parquet files are organized into RowGroups and Pages. Since C++ Parquet does
-not support row-level seeking, prefetching can only be done at the RowGroup
-level. This naturally avoids read amplification, but introduces a new
-challenge: if a file contains only a small number of RowGroups, parallelism is
-severely limited. Therefore, we recommend users reduce RowGroup size when
-writing Parquet files to increase opportunities for parallel processing.
+Parquet read ranges and returned batches align to row-group boundaries. This
+lets parallel readers merge results in file row order. Within a group, page
+indexes can narrow the byte ranges read for projected columns.
 
-Another critical difference is the read behavior compared to ORC. ORC strictly
-returns RecordBatches aligned to Stripe boundaries, whereas C++ Parquet may
-return a RecordBatch containing data from multiple RowGroups. This can lead to
-output order confusion during parallel reads. We modified C++ Parquet internals
-to return results strictly aligned to RowGroup boundaries, matching ORC's
-behavior. With this change, parallel reading no longer requires complex seek
-operations, improving overall read efficiency.
+When Arrow input pre-buffering is enabled, each Parquet reader keeps a sliding
+window covering the current row group and up to
+``parquet.read.cache-option.prefetch-row-groups`` subsequent row groups. The
+byte budget covers projected column chunks, selected pages and any gaps
+included when combining byte ranges. The reader reserves those bytes before
+submitting reads and releases the reservation when the group leaves the window
+and its submitted reads have finished. At least the current row group is
+prefetched even when its projected ranges exceed the budget; subsequent row
+groups are prefetched only while both the lookahead count and the byte budget
+allow. If merging ranges would make a group that otherwise fits exceed the
+budget, the reader prefetches its individual ranges instead.
+
+The reader retires each group when it returns that group's final batch.
+Seeking to a group still in the window reuses its prefetched input. When a
+seek or close discards groups, the reader waits for their submitted reads
+before releasing their buffers.
+
+``parquet.read.cache-option.window-size-limit`` sets the per-reader byte budget
+and defaults to ``134217728`` (128 MiB). Set it to ``0`` or set
+``parquet.read.enable-pre-buffer`` to ``false`` to disable the window
+completely, including pre-buffering of the current row group.
+``parquet.read.cache-option.prefetch-row-groups`` sets the number of subsequent
+row groups to prefetch beyond the current one and defaults to ``1``; set it to
+``0`` to disable lookahead while still prefetching the current row group. With
+``parquet.read.cache-option.lazy`` enabled, reads start when the decoder
+accesses the cached ranges. The window still reserves their bytes. When the
+shared read-ahead cache handles prefetching, it supplies the input and the
+Parquet window is disabled. Allocator overhead, on-demand reads and decoded
+batches use additional memory.
 
 ORC
 ===
