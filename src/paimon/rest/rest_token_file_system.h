@@ -86,6 +86,7 @@ class RestTokenFileSystem : public FileSystem {
     Status ListFileStatus(const std::string& path,
                           std::vector<FileStatus>* file_status_list) const override;
     Result<bool> Exists(const std::string& path) const override;
+    Status OverwriteHintFile(const std::string& path, const std::string& content) override;
 
     /// Returns credentials that are not about to expire, reloading them when needed. Lets
     /// a caller that brings its own file system use the credentials of this table, so it
