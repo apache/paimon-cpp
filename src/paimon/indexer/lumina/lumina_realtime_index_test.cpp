@@ -126,6 +126,7 @@ class LuminaRealtimeIndexTest : public ::testing::TestWithParam<std::string> {
     void Check(const std::shared_ptr<ScoredRealtimeIndexResult>& result,
                const RoaringBitmap64& offsets, const std::vector<float>& scores) const {
         ASSERT_TRUE(result);
+        EXPECT_TRUE(result->IsExact());
         ASSERT_EQ(offsets, result->GetRowPositions());
         ASSERT_EQ(scores.size(), result->GetScores().size());
         for (size_t i = 0; i < scores.size(); ++i) {

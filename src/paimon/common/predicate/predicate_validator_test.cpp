@@ -434,13 +434,11 @@ TEST(PredicateValidatorTest, TestValidateTimestampPrecision) {
             auto schema =
                 arrow::schema({arrow::field("ts", arrow::timestamp(test_case.unit, timezone))});
             auto is_null = PredicateBuilder::IsNull(0, "ts", FieldType::TIMESTAMP);
-            ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, is_null,
-                                                                      /*validate_field_idx=*/true));
+            ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, is_null));
             for (const Timestamp& timestamp : test_case.valid) {
                 auto predicate =
                     PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP, Literal(timestamp));
-                ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(
-                    *schema, predicate, /*validate_field_idx=*/true));
+                ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, predicate));
             }
             for (const Timestamp& timestamp : test_case.invalid) {
                 // Check every IN literal, including predicates nested in a compound.
@@ -448,8 +446,7 @@ TEST(PredicateValidatorTest, TestValidateTimestampPrecision) {
                                                {Literal(Timestamp(0, 0)), Literal(timestamp)});
                 ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({is_null, in}));
                 ASSERT_NOK_WITH_MSG(
-                    PredicateValidator::ValidatePredicateWithSchema(*schema, predicate,
-                                                                    /*validate_field_idx=*/true),
+                    PredicateValidator::ValidatePredicateWithSchema(*schema, predicate),
                     "timestamp literal for field ts cannot be represented without precision loss");
             }
         }

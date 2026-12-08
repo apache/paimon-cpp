@@ -59,12 +59,12 @@ class EmptyFileIndexReader : public FileIndexReader {
 
     Result<std::shared_ptr<ScoredFileIndexResult>> VisitVectorSearch(
         const std::shared_ptr<VectorSearch>& vector_search) override {
-        return ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/false);
+        return ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/true);
     }
 
     Result<std::shared_ptr<ScoredFileIndexResult>> VisitFullTextSearch(
         const std::shared_ptr<FullTextSearch>& full_text_search) override {
-        return ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/false);
+        return ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/true);
     }
 
     Result<std::shared_ptr<FileIndexResult>> VisitEqual(const Literal& literal) override {

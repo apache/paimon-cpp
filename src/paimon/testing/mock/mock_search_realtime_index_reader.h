@@ -118,7 +118,7 @@ class MockSearchReader final : public RealtimeIndexReader {
             scores.push_back(score);
         }
         return ScoredRealtimeIndexResult::Create(std::move(rows), std::move(scores),
-                                                 /*is_exact=*/false);
+                                                 /*is_exact=*/true);
     }
 
     SearchType search_type_;

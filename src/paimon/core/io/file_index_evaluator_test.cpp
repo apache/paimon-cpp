@@ -1170,6 +1170,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptySearchIndexPreservesCapabilityAndS
     ASSERT_TRUE(scored->GetScores().empty());
     ASSERT_OK_AND_ASSIGN(scored, evaluator->SearchFullText(MakeFullTextSearch("title")));
     ASSERT_TRUE(scored);
+    ASSERT_TRUE(scored->IsExact());
     ASSERT_TRUE(scored->IsEmpty());
 }
 

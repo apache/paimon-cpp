@@ -71,6 +71,7 @@ TEST(EmptyFileIndexReaderTest, TestVectorSearchReturnsNoMatches) {
         VectorSearch::DistanceType::EUCLIDEAN, std::map<std::string, std::string>{});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
                          reader.VisitVectorSearch(search));
+    EXPECT_TRUE(result->IsExact());
     EXPECT_TRUE(result->GetRowPositions().IsEmpty());
     EXPECT_TRUE(result->GetScores().empty());
 }

@@ -148,7 +148,7 @@ Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::VisitV
             selected.emplace(row_id, score);
         }
     }
-    return MakeScoredResult(selected, /*is_exact=*/false);
+    return MakeScoredResult(selected, /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::VisitFullTextSearch(
@@ -172,7 +172,7 @@ Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::VisitF
             selected.emplace(row_id, score);
         }
     }
-    return MakeScoredResult(selected, /*is_exact=*/false);
+    return MakeScoredResult(selected, /*is_exact=*/true);
 }
 
 MockSearchFileIndexer::MockSearchFileIndexer(

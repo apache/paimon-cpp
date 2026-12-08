@@ -170,7 +170,7 @@ Result<std::shared_ptr<ScoredFileIndexResult>> LuminaFileIndexReader::VisitVecto
         scores.push_back(score);
     }
     return ScoredFileIndexResult::Create(std::move(row_positions), std::move(scores),
-                                         /*is_exact=*/false);
+                                         /*is_exact=*/true);
 }
 
 Result<std::optional<std::vector<std::string>>> LuminaFileIndexer::GetExtraFieldNames() const {
