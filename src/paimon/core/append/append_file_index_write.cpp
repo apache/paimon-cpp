@@ -288,6 +288,9 @@ Result<AppendFileIndexWriteContext> LoadWriteContext(
                            schema->MergeOptions(overrides));
     PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options,
                            CoreOptions::FromMap(configured_schema->Options(), file_system));
+    if (!core_options.FileIndexWriteEnabled()) {
+        return Status::Invalid("AppendFileIndexWrite requires 'file-index.write.enabled=true'");
+    }
     if (core_options.GetBucket() != schema->NumBuckets()) {
         return Status::Invalid("AppendFileIndexWrite cannot override the table's bucket count");
     }

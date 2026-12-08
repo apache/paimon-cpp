@@ -97,6 +97,10 @@ Status RealtimeUtils::ValidateDeduplicateFileIndex(const CoreOptions& options) {
         return Status::Invalid(
             "real-time deduplicate mode requires 'file-index.read.enabled=true'");
     }
+    if (!options.FileIndexWriteEnabled()) {
+        return Status::Invalid(
+            "real-time deduplicate mode requires 'file-index.write.enabled=true'");
+    }
     PAIMON_ASSIGN_OR_RAISE(FileIndexOptions file_indexes,
                            FileIndexOptions::FromCoreOptions(options));
     const std::string& offset_name = SpecialFields::RealtimeOffset().Name();

@@ -384,6 +384,8 @@ TEST_P(AppendCompactionInteTest, PlannedRowIdsMatchSingleCompactedFile) {
         auto compact_options = options;
         compact_options[Options::TARGET_FILE_SIZE] = "1b";
         compact_options[Options::READ_BATCH_SIZE] = "64";
+        compact_options["file-index.bitmap.columns"] = "id";
+        compact_options[Options::FILE_INDEX_WRITE_ENABLED] = "false";
         ASSERT_OK_AND_ASSIGN(auto messages, AppendFileCompaction::Execute(
                                                 helper->table_path_, "", {}, 0, file_names,
                                                 compact_options, helper->fs_, pool_, nullptr));
@@ -396,6 +398,12 @@ TEST_P(AppendCompactionInteTest, PlannedRowIdsMatchSingleCompactedFile) {
         ASSERT_EQ(names[0], increment.CompactBefore()[1]->file_name);
         ASSERT_EQ(1, increment.CompactAfter().size());
         const auto& output = increment.CompactAfter()[0];
+        ASSERT_FALSE(output->embedded_index);
+        ASSERT_TRUE(output->extra_files.empty());
+        ASSERT_OK_AND_ASSIGN(auto added_files, messages.front()->GetAddedDataFiles(bucket_path));
+        ASSERT_EQ(1u, added_files.size());
+        ASSERT_EQ(PathUtil::JoinPath(bucket_path, output->file_name),
+                  added_files.front().file_path);
         ASSERT_EQ(plan.output_row_count, output->row_count);
         ASSERT_GT(output->file_size, 1);
 
@@ -407,6 +415,10 @@ TEST_P(AppendCompactionInteTest, PlannedRowIdsMatchSingleCompactedFile) {
         ASSERT_TRUE(split);
         ASSERT_EQ(1, split->DataFiles().size());
         ASSERT_EQ(output->file_name, split->DataFiles()[0]->file_name);
+        auto split_files = split->GetFileList();
+        ASSERT_EQ(1u, split_files.size());
+        ASSERT_EQ(added_files.front().file_path, split_files.front().file_path);
+        ASSERT_EQ(added_files.front().file_name, split_files.front().file_name);
 
         ReadContextBuilder read_builder(helper->table_path_);
         ASSERT_OK_AND_ASSIGN(

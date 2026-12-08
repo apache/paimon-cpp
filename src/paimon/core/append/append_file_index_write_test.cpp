@@ -559,9 +559,11 @@ class VersionedAppendFileIndexWriteTest
 TEST_P(VersionedAppendFileIndexWriteTest, MergeAndCommit) {
     const auto& [old_version, new_version, old_location] = GetParam();
     std::map<std::string, std::string> table_options = {
-        {Options::FILE_INDEX_FORMAT_VERSION, std::to_string(old_version)}};
-    if (old_location != 0) {
-        table_options["file-index.bitmap.columns"] = "value";
+        {Options::FILE_INDEX_FORMAT_VERSION, std::to_string(old_version)},
+        {"file-index.bitmap.columns", "value"}};
+    if (old_location == 0) {
+        table_options[Options::FILE_INDEX_WRITE_ENABLED] = "false";
+    } else {
         table_options["file-index.bitmap.value.version"] = "1";
         table_options["file-index.bsi.columns"] = "other";
         table_options[Options::FILE_INDEX_IN_MANIFEST_THRESHOLD] = old_location == 1 ? "1MB" : "0B";
@@ -571,7 +573,10 @@ TEST_P(VersionedAppendFileIndexWriteTest, MergeAndCommit) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataFileMeta> before, NewFile(written));
     AssertNoSnapshot();
     PayloadBytes old_payloads;
-    if (old_location != 0) {
+    if (old_location == 0) {
+        ASSERT_FALSE(before->embedded_index);
+        ASSERT_TRUE(before->extra_files.empty());
+    } else {
         ASSERT_EQ(old_location == 1, before->embedded_index != nullptr);
         ASSERT_OK_AND_ASSIGN(old_payloads, ReadPayloads(before));
     }
@@ -586,6 +591,7 @@ TEST_P(VersionedAppendFileIndexWriteTest, MergeAndCommit) {
             {{before->file_name,
               {{"value", "bitmap", bitmap}, {"value", "bsi", bsi}, {"other", "bitmap", other}}}},
             {{Options::FILE_INDEX_FORMAT_VERSION, std::to_string(new_version)},
+             {Options::FILE_INDEX_WRITE_ENABLED, "true"},
              {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "1GB"}}));
     AssertNoSnapshot();
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<CommitMessageImpl> update, OnlyMessage(updates));
@@ -727,11 +733,17 @@ TEST_F(AppendFileIndexWriteTest, WritesIndexBesideExternalDataFile) {
     ASSERT_OK_AND_ASSIGN(auto file, NewFile(written));
     ASSERT_TRUE(file->external_path);
     AssertNoSnapshot();
+    const std::string bucket_path = PathUtil::JoinPath(table_path_, "part=10/bucket-0");
+    ASSERT_OK_AND_ASSIGN(auto added, written.front()->GetAddedDataFiles(bucket_path));
+    ASSERT_EQ(1u, added.size());
+    ASSERT_EQ(*file->external_path, added.front().file_path);
+    ASSERT_EQ(file->file_name, added.front().file_name);
     ASSERT_OK_AND_ASSIGN(auto payload, MakePayload());
     ASSERT_OK(payload->Seek(1, FS_SEEK_SET));
     for (int32_t generation = 0; generation < 3; ++generation) {
-        ASSERT_OK_AND_ASSIGN(Messages updates,
-                             Prepare(written, {{file->file_name, {{"value", "bitmap", payload}}}}));
+        ASSERT_OK_AND_ASSIGN(
+            Messages updates,
+            Prepare(written, {{added.front().file_name, {{"value", "bitmap", payload}}}}));
         ASSERT_OK_AND_ASSIGN(auto after, NewFile(updates));
         ASSERT_EQ(file->external_path, after->external_path);
         ASSERT_EQ(1u, after->extra_files.size());
@@ -919,10 +931,15 @@ TEST_F(AppendFileIndexWriteTest, PreservesAppendAndCompactionIncrements) {
         message->Partition(), message->Bucket(), message->TotalBuckets(), data, compact)};
     ASSERT_OK_AND_ASSIGN(auto appended_payload, MakePayload());
     ASSERT_OK_AND_ASSIGN(auto compacted_payload, MakePayload("value", "bitmap", "[[2],[1]]"));
+    const std::string bucket_path = PathUtil::JoinPath(table_path_, "part=10/bucket-0");
+    ASSERT_OK_AND_ASSIGN(auto files, pending.front()->GetAddedDataFiles(bucket_path));
+    ASSERT_EQ(2u, files.size());
+    ASSERT_EQ(PathUtil::JoinPath(bucket_path, new_file->file_name), files[0].file_path);
+    ASSERT_EQ(PathUtil::JoinPath(bucket_path, compact_after->file_name), files[1].file_path);
     ASSERT_OK_AND_ASSIGN(
         Messages updates,
-        Prepare(pending, {{new_file->file_name, {{"value", "bitmap", appended_payload}}},
-                          {compact_after->file_name, {{"value", "bitmap", compacted_payload}}}}));
+        Prepare(pending, {{files[0].file_name, {{"value", "bitmap", appended_payload}}},
+                          {files[1].file_name, {{"value", "bitmap", compacted_payload}}}}));
     ASSERT_OK_AND_ASSIGN(auto update, OnlyMessage(updates));
     const auto& updated_data = update->GetNewFilesIncrement();
     const auto& updated_compact = update->GetCompactIncrement();

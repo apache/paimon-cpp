@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "paimon/result.h"
+#include "paimon/simple_data_file_meta.h"
 #include "paimon/type_fwd.h"
 #include "paimon/visibility.h"
 
@@ -41,6 +42,11 @@ class MemoryPool;
 // TODO(yonghao.fyh): to add some statistics of write (e.g., write bytes)
 class PAIMON_EXPORT CommitMessage {
  public:
+    /// Returns NewFiles followed by CompactAfter, in the order stored in each increment.
+    /// @param bucket_path Directory for this message's partition and bucket. Managed file names
+    /// are resolved against this directory. External files use their recorded paths.
+    Result<std::vector<SimpleDataFileMeta>> GetAddedDataFiles(const std::string& bucket_path) const;
+
     /// Gets the version with which this serializer serializes.
     static int32_t CurrentVersion();
 

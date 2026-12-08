@@ -314,6 +314,7 @@ set(PAIMON_CORE_SRCS
     core/io/data_file_meta_12_serializer.cpp
     core/io/data_file_meta_first_row_id_legacy_serializer.cpp
     core/io/data_file_meta.cpp
+    core/io/simple_data_file_meta.cpp
     core/io/data_file_meta_serializer.cpp
     core/io/data_file_meta_write_cols_legacy_serializer.cpp
     core/io/data_file_path_factory.cpp
