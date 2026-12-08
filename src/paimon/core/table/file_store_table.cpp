@@ -299,6 +299,8 @@ Result<CoreOptions> FileStoreTable::ResolveOptions(
             auto it = options_.find(entry.first);
             return it != options_.end() && it->second == entry.second;
         })) {
+        PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateGeospatialOptions(
+            checked_cast<const TableSchema&>(*schema_).Fields(), options_));
         std::lock_guard<std::mutex> lock(options_mutex_);
         if (!core_options_) {
             PAIMON_ASSIGN_OR_RAISE(core_options_,
@@ -319,6 +321,8 @@ Result<CoreOptions> FileStoreTable::ResolveOptions(
     if (type != bound_type) {
         return Status::Invalid("context type contradicts the loaded table");
     }
+    PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateGeospatialOptions(
+        checked_cast<const TableSchema&>(*schema_).Fields(), options));
     return CoreOptions::FromMap(options, file_system_, fs_scheme_map_);
 }
 

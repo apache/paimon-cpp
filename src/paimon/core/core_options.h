@@ -252,6 +252,8 @@ class PAIMON_EXPORT CoreOptions {
     std::optional<int32_t> FileIndexPayloadAlignment() const;
 
     std::map<std::string, std::string> GetFieldsSequenceGroups() const;
+    static std::map<std::string, std::string> ParseFieldsSequenceGroups(
+        const std::map<std::string, std::string>& options);
     bool PartialUpdateRemoveRecordOnDelete() const;
     bool AggregationRemoveRecordOnDelete() const;
     bool TableReadSequenceNumberEnabled() const;

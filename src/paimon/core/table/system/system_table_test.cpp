@@ -32,6 +32,7 @@
 #include "gtest/gtest.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/common/data/generic_row.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/core/catalog/file_system_catalog.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/schema/table_schema.h"
@@ -40,6 +41,7 @@
 #include "paimon/core/table/system/global_system_tables.h"
 #include "paimon/core/table/system/read_optimized_system_table.h"
 #include "paimon/core/table/system/system_table_scan.h"
+#include "paimon/core/table/system/system_table_schema.h"
 #include "paimon/defs.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/file_system_factory.h"
@@ -102,6 +104,62 @@ TEST(SystemTableTest, TestBinlogArrowSchemaWithSequenceNumber) {
     ASSERT_EQ(schema->field(1)->type()->id(), arrow::Type::INT64);
     ASSERT_EQ(schema->field(2)->type()->id(), arrow::Type::LIST);
     ASSERT_EQ(schema->field(3)->type()->id(), arrow::Type::LIST);
+}
+
+TEST(SystemTableTest, TestAuditLogAndBinlogPreserveGeospatialFieldMetadata) {
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Field> geog_field,
+                         GeospatialType::GeographyField("geo", "EPSG:4326", "karney"));
+    std::shared_ptr<arrow::Schema> arrow_schema = arrow::schema({
+        arrow::field("pk", arrow::utf8(), false),
+        geog_field,
+    });
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, "parquet"}};
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> unique_schema,
+                         TableSchema::Create(0, arrow_schema, {}, {"pk"}, options));
+    std::shared_ptr<TableSchema> table_schema(std::move(unique_schema));
+
+    AuditLogSystemTable audit_log(nullptr, "/tmp/table", table_schema, "table", options);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Schema> audit_schema, audit_log.ArrowSchema());
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*audit_schema->GetFieldByName("geo"),
+                                                          *geog_field));
+    ASSERT_OK_AND_ASSIGN(FieldType audit_geo_type,
+                         SystemTableSchema(audit_schema).GetFieldType("geo"));
+    ASSERT_EQ(audit_geo_type, FieldType::GEOGRAPHY);
+
+    BinlogSystemTable binlog(nullptr, "/tmp/table", table_schema, "table", options);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Schema> binlog_schema, binlog.ArrowSchema());
+    auto binlog_geo = binlog_schema->GetFieldByName("geo");
+    ASSERT_TRUE(binlog_geo);
+    ASSERT_EQ(binlog_geo->type()->id(), arrow::Type::LIST);
+    auto binlog_geo_list = std::static_pointer_cast<arrow::ListType>(binlog_geo->type());
+    ASSERT_TRUE(
+        GeospatialType::HasSameGeospatialMetadata(*binlog_geo_list->value_field(), *geog_field));
+    ASSERT_OK_AND_ASSIGN(FieldType binlog_geo_type,
+                         SystemTableSchema(binlog_schema).GetFieldType("geo"));
+    ASSERT_EQ(binlog_geo_type, FieldType::ARRAY);
+
+    std::shared_ptr<arrow::DataType> input_type = arrow::struct_({
+        arrow::field("_VALUE_KIND", arrow::int8()),
+        arrow::field("pk", arrow::utf8(), false),
+        geog_field,
+    });
+    std::shared_ptr<arrow::Array> input =
+        arrow::ipc::internal::json::ArrayFromJSON(
+            input_type, R"([[0, "a", "\u0001\u0007\u0000\u0000\u0000\u0000\u0000\u0000\u0000"]])")
+            .ValueOrDie();
+
+    std::unique_ptr<BatchReader> binlog_reader = CreateChangelogBatchReader(
+        std::make_unique<MockFileBatchReader>(input, input_type, 1), binlog_schema, false,
+        CreateBinlogBatchConverter(), true, GetDefaultPool());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> binlog_result,
+                         ReadResultCollector::CollectResult(std::move(binlog_reader), true));
+    auto binlog_out_struct = std::static_pointer_cast<arrow::StructType>(binlog_result->type());
+    auto binlog_out_field = binlog_out_struct->GetFieldByName("geo");
+    ASSERT_TRUE(binlog_out_field);
+    ASSERT_EQ(binlog_out_field->type()->id(), arrow::Type::LIST);
+    auto binlog_out_list = std::static_pointer_cast<arrow::ListType>(binlog_out_field->type());
+    ASSERT_TRUE(
+        GeospatialType::HasSameGeospatialMetadata(*binlog_out_list->value_field(), *geog_field));
 }
 
 TEST(SystemTableTest, TestStreamingBinlogPacksUpdateAcrossBatches) {

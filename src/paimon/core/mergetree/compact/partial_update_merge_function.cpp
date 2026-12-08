@@ -229,18 +229,17 @@ PartialUpdateMergeFunction::CreateFieldAggregators(
     std::map<int32_t, std::shared_ptr<FieldAggregator>> aggregators;
     std::optional<std::string> default_agg_func = options.GetFieldsDefaultFunc();
     for (int32_t i = 0; i < value_schema->num_fields(); i++) {
-        const auto& field_name = value_schema->field(i)->name();
-        const auto& field_type = value_schema->field(i)->type();
+        const auto& field = value_schema->field(i);
+        const auto& field_name = field->name();
         if (seq_group_key_set.find(field_name) != seq_group_key_set.end()) {
             // no agg for sequence fields
             continue;
         }
         auto primary_key_iter = std::find(primary_keys.begin(), primary_keys.end(), field_name);
         if (primary_key_iter != primary_keys.end()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::unique_ptr<FieldAggregator> agg,
-                FieldAggregatorFactory::CreateFieldAggregator(
-                    field_name, field_type, FieldPrimaryKeyAgg::NAME, options, pool));
+            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldAggregator> agg,
+                                   FieldAggregatorFactory::CreateFieldAggregator(
+                                       field, FieldPrimaryKeyAgg::NAME, options, pool));
             aggregators[i] = std::move(agg);
             continue;
         }
@@ -260,7 +259,7 @@ PartialUpdateMergeFunction::CreateFieldAggregators(
             }
             PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldAggregator> agg,
                                    FieldAggregatorFactory::CreateFieldAggregator(
-                                       field_name, field_type, str_agg.value(), options, pool));
+                                       field, str_agg.value(), options, pool));
             aggregators[i] = std::move(agg);
         }
     }

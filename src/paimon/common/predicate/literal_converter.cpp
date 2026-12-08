@@ -146,7 +146,9 @@ Result<Literal> LiteralConverter::ConvertLiteralsFromRow(
             std::string field = row.GetString(field_idx).ToString();
             return Literal(type, field.data(), field.size());
         }
-        case FieldType::BINARY: {
+        case FieldType::BINARY:
+        case FieldType::GEOMETRY:
+        case FieldType::GEOGRAPHY: {
             auto field = row.GetBinary(field_idx);
             return Literal(type, field->data(), field->size());
         }

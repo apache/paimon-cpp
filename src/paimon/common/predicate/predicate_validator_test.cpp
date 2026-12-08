@@ -18,15 +18,22 @@
 
 #include "paimon/common/predicate/predicate_validator.h"
 
+#include "arrow/api.h"
 #include "arrow/type_fwd.h"
 #include "fmt/format.h"
 #include "gtest/gtest.h"
+#include "paimon/common/data/binary_array.h"
+#include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/table/special_fields.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/data/decimal.h"
 #include "paimon/data/timestamp.h"
+#include "paimon/memory/bytes.h"
+#include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/full_text_match.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/result.h"
+#include "paimon/testing/utils/binary_row_generator.h"
 #include "paimon/testing/utils/testharness.h"
 
 namespace arrow {
@@ -34,6 +41,99 @@ class Schema;
 }  // namespace arrow
 
 namespace paimon::test {
+TEST(PredicateValidatorTest, GeospatialNullPredicates) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("g"));
+    for (const auto& field : {geom, geog}) {
+        SCOPED_TRACE(field->ToString(true));
+        auto schema = arrow::schema({field});
+        ASSERT_OK_AND_ASSIGN(auto type, GeospatialType::FromField(*field));
+        ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(
+            *schema, PredicateBuilder::IsNull(0, "g", type.Type())));
+        ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(
+            *schema, PredicateBuilder::IsNotNull(0, "g", type.Type())));
+        ASSERT_NOK(PredicateValidator::ValidatePredicateWithSchema(
+            *schema, PredicateBuilder::IsNull(0, "g", FieldType::BINARY)));
+        ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(
+                                                 0, FieldType::BINARY,
+                                                 std::make_shared<FullTextMatch>(
+                                                     "g", R"({"match":{"query":"a"}})")));
+        ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*schema, full_text),
+                            "Geospatial predicate type mismatch");
+        for (FieldType predicate_type : {FieldType::BINARY, type.Type()}) {
+            auto wkb = Literal(predicate_type, "wkb", 3, false);
+            const char* expected_error = predicate_type == FieldType::BINARY
+                                             ? "Geospatial predicate type mismatch"
+                                             : "only supports null predicates";
+            for (const auto& comparison : {PredicateBuilder::Equal(0, "g", predicate_type, wkb),
+                                           PredicateBuilder::LessThan(0, "g", predicate_type, wkb),
+                                           PredicateBuilder::In(0, "g", predicate_type, {wkb})}) {
+                ASSERT_NOK_WITH_MSG(
+                    PredicateValidator::ValidatePredicateWithSchema(*schema, comparison),
+                    expected_error);
+                if (predicate_type == FieldType::BINARY) {
+                    ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(
+                        *arrow::schema({arrow::field("g", arrow::binary())}), comparison));
+                }
+            }
+        }
+
+        auto is_null = std::dynamic_pointer_cast<PredicateFilter>(
+            PredicateBuilder::IsNull(0, "g", type.Type()));
+        auto is_not_null = std::dynamic_pointer_cast<PredicateFilter>(
+            PredicateBuilder::IsNotNull(0, "g", type.Type()));
+        ASSERT_TRUE(is_null);
+        ASSERT_TRUE(is_not_null);
+        auto pool = GetDefaultPool();
+        auto null_bounds = BinaryRowGenerator::GenerateRow({NullType()}, pool.get());
+        for (const auto& counts :
+             {BinaryRowGenerator::FromLongArrayWithNull({-1}, pool.get()),
+              BinaryArray::FromLongArray(std::vector<int64_t>{-1}, pool.get()),
+              BinaryArray::FromLongArray(std::vector<int64_t>{0}, pool.get())}) {
+            ASSERT_OK_AND_ASSIGN(bool matches_null,
+                                 is_null->Test(schema, 3, null_bounds, null_bounds, counts));
+            ASSERT_TRUE(matches_null);
+            ASSERT_OK_AND_ASSIGN(bool matches_not_null,
+                                 is_not_null->Test(schema, 3, null_bounds, null_bounds, counts));
+            ASSERT_TRUE(matches_not_null);
+        }
+        auto all_null_counts = BinaryArray::FromLongArray(std::vector<int64_t>{3}, pool.get());
+        ASSERT_OK_AND_ASSIGN(bool all_null_matches_is_null,
+                             is_null->Test(schema, 3, null_bounds, null_bounds, all_null_counts));
+        ASSERT_TRUE(all_null_matches_is_null);
+        ASSERT_OK_AND_ASSIGN(
+            bool all_null_matches_is_not_null,
+            is_not_null->Test(schema, 3, null_bounds, null_bounds, all_null_counts));
+        ASSERT_FALSE(all_null_matches_is_not_null);
+
+        arrow::BinaryBuilder wkb_builder;
+        ASSERT_TRUE(wkb_builder.Append("a").ok());
+        ASSERT_TRUE(wkb_builder.AppendNull().ok());
+        std::shared_ptr<arrow::Array> wkb_array;
+        ASSERT_TRUE(wkb_builder.Finish(&wkb_array).ok());
+        auto struct_array = arrow::StructArray::Make({wkb_array}, schema->fields()).ValueOrDie();
+        ASSERT_OK_AND_ASSIGN(auto is_null_vec,
+                             is_null->Test(*struct_array, arrow::default_memory_pool()));
+        ASSERT_EQ(is_null_vec, std::vector<char>({0, 1}));
+        ASSERT_OK_AND_ASSIGN(auto is_not_null_vec,
+                             is_not_null->Test(*struct_array, arrow::default_memory_pool()));
+        ASSERT_EQ(is_not_null_vec, std::vector<char>({1, 0}));
+
+        auto non_null_row =
+            BinaryRowGenerator::GenerateRow({std::make_shared<Bytes>("a", pool.get())}, pool.get());
+        auto null_row = BinaryRowGenerator::GenerateRow({NullType()}, pool.get());
+        ASSERT_OK_AND_ASSIGN(bool non_null_matches_is_null, is_null->Test(schema, non_null_row));
+        ASSERT_FALSE(non_null_matches_is_null);
+        ASSERT_OK_AND_ASSIGN(bool non_null_matches_is_not_null,
+                             is_not_null->Test(schema, non_null_row));
+        ASSERT_TRUE(non_null_matches_is_not_null);
+        ASSERT_OK_AND_ASSIGN(bool null_matches_is_null, is_null->Test(schema, null_row));
+        ASSERT_TRUE(null_matches_is_null);
+        ASSERT_OK_AND_ASSIGN(bool null_matches_is_not_null, is_not_null->Test(schema, null_row));
+        ASSERT_FALSE(null_matches_is_not_null);
+    }
+}
+
 TEST(PredicateValidatorTest, TestFullTextMatchRequiresStringOrBinaryField) {
     auto schema =
         arrow::schema({arrow::field("id", arrow::int32()), arrow::field("text", arrow::utf8())});
