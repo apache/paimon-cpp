@@ -27,11 +27,20 @@ CommitMessageImpl::CommitMessageImpl(const BinaryRow& partition, int32_t bucket,
                                      const std::optional<int32_t>& total_buckets,
                                      const DataIncrement& data_increment,
                                      const CompactIncrement& compact_increment)
+    : CommitMessageImpl(partition, bucket, total_buckets, data_increment, compact_increment,
+                        std::nullopt) {}
+
+CommitMessageImpl::CommitMessageImpl(const BinaryRow& partition, int32_t bucket,
+                                     const std::optional<int32_t>& total_buckets,
+                                     const DataIncrement& data_increment,
+                                     const CompactIncrement& compact_increment,
+                                     std::optional<int64_t> check_from_snapshot)
     : partition_(partition),
       bucket_(bucket),
       total_buckets_(total_buckets),
       data_increment_(data_increment),
-      compact_increment_(compact_increment) {}
+      compact_increment_(compact_increment),
+      check_from_snapshot_(check_from_snapshot) {}
 
 std::string CommitMessageImpl::ToString() const {
     std::string total_buckets_str =
@@ -49,7 +58,8 @@ bool CommitMessageImpl::operator==(const CommitMessageImpl& other) const {
     }
     return partition_ == other.partition_ && bucket_ == other.bucket_ &&
            total_buckets_ == other.total_buckets_ && data_increment_ == other.data_increment_ &&
-           compact_increment_ == other.compact_increment_;
+           compact_increment_ == other.compact_increment_ &&
+           check_from_snapshot_ == other.check_from_snapshot_;
 }
 
 bool CommitMessageImpl::TEST_Equal(const CommitMessageImpl& other) const {
@@ -59,7 +69,8 @@ bool CommitMessageImpl::TEST_Equal(const CommitMessageImpl& other) const {
     return partition_ == other.partition_ && bucket_ == other.bucket_ &&
            total_buckets_ == other.total_buckets_ &&
            data_increment_.TEST_Equal(other.data_increment_) &&
-           compact_increment_.TEST_Equal(other.compact_increment_);
+           compact_increment_.TEST_Equal(other.compact_increment_) &&
+           check_from_snapshot_ == other.check_from_snapshot_;
 }
 
 }  // namespace paimon

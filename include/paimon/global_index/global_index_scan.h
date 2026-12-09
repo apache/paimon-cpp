@@ -36,6 +36,15 @@ namespace paimon {
 class MemoryPool;
 class FileSystem;
 
+/// Identifies one centroid index in the snapshot bound to the scan.
+struct PAIMON_EXPORT CentroidIndexFields {
+    std::string field_name;
+    std::string index_type;
+    std::vector<std::string> extra_field_names;
+    std::map<std::string, std::string> partition;
+    Range row_range;
+};
+
 /// Represents a logical scan over a global index for a table.
 class PAIMON_EXPORT GlobalIndexScan {
  public:
@@ -135,6 +144,25 @@ class PAIMON_EXPORT GlobalIndexScan {
     ///           unsupported format).
     virtual Result<std::vector<std::shared_ptr<GlobalIndexReader>>> CreateReaders(
         int32_t field_id, const std::optional<RowRangeIndex>& row_range_index) const = 0;
+
+    /// Returns the centroid build groups visible for this column in the scan.
+    virtual Result<std::vector<CentroidIndexFields>> GetCentroidIndexFields(
+        const std::string& field_name) const = 0;
+
+    /// Selects up to nprobe nearest centroids and returns only IDs with a shard file.
+    /// The result may be empty.
+    /// TODO(xinyu.lxy): Infer nprobe automatically when the query omits it.
+    virtual Result<std::vector<int32_t>> RouteCentroids(const CentroidIndexFields& index,
+                                                        const VectorSearch& search,
+                                                        int32_t nprobe) const = 0;
+
+    /// Opens all shards of one centroid using global row IDs and the snapshot's deletion vectors.
+    /// VectorSearch::limit applies per shard. For example, when an incremental build assigns
+    /// new vectors to an existing centroid, it writes them to a new shard file. With limit = 1,
+    /// the reader can return one hit from the original shard and one from the new shard.
+    /// The caller selects the global top K.
+    virtual Result<std::shared_ptr<GlobalIndexReader>> CreateReader(
+        const CentroidIndexFields& index, int32_t centroid_id) const = 0;
 };
 
 }  // namespace paimon

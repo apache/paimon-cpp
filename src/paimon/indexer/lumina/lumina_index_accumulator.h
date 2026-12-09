@@ -53,8 +53,9 @@ struct LuminaIndexBuildContext {
 class LuminaIndexAccumulator {
  public:
     Status AddBatch(const std::shared_ptr<arrow::StructArray>& struct_array,
-                    const std::shared_ptr<arrow::ListArray>& vectors, uint32_t dimension,
-                    const std::vector<LuminaTagField>& tag_fields, int64_t first_row_id);
+                    const std::shared_ptr<arrow::Array>& vectors, uint32_t dimension,
+                    const std::vector<LuminaTagField>& tag_fields,
+                    const std::vector<int64_t>& relative_row_ids);
 
     Result<std::unique_ptr<LuminaIndexBuildContext>> Build(
         const ::lumina::api::BuilderOptions& builder_options, uint32_t dimension, bool with_tag,
@@ -66,9 +67,15 @@ class LuminaIndexAccumulator {
     }
 
  private:
+    template <typename ListArray>
+    Status AddVectors(const std::shared_ptr<arrow::StructArray>& struct_array,
+                      const ListArray& vectors, uint32_t dimension,
+                      const std::vector<LuminaTagField>& tag_fields,
+                      const std::vector<int64_t>& relative_row_ids);
+
     int64_t indexed_count_ = 0;
     std::vector<std::shared_ptr<arrow::FloatArray>> arrays_;
-    std::vector<int64_t> array_start_ids_;
+    std::vector<std::vector<int64_t>> segment_ids_;
     std::vector<std::vector<::lumina::extensions::experimental::TagDimensionData>> tag_data_vec_;
 };
 

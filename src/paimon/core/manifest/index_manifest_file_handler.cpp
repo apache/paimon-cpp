@@ -27,7 +27,11 @@
 #include "fmt/format.h"
 #include "paimon/common/utils/linked_hash_map.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
+#include "paimon/core/global_index/centroid_index_meta.h"
+#include "paimon/core/index/index_file_handler.h"
 #include "paimon/core/index/index_file_meta.h"
+#include "paimon/utils/row_range_index.h"
+
 namespace paimon {
 
 using BucketIdentifier = std::tuple<BinaryRow, int32_t, std::string>;
@@ -72,6 +76,71 @@ Result<std::vector<IndexManifestEntry>> IndexManifestFileHandler::BucketedCombin
     return result_entries;
 }
 
+namespace {
+// Key shared by files of one centroid index generation within a partition, in tuple order:
+// bucket ID, index type, primary index field ID, first global row ID, last global row ID
+// (inclusive).
+using CentroidRange = std::tuple<int32_t, std::string, int32_t, int64_t, int64_t>;
+
+std::optional<CentroidRange> GetCentroidRange(const IndexManifestEntry& entry) {
+    const auto& meta = entry.index_file->GetGlobalIndexMeta();
+    if (!meta || !CentroidIndexMeta::IsWrapped(meta->index_meta)) {
+        return std::nullopt;
+    }
+    return CentroidRange{entry.bucket, entry.index_file->IndexType(), meta->index_field_id,
+                         meta->row_range_start, meta->row_range_end};
+}
+
+std::vector<int32_t> OverlapFieldIds(const GlobalIndexMeta& meta) {
+    if (CentroidIndexMeta::IsWrapped(meta.index_meta)) {
+        return {meta.index_field_id};
+    }
+    return meta.IndexedFieldIds();
+}
+
+Status CheckRetainedRanges(const std::map<std::string, IndexManifestEntry>& retained,
+                           const std::vector<IndexManifestEntry>& added, bool file_local) {
+    using FieldIds = std::vector<int32_t>;
+    std::unordered_map<BinaryRow, std::map<FieldIds, std::vector<Range>>> additions;
+    for (const auto& entry : added) {
+        const auto& meta = entry.index_file->GetGlobalIndexMeta();
+        if (meta && IndexFileHandler::IsPrimaryKeySourceIndex(*entry.index_file) == file_local) {
+            additions[entry.partition][OverlapFieldIds(*meta)].emplace_back(meta->row_range_start,
+                                                                            meta->row_range_end);
+        }
+    }
+    if (additions.empty()) {
+        return Status::OK();
+    }
+
+    std::unordered_map<BinaryRow, std::map<FieldIds, RowRangeIndex>> indexes;
+    for (const auto& [partition, fields] : additions) {
+        for (const auto& [ids, ranges] : fields) {
+            PAIMON_ASSIGN_OR_RAISE(RowRangeIndex index, RowRangeIndex::Create(ranges));
+            indexes[partition].emplace(ids, std::move(index));
+        }
+    }
+    for (const auto& [name, entry] : retained) {
+        const auto& meta = entry.index_file->GetGlobalIndexMeta();
+        const auto partition = indexes.find(entry.partition);
+        if (!meta || partition == indexes.end() ||
+            (file_local && IndexFileHandler::IsPrimaryKeySourceIndex(*entry.index_file))) {
+            continue;
+        }
+        const auto field = partition->second.find(OverlapFieldIds(*meta));
+        if (field != partition->second.end() &&
+            field->second.Intersects(meta->row_range_start, meta->row_range_end)) {
+            return Status::Invalid(fmt::format(
+                "Added global index overlaps retained file {} of type {} for field {} in "
+                "row range [{}, {}]. Remove the previous file first.",
+                name, entry.index_file->IndexType(), meta->index_field_id, meta->row_range_start,
+                meta->row_range_end));
+        }
+    }
+    return Status::OK();
+}
+}  // namespace
+
 Result<std::vector<IndexManifestEntry>> IndexManifestFileHandler::GlobalFileNameCombiner::Combine(
     const std::vector<IndexManifestEntry>& prev_index_files,
     const std::vector<IndexManifestEntry>& new_index_files) const {
@@ -94,9 +163,39 @@ Result<std::vector<IndexManifestEntry>> IndexManifestFileHandler::GlobalFileName
     }
 
     // The deleted entry is processed first to avoid overwriting a new entry.
+    std::unordered_map<BinaryRow, std::set<CentroidRange>> removed_ranges;
     for (const auto& entry : removed) {
-        index_entries.erase(entry.index_file->FileName());
+        const auto& name = entry.index_file->FileName();
+        auto previous = index_entries.find(name);
+        if (previous == index_entries.end()) {
+            return Status::Invalid(fmt::format("Global index file {} does not exist.", name));
+        }
+        const auto& current = previous->second;
+        if (!(current.partition == entry.partition) || current.bucket != entry.bucket ||
+            !(*current.index_file == *entry.index_file)) {
+            return Status::Invalid(fmt::format("Global index file {} metadata has changed.", name));
+        }
+        if (auto range = GetCentroidRange(current)) {
+            removed_ranges[current.partition].insert(*range);
+        }
+        index_entries.erase(previous);
     }
+    if (!removed_ranges.empty()) {
+        for (const auto& [name, entry] : index_entries) {
+            const auto partition = removed_ranges.find(entry.partition);
+            if (partition != removed_ranges.end()) {
+                auto range = GetCentroidRange(entry);
+                if (range && partition->second.count(*range)) {
+                    return Status::Invalid(
+                        fmt::format("Cannot partially delete a centroid index generation. File {} "
+                                    "still exists.",
+                                    name));
+                }
+            }
+        }
+    }
+    PAIMON_RETURN_NOT_OK(CheckRetainedRanges(index_entries, added, /*file_local=*/false));
+    PAIMON_RETURN_NOT_OK(CheckRetainedRanges(index_entries, added, /*file_local=*/true));
     for (const auto& entry : added) {
         index_entries.insert_or_assign(entry.index_file->FileName(), entry);
     }

@@ -18,6 +18,7 @@
 
 #include "paimon/core/manifest/index_manifest_file_handler.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <set>
@@ -31,6 +32,7 @@
 #include "paimon/common/utils/path_util.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
+#include "paimon/core/global_index/centroid_index_meta.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/manifest/file_kind.h"
 #include "paimon/core/manifest/index_manifest_file.h"
@@ -164,8 +166,15 @@ TEST_F(IndexManifestFileHandlerTest, GlobalCombinerDeletesThenAddsByFileName) {
                              /*previous_index_manifest=*/std::nullopt, previous_entries,
                              BucketMode::HASH_FIXED, index_manifest_file.get()));
 
+    auto wrong_bucket = MakeEntry(FileKind::Delete(), partition, /*bucket=*/999,
+                                  /*index_type=*/"BTREE", "global-0", 1);
+    ASSERT_NOK_WITH_MSG(
+        IndexManifestFileHandler::Write(previous_manifest, {wrong_bucket}, BucketMode::HASH_FIXED,
+                                        index_manifest_file.get()),
+        "metadata has changed");
+
     std::vector<IndexManifestEntry> new_entries = {
-        MakeEntry(FileKind::Delete(), partition, /*bucket=*/999, /*index_type=*/"BTREE", "global-0",
+        MakeEntry(FileKind::Delete(), partition, /*bucket=*/0, /*index_type=*/"BTREE", "global-0",
                   1),
         MakeEntry(FileKind::Add(), partition, /*bucket=*/1, /*index_type=*/"BTREE", "global-0", 2)};
 
@@ -180,6 +189,63 @@ TEST_F(IndexManifestFileHandlerTest, GlobalCombinerDeletesThenAddsByFileName) {
     ASSERT_EQ(written_entries.size(), 1);
     ASSERT_EQ(written_entries[0].index_file->FileName(), "global-0");
     ASSERT_EQ(written_entries[0].index_file->RowCount(), 2);
+}
+
+TEST_F(IndexManifestFileHandlerTest, GlobalCombinerReplacesWholeCentroidRange) {
+    constexpr auto mode = BucketMode::BUCKET_UNAWARE;
+    ASSERT_OK_AND_ASSIGN(auto manifest, CreateManifestFile(mode));
+    auto entry = [&](const std::string& name, char role, int32_t count_or_id,
+                     int64_t start) -> Result<IndexManifestEntry> {
+        PAIMON_ASSIGN_OR_RAISE(
+            GlobalIndexIOMeta file,
+            CentroidIndexMeta::Wrap(GlobalIndexIOMeta(name, 100, 4, nullptr), role, count_or_id,
+                                    /*row_id_offset=*/0,
+                                    /*row_range_size=*/role == CentroidIndexMeta::kRouter ? 0 : 8,
+                                    pool_));
+        GlobalIndexMeta meta(start, start + 7, /*index_field_id=*/2, std::nullopt, file.metadata);
+        return IndexManifestEntry(
+            FileKind::Add(), BinaryRow::EmptyRow(), /*bucket=*/0,
+            std::make_shared<IndexFileMeta>("lumina", name, file.file_size, file.row_count,
+                                            std::nullopt, std::nullopt, meta));
+    };
+    ASSERT_OK_AND_ASSIGN(auto router, entry("router", CentroidIndexMeta::kRouter, 2, 0));
+    ASSERT_OK_AND_ASSIGN(auto first, entry("first", CentroidIndexMeta::kShard, 0, 0));
+    ASSERT_OK_AND_ASSIGN(auto second, entry("second", CentroidIndexMeta::kShard, 1, 0));
+    ASSERT_OK_AND_ASSIGN(auto adjacent_router,
+                         entry("adjacent-router", CentroidIndexMeta::kRouter, 1, 8));
+    ASSERT_OK_AND_ASSIGN(auto adjacent, entry("adjacent", CentroidIndexMeta::kShard, 0, 8));
+    ASSERT_OK_AND_ASSIGN(auto previous,
+                         IndexManifestFileHandler::Write(
+                             std::nullopt, {router, first, second, adjacent_router, adjacent}, mode,
+                             manifest.get()));
+
+    router.kind = FileKind::Delete();
+    first.kind = FileKind::Delete();
+    second.kind = FileKind::Delete();
+    ASSERT_NOK_WITH_MSG(IndexManifestFileHandler::Write(previous, {router}, mode, manifest.get()),
+                        "Cannot partially delete a centroid index generation");
+    ASSERT_NOK_WITH_MSG(IndexManifestFileHandler::Write(previous, {first}, mode, manifest.get()),
+                        "Cannot partially delete a centroid index generation");
+    ASSERT_OK_AND_ASSIGN(auto replacement, entry("replacement", CentroidIndexMeta::kShard, 0, 0));
+    ASSERT_NOK_WITH_MSG(
+        IndexManifestFileHandler::Write(previous, {replacement}, mode, manifest.get()),
+        "overlaps retained file");
+    // [15, 22] shares only the last row of the retained range [8, 15].
+    ASSERT_OK_AND_ASSIGN(auto overlap, entry("overlap", CentroidIndexMeta::kShard, 0, 15));
+    ASSERT_NOK_WITH_MSG(IndexManifestFileHandler::Write(previous, {overlap}, mode, manifest.get()),
+                        "overlaps retained file");
+
+    ASSERT_OK_AND_ASSIGN(auto new_router, entry("new-router", CentroidIndexMeta::kRouter, 1, 0));
+    ASSERT_OK_AND_ASSIGN(
+        auto current,
+        IndexManifestFileHandler::Write(previous, {router, first, second, new_router, replacement},
+                                        mode, manifest.get()));
+    std::vector<IndexManifestEntry> entries;
+    ASSERT_OK(manifest->Read(current, /*filter=*/nullptr, /*file_size=*/std::nullopt, &entries));
+    ASSERT_EQ(entries.size(), 4u);
+    for (const auto& expected : {new_router, replacement, adjacent_router, adjacent}) {
+        ASSERT_NE(std::find(entries.begin(), entries.end(), expected), entries.end());
+    }
 }
 
 TEST_F(IndexManifestFileHandlerTest, BucketedCombinerUsesPartitionBucketAndIndexType) {

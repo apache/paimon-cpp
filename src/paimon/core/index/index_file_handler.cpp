@@ -19,19 +19,14 @@
 
 #include "paimon/core/index/index_file_handler.h"
 
-#include <cstring>
 #include <functional>
 #include <optional>
 
+#include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/status.h"
 
 namespace paimon {
-namespace {
-
-constexpr char kDataEvolutionSourceMetaMagic[] = "DEIX";
-
-}  // namespace
 
 bool IndexFileHandler::IsPrimaryKeySourceIndex(const IndexFileMeta& index_file) {
     const std::optional<GlobalIndexMeta>& global_index_meta = index_file.GetGlobalIndexMeta();
@@ -39,9 +34,8 @@ bool IndexFileHandler::IsPrimaryKeySourceIndex(const IndexFileMeta& index_file) 
         return false;
     }
     const std::shared_ptr<Bytes>& source_meta = global_index_meta->source_meta;
-    constexpr size_t kMagicSize = sizeof(kDataEvolutionSourceMetaMagic) - 1;
-    return source_meta->size() < kMagicSize ||
-           std::memcmp(source_meta->data(), kDataEvolutionSourceMetaMagic, kMagicSize) != 0;
+    return !DataEvolutionIndexSourceMeta::IsDataEvolutionMeta(source_meta->data(),
+                                                              source_meta->size());
 }
 
 Result<IndexFileHandler::IndexFileMetaGroups> IndexFileHandler::Scan(

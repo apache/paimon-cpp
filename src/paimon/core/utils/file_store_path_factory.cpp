@@ -234,6 +234,16 @@ FileStorePathFactory::CreateGlobalIndexCheckpointPathFactory(const std::string& 
                                                              const std::string& field_name,
                                                              const Range& range,
                                                              const std::string& task_id) {
+    return CreateGlobalIndexCheckpointPathFactory(index_type, field_name, range, std::nullopt,
+                                                  task_id);
+}
+
+Result<std::unique_ptr<IndexCheckpointPathFactory>>
+FileStorePathFactory::CreateGlobalIndexCheckpointPathFactory(const std::string& index_type,
+                                                             const std::string& field_name,
+                                                             const Range& range,
+                                                             std::optional<int32_t> centroid_id,
+                                                             const std::string& task_id) {
     class IndexCheckpointPathFactoryImpl : public IndexCheckpointPathFactory {
      public:
         IndexCheckpointPathFactoryImpl(const std::vector<std::string>& directories,
@@ -270,6 +280,9 @@ FileStorePathFactory::CreateGlobalIndexCheckpointPathFactory(const std::string& 
                                root_, task_id, global_index_external_paths_));
     std::string file_name_prefix =
         fmt::format("{}-global-index-{}-{}-{}-", index_type, field_name, range.from, range.to);
+    if (centroid_id) {
+        file_name_prefix += fmt::format("centroid-{}-", *centroid_id);
+    }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ExternalPathProvider> provider,
                            ExternalPathProvider::Create(directories, /*relative_bucket_path=*/"",
                                                         /*weights=*/{}));
