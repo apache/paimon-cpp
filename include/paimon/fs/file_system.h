@@ -328,6 +328,18 @@ class PAIMON_EXPORT FileSystem {
     /// @return Status indicating success (OK) or failure with error information.
     /// @note Virtual only for mock testing purposes.
     virtual Status AtomicStore(const std::string& path, const std::string& content);
+
+    /// Overwrite a hint file (such as `LATEST` or `EARLIEST`) with new content.
+    ///
+    /// Hint files may be temporarily absent while being replaced, which allows file system
+    /// backends to publish a replacement by writing and closing a temporary file, deleting the old
+    /// hint, and renaming the completed file into place. By default, delegates to
+    /// `WriteFile(path, content, /*overwrite=*/true)`. Wrapping file systems should forward this
+    /// method to the underlying backend.
+    /// @param path The hint file path to overwrite.
+    /// @param content The string content to write.
+    /// @return Status indicating success (OK) or failure with error information.
+    virtual Status OverwriteHintFile(const std::string& path, const std::string& content);
 };
 
 }  // namespace paimon

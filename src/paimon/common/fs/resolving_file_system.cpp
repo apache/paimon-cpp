@@ -129,4 +129,9 @@ Result<bool> ResolvingFileSystem::Exists(const std::string& path) const {
     return fs->Exists(path);
 }
 
+Status ResolvingFileSystem::OverwriteHintFile(const std::string& path, const std::string& content) {
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> fs, GetRealFileSystem(path));
+    return fs->OverwriteHintFile(path, content);
+}
+
 }  // namespace paimon

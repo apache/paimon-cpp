@@ -480,6 +480,7 @@ struct CoreOptions::Impl {
     bool table_read_sequence_number_enabled = false;
     bool key_value_sequence_number_enabled = false;
     bool file_index_read_enabled = true;
+    bool file_index_write_enabled = true;
     bool enable_adaptive_prefetch_strategy = true;
     bool prefetch_io_metrics_enabled = false;
     bool index_file_in_data_file_dir = false;
@@ -949,6 +950,8 @@ struct CoreOptions::Impl {
         // Parse file-index.read.enabled - whether to enable reading file index, default true
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::FILE_INDEX_READ_ENABLED, &file_index_read_enabled));
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::FILE_INDEX_WRITE_ENABLED, &file_index_write_enabled));
         // Parse index-file-in-data-file-dir - whether index file in data file directory
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::INDEX_FILE_IN_DATA_FILE_DIR, &index_file_in_data_file_dir));
@@ -1869,6 +1872,10 @@ std::string CoreOptions::GetBranch() const {
 
 bool CoreOptions::FileIndexReadEnabled() const {
     return impl_->file_index_read_enabled;
+}
+
+bool CoreOptions::FileIndexWriteEnabled() const {
+    return impl_->file_index_write_enabled;
 }
 
 int32_t CoreOptions::FileIndexFormatVersion() const {

@@ -171,6 +171,22 @@ TEST(DataFileMetaTest, TestFileFormat) {
                         "cannot find format from file data-80110e15-97b5-4bcf-ac09-6ca2659a4950-0");
 }
 
+TEST(DataFileMetaTest, TestToSimpleDataFileMetaWithAndWithoutExternalPath) {
+    ASSERT_OK_AND_ASSIGN(
+        auto file, DataFileMeta::ForAppend("logical.orc", 100, 2, SimpleStats::EmptyStats(), 0, 1,
+                                           0, FileSource::Append(), std::nullopt, std::nullopt,
+                                           std::nullopt, std::nullopt));
+    const std::string bucket_path = "part=10/bucket-2";
+    const auto managed = file->ToSimpleDataFileMeta(bucket_path);
+    ASSERT_EQ("part=10/bucket-2/logical.orc", managed.file_path);
+    ASSERT_EQ("logical.orc", managed.file_name);
+
+    file->external_path = "hdfs:///external/physical.orc";
+    const auto external = file->ToSimpleDataFileMeta(bucket_path);
+    ASSERT_EQ("hdfs:///external/physical.orc", external.file_path);
+    ASSERT_EQ("logical.orc", external.file_name);
+}
+
 TEST(DataFileMetaTest, TestExternalPathDir) {
     DataFileMeta file_meta(
         "data-80110e15-97b5-4bcf-ac09-6ca2659a4950-0.orc", /*file_size=*/645, /*row_count=*/5,

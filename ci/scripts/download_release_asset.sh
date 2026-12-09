@@ -15,8 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Fetch a pinned GitHub release asset. Use the release API if the browser
-# download endpoint times out, and publish a file only after verification.
+# Fetch and verify a pinned GitHub release asset. Try the CI mirror when
+# configured, then the GitHub download endpoint and release API.
 set -euo pipefail
 
 url=$1
@@ -38,6 +38,14 @@ fi
 mkdir -p "$(dirname "${output}")"
 tmp=$(mktemp "${output}.XXXXXX")
 trap 'rm -f "${tmp}"' EXIT
+if [[ -n "${PAIMON_THIRDPARTY_MIRROR_URL:-}" ]] &&
+    curl --proto '=http,https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 60 \
+        "${PAIMON_THIRDPARTY_MIRROR_URL}${url}" -o "${tmp}" &&
+    verify "${tmp}"; then
+    mv -f "${tmp}" "${output}"
+    exit 0
+fi
+
 curl_args=(--proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180)
 if ! curl "${curl_args[@]}" "${url}" -o "${tmp}" || ! verify "${tmp}"; then
     release=${url#https://github.com/}

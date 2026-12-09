@@ -59,6 +59,8 @@ class GmockFileSystem : public FileSystem {
                 (const std::string& path, std::vector<FileStatus>* file_status_list),
                 (const, override));
     MOCK_METHOD(Result<bool>, Exists, (const std::string& path), (const, override));
+    MOCK_METHOD(Status, OverwriteHintFile, (const std::string& path, const std::string& content),
+                (override));
 
     const std::string& GetIdentifier() const {
         return identifier_;
@@ -227,6 +229,44 @@ TEST_F(ResolvingFileSystemTest, ThreadSafety2) {
             ASSERT_EQ(casted_fs->GetAuthority(), "bucket_" + std::to_string(i));
         }
     }
+}
+
+TEST_F(ResolvingFileSystemTest, OverwriteHintFileForwardsToResolvedBackend) {
+    std::map<std::string, std::string> scheme_mapping = {
+        {"file", "mock_local"}, {"hdfs", "mock_hdfs"}, {"oss", "mock_oss"}};
+    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+
+    const std::string hdfs_latest = "hdfs://node:9000/table/snapshot/LATEST";
+    const std::string oss_earliest = "oss://bucket/table/snapshot/EARLIEST";
+    const std::string local_latest = "/tmp/table/snapshot/LATEST";
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> hdfs_real,
+                         resolving_fs.GetRealFileSystem(hdfs_latest));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> oss_real,
+                         resolving_fs.GetRealFileSystem(oss_earliest));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> local_real,
+                         resolving_fs.GetRealFileSystem(local_latest));
+
+    auto* hdfs_mock = dynamic_cast<GmockFileSystem*>(hdfs_real.get());
+    auto* oss_mock = dynamic_cast<GmockFileSystem*>(oss_real.get());
+    auto* local_mock = dynamic_cast<GmockFileSystem*>(local_real.get());
+    ASSERT_NE(hdfs_mock, nullptr);
+    ASSERT_NE(oss_mock, nullptr);
+    ASSERT_NE(local_mock, nullptr);
+
+    EXPECT_CALL(*hdfs_mock, OverwriteHintFile(hdfs_latest, "12"))
+        .WillOnce(testing::Return(Status::OK()));
+    EXPECT_CALL(*oss_mock, OverwriteHintFile(oss_earliest, "3"))
+        .WillOnce(testing::Return(Status::OK()));
+    EXPECT_CALL(*local_mock, OverwriteHintFile(local_latest, "9"))
+        .WillOnce(testing::Return(Status::IOError("hint write failed")));
+
+    ASSERT_OK(resolving_fs.OverwriteHintFile(hdfs_latest, "12"));
+    ASSERT_OK(resolving_fs.OverwriteHintFile(oss_earliest, "3"));
+    ASSERT_NOK_WITH_MSG(resolving_fs.OverwriteHintFile(local_latest, "9"), "hint write failed");
+
+    ResolvingFileSystem bad_fs({{"bad", "unregistered_fs"}}, "unregistered_fs", /*options=*/{});
+    ASSERT_NOK(bad_fs.OverwriteHintFile("bad://host/table/snapshot/LATEST", "1"));
 }
 
 }  // namespace paimon::test

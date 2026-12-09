@@ -1395,6 +1395,89 @@ TEST_F(ParquetFileBatchReaderTest, TestPreBufferReadHints) {
     }
 }
 
+TEST_F(ParquetFileBatchReaderTest, TestPrefetchWindowOptions) {
+    struct AsyncReadCountingInputStream : public InputStream {
+        explicit AsyncReadCountingInputStream(std::shared_ptr<InputStream> inner)
+            : inner_(std::move(inner)) {}
+        Status Seek(int64_t offset, SeekOrigin origin) override {
+            return inner_->Seek(offset, origin);
+        }
+        Result<int64_t> GetPos() const override {
+            return inner_->GetPos();
+        }
+        Result<int64_t> Read(char* buffer, int64_t size) override {
+            return inner_->Read(buffer, size);
+        }
+        Result<int64_t> Read(char* buffer, int64_t size, int64_t offset) override {
+            return inner_->Read(buffer, size, offset);
+        }
+        void ReadAsync(char* buffer, int64_t size, int64_t offset,
+                       std::function<void(Status)>&& callback) override {
+            async_reads_.fetch_add(1);
+            inner_->ReadAsync(buffer, size, offset, std::move(callback));
+        }
+        Status Close() override {
+            return inner_->Close();
+        }
+        Result<std::string> GetUri() const override {
+            return inner_->GetUri();
+        }
+        Result<int64_t> Length() const override {
+            return inner_->Length();
+        }
+        int32_t AsyncReads() const {
+            return async_reads_.load();
+        }
+        std::shared_ptr<InputStream> inner_;
+        std::atomic<int32_t> async_reads_{0};
+    };
+
+    WriteArray(file_path_, struct_array_, schema_, /*write_batch_size=*/1,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/1);
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ParquetReaderBuilder builder({{PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT, "-1"}},
+                                     batch_size_);
+        builder.WithMemoryPool(GetDefaultPool());
+        ASSERT_NOK_WITH_MSG(builder.Build(input),
+                            "parquet.read.cache-option.window-size-limit -1 is less than 0");
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ParquetReaderBuilder builder({{PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS, "-1"}},
+                                     batch_size_);
+        builder.WithMemoryPool(GetDefaultPool());
+        ASSERT_NOK_WITH_MSG(builder.Build(input),
+                            "parquet.read.cache-option.prefetch-row-groups -1 is less than 0");
+    }
+    const std::vector<std::pair<std::map<std::string, std::string>, int32_t>> cases = {
+        {{{PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT, "0"}}, 0},
+        {{{PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS, "0"}}, 1},
+        {{}, 2},
+        {{{PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS, "2"}}, 3},
+    };
+    for (const auto& [opts, expected_first_batch_async_reads] : cases) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> raw_input, fs_->Open(file_path_));
+        auto counting_input = std::make_shared<AsyncReadCountingInputStream>(raw_input);
+        ParquetReaderBuilder builder(opts, /*batch_size=*/1);
+        builder.WithMemoryPool(GetDefaultPool());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             builder.Build(counting_input));
+        ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch first_batch, reader->NextBatch());
+        ASSERT_FALSE(BatchReader::IsEofBatch(first_batch));
+        ASSERT_EQ(expected_first_batch_async_reads, counting_input->AsyncReads());
+        int64_t total_rows = first_batch.first->length;
+        ArrowArrayRelease(first_batch.first.get());
+        ArrowSchemaRelease(first_batch.second.get());
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> rest,
+                             paimon::test::ReadResultCollector::CollectResult(reader.get()));
+        if (rest) {
+            total_rows += rest->length();
+        }
+        ASSERT_EQ(struct_array_->length(), total_rows);
+    }
+}
+
 TEST_F(ParquetFileBatchReaderTest, TestBitmapRowGroupPushDownWithMultiRowGroups) {
     arrow::FieldVector fields = {arrow::field("f0", arrow::int32())};
     auto arrow_type = arrow::struct_(fields);

@@ -23,6 +23,7 @@
 
 #include "paimon/common/io/memory_segment_output_stream.h"
 #include "paimon/common/memory/memory_segment_utils.h"
+#include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/table/sink/commit_message_impl.h"
 #include "paimon/core/table/sink/commit_message_serializer.h"
 #include "paimon/io/byte_array_input_stream.h"
@@ -39,6 +40,27 @@ int32_t CommitMessage::CurrentVersion() {
 }
 
 CommitMessage::~CommitMessage() = default;
+
+Result<std::vector<SimpleDataFileMeta>> CommitMessage::GetAddedDataFiles(
+    const std::string& bucket_path) const {
+    const auto* message = dynamic_cast<const CommitMessageImpl*>(this);
+    if (!message) {
+        return Status::Invalid("GetAddedDataFiles requires a file-store commit message");
+    }
+    const auto& added = message->GetNewFilesIncrement().NewFiles();
+    const auto& compacted = message->GetCompactIncrement().CompactAfter();
+    std::vector<SimpleDataFileMeta> result;
+    result.reserve(added.size() + compacted.size());
+    for (const auto* files : {&added, &compacted}) {
+        for (const auto& file : *files) {
+            if (!file) {
+                return Status::Invalid("Null data file in commit message");
+            }
+            result.push_back(file->ToSimpleDataFileMeta(bucket_path));
+        }
+    }
+    return result;
+}
 
 Result<std::shared_ptr<CommitMessage>> CommitMessage::WithCheckFromSnapshot(
     int64_t snapshot_id) const {

@@ -510,6 +510,9 @@ struct PAIMON_EXPORT Options {
     /// "file-index.read.enabled" - Whether enabled read file index. Default value is "true".
     static const char FILE_INDEX_READ_ENABLED[];
 
+    /// "file-index.write.enabled" - Build configured file indexes during data writes. Default true.
+    static const char FILE_INDEX_WRITE_ENABLED[];
+
     /// "file-index.in-manifest-threshold" - The threshold to store file index bytes in the
     /// manifest. Default value is 500B.
     static const char FILE_INDEX_IN_MANIFEST_THRESHOLD[];

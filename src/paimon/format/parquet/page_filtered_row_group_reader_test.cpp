@@ -228,7 +228,7 @@ class ReadAtTrackingInputStream : public InputStream {
 
     void ReadAsync(char* buffer, int64_t size, int64_t offset,
                    std::function<void(Status)>&& callback) override {
-        RecordPositionalRead(offset, size);
+        RecordPositionalRead(offset, size, /*asynchronous=*/true);
         input_->ReadAsync(buffer, size, offset, std::move(callback));
     }
 
@@ -244,9 +244,10 @@ class ReadAtTrackingInputStream : public InputStream {
         return input_->Close();
     }
 
-    void ClearReadAtRanges() {
+    void ClearReads() {
         std::lock_guard<std::mutex> lock(mutex_);
         read_at_ranges_.clear();
+        issued_async_reads_ = false;
     }
 
     std::vector<arrow::io::ReadRange> GetReadAtRanges() const {
@@ -254,15 +255,22 @@ class ReadAtTrackingInputStream : public InputStream {
         return read_at_ranges_;
     }
 
+    bool IssuedAsyncReads() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return issued_async_reads_;
+    }
+
  private:
-    void RecordPositionalRead(int64_t offset, int64_t size) {
+    void RecordPositionalRead(int64_t offset, int64_t size, bool asynchronous = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         read_at_ranges_.push_back({offset, size});
+        issued_async_reads_ = issued_async_reads_ || asynchronous;
     }
 
     std::shared_ptr<InputStream> input_;
     mutable std::mutex mutex_;
     std::vector<arrow::io::ReadRange> read_at_ranges_;
+    bool issued_async_reads_ = false;
 };
 
 /// Test fixture for page-level filtering.
@@ -355,16 +363,19 @@ class PageFilteredRowGroupReaderTest : public ::testing::Test {
     }
 
     /// Read back a Parquet file with a predicate, a bitmap, and page index filter enabled.
-    void ReadWithPredicateAndBitmapImpl(
-        const std::string& file_name, const std::shared_ptr<arrow::Schema>& read_schema,
-        const std::shared_ptr<Predicate>& predicate, const RoaringBitmap32& bitmap,
-        std::shared_ptr<arrow::ChunkedArray>* out,
-        const std::map<std::string, std::string> options = {}, int32_t batch_size = 1024,
-        std::vector<arrow::io::ReadRange>* read_at_ranges = nullptr) {
+    void ReadWithPredicateAndBitmapImpl(const std::string& file_name,
+                                        const std::shared_ptr<arrow::Schema>& read_schema,
+                                        const std::shared_ptr<Predicate>& predicate,
+                                        const RoaringBitmap32& bitmap,
+                                        std::shared_ptr<arrow::ChunkedArray>* out,
+                                        const std::map<std::string, std::string> options = {},
+                                        int32_t batch_size = 1024,
+                                        std::vector<arrow::io::ReadRange>* read_at_ranges = nullptr,
+                                        bool* issued_async_reads = nullptr) {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> in, fs_->Open(file_name));
         ASSERT_OK_AND_ASSIGN(int64_t length, in->Length());
         std::shared_ptr<ReadAtTrackingInputStream> tracking_in;
-        if (read_at_ranges != nullptr) {
+        if (read_at_ranges != nullptr || issued_async_reads != nullptr) {
             tracking_in = std::make_shared<ReadAtTrackingInputStream>(in);
             in = tracking_in;
         }
@@ -381,12 +392,15 @@ class PageFilteredRowGroupReaderTest : public ::testing::Test {
         if (tracking_in) {
             // Ignore footer and schema metadata reads. The test only checks I/O issued while
             // consuming data pages.
-            tracking_in->ClearReadAtRanges();
+            tracking_in->ClearReads();
         }
         ASSERT_OK_AND_ASSIGN(
             *out, paimon::test::ReadResultCollector::CollectResult(std::move(batch_reader)));
-        if (tracking_in) {
+        if (read_at_ranges != nullptr) {
             *read_at_ranges = tracking_in->GetReadAtRanges();
+        }
+        if (issued_async_reads != nullptr) {
+            *issued_async_reads = tracking_in->IssuedAsyncReads();
         }
     }
 
@@ -843,12 +857,9 @@ TEST_F(PageFilteredRowGroupReaderTest, StringColumnPageFilter) {
     ASSERT_TRUE(::parquet::arrow::OpenFile(stream, arrow_pool_.get()).Value(&file_reader).ok());
     auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
     TargetRowGroup target(0, true, RowRanges(RowRanges::Range(20, 39)));
-    const auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
-        target, {0}, indexes, file_reader->parquet_reader());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
                          PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                             target, {0}, arrow::io::CacheOptions::Defaults(), false, page_ranges,
-                             40, indexes, arrow_pool_, file_reader.get()));
+                             target, {0}, 40, indexes, arrow_pool_, file_reader.get()));
     std::shared_ptr<arrow::RecordBatch> batch;
     ASSERT_TRUE(batches->ReadNext(&batch).ok());
     ASSERT_NE(nullptr, batch);
@@ -1072,8 +1083,6 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingAlignsMisalignedChunksAcrossDeco
     const RowRanges ranges(
         {RowRanges::Range(2, 5), RowRanges::Range(10, 15), RowRanges::Range(19, 23)});
     TargetRowGroup target(0, true, ranges);
-    const auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
-        target, {0, 1}, indexes, file_reader->parquet_reader());
 
     std::vector<std::vector<int64_t>> decoded_windows(2);
     auto chunked_reader = std::make_unique<::testing::StrictMock<MockArrowFileReader>>();
@@ -1093,10 +1102,10 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingAlignsMisalignedChunksAcrossDeco
                                                             &decoded_windows[field_index]);
             return arrow::Status::OK();
         });
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
-                         PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                             target, {0, 1}, arrow::io::CacheOptions::Defaults(), false,
-                             page_ranges, kBatchSize, indexes, arrow_pool_, chunked_reader.get()));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<arrow::RecordBatchReader> batches,
+        PageFilteredRowGroupReader::ReadFilteredRowGroup(target, {0, 1}, kBatchSize, indexes,
+                                                         arrow_pool_, chunked_reader.get()));
     ASSERT_TRUE(batches->schema()->Equals(*arrow::schema(data->type()->fields())));
     ASSERT_TRUE(decoded_windows[0].empty());
     ASSERT_TRUE(decoded_windows[1].empty());
@@ -1154,8 +1163,8 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingAlignsMisalignedChunksAcrossDeco
 
 /// Test: end-to-end page-filtered read produces correct results when using page-level PreBuffer.
 ///
-/// This exercises the full path: ComputePageRanges → PreBufferRanges → CachedInputStream →
-/// ReadFilteredRowGroup with page_ranges.
+/// This exercises the full path: ComputePageRanges -> FileReaderWrapper prefetch window ->
+/// CachedInputStream -> ReadFilteredRowGroup.
 TEST_F(PageFilteredRowGroupReaderTest, EndToEndPageLevelPreBuffer) {
     std::string file_name = dir_->Str() + "/e2e_page_prebuffer.parquet";
     auto data = MakeSequentialIntData(100);
@@ -1633,6 +1642,12 @@ TEST_F(PageFilteredRowGroupReaderTest, DirectOffsetIndexJumpDoesNotReadUnselecte
         ASSERT_EQ(page_idx * 10, page_locations[page_idx].first_row_index);
     }
 
+    const int64_t data_start = page_locations.front().offset;
+    const auto& last_page = page_locations.back();
+    const int64_t data_end = last_page.offset + last_page.compressed_page_size;
+    const int64_t expected_data_bytes =
+        page_locations[1].compressed_page_size + page_locations[8].compressed_page_size;
+
     RoaringBitmap32 bitmap;
     bitmap.Add(15);  // page 1
     bitmap.Add(85);  // page 8
@@ -1642,24 +1657,37 @@ TEST_F(PageFilteredRowGroupReaderTest, DirectOffsetIndexJumpDoesNotReadUnselecte
     options[PARQUET_READ_CACHE_OPTION_HOLE_SIZE_LIMIT] = "0";
 
     auto read_schema = arrow::schema({arrow::field("val", arrow::int32())});
-    std::shared_ptr<arrow::ChunkedArray> result;
-    std::vector<arrow::io::ReadRange> read_at_ranges;
-    ReadWithPredicateAndBitmapImpl(file_name, read_schema, /*predicate=*/nullptr, bitmap, &result,
-                                   options, 1, &read_at_ranges);
+    for (int64_t budget :
+         {DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT, int64_t{0}, int64_t{1}}) {
+        SCOPED_TRACE(budget);
+        if (budget != DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT) {
+            options[PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT] = std::to_string(budget);
+        }
+        std::shared_ptr<arrow::ChunkedArray> result;
+        std::vector<arrow::io::ReadRange> read_at_ranges;
+        bool issued_async_reads = false;
+        ReadWithPredicateAndBitmapImpl(file_name, read_schema, /*predicate=*/nullptr, bitmap,
+                                       &result, options, 1, &read_at_ranges, &issued_async_reads);
 
-    ASSERT_TRUE(result);
-    ASSERT_EQ(2, result->length());
-    ASSERT_EQ(2, result->num_chunks());
-    auto flat = arrow::Concatenate(result->chunks()).ValueOrDie();
-    auto struct_arr = std::dynamic_pointer_cast<arrow::StructArray>(flat);
-    ASSERT_TRUE(struct_arr);
-    auto val_arr = std::dynamic_pointer_cast<arrow::Int32Array>(struct_arr->field(0));
-    ASSERT_TRUE(val_arr);
-    ASSERT_EQ(15, val_arr->Value(0));
-    ASSERT_EQ(85, val_arr->Value(1));
+        ASSERT_TRUE(result);
+        ASSERT_EQ(2, result->length());
+        ASSERT_EQ(2, result->num_chunks());
+        auto flat = arrow::Concatenate(result->chunks()).ValueOrDie();
+        ASSERT_TRUE(flat->RangeEquals(0, 1, 15, *data)) << flat->ToString();
+        ASSERT_TRUE(flat->RangeEquals(1, 2, 85, *data)) << flat->ToString();
 
-    AssertSelectedPagesRead(page_locations, /*selected_pages=*/{1, 8}, read_at_ranges);
-    AssertUnselectedPageHeadersNotRead(page_locations, /*selected_pages=*/{1, 8}, read_at_ranges);
+        AssertSelectedPagesRead(page_locations, /*selected_pages=*/{1, 8}, read_at_ranges);
+        AssertUnselectedPageHeadersNotRead(page_locations, /*selected_pages=*/{1, 8},
+                                           read_at_ranges);
+        int64_t data_bytes_read = 0;
+        for (const auto& range : read_at_ranges) {
+            data_bytes_read +=
+                std::max<int64_t>(0, std::min(range.offset + range.length, data_end) -
+                                         std::max(range.offset, data_start));
+        }
+        EXPECT_EQ(expected_data_bytes, data_bytes_read);
+        EXPECT_EQ(budget > 0, issued_async_reads);
+    }
 }
 
 /// Dictionary pages are column-local. Each leaf must load its own dictionary before the
@@ -1929,14 +1957,12 @@ TEST_F(PageFilteredRowGroupReaderTest, DictionaryEmptySelectionDoesNotReadPages)
         arrow_file_reader->parquet_reader());
     ASSERT_TRUE(page_ranges.empty());
 
-    tracking_input->ClearReadAtRanges();
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<arrow::RecordBatchReader> result_reader,
-        PageFilteredRowGroupReader::ReadFilteredRowGroup(
-            empty_target, /*column_indices=*/{0}, arrow::io::CacheOptions::Defaults(),
-            /*pre_buffered=*/false, /*page_ranges=*/{}, /*max_chunksize=*/1024,
-            /*row_group_page_index_reader=*/row_group_page_index, arrow_pool_,
-            arrow_file_reader.get()));
+    tracking_input->ClearReads();
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> result_reader,
+                         PageFilteredRowGroupReader::ReadFilteredRowGroup(
+                             empty_target, /*column_indices=*/{0}, /*max_chunksize=*/1024,
+                             /*row_group_page_index_reader=*/row_group_page_index, arrow_pool_,
+                             arrow_file_reader.get()));
     ASSERT_TRUE(result_reader->schema()->Equals(
         *arrow::schema({arrow::field("val", arrow::dictionary(arrow::int32(), arrow::utf8()))})));
     std::shared_ptr<arrow::RecordBatch> batch;
@@ -2093,10 +2119,10 @@ TEST_F(PageFilteredRowGroupReaderTest, InvalidOffsetIndexFallsBackWithoutChangin
         ASSERT_EQ(size, ranges[0].length);
         AssertSelectedPagesRead(valid_index->page_locations(), {1, 8}, ranges);
         AssertUnselectedPageHeadersNotRead(valid_index->page_locations(), {1, 8}, ranges);
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
-                             PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                                 target, {0, 1}, arrow::io::CacheOptions::Defaults(), false, ranges,
-                                 /*max_chunksize=*/3, page_index, arrow_pool_, reader.get()));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<arrow::RecordBatchReader> batches,
+            PageFilteredRowGroupReader::ReadFilteredRowGroup(
+                target, {0, 1}, /*max_chunksize=*/3, page_index, arrow_pool_, reader.get()));
         ASSERT_TRUE(batches->schema()->Equals(*arrow::schema(data->type()->fields())));
         size_t selected_count = 0;
         while (true) {
@@ -2995,19 +3021,15 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingPreservesDictionaryValuesAcrossS
     auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
     RowRanges ranges({RowRanges::Range(2, 16), RowRanges::Range(32, 46), RowRanges::Range(52, 58)});
     TargetRowGroup target(0, true, ranges);
-    const auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
-        target, {0, 1}, indexes, file_reader->parquet_reader());
     for (int64_t batch_size : {-1, 0}) {
         auto result = PageFilteredRowGroupReader::ReadFilteredRowGroup(
-            target, {0, 1}, arrow::io::CacheOptions::Defaults(), false, page_ranges, batch_size,
-            indexes, arrow_pool_, file_reader.get());
+            target, {0, 1}, batch_size, indexes, arrow_pool_, file_reader.get());
         ASSERT_FALSE(result.ok());
         ASSERT_TRUE(result.status().IsInvalid());
     }
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
                          PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                             target, {0, 1}, arrow::io::CacheOptions::Defaults(), false,
-                             page_ranges, kBatchSize, indexes, arrow_pool_, file_reader.get()));
+                             target, {0, 1}, kBatchSize, indexes, arrow_pool_, file_reader.get()));
     ASSERT_EQ(arrow::Type::DICTIONARY, batches->schema()->field(1)->type()->id());
     std::vector<std::shared_ptr<arrow::RecordBatch>> retained_batches;
     std::vector<int32_t> actual_rows;
@@ -3082,12 +3104,10 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingBoundsDecodedMemoryAndPreservesR
         ASSERT_TRUE(::parquet::arrow::OpenFile(stream, read_pool.get()).Value(&file_reader).ok());
         auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
         TargetRowGroup target(0, true, ranges);
-        const auto page_ranges = PageFilteredRowGroupReader::ComputePageRanges(
-            target, {0, 1}, indexes, file_reader->parquet_reader());
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
-                             PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                                 target, {0, 1}, arrow::io::CacheOptions::Defaults(), false,
-                                 page_ranges, kBatchSize, indexes, read_pool, file_reader.get()));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<arrow::RecordBatchReader> batches,
+            PageFilteredRowGroupReader::ReadFilteredRowGroup(target, {0, 1}, kBatchSize, indexes,
+                                                             read_pool, file_reader.get()));
         ASSERT_TRUE(batches->schema()->Equals(*arrow::schema(data->type()->fields())));
 
         std::shared_ptr<arrow::RecordBatch> first;
@@ -3174,12 +3194,9 @@ TEST_F(PageFilteredRowGroupReaderTest, StreamingDefersLaterPageDecodeErrors) {
     ASSERT_TRUE(::parquet::arrow::OpenFile(corrupted, arrow_pool_.get()).Value(&file_reader).ok());
     auto indexes = file_reader->parquet_reader()->GetPageIndexReader()->RowGroup(0);
     TargetRowGroup target(0, true, RowRanges::CreateSingle(100));
-    const auto ranges = PageFilteredRowGroupReader::ComputePageRanges(
-        target, {0, 1}, indexes, file_reader->parquet_reader());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<arrow::RecordBatchReader> batches,
                          PageFilteredRowGroupReader::ReadFilteredRowGroup(
-                             target, {0, 1}, arrow::io::CacheOptions::Defaults(), false, ranges, 5,
-                             indexes, arrow_pool_, file_reader.get()));
+                             target, {0, 1}, 5, indexes, arrow_pool_, file_reader.get()));
     int64_t rows = 0;
     arrow::Status status;
     std::shared_ptr<arrow::RecordBatch> first;

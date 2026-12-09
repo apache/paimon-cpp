@@ -30,6 +30,7 @@
 #include "paimon/core/stats/simple_stats.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/result.h"
+#include "paimon/simple_data_file_meta.h"
 #include "paimon/status.h"
 #include "paimon/utils/range.h"
 #include "paimon/utils/roaring_bitmap32.h"
@@ -105,6 +106,7 @@ struct DataFileMeta {
 
     Result<std::string> FileFormat() const;
     std::optional<std::string> ExternalPathDir() const;
+    SimpleDataFileMeta ToSimpleDataFileMeta(const std::string& bucket_path) const;
 
     bool operator==(const DataFileMeta& other) const;
     bool operator!=(const DataFileMeta& other) const;

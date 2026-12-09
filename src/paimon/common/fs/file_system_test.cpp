@@ -24,6 +24,7 @@
 #include <future>
 #include <map>
 #include <set>
+#include <tuple>
 #include <utility>
 
 #include "gtest/gtest.h"
@@ -33,6 +34,7 @@
 #include "paimon/executor.h"
 #include "paimon/factories/factory_creator.h"
 #include "paimon/fs/file_system_factory.h"
+#include "paimon/fs/local/local_file_system.h"
 #include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {
@@ -1492,6 +1494,66 @@ TEST_P(FileSystemTest, TestAtomicStoreAlreadyExist) {
     ASSERT_NOK(fs_->AtomicStore(file_path, content));
     ASSERT_OK_AND_ASSIGN(bool is_exist, fs_->Exists(file_path));
     ASSERT_TRUE(is_exist);
+}
+
+TEST_P(FileSystemTest, TestOverwriteHintFile) {
+    std::string hint_path = PathUtil::JoinPath(test_root_, "LATEST");
+    ASSERT_OK(fs_->OverwriteHintFile(hint_path, "1"));
+    std::string read_content;
+    ASSERT_OK(fs_->ReadFile(hint_path, &read_content));
+    ASSERT_EQ(read_content, "1");
+
+    ASSERT_OK(fs_->OverwriteHintFile(hint_path, "42"));
+    ASSERT_OK(fs_->ReadFile(hint_path, &read_content));
+    ASSERT_EQ(read_content, "42");
+
+    ASSERT_OK(fs_->OverwriteHintFile(hint_path, "5"));
+    ASSERT_OK(fs_->ReadFile(hint_path, &read_content));
+    ASSERT_EQ(read_content, "5");
+}
+
+TEST(FileSystemStaticTest, TestOverwriteHintFileDelegatesToWriteFile) {
+    class WriteRecordingFileSystem : public LocalFileSystem {
+     public:
+        Status WriteFile(const std::string& path, const std::string& content,
+                         bool overwrite) override {
+            recorded_calls_.emplace_back(path, content, overwrite);
+            if (!next_status_.ok()) {
+                return next_status_;
+            }
+            return LocalFileSystem::WriteFile(path, content, overwrite);
+        }
+
+        void SetNextStatus(const Status& status) {
+            next_status_ = status;
+        }
+
+        const std::vector<std::tuple<std::string, std::string, bool>>& RecordedCalls() const {
+            return recorded_calls_;
+        }
+
+     private:
+        std::vector<std::tuple<std::string, std::string, bool>> recorded_calls_;
+        Status next_status_ = Status::OK();
+    };
+
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    WriteRecordingFileSystem fs;
+    const std::string hint_path = PathUtil::JoinPath(dir->Str(), "LATEST");
+
+    ASSERT_OK(fs.OverwriteHintFile(hint_path, "7"));
+    ASSERT_EQ(fs.RecordedCalls().size(), 1u);
+    ASSERT_EQ(fs.RecordedCalls()[0], std::make_tuple(hint_path, std::string("7"), true));
+
+    std::string content;
+    ASSERT_OK(fs.ReadFile(hint_path, &content));
+    ASSERT_EQ(content, "7");
+
+    fs.SetNextStatus(Status::IOError("injected write failure"));
+    ASSERT_NOK_WITH_MSG(fs.OverwriteHintFile(hint_path, "8"), "injected write failure");
+    ASSERT_EQ(fs.RecordedCalls().size(), 2u);
+    ASSERT_EQ(fs.RecordedCalls()[1], std::make_tuple(hint_path, std::string("8"), true));
 }
 
 std::vector<std::string> GetTestValuesForFileSystemTest() {

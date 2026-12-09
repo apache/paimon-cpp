@@ -19,31 +19,32 @@
 # plus cbindgen required by Lance.
 #
 # The dev container (see .devcontainer/) already has these preinstalled;
-# this script is for the GitHub Actions runners and is called before ci/scripts/build_paimon.sh.
+# CI runners use this script before building Paimon.
 #
 # Idempotent: a second invocation is a no-op when the tools already exist.
 
-set -eux
+set -euo pipefail
 
-RUSTUP_VERSION=${RUSTUP_VERSION:-1.29.0}
-# 1.90.0 is the minimum required by paimon-full-text 0.1.0 (rust-version in its Cargo.toml).
-RUST_VERSION=${RUST_VERSION:-1.90.0}
+export RUSTUP_VERSION=${RUSTUP_VERSION:-1.29.0}
+RUST_VERSION=1.100.0
 CBINDGEN_VERSION=${CBINDGEN_VERSION:-0.29.2}
 PROTOC_VERSION=27.4
 
-# Install rustup + default toolchain if cargo isn't on PATH yet.
-if ! command -v cargo >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal --no-modify-path
+# Use the rustup shims under the CI job's CARGO_HOME.
+cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+export PATH="${cargo_bin}:${PATH}"
+echo "${cargo_bin}" >> "${GITHUB_PATH:-/dev/null}" || true
+
+if [[ ! -x "${cargo_bin}/rustup" ]]; then
+    curl --proto '=https' --tlsv1.2 -sSf --retry 2 --connect-timeout 15 --max-time 60 \
+        https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
 fi
 
-# Export for the remainder of the CI job.
-export PATH="${HOME}/.cargo/bin:${PATH}"
-echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH:-/dev/null}" || true
-
-rustup toolchain install "${RUST_VERSION}" --profile minimal
+rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt --component clippy
 rustup default "${RUST_VERSION}"
-rustup component add rustfmt clippy
+
+export RUSTUP_TOOLCHAIN="${RUST_VERSION}" RUSTUP_AUTO_INSTALL=0
+printf 'RUSTUP_TOOLCHAIN=%s\nRUSTUP_AUTO_INSTALL=0\n' "${RUST_VERSION}" >> "${GITHUB_ENV:-/dev/null}"
 
 # Lance's protobuf definitions use proto3 optional fields, which require protoc >= 3.12.
 if ! command -v protoc >/dev/null 2>&1 || \
@@ -74,11 +75,6 @@ if ! command -v protoc >/dev/null 2>&1 || \
     export PATH="${protoc_home}/bin:${PATH}"
     echo "${protoc_home}/bin" >> "${GITHUB_PATH:-/dev/null}" || true
 fi
-
-# Vortex's FFI build pins rust-version >= 1.95 and is invoked with RUSTUP_TOOLCHAIN=stable (see
-# cmake_modules/ThirdpartyToolchain.cmake). Install the stable channel alongside the pinned default
-# so Vortex builds with it while Lance, Mosaic and tantivy-fts keep using the default toolchain.
-rustup toolchain install stable --profile minimal
 
 # cbindgen is used by the crate's build.rs to emit the C header that the
 # C++ side includes. Corrosion will also run cbindgen at CMake configure
