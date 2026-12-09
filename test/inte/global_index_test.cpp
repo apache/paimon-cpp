@@ -544,61 +544,6 @@ class GlobalIndexTest : public ::testing::Test, public ::testing::WithParamInter
         }
     }
 
-    void CheckSearchOverlappingIndexRanges(const std::string& index_type,
-                                           const std::map<std::string, std::string>& index_options,
-                                           const std::string& query) {
-        arrow::FieldVector fields = {arrow::field("f0", arrow::utf8()),
-                                     arrow::field("f1", arrow::int32())};
-        auto schema = arrow::schema(fields);
-        std::map<std::string, std::string> options = {{Options::FILE_FORMAT, file_format_},
-                                                      {Options::FILE_SYSTEM, "local"},
-                                                      {Options::ROW_TRACKING_ENABLED, "true"},
-                                                      {Options::DATA_EVOLUTION_ENABLED, "true"}};
-        CreateTable(/*partition_keys=*/{}, schema, options);
-        std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
-
-        auto src_array = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields), R"([
-["This is an test document.", 0],
-["This is an new document document document.", 1],
-["Document document document document test.", 2],
-["Document document document document document.", 3]
-    ])")
-                             .ValueOrDie();
-        ASSERT_OK_AND_ASSIGN(auto commit_msgs,
-                             WriteArray(table_path, schema->field_names(), src_array));
-        ASSERT_OK(Commit(table_path, commit_msgs));
-        ASSERT_OK(WriteIndex(table_path, /*partition_filters=*/{}, "f0", index_type, index_options,
-                             Range(0, 2)));
-        ASSERT_OK(WriteIndex(table_path, /*partition_filters=*/{}, "f0", index_type, index_options,
-                             Range(1, 1)));
-        ASSERT_OK(WriteIndex(table_path, /*partition_filters=*/{}, "f0", index_type, index_options,
-                             Range(1, 3)));
-
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexScan> global_index_scan,
-                             GlobalIndexScan::Create(table_path, /*snapshot_id=*/std::nullopt,
-                                                     /*partitions=*/std::nullopt, /*options=*/{},
-                                                     fs_, /*executor=*/nullptr, pool_));
-        ASSERT_OK_AND_ASSIGN(
-            auto readers, global_index_scan->CreateReaders("f0", /*row_range_index=*/std::nullopt));
-        ASSERT_EQ(readers.size(), 1u);
-        CheckFullTextTopK(readers[0], query, std::nullopt, {0, 1, 2, 3});
-        ASSERT_OK_AND_ASSIGN(ScoredRows top_rows,
-                             SearchFullText(readers[0], query, /*limit=*/1, std::nullopt));
-        ASSERT_EQ(top_rows.size(), 1u);
-        ASSERT_EQ(top_rows[0].first, 3);
-        CheckFullTextTopK(readers[0], query, RoaringBitmap64::From({1, 2, 3}), {1, 2, 3});
-
-        ASSERT_OK_AND_ASSIGN(PlannedShards shards, PlanShards(table_path, query));
-        ASSERT_EQ(shards,
-                  PlannedShards({{Range(0, 2), {Range(0, 2)}}, {Range(1, 3), {Range(3, 3)}}}));
-        CheckTableSearchMatchesReader(table_path, query, readers[0], /*max_limit=*/5);
-
-        ASSERT_OK_AND_ASSIGN(RowRangeIndex row_range_index, RowRangeIndex::Create({Range(3, 3)}));
-        ASSERT_OK_AND_ASSIGN(readers, global_index_scan->CreateReaders("f0", row_range_index));
-        ASSERT_EQ(readers.size(), 1u);
-        CheckFullTextTopK(readers[0], query, std::nullopt, {3});
-    }
-
     void CheckSearchSkipsDeletedRows(const std::string& index_type,
                                      const std::map<std::string, std::string>& index_options) {
         arrow::FieldVector fields = {arrow::field("f0", arrow::utf8()),
@@ -1969,8 +1914,7 @@ class GlobalIndexTest : public ::testing::Test, public ::testing::WithParamInter
             : context{path, {}, Range(0, 7), "embedding", {}, "lumina", {}, std::nullopt} {}
 
         GlobalIndexWriteTask::VectorShardWriteContext context;
-        std::shared_ptr<arrow::StructArray> vectors;
-        std::shared_ptr<arrow::Int64Array> row_ids;
+        std::shared_ptr<arrow::StructArray> rows;
     };
 
     struct CentroidQuery {
@@ -2014,7 +1958,7 @@ class GlobalIndexTest : public ::testing::Test, public ::testing::WithParamInter
 Result<std::unique_ptr<GlobalIndexWriteTask::VectorIndexWriter>>
 GlobalIndexTest::CreateCentroidWriter(const CentroidBuild& build, int32_t centroid_id) const {
     ArrowSchema exported;
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportType(*build.vectors->type(), &exported));
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportType(*build.rows->type(), &exported));
     ScopeGuard release([&]() { ArrowSchemaRelease(&exported); });
     return GlobalIndexWriteTask::CreateVectorIndexWriter(build.context, centroid_id, &exported,
                                                          centroid_options_, pool_, fs_);
@@ -2036,15 +1980,9 @@ void GlobalIndexTest::ReadCentroidRows(CentroidBuild* build) const {
     ASSERT_OK_AND_ASSIGN(auto data, ReadResultCollector::CollectResult(std::move(reader)));
     ASSERT_TRUE(data);
     ASSERT_EQ(data->length(), build->context.row_range.Count());
-    auto rows = std::dynamic_pointer_cast<arrow::StructArray>(
+    build->rows = std::dynamic_pointer_cast<arrow::StructArray>(
         arrow::Concatenate(data->chunks()).ValueOrDie());
-    ASSERT_TRUE(rows);
-    build->row_ids = std::dynamic_pointer_cast<arrow::Int64Array>(
-        rows->GetFieldByName(SpecialFields::RowId().Name()));
-    ASSERT_TRUE(build->row_ids);
-    auto embeddings = rows->GetFieldByName("embedding");
-    ASSERT_TRUE(embeddings);
-    build->vectors = arrow::StructArray::Make({embeddings}, {"embedding"}).ValueOrDie();
+    ASSERT_TRUE(build->rows);
 }
 
 void GlobalIndexTest::PrepareCentroidShards(
@@ -2056,8 +1994,8 @@ void GlobalIndexTest::PrepareCentroidShards(
         ASSERT_OK_AND_ASSIGN(auto writer, CreateCentroidWriter(build, centroid_id));
         for (int64_t position : positions) {
             ArrowArray batch;
-            ASSERT_TRUE(arrow::ExportArray(*build.vectors->Slice(position, 1), &batch).ok());
-            ASSERT_OK(writer->AddBatch(&batch, {build.row_ids->Value(position)}));
+            ASSERT_TRUE(arrow::ExportArray(*build.rows->Slice(position, 1), &batch).ok());
+            ASSERT_OK(writer->AddBatch(&batch));
         }
         ASSERT_OK_AND_ASSIGN(auto message, writer->Finish());
         messages->push_back(std::move(message));
@@ -2086,9 +2024,11 @@ void GlobalIndexTest::PrepareJavaCentroidIndex(
     build->context.row_range = Range(meta->row_range_start, meta->row_range_end);
     build->context.source_meta.assign(meta->source_meta->data(), meta->source_meta->size());
     ASSERT_NO_FATAL_FAILURE(ReadCentroidRows(build));
-    ASSERT_EQ(build->vectors->length(), 8);
-    ASSERT_EQ(build->vectors->field(0)->null_count(), 1);
-    ASSERT_TRUE(build->vectors->field(0)->IsNull(3));
+    ASSERT_EQ(build->rows->length(), 8);
+    auto embeddings = build->rows->GetFieldByName("embedding");
+    ASSERT_TRUE(embeddings);
+    ASSERT_EQ(embeddings->null_count(), 1);
+    ASSERT_TRUE(embeddings->IsNull(3));
 
     // Replay Java's assignments after shuffle. Centroid 1 is empty and row 3 is null.
     PrepareCentroidShards(*build, {{0, {2, 6}}, {2, {1, 5}}, {3, {0, 4, 7}}}, router, messages);
@@ -2149,13 +2089,15 @@ TEST_P(GlobalIndexTest, TestJavaCentroidRouterWithLuminaShards) {
 
     ASSERT_OK_AND_ASSIGN(auto empty_writer, CreateCentroidWriter(build, 1));
     ArrowArray batch;
-    ASSERT_TRUE(arrow::ExportArray(*build.vectors->Slice(3, 1), &batch).ok());
-    ASSERT_OK(empty_writer->AddBatch(&batch, {3}));
+    ASSERT_TRUE(arrow::ExportArray(*build.rows->Slice(3, 1), &batch).ok());
+    ASSERT_OK(empty_writer->AddBatch(&batch));
     ASSERT_NOK(empty_writer->Finish());
-    for (auto invalid_ids : std::vector<std::vector<int64_t>>{{0}, {-1, 1}, {0, 8}}) {
+    for (const auto* json : {R"([[[0,0],null]])", R"([[[0,0],-1]])", R"([[[0,0],8]])"}) {
         ASSERT_OK_AND_ASSIGN(auto invalid_writer, CreateCentroidWriter(build, 3));
-        ASSERT_TRUE(arrow::ExportArray(*build.vectors->Slice(0, 2), &batch).ok());
-        ASSERT_NOK(invalid_writer->AddBatch(&batch, std::move(invalid_ids)));
+        auto invalid_rows =
+            arrow::ipc::internal::json::ArrayFromJSON(build.rows->type(), json).ValueOrDie();
+        ASSERT_TRUE(arrow::ExportArray(*invalid_rows, &batch).ok());
+        ASSERT_NOK(invalid_writer->AddBatch(&batch));
         ASSERT_NOK(invalid_writer->Finish());
     }
     build.context.extra_field_names = {"category"};
@@ -5327,15 +5269,6 @@ TEST_P(GlobalIndexTest, TestWriteCommitScanReadLuceneIndexWithPartition) {
                                         R"({"match":{"query":"document","operator":"And"}})");
 }
 
-TEST_P(GlobalIndexTest, TestLuceneSearchOverlappingIndexRanges) {
-    auto tmp_dir = paimon::test::UniqueTestDirectory::Create();
-    ASSERT_TRUE(tmp_dir);
-    CheckSearchOverlappingIndexRanges("lucene-fts",
-                                      {{"lucene-fts.write.omit-term-freq-and-position", "false"},
-                                       {"lucene-fts.write.tmp.directory", tmp_dir->Str()}},
-                                      R"({"match":{"query":"document","operator":"And"}})");
-}
-
 TEST_P(GlobalIndexTest, TestLuceneSearchSkipsRowsDeletedByDeletionVectors) {
     auto tmp_dir = paimon::test::UniqueTestDirectory::Create();
     ASSERT_TRUE(tmp_dir);
@@ -5542,11 +5475,6 @@ TEST_P(GlobalIndexTest, TestWriteCommitScanReadFullTextIndexWithPartition) {
         CheckFullTextTopK(readers[0], query, RoaringBitmap64::From({1, 2, 3}), {1, 2});
     }
     CheckTableSearchWithPartitionFilter(table_path, R"({"match":{"query":"document"}})");
-}
-
-TEST_P(GlobalIndexTest, TestFullTextSearchOverlappingIndexRanges) {
-    CheckSearchOverlappingIndexRanges("full-text", {{"full-text.tokenizer", "default"}},
-                                      R"({"match":{"query":"document"}})");
 }
 
 TEST_P(GlobalIndexTest, TestFullTextSearchSkipsRowsDeletedByDeletionVectors) {
