@@ -401,6 +401,19 @@ TEST(RoaringBitmap32Test, TestInplaceAndOr) {
     ASSERT_EQ(roaring.ToString(), "{1,5}");
 }
 
+TEST(RoaringBitmap32Test, TestContainsRange) {
+    RoaringBitmap32 bitmap;
+    bitmap.AddRange(10, 200000);
+    ASSERT_TRUE(bitmap.ContainsRange(10, 200000));
+    ASSERT_TRUE(bitmap.ContainsRange(200001, 200001));
+    ASSERT_FALSE(bitmap.ContainsRange(9, 200000));
+    ASSERT_FALSE(bitmap.ContainsRange(10, 200001));
+    bitmap.RemoveRange(65536, 65537);
+    ASSERT_FALSE(bitmap.ContainsRange(10, 200000));
+    ASSERT_TRUE(bitmap.ContainsRange(65537, 200000));
+    ASSERT_FALSE(bitmap.ContainsRange(uint64_t{1} << 32, (uint64_t{1} << 32) + 1));
+}
+
 TEST(RoaringBitmap32Test, TestContainsAny) {
     RoaringBitmap32 roaring = RoaringBitmap32::From({10, 11, 100});
     ASSERT_TRUE(roaring.ContainsAny(10, 11));

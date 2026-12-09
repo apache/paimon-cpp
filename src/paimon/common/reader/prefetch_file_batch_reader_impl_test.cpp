@@ -34,6 +34,7 @@
 #include "paimon/format/file_format.h"
 #include "paimon/format/file_format_factory.h"
 #include "paimon/format/format_writer.h"
+#include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/fs/file_system_factory.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/metrics.h"
@@ -512,6 +513,45 @@ TEST_F(PrefetchFileBatchReaderImplTest, TestFailedIoMetrics) {
                          metrics->GetCounter(PrefetchIoMetrics::READ_LATENCY_COUNT));
     ASSERT_OK(metrics->GetCounter(PrefetchIoMetrics::READ_LATENCY_SUM_US));
     ASSERT_EQ(latency_count, read_requests);
+}
+
+TEST_F(PrefetchFileBatchReaderImplTest, TestSkippedFooterBytesAfterFailedBlockFetch) {
+    PrepareTestData("parquet", PrepareArray(2), /*stripe_row_count=*/2, /*row_index_stride=*/2);
+    const std::string path = PathUtil::JoinPath(dir_->Str(), "file.parquet");
+    ASSERT_OK_AND_ASSIGN(auto file_status, local_fs_->GetFileStatus(path));
+    const int64_t file_size = file_status.GetLen();
+    ASSERT_OK_AND_ASSIGN(auto format, FileFormatFactory::Get("parquet", {}));
+    ASSERT_OK_AND_ASSIGN(auto builder, format->CreateReaderBuilder(/*batch_size=*/2));
+
+    // This small file fits in a single footer read. Give the block cache a file size one byte
+    // beyond EOF so that its shared fetch fails and both readers must read the footer directly.
+    CacheConfig config;
+    config.SetBlockSize(file_size + 1);
+    for (bool enable_io_metrics : {false, true}) {
+        SCOPED_TRACE(enable_io_metrics);
+        ASSERT_OK_AND_ASSIGN(
+            auto reader,
+            PrefetchFileBatchReaderImpl::Create(
+                path, file_size + 1, builder.get(), local_fs_, /*prefetch_max_parallel_num=*/2,
+                /*batch_size=*/2, /*prefetch_batch_count=*/2,
+                /*enable_adaptive_prefetch_strategy=*/false, executor_,
+                /*initialize_read_ranges=*/false, /*read_ahead_cache_enabled=*/true, config,
+                enable_io_metrics, WarmupLevel::NONE, pool_, GetArrowPool(pool_)));
+        auto metrics = reader->GetSkippedReaderMetrics(/*count_row_groups=*/true, std::nullopt);
+        ASSERT_OK_AND_ASSIGN(uint64_t attempted,
+                             metrics->GetCounter(ReadAheadCacheMetrics::BLOCK_FETCH_BYTES));
+        ASSERT_EQ(static_cast<uint64_t>(file_size + 1), attempted);
+        ASSERT_OK_AND_ASSIGN(uint64_t storage_bytes,
+                             metrics->GetCounter(parquet::ParquetMetrics::READ_STORAGE_BYTES));
+        ASSERT_EQ(static_cast<uint64_t>(2 * file_size), storage_bytes);
+        if (enable_io_metrics) {
+            ASSERT_OK_AND_ASSIGN(uint64_t failures,
+                                 metrics->GetCounter(PrefetchIoMetrics::ASYNC_FAILED));
+            ASSERT_EQ(1u, failures);
+        } else {
+            ASSERT_NOK(metrics->GetCounter(PrefetchIoMetrics::ASYNC_FAILED));
+        }
+    }
 }
 
 TEST_F(PrefetchFileBatchReaderImplTest, TestSequentialIoMetricsAndPositionForwarding) {

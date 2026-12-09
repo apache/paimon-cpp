@@ -68,6 +68,7 @@
 #include "paimon/format/read_hints.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/local/local_file_system.h"
+#include "paimon/io/byte_array_input_stream.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/literal.h"
@@ -804,8 +805,17 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
     auto indices = arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[0, 1, null, 0, 1]")
                        .ValueOrDie();
     auto encoded = arrow::DictionaryArray::FromArrays(indices, dictionary).ValueOrDie();
-    auto schema = arrow::schema({arrow::field("payload", encoded->type())});
-    auto table = arrow::Table::Make(schema, {encoded});
+    auto string_values = arrow::ipc::internal::json::ArrayFromJSON(
+                             arrow::utf8(), R"(["new-1", "new-2", "new-3", "new-4"])")
+                             .ValueOrDie();
+    auto string_indices =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[0, 1, 2, 3, 3]").ValueOrDie();
+    auto strings = arrow::DictionaryArray::FromArrays(string_indices, string_values).ValueOrDie();
+    auto schema = arrow::schema(
+        {arrow::field("payload", encoded->type()), arrow::field("f2", strings->type())});
+    auto table = arrow::Table::Make(schema, {encoded, strings});
+    auto predicate =
+        PredicateBuilder::Equal(1, "f2", FieldType::STRING, Literal(FieldType::STRING, "new-3", 5));
     for (bool store_schema : {false, true}) {
         SCOPED_TRACE(store_schema);
         auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
@@ -815,23 +825,37 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
         if (store_schema) {
             arrow_properties.store_schema();
         }
-        ASSERT_TRUE(::parquet::arrow::WriteTable(*table, pool_.get(), sink, table->num_rows(),
+        ASSERT_TRUE(::parquet::arrow::WriteTable(*table, pool_.get(), sink, /*chunk_size=*/3,
                                                  writer_properties, arrow_properties.build())
                         .ok());
         auto buffer = sink->Finish().ValueOrDie();
         for (bool passthrough : {false, true}) {
             SCOPED_TRACE(passthrough);
+            auto input = std::make_shared<ByteArrayInputStream>(
+                reinterpret_cast<const char*>(buffer->data()), buffer->size());
+            auto stream =
+                std::make_shared<ArrowInputStreamAdapter>(std::move(input), buffer->size(), pool_);
+            auto bytes = stream->StorageReadBytes();
             ASSERT_OK_AND_ASSIGN(
                 std::unique_ptr<ParquetFileBatchReader> reader,
                 ParquetFileBatchReader::Create(
-                    std::make_shared<arrow::io::BufferReader>(buffer),
+                    std::move(stream),
                     {{PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, passthrough ? "true" : "false"}},
-                    /*batch_size=*/8, /*file_metadata=*/nullptr, /*storage_read_bytes=*/nullptr,
-                    pool_, /*hints=*/std::nullopt));
+                    /*batch_size=*/8, /*file_metadata=*/nullptr, bytes, pool_,
+                    /*hints=*/std::nullopt));
+            const auto footer_bytes = bytes->load();
+            ASSERT_OK_AND_ASSIGN(auto ranges,
+                                 reader->GetRowGroupCandidateRanges(table->num_rows(), predicate));
+            ASSERT_TRUE(ranges.has_value());
+            ASSERT_EQ((std::vector<Range>{Range(0, 2)}), *ranges);
+            ASSERT_EQ(footer_bytes, bytes->load());
             ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
             ASSERT_FALSE(BatchReader::IsEofBatch(batch));
             auto array = arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
-            auto result = checked_pointer_cast<arrow::StructArray>(array)->field(0);
+            auto columns = checked_pointer_cast<arrow::StructArray>(array);
+            ASSERT_EQ(store_schema || passthrough ? arrow::Type::DICTIONARY : arrow::Type::STRING,
+                      columns->field(1)->type_id());
+            auto result = columns->field(0);
             ASSERT_EQ(store_schema ? arrow::Type::DICTIONARY : arrow::Type::BINARY,
                       result->type_id());
             if (store_schema) {
@@ -1405,6 +1429,47 @@ TEST_F(ParquetFileBatchReaderTest, TestBitmapPagePushDownWithMultiRowGroups) {
 
     auto expected_array = arrow::ChunkedArray(src_array->Slice(3, 3));
     ASSERT_TRUE(result_array->Equals(expected_array)) << result_array->ToString();
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestBitmapRefinesPartiallySelectedRowGroups) {
+    auto rows = MakeSequentialIntData(12);
+    auto schema = arrow::schema(rows->type()->fields());
+    WriteArray(file_path_, rows, schema, /*write_batch_size=*/1, /*enable_dictionary=*/false,
+               /*max_row_group_length=*/4, /*max_page_size=*/1);
+    for (const std::string strategy : {"trim", "coalesce"}) {
+        SCOPED_TRACE(strategy);
+        ASSERT_OK_AND_ASSIGN(auto input, fs_->Open(file_path_));
+        ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
+        auto stream = std::make_unique<ArrowInputStreamAdapter>(std::move(input), length, pool_);
+        auto bytes = stream->StorageReadBytes();
+        auto reader = PrepareParquetFileBatchReader(
+            std::move(stream),
+            {{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"},
+             {PARQUET_READ_BITMAP_ROW_RANGE_REFINING_STRATEGY, strategy}},
+            schema, /*predicate=*/nullptr, /*selection_bitmap=*/std::nullopt, /*batch_size=*/12);
+
+        RoaringBitmap32 selection;
+        selection.AddRange(0, 8);
+        auto footer_bytes = bytes->load();
+        ArrowSchema c_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_schema, /*predicate=*/nullptr, selection));
+        ASSERT_EQ(footer_bytes, bytes->load());
+
+        // Leave only row 6 in the second group. Trimming now needs its offset index.
+        selection.RemoveRange(4, 8);
+        selection.Add(6);
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_schema, /*predicate=*/nullptr, selection));
+        if (strategy == "trim") {
+            ASSERT_GT(bytes->load(), footer_bytes);
+        }
+        ASSERT_OK_AND_ASSIGN(auto result,
+                             paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
+        auto expected =
+            arrow::ChunkedArray::Make({rows->Slice(0, 4), rows->Slice(6, 1)}).ValueOrDie();
+        ASSERT_TRUE(result->Equals(expected)) << result->ToString();
+    }
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestBitmapTrimWithoutPageIndexFallsBackToRowGroup) {

@@ -231,8 +231,8 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     // precondition: predicate supposed not be empty
     Result<TargetRowGroups> FilterRowGroupsByPredicate(
         const std::shared_ptr<Predicate>& predicate,
-        const std::shared_ptr<arrow::Schema> file_schema,
-        const TargetRowGroups& src_row_groups) const;
+        const std::shared_ptr<arrow::Schema> file_schema, const TargetRowGroups& src_row_groups,
+        bool use_decoded_statistics) const;
 
     Result<TargetRowGroups> FilterRowGroupsByBitmap(const RoaringBitmap32& bitmap,
                                                     const TargetRowGroups& src_row_groups) const;

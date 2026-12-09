@@ -535,6 +535,9 @@ struct PAIMON_EXPORT Options {
     /// "data-evolution.enabled" - Whether enable data evolution for row tracking table. Default
     /// value is "false".
     static const char DATA_EVOLUTION_ENABLED[];
+    /// "data-evolution.merged-read.stats-pushdown.enabled" - Use file statistics to select
+    /// candidate rows shared by the files of a merged data-evolution group. Default is "true".
+    static const char DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED[];
     /// "partition.legacy-name" - The legacy partition name is using `ToString` for all types. If
     /// false, using casting to string for all types. Default value is "true".
     static const char PARTITION_GENERATE_LEGACY_NAME[];

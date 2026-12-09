@@ -52,7 +52,8 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
     using BatchReader::NextBatchWithBitmap;
 
     /// Get the file-level row ID for a given batch-relative row index
-    /// in the previously read batch.
+    /// in the previously read batch. Bitmap filtering and prefetch range lookup rely on these
+    /// IDs increasing strictly within a batch. Filtering can leave gaps between IDs.
     ///
     /// @param batch_row_id  Zero-based index within the current batch.
     /// @return The corresponding file-level row ID, or Status::Invalid

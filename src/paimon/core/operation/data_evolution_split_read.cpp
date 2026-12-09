@@ -37,7 +37,6 @@
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/blob_view_struct.h"
-#include "paimon/common/file_index/bitmap/apply_bitmap_index_batch_reader.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/reader/blob_fallback_batch_reader.h"
 #include "paimon/common/reader/blob_view_resolving_batch_reader.h"
@@ -50,7 +49,6 @@
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/range_helper.h"
-#include "paimon/common/utils/string_utils.h"
 #include "paimon/common/utils/vector_store_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
@@ -441,11 +439,34 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
             }
         };
     for (const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files : split_by_row_id) {
-        OpenedFileReaders opened_readers;
+        FilePredicates row_group_predicates;
         PAIMON_ASSIGN_OR_RAISE(
             std::optional<RoaringBitmap32> group_selection,
             SelectGroupRows(push_down_predicate, need_merge_files, read_schema, row_ranges,
-                            data_file_path_factory, &opened_readers));
+                            data_file_path_factory, &row_group_predicates));
+        OpenedFileReaders opened_readers;
+        auto refine_by_row_group_stats = [&]() {
+            for (const auto& [file, predicate] : row_group_predicates) {
+                if (group_selection && group_selection->IsEmpty()) {
+                    break;
+                }
+                auto candidates = SelectByRowGroupStats(file, predicate, *data_file_path_factory,
+                                                        &opened_readers);
+                if (candidates) {
+                    if (group_selection) {
+                        *group_selection &= *candidates;
+                    } else {
+                        group_selection = std::move(candidates);
+                    }
+                }
+            }
+        };
+        const bool has_exact_selection = group_selection.has_value();
+        // A footer can reject the group without loading its deletion vector when no exact
+        // selection is available. Otherwise, exhaust the exact selectors before opening files.
+        if (!has_exact_selection) {
+            refine_by_row_group_stats();
+        }
         if (group_selection && group_selection->IsEmpty()) {
             close_unused_readers(opened_readers);
             continue;
@@ -458,10 +479,13 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
             PAIMON_ASSIGN_OR_RAISE(
                 *group_selection,
                 ExcludeDeletedPositions(std::move(*group_selection), group_dv->deletion_vector));
-            if (group_selection->IsEmpty()) {
-                close_unused_readers(opened_readers);
-                continue;
-            }
+        }
+        if (has_exact_selection) {
+            refine_by_row_group_stats();
+        }
+        if (group_selection && group_selection->IsEmpty()) {
+            close_unused_readers(opened_readers);
+            continue;
         }
         DataEvolutionSplitRead group_read(path_factory_, context_, pool_, executor_);
         group_read.file_indexes_evaluated_ = true;
@@ -518,7 +542,7 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectGroupRows(
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
-    OpenedFileReaders* opened_readers) const {
+    FilePredicates* row_group_predicates) const {
     if (row_ranges) {
         std::vector<Range> file_ranges;
         for (const auto& file : files) {
@@ -536,13 +560,9 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectGroupRows(
     }
     const bool use_file_indexes = options_.FileIndexReadEnabled();
     const bool can_use_row_group_stats =
-        opened_readers != nullptr && files.size() > 1 &&
+        options_.DataEvolutionMergedReadStatsPushdownEnabled() && files.size() > 1 &&
         !context_->EnablePreciseFileIndexEvaluate() && !context_->EnableLateMaterializing() &&
-        std::all_of(files.begin(), files.end(), [](const auto& file) {
-            return DataEvolutionUtils::IsNormalFile(file->file_name) &&
-                   StringUtils::EndsWith(file->file_name, ".parquet") &&
-                   file->row_count <= std::numeric_limits<int32_t>::max();
-        });
+        files[0]->row_count <= RoaringBitmap32::MAX_VALUE;
     if (!use_file_indexes && !can_use_row_group_stats) {
         return std::optional<RoaringBitmap32>();
     }
@@ -581,8 +601,6 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectGroupRows(
             selection = candidate;
         }
     };
-    std::vector<std::pair<std::shared_ptr<DataFileMeta>, std::shared_ptr<Predicate>>>
-        row_group_predicates;
     std::set<int32_t> claimed_field_ids;
     for (const auto& file : files) {
         // Blob and vector-store files may cover only part of the row range, so their indexes
@@ -647,31 +665,21 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectGroupRows(
             if (can_push_down_selection && bitmap_index) {
                 PAIMON_ASSIGN_OR_RAISE(const RoaringBitmap32* bitmap, bitmap_index->GetBitmap());
                 intersect_selection(*bitmap);
+                if (index_result->IsExact()) {
+                    continue;
+                }
             }
         }
         if (use_row_group_stats) {
-            row_group_predicates.emplace_back(file, std::move(data_predicate));
+            row_group_predicates->emplace_back(file, std::move(data_predicate));
         }
     }
 
-    // Evaluate sidecar indexes before opening data readers for their footer statistics.
-    if (use_row_group_stats) {
-        for (const auto& [file, data_predicate] : row_group_predicates) {
-            if (selection && selection->IsEmpty()) {
-                return selection;
-            }
-            auto candidates = SelectByRowGroupStats(file, data_predicate, *data_file_path_factory,
-                                                    *opened_readers);
-            if (candidates) {
-                intersect_selection(*candidates);
-            }
-        }
-    }
-    if (selection && row_ranges) {
+    if (row_ranges && (selection || !row_group_predicates->empty())) {
         PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap32> range_selection,
                                files[0]->ToFileSelection(row_ranges));
         if (range_selection) {
-            *selection &= *range_selection;
+            intersect_selection(*range_selection);
         }
     }
     return selection;
@@ -679,10 +687,12 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectGroupRows(
 
 std::optional<RoaringBitmap32> DataEvolutionSplitRead::SelectByRowGroupStats(
     const std::shared_ptr<DataFileMeta>& file, const std::shared_ptr<Predicate>& predicate,
-    const DataFilePathFactory& data_file_path_factory, OpenedFileReaders& opened_readers) const {
-    const auto& opened =
-        opened_readers.emplace(file.get(), OpenDataFileReader(file, data_file_path_factory))
-            .first->second;
+    const DataFilePathFactory& data_file_path_factory, OpenedFileReaders* opened_readers) const {
+    auto reader = OpenRowGroupFilterReader(file, data_file_path_factory);
+    if (reader.ok() && !reader.value()) {
+        return std::nullopt;
+    }
+    const auto& opened = opened_readers->emplace(file.get(), std::move(reader)).first->second;
     // Keep open errors for reader construction if the merge still needs this file.
     if (!opened.ok()) {
         return std::nullopt;
@@ -745,20 +755,9 @@ Result<std::unique_ptr<FileBatchReader>> DataEvolutionSplitRead::ApplyIndexAndDv
     if (selection_row_ids && selection_row_ids->IsEmpty()) {
         return std::unique_ptr<FileBatchReader>();
     }
-    ::ArrowSchema c_read_schema;
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*read_schema, &c_read_schema));
-    PAIMON_RETURN_NOT_OK(file_reader->SetReadSchema(&c_read_schema, predicate, selection_row_ids));
-
-    std::unique_ptr<FileBatchReader> reader;
-    if (!file_reader->SupportPreciseBitmapSelection() && selection_row_ids) {
-        // Some formats (for example blob) return an accurate batch result, where
-        // ApplyBitmapIndexBatchReader is not necessary
-        reader = std::make_unique<ApplyBitmapIndexBatchReader>(
-            std::move(file_reader), std::move(selection_row_ids).value());
-    } else {
-        reader = std::move(file_reader);
-    }
-
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
+                           ApplyBitmapSelection(std::move(file_reader), read_schema, predicate,
+                                                std::move(selection_row_ids)));
     if (deletion_vector && !deletion_vector->IsEmpty()) {
         reader =
             std::make_unique<ApplyDeletionVectorBatchReader>(std::move(reader), deletion_vector);
@@ -1043,7 +1042,8 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateUnionReader(
              read_schema]() -> Result<std::unique_ptr<BatchReader>> {
                 return split_read->CreateFieldUnionReader(partition, sequential_bunches,
                                                           normalized_ranges, data_file_path_factory,
-                                                          group_dv_factory, group_dv, read_schema);
+                                                          group_dv_factory, group_dv, read_schema,
+                                                          /*opened_readers=*/nullptr);
             }});
         return std::make_unique<LazyConcatBatchReader>(std::move(sources), arrow_pool_);
     }
@@ -1066,9 +1066,9 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateUnionReader(
             [split_read, partition, files = range.files, selected = std::move(selected),
              data_file_path_factory, group_dv_factory, group_dv,
              read_schema]() -> Result<std::unique_ptr<BatchReader>> {
-                return split_read->CreateFieldUnionReader(partition, files, selected,
-                                                          data_file_path_factory, group_dv_factory,
-                                                          group_dv, read_schema);
+                return split_read->CreateFieldUnionReader(
+                    partition, files, selected, data_file_path_factory, group_dv_factory, group_dv,
+                    read_schema, /*opened_readers=*/nullptr);
             }});
     }
     return std::make_unique<LazyConcatBatchReader>(std::move(sources), arrow_pool_);

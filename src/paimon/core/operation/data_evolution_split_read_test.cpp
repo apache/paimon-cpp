@@ -32,6 +32,7 @@
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/file_index/bitmap/bitmap_file_index.h"
+#include "paimon/common/io/data_output_stream.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -62,6 +63,7 @@
 #include "paimon/status.h"
 #include "paimon/testing/mock/mock_file_batch_reader.h"
 #include "paimon/testing/mock/mock_search_file_index.h"
+#include "paimon/testing/utils/counting_reader_file_system.h"
 #include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -87,6 +89,23 @@ class CountingLocalFileSystem : public LocalFileSystem {
     std::string counted_path_;
     mutable std::atomic<int32_t> open_count_{0};
 };
+
+Result<std::shared_ptr<Bytes>> MakeEmbeddedBitmapIndex(const std::shared_ptr<arrow::Array>& data,
+                                                       const std::shared_ptr<MemoryPool>& pool) {
+    auto schema = arrow::schema(data->type()->fields());
+    ArrowSchema c_schema;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*schema, &c_schema));
+    BitmapFileIndex index({});
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexWriter> writer,
+                           index.CreateWriter(&c_schema, pool));
+    ArrowArray c_array;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*data, &c_array));
+    PAIMON_RETURN_NOT_OK(writer->AddBatch(&c_array));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Bytes> payload, writer->SerializedBytes());
+    FileIndexFormat::ColumnIndexes indexes;
+    indexes[schema->field(0)->name()]["bitmap"] = payload;
+    return MockSearchFileIndex::Serialize(indexes, pool);
+}
 }  // namespace
 
 class DataEvolutionSplitReadTest : public ::testing::Test {
@@ -1406,20 +1425,9 @@ TEST_F(DataEvolutionSplitReadTest, TestFileIndexSelectionOnlyPushesDownNormalGro
     auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(index_schema->fields()),
                                                           R"([[0],[1],[2],[3]])")
                     .ValueOrDie();
-    ArrowSchema c_schema;
-    ASSERT_TRUE(arrow::ExportSchema(*index_schema, &c_schema).ok());
-    BitmapFileIndex index({});
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileIndexWriter> writer,
-                         index.CreateWriter(&c_schema, pool));
-    ArrowArray c_array;
-    ASSERT_TRUE(arrow::ExportArray(*data, &c_array).ok());
-    ASSERT_OK(writer->AddBatch(&c_array));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> payload, writer->SerializedBytes());
-    FileIndexFormat::ColumnIndexes indexes;
-    indexes["f0"]["bitmap"] = payload;
     auto normal = CreateNormalFile("normal.parquet", 100, 4, 20);
     normal->write_cols = std::vector<std::string>{"f0"};
-    ASSERT_OK_AND_ASSIGN(normal->embedded_index, MockSearchFileIndex::Serialize(indexes, pool));
+    ASSERT_OK_AND_ASSIGN(normal->embedded_index, MakeEmbeddedBitmapIndex(data, pool));
 
     auto blob = CreateBlobFile("partial", 101, 2, 30, std::vector<std::string>{"b0"});
     auto vector = CreateNormalFile("partial.vector.parquet", 101, 2, 30);
@@ -1434,32 +1442,35 @@ TEST_F(DataEvolutionSplitReadTest, TestFileIndexSelectionOnlyPushesDownNormalGro
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> sparse_match,
                          PredicateBuilder::Or({match, last_match}));
 
+    DataEvolutionSplitRead::FilePredicates row_group_predicates;
+    auto select_rows = [&](const std::shared_ptr<Predicate>& predicate,
+                           const std::vector<std::shared_ptr<DataFileMeta>>& files,
+                           const std::optional<std::vector<Range>>& ranges) {
+        row_group_predicates.clear();
+        return split_read.SelectGroupRows(predicate, files, schema, ranges,
+                                          /*data_file_path_factory=*/nullptr,
+                                          &row_group_predicates);
+    };
     for (const auto& other : {blob, vector, different_range}) {
-        ASSERT_OK_AND_ASSIGN(
-            std::optional<RoaringBitmap32> selection,
-            split_read.SelectGroupRows(match, {normal, other}, schema, std::nullopt,
-                                       /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> selection,
+                             select_rows(match, {normal, other}, std::nullopt));
         ASSERT_FALSE(selection.has_value());
 
         std::vector<Range> row_ranges = {Range(100, 102)};
-        ASSERT_OK_AND_ASSIGN(selection,
-                             split_read.SelectGroupRows(match, {normal, other}, schema, row_ranges,
-                                                        /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(selection, select_rows(match, {normal, other}, row_ranges));
         ASSERT_FALSE(selection.has_value());
 
         // The normal file can still reject the entire group when its index has no matches.
-        ASSERT_OK_AND_ASSIGN(selection,
-                             split_read.SelectGroupRows(miss, {normal, other}, schema, std::nullopt,
-                                                        /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(selection, select_rows(miss, {normal, other}, std::nullopt));
         ASSERT_TRUE(selection.has_value());
         ASSERT_TRUE(selection->IsEmpty());
     }
     for (const auto& files : {std::vector<std::shared_ptr<DataFileMeta>>{normal},
                               std::vector<std::shared_ptr<DataFileMeta>>{normal, same_range}}) {
         ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> selection,
-                             split_read.SelectGroupRows(match, files, schema, std::nullopt,
-                                                        /*data_file_path_factory=*/nullptr));
+                             select_rows(match, files, std::nullopt));
         ASSERT_EQ(selection, std::optional<RoaringBitmap32>(RoaringBitmap32::From({1})));
+        ASSERT_TRUE(row_group_predicates.empty());
 
         // Row ranges use absolute IDs; the returned bitmap keeps file-local positions.
         const std::vector<std::pair<std::vector<Range>, std::vector<int32_t>>> cases = {
@@ -1472,23 +1483,27 @@ TEST_F(DataEvolutionSplitReadTest, TestFileIndexSelectionOnlyPushesDownNormalGro
             {{Range(103, 103), Range(100, 101), Range(101, 102)}, {1, 3}},
             {{Range(103, 110), Range(99, 101)}, {1, 3}}};
         for (const auto& [row_ranges, expected] : cases) {
-            ASSERT_OK_AND_ASSIGN(selection,
-                                 split_read.SelectGroupRows(sparse_match, files, schema, row_ranges,
-                                                            /*data_file_path_factory=*/nullptr));
+            ASSERT_OK_AND_ASSIGN(selection, select_rows(sparse_match, files, row_ranges));
             ASSERT_EQ(selection, std::optional<RoaringBitmap32>(RoaringBitmap32::From(expected)));
         }
-        ASSERT_OK_AND_ASSIGN(selection,
-                             split_read.SelectGroupRows(/*predicate=*/nullptr, files, schema,
-                                                        std::vector<Range>{Range(100, 102)},
-                                                        /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(selection, select_rows(/*predicate=*/nullptr, files,
+                                                    std::vector<Range>{Range(100, 102)}));
         ASSERT_FALSE(selection.has_value());
-        ASSERT_OK_AND_ASSIGN(selection,
-                             split_read.SelectGroupRows(/*predicate=*/nullptr, files, schema,
-                                                        std::vector<Range>{Range(200, 201)},
-                                                        /*data_file_path_factory=*/nullptr));
+        ASSERT_OK_AND_ASSIGN(selection, select_rows(/*predicate=*/nullptr, files,
+                                                    std::vector<Range>{Range(200, 201)}));
         ASSERT_TRUE(selection.has_value());
         ASSERT_TRUE(selection->IsEmpty());
     }
+
+    // The bitmap resolves the equalities but leaves the range predicate for the footer.
+    auto range = PredicateBuilder::GreaterThan(0, "f0", FieldType::INT, Literal(2));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> partial,
+                         PredicateBuilder::And({sparse_match, range}));
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> candidates,
+                         select_rows(partial, {normal, same_range}, std::nullopt));
+    ASSERT_EQ(candidates, std::optional<RoaringBitmap32>(RoaringBitmap32::From({1, 3})));
+    ASSERT_EQ(1u, row_group_predicates.size());
+    ASSERT_EQ(normal, row_group_predicates.front().first);
 
     // The per-file reader also applies indexes when no group selection was prepared.
     auto check_reader = [&](const std::shared_ptr<Predicate>& predicate,
@@ -1515,6 +1530,78 @@ TEST_F(DataEvolutionSplitReadTest, TestFileIndexSelectionOnlyPushesDownNormalGro
     check_reader(match, std::nullopt, "[[1]]");
     check_reader(match, std::vector<Range>{Range(102, 103)}, "");
     check_reader(miss, std::nullopt, "");
+}
+
+TEST_F(DataEvolutionSplitReadTest, TestExactGroupRejectionSkipsDataFiles) {
+    auto dir = UniqueTestDirectory::Create("local");
+    auto pool = GetDefaultPool();
+    auto schema = DataField::ConvertDataFieldsToArrowSchema(
+        {DataField(0, arrow::field("f0", arrow::int32())),
+         DataField(1, arrow::field("f1", arrow::int32()))});
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<FileStorePathFactory> path_factory,
+        FileStorePathFactory::Create(dir->Str(), schema, {}, "default", "parquet", "data-",
+                                     /*legacy_partition_name_enabled=*/true, {}, {},
+                                     /*index_file_in_data_file_dir=*/false,
+                                     /*external_path_weights=*/{}, pool));
+    ASSERT_OK_AND_ASSIGN(std::string bucket_path,
+                         path_factory->BucketPath(BinaryRow::EmptyRow(), 0));
+    auto anchor = CreateNormalFile("base.parquet", 100, 4, 1);
+    anchor->write_cols = std::vector<std::string>{"f0"};
+    auto update = CreateNormalFile("update.parquet", 100, 4, 2);
+    update->write_cols = std::vector<std::string>{"f1"};
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({schema->field(0)}),
+                                                          "[[0], [1], [2], [3]]")
+                    .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(anchor->embedded_index, MakeEmbeddedBitmapIndex(data, pool));
+    auto fs = std::make_shared<CountingReaderFileSystem>(".parquet");
+
+    auto dv_path = PathUtil::JoinPath(dir->Str(), "dv");
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> output, fs->Create(dv_path, false));
+    DataOutputStream dv_output(output);
+    BitmapDeletionVector dv(RoaringBitmap32::From({3}));
+    ASSERT_OK_AND_ASSIGN(int32_t length, dv.SerializeTo(pool, &dv_output));
+    ASSERT_OK(output->Close());
+
+    // The index selects only row 103. Read just row 100 in one split and delete row 103 in the
+    // other.
+    auto files = [&] {
+        return DataSplitImpl::Builder(BinaryRow::EmptyRow(), 0, bucket_path, {anchor, update});
+    };
+    ASSERT_OK_AND_ASSIGN(auto data_split, files().Build());
+    std::shared_ptr<Split> range_split =
+        std::make_shared<IndexedSplitImpl>(data_split, std::vector<Range>{Range(100, 100)});
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Split> dv_split,
+        files().WithDataDeletionFiles({DeletionFile(dv_path, 0, length, 1), std::nullopt}).Build());
+
+    ReadContextBuilder builder(dir->Str());
+    builder.WithFileSystem(fs).EnablePrefetch(false).SetPredicate(
+        PredicateBuilder::Equal(0, "f0", FieldType::INT, Literal(3)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> read_context, builder.Finish());
+    for (bool stats_enabled : {true, false}) {
+        SCOPED_TRACE(stats_enabled);
+        const std::map<std::string, std::string> options = {
+            {Options::FILE_FORMAT, "parquet"},
+            {Options::ROW_TRACKING_ENABLED, "true"},
+            {Options::DATA_EVOLUTION_ENABLED, "true"},
+            {Options::FILE_INDEX_READ_ENABLED, "true"},
+            {Options::DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED,
+             stats_enabled ? "true" : "false"}};
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema,
+                             TableSchema::Create(0, schema, {}, {}, options));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InternalReadContext> context,
+                             InternalReadContext::Create(read_context, table_schema, options));
+        DataEvolutionSplitRead split_read(path_factory, context, pool, /*executor=*/nullptr);
+        for (const auto& split : {range_split, dv_split}) {
+            SCOPED_TRACE(split == range_split ? "split range" : "deletion vector");
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader,
+                                 split_read.CreateReader(split));
+            ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch batch, reader->NextBatch());
+            ASSERT_TRUE(BatchReader::IsEofBatch(batch));
+            ASSERT_EQ(0, fs->counts->opens.load());
+        }
+    }
 }
 
 namespace {

@@ -69,9 +69,11 @@
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/arrow/schema.h"
 #include "parquet/metadata.h"
 #include "parquet/properties.h"
 #include "parquet/schema.h"
+#include "parquet/statistics.h"
 #include "parquet/types.h"
 
 namespace arrow {
@@ -105,6 +107,65 @@ bool NeedsMergedRowGroupFallback(const std::shared_ptr<Predicate>& predicate) {
         return std::any_of(children.begin(), children.end(), NeedsMergedRowGroupFallback);
     }
     return false;
+}
+
+std::shared_ptr<arrow::Schema> DecodeDictionaryFields(
+    const std::shared_ptr<arrow::Schema>& schema) {
+    auto fields = schema->fields();
+    for (auto& field : fields) {
+        if (field->type()->id() == arrow::Type::DICTIONARY) {
+            const auto& dictionary = checked_cast<const arrow::DictionaryType&>(*field->type());
+            field = field->WithType(dictionary.value_type());
+        }
+    }
+    return arrow::schema(std::move(fields), schema->metadata());
+}
+
+Result<TargetRowGroups> FilterWithDecodedStatistics(const ::parquet::arrow::FileReader& file_reader,
+                                                    const arrow::Schema& file_schema,
+                                                    const arrow::compute::Expression& bind_expr,
+                                                    const TargetRowGroups& src_row_groups) {
+    // The data reader emits dictionary indices, but min/max describe values. Arrow's fragment
+    // would use the data reader's dictionary type for both. Keep its physical column indices
+    // and evaluate the same footer statistics against the decoded fields instead.
+    const auto& manifest = file_reader.manifest();
+    std::map<int32_t, std::shared_ptr<arrow::Field>> predicate_columns;
+    for (const auto& ref : arrow::compute::FieldsInExpression(bind_expr)) {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::FieldPath path, ref.FindOne(file_schema));
+        if (path.indices().size() == 1) {
+            const auto& column = manifest.schema_fields[path[0]];
+            if (column.is_leaf()) {
+                predicate_columns.emplace(column.column_index, file_schema.field(path[0]));
+            }
+        }
+    }
+
+    const auto& metadata = file_reader.parquet_reader()->metadata();
+    TargetRowGroups target_row_groups;
+    target_row_groups.reserve(src_row_groups.size());
+    for (const auto& row_group : src_row_groups) {
+        const auto rg_metadata = metadata->RowGroup(row_group.GetRowGroupIndex());
+        std::vector<arrow::compute::Expression> bounds;
+        for (const auto& [column_index, field] : predicate_columns) {
+            const auto stats = rg_metadata->ColumnChunk(column_index)->statistics();
+            if (stats) {
+                auto bound = arrow::dataset::ParquetFileFragment::EvaluateStatisticsAsExpression(
+                    *field, *stats);
+                if (bound) {
+                    bounds.push_back(std::move(*bound));
+                }
+            }
+        }
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression guarantee,
+                                          arrow::compute::and_(bounds).Bind(file_schema));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            arrow::compute::Expression simplified,
+            arrow::compute::SimplifyWithGuarantee(bind_expr, guarantee));
+        if (simplified.IsSatisfiable()) {
+            target_row_groups.emplace_back(row_group);
+        }
+    }
+    return target_row_groups;
 }
 
 // LIST, MAP, and FIXED_SIZE_LIST do not support partial projection of their nested values.
@@ -277,18 +338,7 @@ Result<std::shared_ptr<arrow::Schema>> ParquetFileBatchReader::GetLogicalFileSch
     if (dictionary_fields_.empty()) {
         return file_schema;
     }
-    arrow::FieldVector fields;
-    fields.reserve(file_schema->num_fields());
-    for (const auto& field : file_schema->fields()) {
-        if (field->type()->id() == arrow::Type::DICTIONARY) {
-            const auto& dictionary_type =
-                checked_cast<const arrow::DictionaryType&>(*field->type());
-            fields.push_back(field->WithType(dictionary_type.value_type()));
-        } else {
-            fields.push_back(field);
-        }
-    }
-    return arrow::schema(fields, file_schema->metadata());
+    return DecodeDictionaryFields(file_schema);
 }
 
 std::shared_ptr<arrow::DataType> ParquetFileBatchReader::ApplyDictionaryReadTypes(
@@ -436,9 +486,9 @@ Status ParquetFileBatchReader::SetReadSchema(
                 FilterRowGroupsByBitmap(selection_bitmap.value(), target_row_groups));
         }
         if (predicate && !target_row_groups.empty()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                target_row_groups,
-                FilterRowGroupsByPredicate(predicate, file_schema, target_row_groups));
+            PAIMON_ASSIGN_OR_RAISE(target_row_groups, FilterRowGroupsByPredicate(
+                                                          predicate, file_schema, target_row_groups,
+                                                          /*use_decoded_statistics=*/false));
         }
         if (selection_bitmap) {
             if (enable_page_index_filter) {
@@ -511,9 +561,14 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
         }
 
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, reader_->GetSchema());
+        std::set<std::string> dictionary_fields;
         std::map<std::string, int32_t> physical_fields;
         for (int32_t i = 0; i < file_schema->num_fields(); ++i) {
             const auto& field = file_schema->field(i);
+            // A stored Arrow schema can select dictionary output even without passthrough.
+            if (field->type()->id() == arrow::Type::DICTIONARY) {
+                dictionary_fields.insert(field->name());
+            }
             // Parquet min/max can omit NaN, which can satisfy Paimon's floating-point predicates.
             if (!arrow::is_floating(field->type()->id())) {
                 physical_fields.emplace(field->name(), i);
@@ -530,11 +585,21 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
         }
         PAIMON_ASSIGN_OR_RAISE(physical_predicate, PredicateBuilder::And(conjuncts));
 
+        bool use_decoded_statistics = false;
+        if (!dictionary_fields.empty()) {
+            PAIMON_ASSIGN_OR_RAISE(
+                use_decoded_statistics,
+                PredicateUtils::ContainAnyField(physical_predicate, dictionary_fields));
+            if (use_decoded_statistics) {
+                file_schema = DecodeDictionaryFields(file_schema);
+            }
+        }
+        // TODO(linchen1101): Add page-index pruning for merged reads (apache/paimon#10394).
         const auto& row_group_ranges = reader_->GetAllRowGroupRanges();
         const auto all_row_groups = TargetRowGroup::MakeForAllRowGroups(row_group_ranges);
-        PAIMON_ASSIGN_OR_RAISE(
-            TargetRowGroups selected_row_groups,
-            FilterRowGroupsByPredicate(physical_predicate, file_schema, all_row_groups));
+        PAIMON_ASSIGN_OR_RAISE(TargetRowGroups selected_row_groups,
+                               FilterRowGroupsByPredicate(physical_predicate, file_schema,
+                                                          all_row_groups, use_decoded_statistics));
         if (selected_row_groups.size() == all_row_groups.size()) {
             return std::optional<std::vector<Range>>();
         }
@@ -568,7 +633,7 @@ std::shared_ptr<Metrics> ParquetFileBatchReader::GetSkippedReaderMetrics(
 
 Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     const std::shared_ptr<Predicate>& predicate, const std::shared_ptr<arrow::Schema> file_schema,
-    const TargetRowGroups& src_row_groups) const {
+    const TargetRowGroups& src_row_groups, bool use_decoded_statistics) const {
     if (!predicate) {
         return Status::Invalid("cannot pushdown an empty predicate");
     }
@@ -581,6 +646,10 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
                            PredicateConverter::Convert(predicate, predicate_node_count_limit));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr, expr.Bind(*file_schema));
 
+    if (use_decoded_statistics) {
+        return FilterWithDecodedStatistics(*reader_->GetFileReader(), *file_schema, bind_expr,
+                                           src_row_groups);
+    }
     // prepare file source
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t file_length, input_stream_->GetSize());
     auto file_source = arrow::dataset::FileSource(input_stream_, /*size=*/file_length);
@@ -718,6 +787,11 @@ Result<TargetRowGroups> ParquetFileBatchReader::RefineRowRangesByCoalescing(
         uint64_t rg_start_row = all_row_group_ranges[rg_index].first;
         uint64_t rg_end_row = all_row_group_ranges[rg_index].second;
 
+        if (bitmap.ContainsRange(rg_start_row, rg_end_row)) {
+            target_row_groups.emplace_back(row_group);
+            continue;
+        }
+
         // Step 1: bitmap -> contiguous ranges (relative to row group start).
         // Step 2: coalesce ranges with small gaps to reduce range count.
         RowRanges contiguous = BitmapToContiguousRanges(bitmap, rg_start_row, rg_end_row);
@@ -739,11 +813,6 @@ Result<TargetRowGroups> ParquetFileBatchReader::RefineRowRangesByCoalescing(
 Result<TargetRowGroups> ParquetFileBatchReader::RefineRowRangesByTrimming(
     const RoaringBitmap32& bitmap, const TargetRowGroups& src_row_groups,
     const std::vector<int32_t>& column_indices) const {
-    auto page_index_reader = reader_->GetPageIndexReader();
-    if (!page_index_reader) {
-        return src_row_groups;
-    }
-
     TargetRowGroups target_row_groups;
     target_row_groups.reserve(src_row_groups.size());
     for (const auto& row_group : src_row_groups) {
@@ -759,14 +828,15 @@ TargetRowGroup ParquetFileBatchReader::TrimRowGroupPageRanges(
     const RoaringBitmap32& bitmap, const TargetRowGroup& row_group,
     const std::vector<int32_t>& column_indices) const {
     int32_t row_group_idx = row_group.GetRowGroupIndex();
+    const auto& [rg_start_row, rg_end_row] = reader_->GetAllRowGroupRanges()[row_group_idx];
+    if (bitmap.ContainsRange(rg_start_row, rg_end_row)) {
+        return row_group;
+    }
     auto rg_page_index_reader = reader_->GetRowGroupPageIndexReader(row_group_idx);
     if (!rg_page_index_reader) {
         return row_group;
     }
-
-    const auto& all_row_group_ranges = reader_->GetAllRowGroupRanges();
-    uint64_t rg_start_row = all_row_group_ranges[row_group_idx].first;
-    uint64_t rg_row_count = all_row_group_ranges[row_group_idx].second - rg_start_row;
+    uint64_t rg_row_count = rg_end_row - rg_start_row;
 
     RowRanges row_ranges = row_group.GetRowRanges();
     for (int32_t col_index : column_indices) {

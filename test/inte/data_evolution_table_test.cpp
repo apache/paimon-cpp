@@ -3052,7 +3052,8 @@ TEST_P(DataEvolutionTableTest, TestMergedParquetRowGroupPredicatePushDown) {
                               /*check_scan_plan_when_empty_result=*/true,
                               /*apply_predicate_to_scan=*/false));
     }
-    for (bool enable_prefetch : {false, true}) {
+    for (const auto& [enable_prefetch, enable_stats] :
+         {std::pair{false, true}, std::pair{true, true}, std::pair{false, false}}) {
         // The base keeps rows 3 and 4, and the newest f2 file keeps rows 1 through 3.
         ASSERT_OK_AND_ASSIGN(auto predicate,
                              PredicateBuilder::And({base_predicate, update_predicate}));
@@ -3062,15 +3063,21 @@ TEST_P(DataEvolutionTableTest, TestMergedParquetRowGroupPredicatePushDown) {
             .EnablePredicateFilter(false)
             .EnablePrefetch(enable_prefetch)
             .SetPrefetchBatchCount(3);
+        if (!enable_stats) {
+            read_builder.AddOption(Options::DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED,
+                                   "false");
+        }
         ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
         ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
         ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(splits));
         ScopeGuard close_reader([&reader]() { reader->Close(); });
         ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(reader.get()));
 
+        const char* expected_rows =
+            enable_stats ? R"([[0, 3, "new-3"]])"
+                         : R"([[0, 1, "new-1"], [0, 2, "new-2"], [0, 3, "new-3"], [0, 4, "a\\b"]])";
         auto expected =
-            arrow::ipc::internal::json::ArrayFromJSON(result_type, R"([[0, 3, "new-3"]])")
-                .ValueOrDie();
+            arrow::ipc::internal::json::ArrayFromJSON(result_type, expected_rows).ValueOrDie();
         ASSERT_TRUE(result);
         ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected)));
 
@@ -3083,7 +3090,7 @@ TEST_P(DataEvolutionTableTest, TestMergedParquetRowGroupPredicatePushDown) {
                 uint64_t selected,
                 metrics->GetCounter(parquet::ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
             ASSERT_EQ(4u, total);
-            ASSERT_EQ(2u, selected);
+            ASSERT_EQ(enable_stats ? 2u : 4u, selected);
         }
     }
     {

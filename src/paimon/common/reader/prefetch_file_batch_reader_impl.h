@@ -129,7 +129,7 @@ class PrefetchFileBatchReaderImpl : public PrefetchFileBatchReader {
         const std::shared_ptr<PrefetchIoMetricsState>& io_metrics, WarmupLevel warmup_level,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
-    void CollectPrefetchMetrics(const std::shared_ptr<Metrics>& result) const;
+    void CollectPrefetchMetrics(Metrics* result) const;
 
     Status CleanUp();
     void Workloop();

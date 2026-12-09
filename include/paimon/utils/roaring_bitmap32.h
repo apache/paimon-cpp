@@ -101,6 +101,9 @@ class PAIMON_EXPORT RoaringBitmap32 {
     /// Contain any value in the half-open interval [min, max).
     bool ContainsAny(int32_t min, int32_t max) const;
 
+    /// Returns whether every value in [min, max) is present.
+    bool ContainsRange(uint64_t min, uint64_t max) const;
+
     /// Serialize bitmap to bytes.
     /// @note Cannot accurately compare the output byte streams with Java and C++ versions,
     /// as the `runOptimize` function of roaring bitmap may optimize consecutive integers
