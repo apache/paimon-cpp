@@ -276,6 +276,51 @@ Result<std::shared_ptr<arrow::Array>> DecodeDictionaryArrays(
         list_array->null_bitmap(), list_array->null_count(), list_array->offset());
 }
 
+Status AddIndexBatch(const std::shared_ptr<arrow::Array>& array, const Range& range,
+                     const std::vector<std::string>& writer_field_names,
+                     GlobalIndexWriter* global_index_writer, arrow::MemoryPool* arrow_pool) {
+    if (!array || array->type_id() != arrow::Type::STRUCT) {
+        return Status::Invalid("Global index input must be a struct array");
+    }
+    auto struct_array = checked_pointer_cast<arrow::StructArray>(array);
+    auto row_id_array = struct_array->GetFieldByName(SpecialFields::RowId().Name());
+    if (!row_id_array || row_id_array->type_id() != arrow::Type::INT64) {
+        return Status::Invalid("Global index input requires an int64 _ROW_ID column");
+    }
+    if (struct_array->null_count() != 0 || row_id_array->null_count() != 0) {
+        return Status::Invalid("Global index rows and _ROW_ID values must not be null");
+    }
+    auto typed_row_id_array = checked_pointer_cast<arrow::Int64Array>(row_id_array);
+    std::vector<int64_t> relative_row_ids;
+    relative_row_ids.reserve(typed_row_id_array->length());
+    for (int64_t i = 0; i < typed_row_id_array->length(); i++) {
+        int64_t row_id = typed_row_id_array->Value(i);
+        if (row_id < range.from || row_id > range.to) {
+            return Status::Invalid(fmt::format("Global row ID {} out of range [{}, {}]", row_id,
+                                               range.from, range.to));
+        }
+        relative_row_ids.push_back(row_id - range.from);
+    }
+    std::vector<std::shared_ptr<arrow::Array>> writer_arrays;
+    writer_arrays.reserve(writer_field_names.size());
+    for (const auto& writer_field_name : writer_field_names) {
+        auto writer_array = struct_array->GetFieldByName(writer_field_name);
+        if (!writer_array) {
+            return Status::Invalid(fmt::format(
+                "read array does not contain {} field in GlobalIndexWriteTask", writer_field_name));
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> decoded_writer_array,
+                               DecodeDictionaryArrays(writer_array, arrow_pool));
+        writer_arrays.push_back(std::move(decoded_writer_array));
+    }
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> new_array,
+                                      arrow::StructArray::Make(writer_arrays, writer_field_names));
+    ::ArrowArray c_new_array;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*new_array, &c_new_array));
+    ScopeGuard release([&]() { ArrowArrayRelease(&c_new_array); });
+    return global_index_writer->AddBatch(&c_new_array, std::move(relative_row_ids));
+}
+
 Result<std::vector<GlobalIndexIOMeta>> BuildIndex(
     const std::string& field_name, const Range& range,
     const std::vector<std::string>& writer_field_names, BatchReader* batch_reader,
@@ -288,49 +333,8 @@ Result<std::vector<GlobalIndexIOMeta>> BuildIndex(
         auto& [c_array, c_schema] = read_batch;
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
                                           arrow::ImportArray(c_array.get(), c_schema.get()));
-        if (!array || array->type_id() != arrow::Type::STRUCT) {
-            return Status::Invalid(
-                "array read from batch reader is not a struct array in GlobalIndexWriteTask");
-        }
-        auto struct_array = checked_pointer_cast<arrow::StructArray>(array);
-        auto row_id_array = struct_array->GetFieldByName(SpecialFields::RowId().Name());
-        if (!row_id_array || row_id_array->type_id() != arrow::Type::INT64) {
-            return Status::Invalid(
-                fmt::format("read array does not contain {} field, or it cannot be casted to "
-                            "Int64Array in GlobalIndexWriteTask",
-                            SpecialFields::RowId().Name()));
-        }
-        auto typed_row_id_array = checked_pointer_cast<arrow::Int64Array>(row_id_array);
-        std::vector<int64_t> relative_row_ids;
-        relative_row_ids.reserve(typed_row_id_array->length());
-        for (int64_t i = 0; i < typed_row_id_array->length(); i++) {
-            int64_t row_id = typed_row_id_array->Value(i);
-            if (row_id < range.from || row_id > range.to) {
-                return Status::Invalid("invalid row id {}, out of range [{}, {}]", row_id,
-                                       range.from, range.to);
-            }
-            relative_row_ids.push_back(row_id - range.from);
-        }
-        std::vector<std::shared_ptr<arrow::Array>> writer_arrays;
-        writer_arrays.reserve(writer_field_names.size());
-        for (const auto& writer_field_name : writer_field_names) {
-            auto writer_array = struct_array->GetFieldByName(writer_field_name);
-            if (!writer_array) {
-                return Status::Invalid(
-                    fmt::format("read array does not contain {} field in GlobalIndexWriteTask",
-                                writer_field_name));
-            }
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> decoded_writer_array,
-                                   DecodeDictionaryArrays(writer_array, arrow_pool));
-            writer_arrays.push_back(std::move(decoded_writer_array));
-        }
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-            std::shared_ptr<arrow::StructArray> new_array,
-            arrow::StructArray::Make(writer_arrays, writer_field_names));
-        ::ArrowArray c_new_array;
-        PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*new_array, &c_new_array));
         PAIMON_RETURN_NOT_OK(
-            global_index_writer->AddBatch(&c_new_array, std::move(relative_row_ids)));
+            AddIndexBatch(array, range, writer_field_names, global_index_writer, arrow_pool));
     }
     return global_index_writer->Finish();
 }
@@ -366,7 +370,8 @@ class VectorShardWriter final : public GlobalIndexWriteTask::VectorIndexWriter {
  public:
     VectorShardWriter(const GlobalIndexWriteTask::VectorShardWriteContext& context,
                       int32_t centroid_id, int32_t field_id, int64_t snapshot_id,
-                      BinaryRow partition, std::shared_ptr<GlobalIndexFileManager> files,
+                      BinaryRow partition, std::shared_ptr<arrow::DataType> input_type,
+                      std::shared_ptr<GlobalIndexFileManager> files,
                       std::shared_ptr<GlobalIndexWriter> writer, std::shared_ptr<MemoryPool> pool)
         : pool_(std::move(pool)),
           context_(context),
@@ -374,25 +379,24 @@ class VectorShardWriter final : public GlobalIndexWriteTask::VectorIndexWriter {
           field_id_(field_id),
           snapshot_id_(snapshot_id),
           partition_(std::move(partition)),
+          input_type_(std::move(input_type)),
+          arrow_pool_(GetArrowPool(pool_)),
           files_(std::move(files)),
           writer_(std::move(writer)) {}
 
-    Status AddBatch(ArrowArray* batch, std::vector<int64_t>&& global_row_ids) override {
+    Status AddBatch(ArrowArray* batch) override {
         auto writer = std::move(writer_);
         if (!batch || !batch->release) {
             return Status::Invalid("Expected a live Arrow array for centroid shard");
         }
         ScopeGuard release([&]() { ArrowArrayRelease(batch); });
-        if (!writer || batch->length != static_cast<int64_t>(global_row_ids.size())) {
-            return Status::Invalid("Closed centroid writer or mismatched batch and ID counts");
+        if (!writer) {
+            return Status::Invalid("Centroid writer is closed");
         }
-        for (int64_t& id : global_row_ids) {
-            if (id < context_.row_range.from || id > context_.row_range.to) {
-                return Status::Invalid("Global row ID ", id, " outside centroid build range");
-            }
-            id -= context_.row_range.from;
-        }
-        PAIMON_RETURN_NOT_OK(writer->AddBatch(batch, std::move(global_row_ids)));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
+                                          arrow::ImportArray(batch, input_type_));
+        PAIMON_RETURN_NOT_OK(AddIndexBatch(array, context_.row_range, {context_.field_name},
+                                           writer.get(), arrow_pool_.get()));
         writer_ = std::move(writer);
         return Status::OK();
     }
@@ -426,6 +430,8 @@ class VectorShardWriter final : public GlobalIndexWriteTask::VectorIndexWriter {
     int32_t field_id_;
     int64_t snapshot_id_;
     BinaryRow partition_;
+    std::shared_ptr<arrow::DataType> input_type_;
+    std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::shared_ptr<GlobalIndexFileManager> files_;
     std::shared_ptr<GlobalIndexWriter> writer_;
 };
@@ -451,6 +457,16 @@ GlobalIndexWriteTask::CreateVectorIndexWriter(const VectorShardWriteContext& con
          context.index_range->to - context.index_range->from ==
              std::numeric_limits<int64_t>::max())) {
         return Status::Invalid("Centroid build range must fit inside its enclosing index range");
+    }
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> input_schema,
+                                      arrow::ImportSchema(arrow_schema));
+    auto row_id = input_schema->GetFieldByName(SpecialFields::RowId().Name());
+    if (!row_id || row_id->type()->id() != arrow::Type::INT64) {
+        return Status::Invalid("Centroid input requires an int64 _ROW_ID column");
+    }
+    auto vector_field = input_schema->GetFieldByName(context.field_name);
+    if (!vector_field) {
+        return Status::Invalid("Missing centroid vector column ", context.field_name);
     }
     PAIMON_ASSIGN_OR_RAISE(DataEvolutionIndexSourceMeta source,
                            DataEvolutionIndexSourceMeta::Deserialize(context.source_meta.data(),
@@ -495,11 +511,12 @@ GlobalIndexWriteTask::CreateVectorIndexWriter(const VectorShardWriteContext& con
     }
     auto files = std::make_shared<GlobalIndexFileManager>(
         core_options.GetFileSystem(), std::move(index_paths), std::move(checkpoint_paths));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexWriter> writer,
-                           indexer->CreateWriter(context.field_name, arrow_schema, files, pool));
-    return std::make_unique<VectorShardWriter>(context, centroid_id, field.Id(),
-                                               source.ScanSnapshotId(), std::move(partition),
-                                               std::move(files), std::move(writer), pool);
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<GlobalIndexWriter> writer,
+        CreateGlobalIndexWriter(*indexer, DataField(field.Id(), vector_field), {}, files, pool));
+    return std::make_unique<VectorShardWriter>(
+        context, centroid_id, field.Id(), source.ScanSnapshotId(), std::move(partition),
+        arrow::struct_(input_schema->fields()), std::move(files), std::move(writer), pool);
 }
 
 Result<std::shared_ptr<CommitMessage>> GlobalIndexWriteTask::WriteIndex(

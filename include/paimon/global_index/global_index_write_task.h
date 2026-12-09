@@ -71,9 +71,10 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
      public:
         virtual ~VectorIndexWriter() = default;
 
-        /// Consumes one Arrow struct array and its source row IDs. The underlying buffers may
-        /// be retained until Finish(). A failed batch closes the writer.
-        virtual Status AddBatch(::ArrowArray* batch, std::vector<int64_t>&& global_row_ids) = 0;
+        /// Consumes an Arrow struct array matching the input schema. Each _ROW_ID must be a
+        /// non-null global row ID in context.row_range. The writer converts it to a shard-local
+        /// ID. Buffers may be retained until Finish(). A failed batch closes the writer.
+        virtual Status AddBatch(::ArrowArray* batch) = 0;
 
         /// Closes the writer and returns the index increment for the Spark driver.
         virtual Result<std::shared_ptr<CommitMessage>> Finish() = 0;
@@ -82,7 +83,8 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
     /// Create the writer when the first non-null vector for this centroid arrives after shuffle.
     /// An empty centroid has no shard file or shard commit message. Calling Finish() on a writer
     /// with no indexed vectors returns an error.
-    /// Consumes arrow_schema on writer creation.
+    /// Consumes arrow_schema on writer creation. The struct must include the vector column
+    /// named by context.field_name and an int64 _ROW_ID column, in either order.
     /// A custom pool must outlive the writer and its returned commit message.
     /// Pass nullptr to use the default pool or filesystem.
     static Result<std::unique_ptr<VectorIndexWriter>> CreateVectorIndexWriter(
