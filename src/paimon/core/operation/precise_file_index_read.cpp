@@ -433,9 +433,9 @@ Result<std::unique_ptr<FieldMappingReader>> PreciseFileIndexRead::CreateSelected
     PAIMON_ASSIGN_OR_RAISE(std::string format, file_->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
                            split_read_.PrepareReaderBuilder(format, extra_format_options_));
-    return split_read_.CreateFieldMappingReader(path_factory_->ToPath(file_), file_, partition_,
-                                                std::move(builder), field_mapping_builder, nullptr,
-                                                std::nullopt, path_factory_, &selection);
+    return split_read_.CreateFieldMappingReader(
+        std::move(builder), file_, partition_, field_mapping_builder, nullptr, std::nullopt,
+        path_factory_, &selection, /*blob_context=*/nullptr);
 }
 
 Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(

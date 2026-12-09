@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "arrow/type_fwd.h"
@@ -128,7 +129,8 @@ class AbstractSplitRead : public SplitRead {
         const std::map<std::string, std::string>& extra_format_options,
         bool attach_blob_context) const;
 
-    Result<std::unique_ptr<FileBatchReader>> OpenDataFileReader(
+    /// Returns a null reader without opening the data file if its format lacks RowGroupFilter.
+    Result<std::unique_ptr<FileBatchReader>> OpenRowGroupFilterReader(
         const std::shared_ptr<DataFileMeta>& file,
         const DataFilePathFactory& data_file_path_factory) const;
 
@@ -197,16 +199,18 @@ class AbstractSplitRead : public SplitRead {
         const std::string& file_format_identifier, const std::string& data_file_path,
         int64_t data_file_size, std::unique_ptr<ReaderBuilder> reader_builder) const;
 
+    // A merged read can reuse the reader opened for row-group statistics.
+    using ReaderSource =
+        std::variant<std::unique_ptr<ReaderBuilder>, std::unique_ptr<FileBatchReader>>;
+
     // return nullptr if data file is skipped by index or dv
     Result<std::unique_ptr<FieldMappingReader>> CreateFieldMappingReader(
-        const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
-        const BinaryRow& partition, std::unique_ptr<ReaderBuilder> reader_builder,
-        const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
-        const std::optional<std::vector<Range>>& row_ranges,
+        ReaderSource source, const std::shared_ptr<DataFileMeta>& file_meta,
+        const BinaryRow& partition, const FieldMappingBuilder* field_mapping_builder,
+        DeletionVector::Factory dv_factory, const std::optional<std::vector<Range>>& row_ranges,
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         const RoaringBitmap32* exact_selection,
-        std::shared_ptr<BlobReadContext> blob_context = nullptr,
-        std::unique_ptr<FileBatchReader> opened_reader = nullptr) const;
+        std::shared_ptr<BlobReadContext> blob_context) const;
 
     /// The returned field ID set contains MAP fields handled by shredding read plans. It tells
     /// FieldMappingReader to skip its generic selected-key filtering because the plans have already

@@ -277,6 +277,7 @@ class PAIMON_EXPORT CoreOptions {
     bool DataEvolutionEnabled() const;
     bool DataEvolutionNestedFieldEnabled() const;
     bool DataEvolutionWriteColsOptimizationEnabled() const;
+    bool DataEvolutionMergedReadStatsPushdownEnabled() const;
 
     bool LegacyPartitionNameEnabled() const;
 

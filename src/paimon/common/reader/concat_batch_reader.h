@@ -58,10 +58,14 @@ class ConcatBatchReader : public BatchReader {
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
         const std::shared_ptr<Executor>& build_executor);
 
+    ConcatBatchReader(std::vector<std::unique_ptr<BatchReader>>&& readers,
+                      const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
+        : ConcatBatchReader(std::move(readers), arrow_pool, /*finished_reader_metrics=*/nullptr) {}
+
     /// Can start with metrics from readers already closed during preparation.
     ConcatBatchReader(std::vector<std::unique_ptr<BatchReader>>&& readers,
                       const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
-                      std::shared_ptr<Metrics> finished_reader_metrics = nullptr);
+                      std::shared_ptr<Metrics> finished_reader_metrics);
     ~ConcatBatchReader() override;
 
     Result<ReadBatch> NextBatch() override;
