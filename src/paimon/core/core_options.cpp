@@ -407,6 +407,7 @@ struct CoreOptions::Impl {
     std::optional<std::string> data_file_external_paths;
     std::optional<std::string> data_file_external_paths_weights;
     std::optional<std::string> changelog_file_compression;
+    std::optional<std::string> global_index_external_path;
     std::optional<std::string> global_index_external_paths;
     std::optional<std::string> scan_tag_name;
     CompressOptions lookup_compress_options{"zstd", 1};
@@ -423,6 +424,7 @@ struct CoreOptions::Impl {
     int32_t read_preparation_window = ConcatBatchReader::kDefaultPreparationWindow;
     int32_t write_batch_size = 1024;
     int32_t local_sort_max_num_file_handles = 128;
+    int32_t write_max_writers_to_spill = 10;
     int32_t commit_max_retries = 10;
     int32_t compaction_min_file_num = 5;
     int32_t compaction_max_size_amplification_percent = 200;
@@ -463,6 +465,7 @@ struct CoreOptions::Impl {
     bool ignore_delete = false;
     bool manifest_delete_file_drop_stats = false;
     bool write_buffer_spillable = true;
+    bool write_buffer_for_append = false;
     bool write_only = false;
     bool bucket_append_ordered = true;
     bool deletion_vectors_enabled = false;
@@ -477,6 +480,7 @@ struct CoreOptions::Impl {
     bool table_read_sequence_number_enabled = false;
     bool key_value_sequence_number_enabled = false;
     bool file_index_read_enabled = true;
+    bool file_index_write_enabled = true;
     bool enable_adaptive_prefetch_strategy = true;
     bool prefetch_io_metrics_enabled = false;
     bool index_file_in_data_file_dir = false;
@@ -553,6 +557,12 @@ struct CoreOptions::Impl {
         // Parse write-buffer-spill.max-disk-size - max disk size for spill files
         PAIMON_RETURN_NOT_OK(parser.ParseMemorySize(Options::WRITE_BUFFER_SPILL_MAX_DISK_SIZE,
                                                     &write_buffer_spill_max_disk_size));
+        // Parse write-buffer-for-append - whether append-only writers buffer rows in memory
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::WRITE_BUFFER_FOR_APPEND, &write_buffer_for_append));
+        // Parse write-max-writers-to-spill - writer count that forces append buffers to spill
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse(Options::WRITE_MAX_WRITERS_TO_SPILL, &write_max_writers_to_spill));
         // Parse local-sort.max-num-file-handles - spill file handle cap for local merge
         PAIMON_RETURN_NOT_OK(parser.Parse(Options::LOCAL_SORT_MAX_NUM_FILE_HANDLES,
                                           &local_sort_max_num_file_handles));
@@ -937,6 +947,8 @@ struct CoreOptions::Impl {
         // Parse file-index.read.enabled - whether to enable reading file index, default true
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::FILE_INDEX_READ_ENABLED, &file_index_read_enabled));
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::FILE_INDEX_WRITE_ENABLED, &file_index_write_enabled));
         // Parse index-file-in-data-file-dir - whether index file in data file directory
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::INDEX_FILE_IN_DATA_FILE_DIR, &index_file_in_data_file_dir));
@@ -956,9 +968,12 @@ struct CoreOptions::Impl {
         // Parse global-index.filter.refine-from-data, default false
         PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA,
                                                 &global_index_filter_refine_from_data));
-        // Parse global-index.external-path - global index root directories
+        // Parse global-index.external-path, the legacy single external global index root directory
         PAIMON_RETURN_NOT_OK(
-            parser.Parse(Options::GLOBAL_INDEX_EXTERNAL_PATH, &global_index_external_paths));
+            parser.Parse(Options::GLOBAL_INDEX_EXTERNAL_PATH, &global_index_external_path));
+        // Parse global-index.external-paths, external global index root directories
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse(Options::GLOBAL_INDEX_EXTERNAL_PATHS, &global_index_external_paths));
         return Status::OK();
     }
 
@@ -1364,6 +1379,14 @@ bool CoreOptions::GetWriteBufferSpillable() const {
 
 int64_t CoreOptions::GetWriteBufferSpillMaxDiskSize() const {
     return impl_->write_buffer_spill_max_disk_size;
+}
+
+bool CoreOptions::GetWriteBufferForAppend() const {
+    return impl_->write_buffer_for_append;
+}
+
+int32_t CoreOptions::GetWriteMaxWritersToSpill() const {
+    return impl_->write_max_writers_to_spill;
 }
 
 int32_t CoreOptions::GetLocalSortMaxNumFileHandles() const {
@@ -1848,6 +1871,10 @@ bool CoreOptions::FileIndexReadEnabled() const {
     return impl_->file_index_read_enabled;
 }
 
+bool CoreOptions::FileIndexWriteEnabled() const {
+    return impl_->file_index_write_enabled;
+}
+
 int32_t CoreOptions::FileIndexFormatVersion() const {
     return impl_->file_index_format_version;
 }
@@ -1997,10 +2024,30 @@ std::optional<std::string> CoreOptions::GetGlobalIndexExternalPaths() const {
     return impl_->global_index_external_paths;
 }
 
+Result<std::optional<std::string>> CoreOptions::CreateGlobalIndexExternalPath() const {
+    if (!impl_->global_index_external_path || impl_->global_index_external_path->empty()) {
+        return std::optional<std::string>();
+    }
+    std::string value = impl_->global_index_external_path.value();
+    StringUtils::Trim(&value);
+    PAIMON_ASSIGN_OR_RAISE(Path path, PathUtil::ToPath(value));
+    if (path.scheme.empty()) {
+        return Status::Invalid(fmt::format("scheme is null, path is {}", value));
+    }
+    return std::optional<std::string>(path.ToString());
+}
+
 Result<std::vector<std::string>> CoreOptions::CreateGlobalIndexExternalPaths() const {
     std::vector<std::string> external_paths;
     std::optional<std::string> global_index_external_paths = GetGlobalIndexExternalPaths();
-    if (!global_index_external_paths || global_index_external_paths->empty()) {
+    if (!global_index_external_paths) {
+        PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> path, CreateGlobalIndexExternalPath());
+        if (path) {
+            external_paths.push_back(path.value());
+        }
+        return external_paths;
+    }
+    if (global_index_external_paths->empty()) {
         return external_paths;
     }
     for (auto tmp_path : StringUtils::Split(global_index_external_paths.value(), ",")) {

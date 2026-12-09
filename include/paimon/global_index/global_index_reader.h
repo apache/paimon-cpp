@@ -56,7 +56,13 @@ class PAIMON_EXPORT GlobalIndexReader : public FunctionVisitor<std::shared_ptr<G
     virtual Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitFullTextSearch(
         const std::shared_ptr<FullTextSearch>& full_text_search) = 0;
 
-    /// @return true if the reader is thread-safe; false otherwise.
+    /// @return true if the same reader supports concurrent Visit* calls from multiple threads;
+    /// false otherwise.
+    /// Query arguments must not be modified during a call. User callbacks, memory pools and
+    /// custom index I/O (including file systems) must support the calls made concurrently.
+    /// Reader lifetime must cover all outstanding calls.
+    /// Submitting nested tasks to the same thread pool and blocking while waiting for them
+    /// may cause a deadlock.
     virtual bool IsThreadSafe() const = 0;
 
     /// @return An identifier representing the index type. (e.g., "btree", "lumina").

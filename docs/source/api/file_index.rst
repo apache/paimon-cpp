@@ -39,6 +39,15 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenstruct:: paimon::FileIndexInput
+   :members:
+
+.. doxygenstruct:: paimon::DataFileIndexInput
+   :members:
+
+.. doxygenclass:: paimon::AppendFileIndexWrite
+   :members:
+
 .. doxygenclass:: paimon::FileIndexReader
    :members:
    :undoc-members:
@@ -47,10 +56,18 @@ Interface
    :members:
    :undoc-members:
 
-.. doxygenclass:: paimon::FileIndexResult
+.. doxygentypedef:: paimon::FileIndexResult
+
+.. doxygenclass:: paimon::IndexResult
    :members:
    :undoc-members:
 
-.. doxygenclass:: paimon::BitmapIndexResult
+.. doxygentypedef:: paimon::BitmapIndexResult
+
+.. doxygenclass:: paimon::BitmapResult
+   :members:
+   :undoc-members:
+
+.. doxygenclass:: paimon::ScoredIndexResult
    :members:
    :undoc-members:

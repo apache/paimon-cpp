@@ -22,6 +22,7 @@
 
 #include "arrow/type.h"
 #include "gtest/gtest.h"
+#include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {
 

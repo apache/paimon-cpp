@@ -97,4 +97,8 @@ Status FileSystem::AtomicStore(const std::string& path, const std::string& conte
     return Status::OK();
 }
 
+Status FileSystem::OverwriteHintFile(const std::string& path, const std::string& content) {
+    return WriteFile(path, content, /*overwrite=*/true);
+}
+
 }  // namespace paimon

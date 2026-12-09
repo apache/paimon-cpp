@@ -86,7 +86,7 @@ class AppendOnlyFileStoreWrite : public AbstractFileStoreWrite {
         const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
         const std::shared_ptr<IOManager>& io_manager, const CoreOptions& options,
         bool ignore_previous_files, bool is_streaming_mode, bool ignore_num_bucket_check,
-        const std::shared_ptr<RealtimeContext>& realtime_context,
+        bool enable_multi_thread_spill, const std::shared_ptr<RealtimeContext>& realtime_context,
         const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool);
     ~AppendOnlyFileStoreWrite() override;
 
@@ -124,6 +124,17 @@ class AppendOnlyFileStoreWrite : public AbstractFileStoreWrite {
     Result<std::unique_ptr<FileStoreScan>> CreateFileStoreScan(
         const std::shared_ptr<ScanFilter>& filter) const override;
 
+    /// False once the writers have switched, without a temporary directory or once its spill
+    /// directory could not be created, when the schema of this write has BLOBs written to
+    /// dedicated .blob files, and for real-time writes.
+    bool CanForceBufferSpill() const override;
+
+    /// Switches existing and future writers to write buffers that spill to temporary files, once
+    /// the spill directory is created. Future writers switch only once every existing writer has
+    /// switched. If the spill directory cannot be created, the writers keep writing data files
+    /// and never switch.
+    Status ForceBufferSpill(int64_t active_writer_count) override;
+
     bool IsRealtimeWrite() const override {
         return realtime_context_ != nullptr;
     }
@@ -142,11 +153,14 @@ class AppendOnlyFileStoreWrite : public AbstractFileStoreWrite {
         const std::vector<std::shared_ptr<DataFileMeta>>& to_compact,
         const std::shared_ptr<ShreddingWritePlanFactory>& plan_factory) const;
 
-    /// @param veto_reason What GetDictionaryPassthroughVetoReason() returned.
+    /// @param veto_reason Why the reader must not forward dictionary encoding, e.g. what
+    ///                    GetDictionaryPassthroughVetoReason() returned, or std::nullopt.
+    /// @param read_field_names The fields to read, or std::nullopt for every table field.
     Result<std::unique_ptr<BatchReader>> CreateFilesReader(
         const BinaryRow& partition, int32_t bucket, DeletionVector::Factory dv_factory,
         const std::vector<std::shared_ptr<DataFileMeta>>& files,
-        const std::optional<std::string>& veto_reason) const;
+        const std::optional<std::string>& veto_reason,
+        const std::optional<std::vector<std::string>>& read_field_names) const;
 
     /// Why `CompactRewrite` must not forward the dictionary encoding of its input files, or
     /// `std::nullopt` when the table's `parquet.read.enable-dictionary-passthrough` may stand.
@@ -168,8 +182,23 @@ class AppendOnlyFileStoreWrite : public AbstractFileStoreWrite {
     Result<std::optional<std::string>> GetDictionaryPassthroughVetoReason(
         const std::shared_ptr<ShreddingWritePlanFactory>& plan_factory) const;
 
+    /// Creates the spill directory under the temporary directory on first use. If that fails,
+    /// logs a warning once and returns false from then on, so writers neither spill nor switch
+    /// to spillable write buffers.
+    bool IsSpillDirectoryAvailable();
+
     std::optional<std::vector<std::string>> write_cols_;
     bool custom_compaction_ = false;
+    // Set once every existing writer has switched to a spillable write buffer; writers created
+    // afterwards use one too.
+    bool force_buffer_spill_ = false;
+    // Set once the spill directory under the temporary directory could not be created, so it is
+    // neither created again nor reported again.
+    bool spill_directory_unavailable_ = false;
+    // Whether BLOBs of the write schema go to dedicated .blob files, which bypass the write
+    // buffer.
+    bool require_blob_file_writer_ = false;
+    const bool enable_multi_thread_spill_;
     std::shared_ptr<RealtimeContext> realtime_context_;
     std::unique_ptr<Logger> logger_;
 };

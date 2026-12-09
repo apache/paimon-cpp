@@ -29,10 +29,8 @@
 #include "arrow/array.h"
 #include "arrow/builder.h"
 #include "arrow/chunked_array.h"
-#include "arrow/io/caching.h"
 #include "arrow/io/interfaces.h"
 #include "arrow/table.h"
-#include "arrow/util/future.h"
 #include "fmt/format.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -239,30 +237,6 @@ RowRanges PageFilteredRowGroupReader::ComputeCompressedRowRanges(
     }
 
     return compressed;
-}
-
-Status PageFilteredRowGroupReader::WaitForPreBuffer(
-    int32_t row_group_index, const std::vector<int32_t>& column_indices,
-    const ::arrow::io::CacheOptions& cache_options, bool pre_buffered,
-    const std::vector<::arrow::io::ReadRange>& page_ranges,
-    std::shared_ptr<::arrow::MemoryPool> pool, ::parquet::ParquetFileReader* parquet_reader) {
-    std::vector<int> rg_vec = {row_group_index};
-    std::vector<int> col_vec(column_indices.begin(), column_indices.end());
-    if (!pre_buffered) {
-        ::arrow::io::IOContext io_ctx(pool.get());
-        parquet_reader->PreBuffer(rg_vec, col_vec, io_ctx, cache_options);
-    }
-    if (!page_ranges.empty()) {
-        auto status = parquet_reader->WhenBufferedRanges(page_ranges).status();
-        if (!status.ok()) {
-            ::arrow::io::IOContext io_ctx(pool.get());
-            parquet_reader->PreBuffer(rg_vec, col_vec, io_ctx, cache_options);
-            PAIMON_RETURN_NOT_OK_FROM_ARROW(parquet_reader->WhenBuffered(rg_vec, col_vec).status());
-        }
-    } else {
-        PAIMON_RETURN_NOT_OK_FROM_ARROW(parquet_reader->WhenBuffered(rg_vec, col_vec).status());
-    }
-    return Status::OK();
 }
 
 /// Retains the decoder and selected-row cursor of every leaf, including leaves whose page
@@ -554,8 +528,7 @@ PageFilteredRowGroupReader::FilteredRecordBatchReader::CreateFieldReader(
 
 Result<std::unique_ptr<arrow::RecordBatchReader>> PageFilteredRowGroupReader::ReadFilteredRowGroup(
     const TargetRowGroup& target_row_group, const std::vector<int32_t>& column_indices,
-    const ::arrow::io::CacheOptions& cache_options, bool pre_buffered,
-    const std::vector<::arrow::io::ReadRange>& page_ranges, int64_t max_chunksize,
+    int64_t max_chunksize,
     const std::shared_ptr<::parquet::RowGroupPageIndexReader>& row_group_page_index_reader,
     std::shared_ptr<::arrow::MemoryPool> pool, ::parquet::arrow::FileReader* arrow_file_reader) {
     if (max_chunksize <= 0) {
@@ -563,11 +536,6 @@ Result<std::unique_ptr<arrow::RecordBatchReader>> PageFilteredRowGroupReader::Re
     }
     const auto& row_ranges = target_row_group.GetRowRanges();
     const int32_t row_group_index = target_row_group.GetRowGroupIndex();
-    if (!row_ranges.IsEmpty()) {
-        PAIMON_RETURN_NOT_OK(WaitForPreBuffer(row_group_index, column_indices, cache_options,
-                                              pre_buffered, page_ranges, pool,
-                                              arrow_file_reader->parquet_reader()));
-    }
     return FilteredRecordBatchReader::Create(row_ranges, row_group_index, column_indices,
                                              max_chunksize, row_group_page_index_reader, pool,
                                              arrow_file_reader);

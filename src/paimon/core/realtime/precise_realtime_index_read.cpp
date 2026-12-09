@@ -53,7 +53,7 @@
 namespace paimon {
 namespace {
 
-using Evaluator = PreciseIndexEvaluator<RoaringBitmap64, ScoredRealtimeIndexResult>;
+using Evaluator = PreciseIndexEvaluator<RoaringBitmap64>;
 using Evaluation = Evaluator::Evaluation;
 // Outer map: output score column name (e.g. _embedding_INDEX_SCORE) -> scores by real-time offset.
 // Inner map: real-time offset -> search score for that row.
@@ -186,7 +186,7 @@ class RealtimeSourceRead {
         } else if (context_->GetFullTextSearch()) {
             root_search_field_name = context_->GetFullTextSearch()->field_name;
         }
-        auto output_schema = context_->GetReadSchema();
+        auto output_schema = context_->GetReadSchemaPlan()->GetOutputSchema();
         if (root_search_field_name) {
             std::string score_name =
                 SpecialFields::IndexScoreFieldName(root_search_field_name.value());
@@ -211,12 +211,12 @@ class RealtimeSourceRead {
             }
         }
         arrow::FieldVector fields;
-        for (const auto& field : context_->GetReadSchema()->fields()) {
+        for (const auto& field : output_schema->fields()) {
             if (!SpecialFields::ParseIndexScoreFieldName(field->name())) {
                 fields.push_back(field);
             }
         }
-        if (context_->GetReadSchema()->GetFieldIndex(OffsetField()->name()) < 0) {
+        if (output_schema->GetFieldIndex(OffsetField()->name()) < 0) {
             fields.push_back(OffsetField());
         }
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader,

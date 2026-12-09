@@ -16,13 +16,12 @@
  * limitations under the License.
  */
 
-#include "paimon/file_index/bitmap_index_result.h"
-
 #include <cstdint>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "paimon/file_index/file_index_result.h"
 #include "paimon/status.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -34,7 +33,8 @@ class BitmapIndexResultTest : public ::testing::Test {
 
     std::shared_ptr<BitmapIndexResult> CreateResult(const std::vector<int32_t>& values) const {
         return std::make_shared<BitmapIndexResult>(
-            [=]() -> Result<RoaringBitmap32> { return RoaringBitmap32::From(values); });
+            [=]() -> Result<RoaringBitmap32> { return RoaringBitmap32::From(values); },
+            /*is_exact=*/false);
     }
 
     void CheckResult(const std::shared_ptr<FileIndexResult>& result,

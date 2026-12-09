@@ -30,8 +30,7 @@
 #include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/factories/factory.h"
-#include "paimon/file_index/bitmap_index_result.h"
-#include "paimon/file_index/scored_file_index_result.h"
+#include "paimon/file_index/file_index_result.h"
 #include "paimon/io/data_input_stream.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/predicate/full_text_match.h"
@@ -149,7 +148,7 @@ Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::VisitV
             selected.emplace(row_id, score);
         }
     }
-    return MakeScoredResult(selected, /*is_exact=*/false);
+    return MakeScoredResult(selected, /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::VisitFullTextSearch(
@@ -173,7 +172,7 @@ Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::VisitF
             selected.emplace(row_id, score);
         }
     }
-    return MakeScoredResult(selected, /*is_exact=*/false);
+    return MakeScoredResult(selected, /*is_exact=*/true);
 }
 
 MockSearchFileIndexer::MockSearchFileIndexer(

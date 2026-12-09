@@ -668,6 +668,13 @@ Result<std::shared_ptr<BatchWriter>> AbstractFileStoreWrite::GetWriter(const Bin
         }
     }
 
+    if (CanForceBufferSpill()) {
+        int64_t active_writer_count = GetActiveWriterCountLocked();
+        if (active_writer_count >= options_.GetWriteMaxWritersToSpill()) {
+            PAIMON_RETURN_NOT_OK(ForceBufferSpill(active_writer_count));
+        }
+    }
+
     std::shared_ptr<RestoreFiles> restored = RestoreFiles::Empty();
     if (!ignore_previous_files_) {
         PAIMON_ASSIGN_OR_RAISE(restored, ScanExistingFileMetas(partition, bucket));
@@ -712,6 +719,25 @@ Result<std::shared_ptr<BatchWriter>> AbstractFileStoreWrite::GetWriter(const Bin
     writer_memory_manager_->RegisterWriter(writer.get());
 
     return writer;
+}
+
+int64_t AbstractFileStoreWrite::GetActiveWriterCountLocked() const {
+    int64_t active_writer_count = 0;
+    for (const auto& partition_writers : writers_) {
+        active_writer_count += static_cast<int64_t>(partition_writers.second.size());
+    }
+    return active_writer_count;
+}
+
+Status AbstractFileStoreWrite::VisitWritersLocked(
+    const std::function<Status(const BinaryRow&, int32_t, const std::shared_ptr<BatchWriter>&)>&
+        visitor) const {
+    for (const auto& [partition, bucket_writers] : writers_) {
+        for (const auto& [bucket, writer_container] : bucket_writers) {
+            PAIMON_RETURN_NOT_OK(visitor(partition, bucket, writer_container.writer));
+        }
+    }
+    return Status::OK();
 }
 
 }  // namespace paimon

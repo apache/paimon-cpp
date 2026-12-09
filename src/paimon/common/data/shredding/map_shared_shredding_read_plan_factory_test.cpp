@@ -218,9 +218,10 @@ class MapSharedShreddingReadPlanFactoryTest : public ::testing::Test {
         const std::optional<std::vector<std::string>>& write_cols, int64_t max_sequence_number,
         const std::shared_ptr<DataFilePathFactory>& path_factory,
         const std::shared_ptr<CompactManager>& compact_manager) const {
-        return std::make_unique<AppendOnlyWriter>(core_options, schema_id, logical_schema,
-                                                  write_cols, max_sequence_number, path_factory,
-                                                  compact_manager, pool_);
+        return std::make_unique<AppendOnlyWriter>(
+            core_options, schema_id, logical_schema, write_cols, max_sequence_number, path_factory,
+            compact_manager, /*use_write_buffer=*/false, /*io_manager=*/nullptr,
+            /*enable_multi_thread_spill=*/false, /*files_reader_factory=*/nullptr, pool_);
     }
 
  private:

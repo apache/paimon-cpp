@@ -213,17 +213,17 @@ TEST(FallbackDataSplitTest, TestDeserialize2) {
         /*external_path=*/std::nullopt, /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
         /*column_max_sequence_numbers=*/std::nullopt);
 
-    std::vector<DataSplit::SimpleDataFileMeta> file_list;
+    std::vector<SimpleDataFileMeta> file_list;
     file_list.emplace_back(
         "data/parquet/append_table_with_append_pt_branch.db/append_table_with_append_pt_branch/"
         "pt=2/bucket-0/data-39204ff8-55b2-497b-8e87-a1c736799eab-0.parquet",
-        619, 1, /*min_sequence_number=*/0,
+        file_meta1->file_name, 619, 1, /*min_sequence_number=*/0,
         /*max_sequence_number=*/0, /*schema_id=*/0, /*level=*/0, Timestamp(1755880762585ll, 0),
         /*delete_row_count=*/0);
     file_list.emplace_back(
         "data/parquet/append_table_with_append_pt_branch.db/append_table_with_append_pt_branch/"
         "pt=2/bucket-0/data-625b3277-84d3-4320-80b9-89a5075bf5fd-0.parquet",
-        891, 1, /*min_sequence_number=*/0,
+        file_meta2->file_name, 891, 1, /*min_sequence_number=*/0,
         /*max_sequence_number=*/0, /*schema_id=*/1, /*level=*/0, Timestamp(1755884315889ll, 0),
         /*delete_row_count=*/0);
     ASSERT_EQ(fallback_data_split->GetFileList(), file_list);

@@ -37,6 +37,14 @@ class DataType;
 
 namespace paimon {
 
+SimpleDataFileMeta DataFileMeta::ToSimpleDataFileMeta(const std::string& bucket_path) const {
+    const std::string path =
+        external_path ? *external_path : PathUtil::JoinPath(bucket_path, file_name);
+    return SimpleDataFileMeta(path, file_name, file_size, row_count, min_sequence_number,
+                              max_sequence_number, schema_id, level, creation_time,
+                              delete_row_count);
+}
+
 const BinaryRow& DataFileMeta::EmptyMinKey() {
     static const BinaryRow empty_row = BinaryRow::EmptyRow();
     return empty_row;

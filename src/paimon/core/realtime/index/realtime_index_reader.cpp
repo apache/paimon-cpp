@@ -19,11 +19,21 @@
 
 #include "paimon/realtime/index/realtime_index_reader.h"
 
+#include <optional>
 #include <utility>
 
+#include "paimon/common/index/index_reader_utils.h"
 #include "paimon/macros.h"
 
 namespace paimon {
+
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::Evaluate(
+    const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap64* candidates) {
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<RealtimeIndexResult> result,
+        PredicateUtils::VisitPredicate<std::shared_ptr<RealtimeIndexResult>>(predicate, this));
+    return IndexReaderUtils::RestrictScalarResult(result, candidates);
+}
 
 Result<std::shared_ptr<ScoredRealtimeIndexResult>> RealtimeIndexReader::VisitVectorSearch(
     const std::shared_ptr<VectorSearch>&) {
@@ -40,82 +50,100 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitFullTextM
     return Status::NotImplemented("Real-time index does not support full-text match");
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitIsNotNull() {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitIsNotNull() {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitIsNull() {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitIsNull() {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitEqual(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitEqual(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitNotEqual(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitNotEqual(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitLessThan(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitLessThan(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitLessOrEqual(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitLessOrEqual(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitGreaterThan(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitGreaterThan(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitGreaterOrEqual(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitGreaterOrEqual(
+    const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitIn(
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitIn(
     const std::vector<Literal>& literals) {
-    RoaringBitmap64 result;
+    RoaringBitmap64 rows;
+    bool is_exact = true;
     for (const Literal& literal : literals) {
-        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> candidates, VisitEqual(literal));
-        if (!candidates) {
-            return std::optional<RoaringBitmap64>();
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> child, VisitEqual(literal));
+        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
+                               IndexReaderUtils::GetScalarRows(child));
+        if (!child_rows) {
+            return RealtimeIndexResult::Remain();
         }
-        result |= *candidates;
+        rows |= *child_rows;
+        is_exact = is_exact && child->IsExact();
     }
-    return std::optional<RoaringBitmap64>(std::move(result));
+    if (rows.IsEmpty()) {
+        return RealtimeIndexResult::Skip();
+    }
+    return BitmapResult<RoaringBitmap64>::Create(std::move(rows), is_exact);
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitNotIn(
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitNotIn(
     const std::vector<Literal>& literals) {
-    std::optional<RoaringBitmap64> result;
+    std::optional<RoaringBitmap64> rows;
+    bool is_exact = true;
     for (const Literal& literal : literals) {
-        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> candidates, VisitNotEqual(literal));
-        if (!candidates) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> child, VisitNotEqual(literal));
+        PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
+                               IndexReaderUtils::GetScalarRows(child));
+        is_exact = is_exact && child->IsExact();
+        if (!child_rows) {
             continue;
         }
-        if (!result) {
-            result = std::move(candidates);
+        if (!rows) {
+            rows = std::move(child_rows);
         } else {
-            *result &= *candidates;
+            *rows &= *child_rows;
         }
     }
-    return result;
+    if (!rows) {
+        return RealtimeIndexResult::Remain();
+    }
+    if (rows->IsEmpty()) {
+        return RealtimeIndexResult::Skip();
+    }
+    return BitmapResult<RoaringBitmap64>::Create(std::move(*rows), is_exact);
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitStartsWith(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitStartsWith(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitEndsWith(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitEndsWith(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitContains(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitContains(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
-Result<std::optional<RoaringBitmap64>> RealtimeIndexReader::VisitLike(const Literal&) {
-    return std::optional<RoaringBitmap64>();
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitLike(const Literal&) {
+    return RealtimeIndexResult::Remain();
 }
 
 }  // namespace paimon

@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -39,29 +40,49 @@ struct ArrowArray;
 
 namespace arrow {
 class Schema;
+class StructArray;
 }  // namespace arrow
 
 namespace paimon {
 
+class AppendWriteBuffer;
+class BatchReader;
 class CommitIncrement;
+class IOManager;
 class RecordBatch;
 template <typename T, typename R>
 class RollingFileWriter;
 template <typename T, typename R>
 class SingleFileWriterFactory;
 class LongCounter;
+class Logger;
 class DataFilePathFactory;
 class MemoryPool;
 class Metrics;
 
 class AppendOnlyWriter : public BatchWriter {
  public:
+    /// Opens a reader over data files this writer wrote to its bucket. The reader returns their
+    /// rows in file order, with the fields of the write schema, possibly followed by
+    /// `SpecialFields::ValueKind()`.
+    using FilesReaderFactory = std::function<Result<std::unique_ptr<BatchReader>>(
+        const std::vector<std::shared_ptr<DataFileMeta>>&)>;
+
+    /// @param use_write_buffer Whether written batches are buffered until the next flush instead of
+    ///                         being sent to a data file writer directly.
+    /// @param io_manager Temporary storage the write buffer may spill to, or nullptr when the
+    ///                   buffer flushes data files under memory pressure.
+    /// @param enable_multi_thread_spill Whether spill files are written and read with threads.
+    /// @param files_reader_factory Reads the data files closed by `SwitchToSpillableBuffer()` back
+    ///                             into the write buffer, or nullptr.
     AppendOnlyWriter(const CoreOptions& options, int64_t schema_id,
                      const std::shared_ptr<arrow::Schema>& write_schema,
                      const std::optional<std::vector<std::string>>& write_cols,
                      int64_t max_sequence_number,
                      const std::shared_ptr<DataFilePathFactory>& path_factory,
-                     const std::shared_ptr<CompactManager>& compact_manager,
+                     const std::shared_ptr<CompactManager>& compact_manager, bool use_write_buffer,
+                     const std::shared_ptr<IOManager>& io_manager, bool enable_multi_thread_spill,
+                     const FilesReaderFactory& files_reader_factory,
                      const std::shared_ptr<MemoryPool>& memory_pool);
 
     ~AppendOnlyWriter() override;
@@ -72,13 +93,23 @@ class AppendOnlyWriter : public BatchWriter {
     }
     Status CompactFiles(const std::set<std::string>& file_names);
 
-    uint64_t GetMemoryUsage() const override {
-        // used for spill, AppendOnlyWriter do not support spill, so return 0 to avoid triggering
-        // spill
-        return 0;
-    }
-    Status FlushMemory() override {
-        return Flush(/*wait_for_latest_compaction=*/false, /*forced_full_compaction=*/false);
+    uint64_t GetMemoryUsage() const override;
+    Status FlushMemory() override;
+
+    /// Switches this writer to a write buffer that spills to `io_manager` under memory pressure.
+    /// Like Paimon Java, rows already sent to a data file writer are closed into data files, read
+    /// back into the new buffer ahead of later rows, so the bucket keeps its write order, and the
+    /// files are deleted. While they are read back, the buffer is flushed as by `FlushMemory()`
+    /// each time it reaches `write-buffer-size`, and `check_memory`, if set, is called after each
+    /// batch. If any of this fails, the files are deleted anyway, their rows are lost and the
+    /// writer fails. Without a `files_reader_factory`, the writer keeps writing data files
+    /// directly.
+    Status SwitchToSpillableBuffer(const std::shared_ptr<IOManager>& io_manager,
+                                   const std::function<Status()>& check_memory);
+
+    /// Returns the write buffer, or nullptr when batches go to a data file writer directly.
+    const AppendWriteBuffer* GetWriteBuffer() const {
+        return write_buffer_.get();
     }
     Result<CommitIncrement> PrepareCommit(bool wait_compaction) override;
     Result<bool> CompactNotCompleted() override {
@@ -104,6 +135,20 @@ class AppendOnlyWriter : public BatchWriter {
 
     Result<CommitIncrement> DrainIncrement();
     Status Flush(bool wait_for_latest_compaction, bool forced_full_compaction);
+    Status ReplayWriteBuffer();
+    /// Appends the rows of `files` to the write buffer, as `SwitchToSpillableBuffer()` describes.
+    Status ReadFilesIntoWriteBuffer(const std::vector<std::shared_ptr<DataFileMeta>>& files,
+                                    const std::function<Status()>& check_memory);
+    /// Records `status` as the failure of this writer once rows it accepted can no longer be
+    /// committed exactly once. Only the first failure is kept, and every later `Write()`,
+    /// `FlushMemory()`, `SwitchToSpillableBuffer()` and `PrepareCommit()` returns it. `Close()`
+    /// still deletes the uncommitted data files and the spill files.
+    Status Fail(const Status& status);
+    /// Closes the data file writer and returns its files. On failure the writer and all of its
+    /// files are discarded, so a retry never commits a file twice or one that was aborted.
+    Result<std::vector<std::shared_ptr<DataFileMeta>>> CloseDataFileWriter();
+    void DeleteDataFile(const std::shared_ptr<DataFileMeta>& file) const;
+    Status ValidateBlobInlineFields(const std::shared_ptr<arrow::StructArray>& struct_array) const;
 
     Result<WriterFactory> GetDataFileWriterFactory(
         const std::shared_ptr<arrow::Schema>& schema,
@@ -123,6 +168,8 @@ class AppendOnlyWriter : public BatchWriter {
     std::shared_ptr<LongCounter> seq_num_counter_;
     std::shared_ptr<DataFilePathFactory> path_factory_;
     std::shared_ptr<CompactManager> compact_manager_;
+    const bool enable_multi_thread_spill_;
+    FilesReaderFactory files_reader_factory_;
     std::shared_ptr<MemoryPool> memory_pool_;
     std::shared_ptr<Metrics> metrics_;
 
@@ -133,8 +180,11 @@ class AppendOnlyWriter : public BatchWriter {
 
     std::shared_ptr<CompactDeletionFile> compact_deletion_file_;
     std::unique_ptr<RollingFileWriter<::ArrowArray*, std::shared_ptr<DataFileMeta>>> writer_;
+    std::unique_ptr<AppendWriteBuffer> write_buffer_;
+    Status failure_;
     std::set<std::string> inline_descriptor_fields_;
     std::set<std::string> inline_view_fields_;
+    std::unique_ptr<Logger> logger_;
 };
 
 }  // namespace paimon

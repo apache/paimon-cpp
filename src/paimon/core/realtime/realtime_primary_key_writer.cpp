@@ -77,12 +77,15 @@ Result<RealtimeOffsetUtils::ValidatedBatch> CreateRealtimePrimaryKeyStoreBatch(
     std::vector<arrow::compute::SortKey> sort_keys;
     sort_keys.reserve(trimmed_primary_keys.size() + 1);
     for (const std::string& key : trimmed_primary_keys) {
-        sort_keys.emplace_back(key, arrow::compute::SortOrder::Ascending);
+        sort_keys.emplace_back(key, arrow::compute::SortOrder::Ascending,
+                               arrow::compute::NullPlacement::AtStart);
     }
-    sort_keys.emplace_back(SpecialFields::SequenceNumber().Name(),
-                           arrow::compute::SortOrder::Ascending);
+    static const arrow::compute::SortKey sequence_sort_key(SpecialFields::SequenceNumber().Name(),
+                                                           arrow::compute::SortOrder::Ascending,
+                                                           arrow::compute::NullPlacement::AtStart);
+    sort_keys.push_back(sequence_sort_key);
     arrow::compute::ExecContext context(arrow_pool);
-    arrow::compute::SortOptions options(sort_keys, arrow::compute::NullPlacement::AtStart);
+    arrow::compute::SortOptions options(std::move(sort_keys));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
         arrow::Datum indices,
         arrow::compute::SortIndices(arrow::Datum(store_batch), options, &context));

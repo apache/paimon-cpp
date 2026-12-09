@@ -18,8 +18,10 @@
 
 #include "paimon/format/parquet/file_reader_wrapper.h"
 
+#include <chrono>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -34,6 +36,7 @@
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/io/caching.h"
+#include "arrow/io/file.h"
 #include "arrow/memory_pool.h"
 #include "fmt/format.h"
 #include "gtest/gtest.h"
@@ -51,8 +54,10 @@
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/record_batch.h"
+#include "paimon/testing/utils/gated_async_input_stream.h"
 #include "paimon/testing/utils/testharness.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/arrow/writer.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
 #include "parquet/page_index.h"
@@ -84,13 +89,13 @@ class ReadTrackingInputStream : public InputStream {
     }
 
     Result<int64_t> Read(char* buffer, int64_t size, int64_t offset) override {
-        RecordPositionalRead(offset, size);
+        RecordPositionalRead(size);
         return input_->Read(buffer, size, offset);
     }
 
     void ReadAsync(char* buffer, int64_t size, int64_t offset,
                    std::function<void(Status)>&& callback) override {
-        RecordPositionalRead(offset, size);
+        RecordPositionalRead(size);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (++async_read_calls_ == 1 && fail_first_async_read_) {
@@ -124,8 +129,7 @@ class ReadTrackingInputStream : public InputStream {
     }
 
  private:
-    void RecordPositionalRead(int64_t offset, int64_t size) {
-        (void)offset;
+    void RecordPositionalRead(int64_t size) {
         std::lock_guard<std::mutex> lock(mutex_);
         positional_read_bytes_ += size;
     }
@@ -213,10 +217,14 @@ class FileReaderWrapperTest : public ::testing::Test {
 
     Result<std::unique_ptr<FileReaderWrapper>> PrepareReaderWrapperOnStream(
         std::shared_ptr<InputStream> in, int64_t wrapper_batch_size = 0,
-        bool enable_offset_index_cache = false) {
+        bool enable_offset_index_cache = false,
+        int64_t prefetch_budget = DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT,
+        std::shared_ptr<arrow::MemoryPool> input_pool = nullptr,
+        arrow::io::CacheOptions cache_options = arrow::io::CacheOptions::Defaults(),
+        int64_t prefetch_row_groups = DEFAULT_PARQUET_READ_CACHE_OPTION_PREFETCH_ROW_GROUPS) {
         PAIMON_ASSIGN_OR_RAISE(int64_t file_length, in->Length());
-        auto input_stream =
-            std::make_unique<ArrowInputStreamAdapter>(std::move(in), file_length, arrow_pool_);
+        auto input_stream = std::make_unique<ArrowInputStreamAdapter>(
+            std::move(in), file_length, input_pool ? std::move(input_pool) : arrow_pool_);
         ::parquet::arrow::FileReaderBuilder file_reader_builder;
         ::parquet::ReaderProperties reader_properties;
         reader_properties.enable_buffered_stream();
@@ -224,16 +232,17 @@ class FileReaderWrapperTest : public ::testing::Test {
             file_reader_builder.Open(std::move(input_stream), reader_properties));
 
         ::parquet::ArrowReaderProperties arrow_reader_props;
-        arrow_reader_props.set_pre_buffer(true);
+        arrow_reader_props.set_pre_buffer(false);
         arrow_reader_props.set_batch_size(static_cast<int64_t>(batch_size_));
         arrow_reader_props.set_use_threads(true);
-        arrow_reader_props.set_cache_options(arrow::io::CacheOptions::Defaults());
+        arrow_reader_props.set_cache_options(cache_options);
         std::unique_ptr<::parquet::arrow::FileReader> file_reader;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_builder.memory_pool(arrow_pool_.get())
                                             ->properties(arrow_reader_props)
                                             ->Build(&file_reader));
         return FileReaderWrapper::Create(std::move(file_reader), wrapper_batch_size,
-                                         enable_offset_index_cache, arrow_pool_);
+                                         enable_offset_index_cache, prefetch_budget,
+                                         prefetch_row_groups, arrow_pool_);
     }
 
     void PrepareParquetFile(const std::string& file_path, int32_t row_count,
@@ -252,6 +261,8 @@ class FileReaderWrapperTest : public ::testing::Test {
             builder.enable_write_page_index();
             builder.disable_dictionary();
             builder.data_pagesize(1);
+        } else {
+            builder.disable_write_page_index();
         }
         auto writer_properties = builder.build();
         ASSERT_OK_AND_ASSIGN(
@@ -296,6 +307,8 @@ TEST_F(FileReaderWrapperTest, NullFileReader) {
     ASSERT_NOK_WITH_MSG(FileReaderWrapper::Create(nullptr,
                                                   /*batch_size=*/0,
                                                   /*enable_offset_index_cache=*/false,
+                                                  /*prefetch_budget=*/0,
+                                                  /*prefetch_row_groups=*/0,
                                                   /*pool=*/arrow_pool_),
                         "file reader wrapper create failed. file reader is nullptr");
 }
@@ -337,28 +350,436 @@ TEST_F(FileReaderWrapperTest, PredicateReadsOnlyItsPageIndexesAndKeepsPayloadRea
     ASSERT_FALSE(end);
 }
 
-TEST_F(FileReaderWrapperTest, PreBufferExceptionFallsBackToReadableData) {
-    std::string file_path = PathUtil::JoinPath(dir_->Str(), "prebuffer-failure.parquet");
+TEST_F(FileReaderWrapperTest, FailedPrefetchFallsBackToOnDemandReads) {
+    const std::string file_path = PathUtil::JoinPath(dir_->Str(), "prebuffer-failure.parquet");
     PrepareParquetFile(file_path, /*row_count=*/200, /*enable_page_index=*/true);
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
-    auto failing_input =
-        std::make_shared<ReadTrackingInputStream>(input, /*fail_first_async_read=*/true);
-    ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapperOnStream(failing_input));
-    ASSERT_EQ(0, failing_input->GetAsyncReadCalls());
-    RowRanges ranges(RowRanges::Range(20, 29));
-    ASSERT_OK(reader->PrepareForReading(
-        {TargetRowGroup(/*rg_index=*/0, /*is_partially_matched=*/true, ranges)}, {0, 1, 2}));
-    ASSERT_EQ(1, failing_input->GetAsyncReadCalls());
+    for (bool page_filtered : {false, true}) {
+        SCOPED_TRACE(page_filtered);
+        for (bool fail_on_submit : {false, true}) {
+            SCOPED_TRACE(fail_on_submit);
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+            auto gated = std::make_shared<paimon::test::GatedAsyncInputStream>(input);
+            auto tracking = std::make_shared<ReadTrackingInputStream>(gated, fail_on_submit);
+            ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapperOnStream(tracking));
+            const int32_t first_row = page_filtered ? 20 : 0;
+            const int32_t row_count = page_filtered ? 10 : 200;
+            const RowRanges ranges =
+                page_filtered ? RowRanges(RowRanges::Range(20, 29)) : RowRanges();
+            ASSERT_EQ(0, tracking->GetAsyncReadCalls());
+            Status prepare =
+                reader->PrepareForReading({TargetRowGroup(0, page_filtered, ranges)}, {0, 1, 2});
+            if (fail_on_submit) {
+                gated->ReleaseAll();
+            } else {
+                gated->FailAll(Status::IOError("injected asynchronous prefetch read failure"));
+            }
+            ASSERT_OK(prepare);
+            ASSERT_GT(tracking->GetAsyncReadCalls(), 0);
+            ASSERT_EQ(tracking->GetAsyncReadCalls() - (fail_on_submit ? 1 : 0),
+                      gated->AsyncReadCount());
 
-    ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
-    ASSERT_TRUE(batch);
-    auto expected = PrepareArray(PrepareArrowSchema().second, /*record_batch_size=*/10,
-                                 /*offset=*/20);
-    auto expected_batch = arrow::RecordBatch::FromStructArray(expected);
-    ASSERT_TRUE(expected_batch.ok());
-    ASSERT_TRUE(batch->Equals(*expected_batch.ValueOrDie()));
+            ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+            ASSERT_TRUE(batch);
+            ASSERT_OK_AND_ASSIGN(uint64_t first_row_read, reader->GetPreviousBatchFirstRowNumber());
+            ASSERT_EQ(first_row, first_row_read);
+            auto expected = PrepareArray(PrepareArrowSchema().second, row_count, first_row);
+            auto expected_batch = arrow::RecordBatch::FromStructArray(expected);
+            ASSERT_TRUE(expected_batch.ok());
+            ASSERT_TRUE(batch->Equals(*expected_batch.ValueOrDie()));
+            ASSERT_OK_AND_ASSIGN(auto end, reader->Next());
+            ASSERT_FALSE(end);
+        }
+    }
+}
+
+TEST_F(FileReaderWrapperTest, BoundsProjectedInputAsRowGroupCountGrows) {
+    constexpr int32_t kRowsPerGroup = 32;
+    constexpr int64_t kBudget = 900 * 1024;
+    constexpr int32_t kPayloadSize = 12 * 1024;
+    const std::string padding(kPayloadSize, 'x');
+    batch_size_ = 4;
+    for (int32_t groups : {6, 30}) {
+        SCOPED_TRACE(groups);
+        const int32_t rows = groups * kRowsPerGroup;
+        arrow::StringBuilder strings;
+        arrow::Int32Builder ids;
+        for (int32_t row = 0; row < rows; ++row) {
+            ASSERT_TRUE(strings.Append(fmt::format("{}{:04}", padding, row)).ok());
+            ASSERT_TRUE(ids.Append(row).ok());
+        }
+        auto schema = arrow::schema(
+            {arrow::field("payload", arrow::utf8()), arrow::field("id", arrow::int32())});
+        auto data =
+            arrow::Table::Make(schema, {strings.Finish().ValueOrDie(), ids.Finish().ValueOrDie()});
+        auto path = PathUtil::JoinPath(dir_->Str(), fmt::format("wide-{}.parquet", groups));
+        auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        auto properties = ::parquet::WriterProperties::Builder()
+                              .disable_dictionary()
+                              ->disable_statistics()
+                              ->build();
+        ASSERT_TRUE(
+            ::parquet::arrow::WriteTable(*data, arrow_pool_.get(), out, kRowsPerGroup, properties)
+                .ok());
+        ASSERT_TRUE(out->Close().ok());
+
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(path));
+        auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+        auto input_pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+        ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapperOnStream(tracking, batch_size_, false,
+                                                                       kBudget, input_pool));
+        std::vector<TargetRowGroup> targets;
+        for (int32_t group = 0; group < groups; ++group) {
+            targets.emplace_back(group, false, RowRanges());
+        }
+        ASSERT_EQ(groups, reader->GetNumberOfRowGroups());
+        ASSERT_OK(reader->PrepareForReadingLazy(targets, {0}));
+        ASSERT_OK_AND_ASSIGN(auto ranges, reader->GetPreBufferRanges());
+        int64_t projected_bytes = 0;
+        for (const auto& range : ranges) {
+            projected_bytes += range.second;
+        }
+        ASSERT_GT(projected_bytes, 2 * kBudget);
+
+        int64_t input_bytes_at_open = input_pool->bytes_allocated();
+        int64_t bytes_before_scan = tracking->GetPositionalReadBytes();
+        using Clock = std::chrono::steady_clock;
+        Clock::duration scan_time{};
+        auto read_batch = [&]() {
+            auto start = Clock::now();
+            auto result = reader->Next();
+            scan_time += Clock::now() - start;
+            return result;
+        };
+        ASSERT_OK_AND_ASSIGN(auto first, read_batch());
+        ASSERT_NE(nullptr, first);
+        auto first_batch_time = scan_time;
+        ASSERT_EQ(2, tracking->GetAsyncReadCalls());
+        std::shared_ptr<arrow::RecordBatch> batch = first;
+        int64_t rows_read = 0;
+        while (batch) {
+            ASSERT_EQ(1, batch->num_columns());
+            ASSERT_OK_AND_ASSIGN(uint64_t first_row, reader->GetPreviousBatchFirstRowNumber());
+            ASSERT_EQ(rows_read, first_row);
+            ASSERT_TRUE(batch->column(0)->Equals(
+                data->column(0)->chunk(0)->Slice(rows_read, batch->num_rows())));
+            rows_read += batch->num_rows();
+            ASSERT_OK_AND_ASSIGN(batch, read_batch());
+        }
+        ASSERT_EQ(rows, rows_read);
+        ASSERT_EQ(groups, tracking->GetAsyncReadCalls());
+        const int64_t physical_bytes = tracking->GetPositionalReadBytes() - bytes_before_scan;
+        ASSERT_EQ(projected_bytes, physical_bytes);
+        ASSERT_EQ(input_bytes_at_open, input_pool->bytes_allocated());
+        ASSERT_LE(input_pool->max_memory(), kBudget);
+        ASSERT_OK(reader->Close());
+        reader.reset();
+        ASSERT_EQ(0, input_pool->bytes_allocated());
+        ASSERT_TRUE(first->column(0)->Equals(data->column(0)->chunk(0)->Slice(0, batch_size_)));
+
+        RecordProperty(
+            fmt::format("first_batch_us_{}_groups", groups),
+            std::to_string(
+                std::chrono::duration_cast<std::chrono::microseconds>(first_batch_time).count()));
+        RecordProperty(fmt::format("scan_mib_per_second_{}_groups", groups),
+                       fmt::format("{:.2f}", physical_bytes / (1024.0 * 1024.0) /
+                                                 std::chrono::duration<double>(scan_time).count()));
+        RecordProperty(fmt::format("physical_bytes_{}_groups", groups),
+                       std::to_string(physical_bytes));
+        RecordProperty(fmt::format("peak_input_bytes_{}_groups", groups),
+                       std::to_string(input_pool->max_memory()));
+    }
+}
+
+TEST_F(FileReaderWrapperTest, SeeksAndClosesAcrossPrefetchWindows) {
+    std::string file_path = PathUtil::JoinPath(dir_->Str(), "seek-prefetch.parquet");
+    PrepareParquetFile(file_path, 9000, true);
+    const std::vector<TargetRowGroup> targets{
+        TargetRowGroup(0, false, RowRanges()), TargetRowGroup(3, false, RowRanges()),
+        TargetRowGroup(5, true, RowRanges(RowRanges::Range(20, 29))),
+        TargetRowGroup(7, false, RowRanges()), TargetRowGroup(8, false, RowRanges())};
+    constexpr int64_t kBudget = 24 * 1024;
+    for (bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+        auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+        auto cache_options = arrow::io::CacheOptions::Defaults();
+        cache_options.lazy = lazy;
+        ASSERT_OK_AND_ASSIGN(auto reader,
+                             PrepareReaderWrapperOnStream(tracking, /*wrapper_batch_size=*/4, false,
+                                                          kBudget, nullptr, cache_options));
+        ASSERT_OK(reader->PrepareForReadingLazy(targets, {0}));
+        ASSERT_OK(reader->ApplyReadRanges({{0, 1000}, {5000, 6000}, {7000, 8000}, {8000, 9000}}));
+        ASSERT_OK_AND_ASSIGN(auto first, reader->Next());
+        ASSERT_NE(nullptr, first);
+        ASSERT_EQ(0, reader->GetPreviousBatchFirstRowNumber().value());
+        const int64_t initial_reads = lazy ? 1 : 2;
+        ASSERT_EQ(initial_reads, tracking->GetAsyncReadCalls());
+
+        ASSERT_OK(reader->SeekToRow(0));
+        ASSERT_OK_AND_ASSIGN(auto active, reader->Next());
+        ASSERT_NE(nullptr, active);
+        ASSERT_TRUE(active->Equals(*first));
+        ASSERT_EQ(initial_reads, tracking->GetAsyncReadCalls());
+
+        ASSERT_OK(reader->SeekToRow(3000));
+        ASSERT_EQ(5000, reader->GetNextRowToRead());
+        ASSERT_OK_AND_ASSIGN(auto filtered, reader->Next());
+        ASSERT_NE(nullptr, filtered);
+        ASSERT_EQ(5020, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(4, filtered->num_rows());
+        ASSERT_EQ(initial_reads + 1, tracking->GetAsyncReadCalls());
+
+        ASSERT_OK(reader->SeekToRow(8000));
+        ASSERT_OK_AND_ASSIGN(auto last, reader->Next());
+        ASSERT_NE(nullptr, last);
+        ASSERT_EQ(8000, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(initial_reads + 2, tracking->GetAsyncReadCalls());
+
+        ASSERT_OK(reader->SeekToRow(5000));
+        ASSERT_OK_AND_ASSIGN(auto filtered_again, reader->Next());
+        ASSERT_NE(nullptr, filtered_again);
+        ASSERT_TRUE(filtered_again->Equals(*filtered));
+        ASSERT_EQ(5020, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(lazy ? 4 : 6, tracking->GetAsyncReadCalls());
+
+        ASSERT_OK(reader->SeekToRow(0));
+        ASSERT_OK_AND_ASSIGN(auto restarted, reader->Next());
+        ASSERT_NE(nullptr, restarted);
+        ASSERT_TRUE(restarted->Equals(*first));
+        ASSERT_EQ(0, reader->GetPreviousBatchFirstRowNumber().value());
+        const int64_t calls = tracking->GetAsyncReadCalls();
+        ASSERT_OK(reader->Close());
+        ASSERT_EQ(calls, tracking->GetAsyncReadCalls());
+        ASSERT_OK_AND_ASSIGN(auto end, reader->Next());
+        ASSERT_FALSE(end);
+        ASSERT_EQ("str_5020",
+                  checked_cast<const arrow::StringArray&>(*filtered->column(0)).GetString(0));
+    }
+}
+
+TEST_F(FileReaderWrapperTest, PrefetchesOversizedCurrentRowGroupWithoutLookahead) {
+    std::string file_path = PathUtil::JoinPath(dir_->Str(), "oversized-prefetch.parquet");
+    PrepareParquetFile(file_path, 4000, true);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+    auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+    constexpr int64_t kBudget = 1024;
+    ASSERT_OK_AND_ASSIGN(auto reader,
+                         PrepareReaderWrapperOnStream(tracking, batch_size_, false, kBudget));
+    ASSERT_OK(reader->PrepareForReadingLazy(
+        {TargetRowGroup(0, false, RowRanges()),
+         TargetRowGroup(1, true, RowRanges(RowRanges::Range(20, 299))),
+         TargetRowGroup(2, true, RowRanges(RowRanges::Range(0, 9))),
+         TargetRowGroup(3, true, RowRanges(RowRanges::Range(0, 9)))},
+        {0}));
+    const std::vector<std::pair<uint64_t, int64_t>> expected_batches{
+        {0, 512}, {512, 488}, {1020, 280}, {2000, 10}, {3000, 10}};
+    int64_t async_calls_after_rg0 = 0;
+    int64_t async_calls_after_rg1 = 0;
+    int64_t async_calls_after_rg2 = 0;
+    for (size_t i = 0; i < expected_batches.size(); ++i) {
+        const auto& [first_row, rows] = expected_batches[i];
+        SCOPED_TRACE(first_row);
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+        ASSERT_NE(nullptr, batch);
+        ASSERT_EQ(rows, batch->num_rows());
+        ASSERT_EQ(first_row, reader->GetPreviousBatchFirstRowNumber().value());
+        if (i == 0) {
+            async_calls_after_rg0 = tracking->GetAsyncReadCalls();
+            ASSERT_EQ(1, async_calls_after_rg0);
+        } else if (i == 1) {
+            ASSERT_EQ(async_calls_after_rg0, tracking->GetAsyncReadCalls());
+        } else if (i == 2) {
+            async_calls_after_rg1 = tracking->GetAsyncReadCalls();
+            ASSERT_GT(async_calls_after_rg1, async_calls_after_rg0);
+        } else if (i == 3) {
+            async_calls_after_rg2 = tracking->GetAsyncReadCalls();
+            ASSERT_EQ(async_calls_after_rg1 + 2, async_calls_after_rg2);
+        } else if (i == 4) {
+            ASSERT_EQ(async_calls_after_rg2, tracking->GetAsyncReadCalls());
+        }
+        const auto& strings = checked_cast<const arrow::StringArray&>(*batch->column(0));
+        for (int64_t row = 0; row < rows; ++row) {
+            ASSERT_EQ(fmt::format("str_{}", first_row + row), strings.GetString(row));
+        }
+    }
     ASSERT_OK_AND_ASSIGN(auto end, reader->Next());
     ASSERT_FALSE(end);
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> seek_input, fs_->Open(file_path));
+    auto seek_tracking = std::make_shared<ReadTrackingInputStream>(seek_input);
+    ASSERT_OK_AND_ASSIGN(auto seek_reader,
+                         PrepareReaderWrapperOnStream(seek_tracking, batch_size_, false, kBudget));
+    ASSERT_OK(
+        seek_reader->PrepareForReading({TargetRowGroup(0, true, RowRanges(RowRanges::Range(0, 9))),
+                                        TargetRowGroup(1, false, RowRanges())},
+                                       {0}));
+    ASSERT_EQ(1, seek_tracking->GetAsyncReadCalls());
+    ASSERT_OK(seek_reader->SeekToRow(1000));
+    ASSERT_OK_AND_ASSIGN(auto oversized_batch, seek_reader->Next());
+    ASSERT_NE(nullptr, oversized_batch);
+    ASSERT_EQ(512, oversized_batch->num_rows());
+    ASSERT_EQ(1000, seek_reader->GetPreviousBatchFirstRowNumber().value());
+    ASSERT_EQ(2, seek_tracking->GetAsyncReadCalls());
+}
+
+TEST_F(FileReaderWrapperTest, PrefetchRowGroupsControlsLookahead) {
+    std::string file_path = PathUtil::JoinPath(dir_->Str(), "lookahead-prefetch.parquet");
+    PrepareParquetFile(file_path, 6000);
+    const std::vector<TargetRowGroup> targets{
+        TargetRowGroup(0, false, RowRanges()), TargetRowGroup(1, false, RowRanges()),
+        TargetRowGroup(2, false, RowRanges()), TargetRowGroup(3, false, RowRanges()),
+        TargetRowGroup(4, false, RowRanges()), TargetRowGroup(5, false, RowRanges())};
+
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+        ASSERT_NOK_WITH_MSG(
+            PrepareReaderWrapperOnStream(input, batch_size_, false,
+                                         DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT,
+                                         nullptr, arrow::io::CacheOptions::Defaults(),
+                                         /*prefetch_row_groups=*/-1),
+            "FileReaderWrapper requires explicit, bounded pre-buffering");
+    }
+
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+        auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+        ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapperOnStream(
+                                              tracking, batch_size_, false, /*prefetch_budget=*/0,
+                                              nullptr, arrow::io::CacheOptions::Defaults(),
+                                              /*prefetch_row_groups=*/2));
+        ASSERT_OK(reader->PrepareForReading(targets, {0}));
+        ASSERT_EQ(0, tracking->GetAsyncReadCalls());
+        int64_t total_rows = 0;
+        while (true) {
+            ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+            if (!batch) {
+                break;
+            }
+            total_rows += batch->num_rows();
+        }
+        ASSERT_EQ(6000, total_rows);
+        ASSERT_EQ(0, tracking->GetAsyncReadCalls());
+    }
+
+    for (int64_t lookahead : {int64_t{0}, int64_t{1}, int64_t{3}}) {
+        SCOPED_TRACE(lookahead);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+        auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+        ASSERT_OK_AND_ASSIGN(
+            auto reader,
+            PrepareReaderWrapperOnStream(tracking, batch_size_, false,
+                                         DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT,
+                                         nullptr, arrow::io::CacheOptions::Defaults(), lookahead));
+        ASSERT_OK(reader->PrepareForReading(targets, {0}));
+        ASSERT_EQ(1 + lookahead, tracking->GetAsyncReadCalls());
+
+        int64_t total_rows = 0;
+        while (true) {
+            ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+            if (!batch) {
+                break;
+            }
+            ASSERT_EQ(static_cast<uint64_t>(total_rows),
+                      reader->GetPreviousBatchFirstRowNumber().value());
+            total_rows += batch->num_rows();
+        }
+        ASSERT_EQ(6000, total_rows);
+        ASSERT_EQ(6, tracking->GetAsyncReadCalls());
+    }
+
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+        auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+        ASSERT_OK_AND_ASSIGN(auto probe, PrepareReaderWrapper(file_path));
+        ASSERT_OK(probe->PrepareForReadingLazy(targets, {0}));
+        ASSERT_OK_AND_ASSIGN(auto ranges, probe->GetPreBufferRanges());
+        ASSERT_EQ(6, ranges.size());
+        const auto two_group_budget = static_cast<int64_t>(ranges[0].second + ranges[1].second);
+        ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapperOnStream(
+                                              tracking, batch_size_, false, two_group_budget,
+                                              nullptr, arrow::io::CacheOptions::Defaults(),
+                                              /*prefetch_row_groups=*/5));
+        ASSERT_OK(reader->PrepareForReading(targets, {0}));
+        ASSERT_EQ(2, tracking->GetAsyncReadCalls());
+    }
+}
+
+TEST_F(FileReaderWrapperTest, IncludesInFlightReadsAndCoalescedGapsInPrefetchBudget) {
+    constexpr int64_t kArrowBufferAlignment = 64;
+    std::string path = PathUtil::JoinPath(dir_->Str(), "prefetch-gap.parquet");
+    PrepareParquetFile(path, 2000);
+    const std::vector<TargetRowGroup> targets{TargetRowGroup(0, false, RowRanges()),
+                                              TargetRowGroup(1, false, RowRanges())};
+    const std::vector<int32_t> columns{0, 2};
+    ASSERT_OK_AND_ASSIGN(auto metadata_reader, PrepareReaderWrapper(path));
+    ASSERT_OK(metadata_reader->PrepareForReadingLazy(targets, columns));
+    ASSERT_OK_AND_ASSIGN(auto ranges, metadata_reader->GetPreBufferRanges());
+    ASSERT_EQ(4, ranges.size());
+    const int64_t projected_bytes = ranges[0].second + ranges[1].second;
+    const uint64_t first_chunk_end = ranges[0].first + ranges[0].second;
+    ASSERT_GT(ranges[1].first, first_chunk_end);
+    const int64_t gap = ranges[1].first - first_chunk_end;
+    auto cache_options = arrow::io::CacheOptions::Defaults();
+    ASSERT_LE(gap, cache_options.hole_size_limit);
+
+    for (int64_t budget : {int64_t{1}, projected_bytes, projected_bytes + gap}) {
+        SCOPED_TRACE(budget);
+        const int64_t expected_bytes =
+            budget == projected_bytes ? projected_bytes : projected_bytes + gap;
+        const int32_t expected_reads = budget == projected_bytes ? 2 : 1;
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(path));
+        auto tracking = std::make_shared<ReadTrackingInputStream>(input);
+        auto gated = std::make_shared<paimon::test::GatedAsyncInputStream>(tracking);
+        auto input_pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+        ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapperOnStream(gated, batch_size_, false,
+                                                                       budget, input_pool));
+        const int64_t before_prefetch = tracking->GetPositionalReadBytes();
+        const int64_t memory_before_prefetch = input_pool->bytes_allocated();
+        Status prepare = reader->PrepareForReading(targets, columns);
+        const int32_t submitted_reads = gated->AsyncReadCount();
+        const int64_t before_completion = tracking->GetPositionalReadBytes();
+        const int64_t in_flight_bytes = input_pool->bytes_allocated() - memory_before_prefetch;
+        gated->ReleaseAllKeepingCallbacks();
+        ASSERT_OK(prepare);
+        ASSERT_EQ(before_prefetch, before_completion);
+        ASSERT_EQ(expected_reads, submitted_reads);
+        ASSERT_GE(in_flight_bytes, expected_bytes);
+        ASSERT_LT(in_flight_bytes, expected_bytes + submitted_reads * kArrowBufferAlignment);
+        ASSERT_EQ(expected_bytes, tracking->GetPositionalReadBytes() - before_prefetch);
+        ASSERT_OK(reader->Close());
+        reader.reset();
+        EXPECT_EQ(0, input_pool->bytes_allocated());
+        gated->DropCompletedCallbacks();
+    }
+}
+
+TEST_F(FileReaderWrapperTest, CloseWaitsForInFlightReadsAfterPrefetchError) {
+    std::string path = PathUtil::JoinPath(dir_->Str(), "close-pending.parquet");
+    PrepareParquetFile(path, 1000);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(path));
+    auto gated = std::make_shared<paimon::test::GatedAsyncInputStream>(input);
+    auto tracking =
+        std::make_shared<ReadTrackingInputStream>(gated, /*fail_first_async_read=*/true);
+    auto cache_options = arrow::io::CacheOptions::Defaults();
+    cache_options.hole_size_limit = 0;
+    cache_options.range_size_limit = 1;
+    ASSERT_OK_AND_ASSIGN(
+        auto reader, PrepareReaderWrapperOnStream(tracking, batch_size_, false, 64 * 1024, nullptr,
+                                                  cache_options));
+    Status prepare = reader->PrepareForReading({TargetRowGroup(0, false, RowRanges())}, {0, 2});
+    std::promise<void> close_started;
+    auto close = std::async(std::launch::async, [&]() {
+        close_started.set_value();
+        return reader->Close();
+    });
+    close_started.get_future().wait();
+    auto close_state = close.wait_for(std::chrono::milliseconds(20));
+    gated->ReleaseAll();
+    ASSERT_OK(close.get());
+    ASSERT_OK(prepare);
+    ASSERT_EQ(2, tracking->GetAsyncReadCalls());
+    ASSERT_EQ(1, gated->AsyncReadCount());
+    ASSERT_EQ(std::future_status::timeout, close_state);
 }
 
 TEST_F(FileReaderWrapperTest, ReusesParsedOffsetIndexesWithinFileReader) {
@@ -440,6 +861,109 @@ TEST_F(FileReaderWrapperTest, Simple) {
     ASSERT_EQ(5500, reader_wrapper->GetPreviousBatchFirstRowNumber().value());
 }
 
+TEST_F(FileReaderWrapperTest, SkipsEmptyRowGroups) {
+    const auto schema_pair = PrepareArrowSchema();
+    const auto& schema = schema_pair.first;
+    const auto& struct_type = schema_pair.second;
+    auto data = arrow::RecordBatch::FromStructArray(PrepareArray(struct_type, 4)).ValueOrDie();
+    auto write_file = [&](const std::string& path, const std::vector<int64_t>& row_counts) {
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        auto writer =
+            ::parquet::arrow::FileWriter::Open(*schema, arrow_pool_.get(), output).ValueOrDie();
+        int64_t offset = 0;
+        for (int64_t row_count : row_counts) {
+            ASSERT_OK(ToPaimonStatus(writer->NewBufferedRowGroup()));
+            if (row_count > 0) {
+                ASSERT_OK(
+                    ToPaimonStatus(writer->WriteRecordBatch(*data->Slice(offset, row_count))));
+                offset += row_count;
+            }
+        }
+        ASSERT_OK(ToPaimonStatus(writer->Close()));
+        ASSERT_OK(ToPaimonStatus(output->Close()));
+    };
+
+    const std::string file_path = PathUtil::JoinPath(dir_->Str(), "empty-row-groups.parquet");
+    ASSERT_NO_FATAL_FAILURE(write_file(file_path, {0, 2, 0, 2, 0}));
+
+    ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapper(file_path));
+    const std::vector<std::pair<uint64_t, uint64_t>> expected_ranges = {
+        {0, 0}, {0, 2}, {2, 2}, {2, 4}, {4, 4}};
+    ASSERT_EQ(expected_ranges, reader->GetAllRowGroupRanges());
+    for (int64_t first_row : {0, 2}) {
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+        ASSERT_TRUE(batch);
+        ASSERT_TRUE(batch->Equals(*data->Slice(first_row, 2)));
+        ASSERT_EQ(first_row, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(first_row + 2, reader->GetNextRowToRead());
+    }
+    ASSERT_OK_AND_ASSIGN(auto end, reader->Next());
+    ASSERT_FALSE(end);
+
+    ASSERT_OK(reader->SeekToRow(2));
+    ASSERT_OK_AND_ASSIGN(auto seeked_batch, reader->Next());
+    ASSERT_TRUE(seeked_batch);
+    ASSERT_TRUE(seeked_batch->Equals(*data->Slice(2, 2)));
+    ASSERT_EQ(2, reader->GetPreviousBatchFirstRowNumber().value());
+    ASSERT_EQ(4, reader->GetNextRowToRead());
+    ASSERT_OK_AND_ASSIGN(end, reader->Next());
+    ASSERT_FALSE(end);
+
+    TargetRowGroups all_groups;
+    for (int32_t i = 0; i < 5; ++i) {
+        all_groups.emplace_back(i, /*is_partially_matched=*/false, RowRanges());
+    }
+    ASSERT_OK(reader->PrepareForReading(all_groups, {0, 1, 2}));
+    for (int64_t first_row : {0, 2}) {
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+        ASSERT_TRUE(batch);
+        ASSERT_TRUE(batch->Equals(*data->Slice(first_row, 2)));
+        ASSERT_EQ(first_row, reader->GetPreviousBatchFirstRowNumber().value());
+        ASSERT_EQ(first_row + 2, reader->GetNextRowToRead());
+    }
+    ASSERT_OK_AND_ASSIGN(end, reader->Next());
+    ASSERT_FALSE(end);
+
+    ASSERT_OK(reader->PrepareForReadingLazy(all_groups, {0, 1, 2}));
+    ASSERT_OK(reader->SeekToRow(2));
+    ASSERT_OK_AND_ASSIGN(seeked_batch, reader->Next());
+    ASSERT_TRUE(seeked_batch);
+    ASSERT_TRUE(seeked_batch->Equals(*data->Slice(2, 2)));
+    ASSERT_EQ(2, reader->GetPreviousBatchFirstRowNumber().value());
+    ASSERT_EQ(4, reader->GetNextRowToRead());
+    ASSERT_OK_AND_ASSIGN(end, reader->Next());
+    ASSERT_FALSE(end);
+
+    auto batch_reader = reader->GetFileReader()->GetRecordBatchReader({0, 1, 2, 3, 4});
+    ASSERT_TRUE(batch_reader.ok()) << batch_reader.status().ToString();
+    for (int64_t first_row : {0, 2}) {
+        auto batch = (*batch_reader)->Next();
+        ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+        ASSERT_TRUE(*batch);
+        ASSERT_TRUE((*batch)->Equals(*data->Slice(first_row, 2)));
+    }
+    auto batch_end = (*batch_reader)->Next();
+    ASSERT_TRUE(batch_end.ok()) << batch_end.status().ToString();
+    ASSERT_FALSE(*batch_end);
+
+    auto empty_only_reader = reader->GetFileReader()->GetRecordBatchReader({0, 2, 4});
+    ASSERT_TRUE(empty_only_reader.ok()) << empty_only_reader.status().ToString();
+    auto empty_only_end = (*empty_only_reader)->Next();
+    ASSERT_TRUE(empty_only_end.ok()) << empty_only_end.status().ToString();
+    ASSERT_FALSE(*empty_only_end);
+
+    const std::string empty_file_path =
+        PathUtil::JoinPath(dir_->Str(), "only-empty-row-groups.parquet");
+    ASSERT_NO_FATAL_FAILURE(write_file(empty_file_path, {0, 0}));
+    ASSERT_OK_AND_ASSIGN(auto empty_wrapper, PrepareReaderWrapper(empty_file_path));
+    const std::vector<std::pair<uint64_t, uint64_t>> expected_empty_ranges = {{0, 0}, {0, 0}};
+    ASSERT_EQ(expected_empty_ranges, empty_wrapper->GetAllRowGroupRanges());
+    ASSERT_EQ(0, empty_wrapper->GetNumberOfRows());
+    ASSERT_OK_AND_ASSIGN(auto empty_wrapper_end, empty_wrapper->Next());
+    ASSERT_FALSE(empty_wrapper_end);
+    ASSERT_EQ(0, empty_wrapper->GetNextRowToRead());
+}
+
 /// The prefetch framework always issues SeekToRow right after SetReadRanges, while the
 /// wrapper is still uninitialized (before the first Next()). That seek must not build
 /// the arrow batch reader eagerly: building it once in SeekToRow and again in
@@ -463,9 +987,7 @@ TEST_F(FileReaderWrapperTest, SeekBeforeInitIssuesNoReadsAndStartsAtSeekPosition
     // position, not build a batch reader that would eagerly read column chunks.
     ASSERT_OK(reader_wrapper->SeekToRow(2000));
     ASSERT_EQ(2000, reader_wrapper->GetNextRowToRead());
-    ASSERT_EQ(baseline_read_bytes, tracking->GetPositionalReadBytes())
-        << "SeekToRow before initialization issued eager column chunk reads; the deferred "
-           "PrepareForReader would build a second reader and read everything twice";
+    ASSERT_EQ(baseline_read_bytes, tracking->GetPositionalReadBytes());
 
     // The first Next() performs the single deferred initialization at the seeked position.
     int64_t total_rows = 0;
@@ -625,20 +1147,22 @@ TEST_F(FileReaderWrapperTest, PageFilteredRespectsBatchSize) {
 /// survives filtering, and the row group end once the filtered ranges are exhausted. Reporting the
 /// row group start for the whole row group makes callers believe the reader has not moved.
 TEST_F(FileReaderWrapperTest, PageFilteredAdvancesNextRowToRead) {
+    // 3000 rows produces 3 row groups (max_row_group_length=1000) with page index enabled.
     std::string file_path = PathUtil::JoinPath(dir_->Str(), "page_next_row.parquet");
-    // 2000 rows produces 2 row groups (max_row_group_length=1000) with page index enabled.
-    PrepareParquetFile(file_path, /*row_count=*/2000, /*enable_page_index=*/true);
+    PrepareParquetFile(file_path, /*row_count=*/3000, /*enable_page_index=*/true);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+    auto input_pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
     ASSERT_OK_AND_ASSIGN(auto reader_wrapper,
-                         PrepareReaderWrapper(file_path, /*wrapper_batch_size=*/7));
-    ASSERT_EQ(2, reader_wrapper->GetNumberOfRowGroups());
-
+                         PrepareReaderWrapperOnStream(
+                             input, /*wrapper_batch_size=*/7, /*enable_offset_index_cache=*/false,
+                             DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT, input_pool));
     // RowRanges are RG-local. RG0 keeps two non-contiguous stretches so that a batch can span the
-    // gap between them; RG1 keeps its first 20 rows.
+    // gap between them; RG2 keeps its first 20 rows.
     RowRanges rg0_ranges({RowRanges::Range(10, 49), RowRanges::Range(100, 149)});
-    RowRanges rg1_ranges(RowRanges::Range(0, 19));
+    RowRanges rg2_ranges(RowRanges::Range(0, 19));
     ASSERT_OK(reader_wrapper->PrepareForReading(
         {TargetRowGroup(/*rg_index=*/0, /*is_partially_matched=*/true, /*ranges=*/rg0_ranges),
-         TargetRowGroup(/*rg_index=*/1, /*is_partially_matched=*/true, /*ranges=*/rg1_ranges)},
+         TargetRowGroup(/*rg_index=*/2, /*is_partially_matched=*/true, /*ranges=*/rg2_ranges)},
         /*column_indices=*/{0, 1, 2}));
 
     // Absolute row numbers the reader is expected to produce, in order.
@@ -649,10 +1173,11 @@ TEST_F(FileReaderWrapperTest, PageFilteredAdvancesNextRowToRead) {
     for (uint64_t row = 100; row <= 149; ++row) {
         expected_rows.push_back(row);
     }
-    for (uint64_t row = 1000; row <= 1019; ++row) {
+    for (uint64_t row = 2000; row <= 2019; ++row) {
         expected_rows.push_back(row);
     }
 
+    const int64_t input_bytes_with_both_groups = input_pool->bytes_allocated();
     size_t consumed = 0;
     while (true) {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::RecordBatch> record_batch,
@@ -665,11 +1190,14 @@ TEST_F(FileReaderWrapperTest, PageFilteredAdvancesNextRowToRead) {
                   reader_wrapper->GetPreviousBatchFirstRowNumber().value());
         consumed += record_batch->num_rows();
         ASSERT_LE(consumed, expected_rows.size());
-        // RG0 ends exactly where RG1 starts, so the row group boundary is also covered by
-        // expected_rows; only the very last batch leaves the cursor at the file end.
+        // After RG0 finishes, the cursor advances to the start of RG2 (2000), which is also the
+        // next expected row; only the very last batch leaves the cursor at the file end (3000).
         uint64_t expected_next_row =
-            consumed < expected_rows.size() ? expected_rows[consumed] : 2000;
+            consumed < expected_rows.size() ? expected_rows[consumed] : 3000;
         ASSERT_EQ(expected_next_row, reader_wrapper->GetNextRowToRead());
+        if (expected_next_row == 2000) {
+            ASSERT_LT(input_pool->bytes_allocated(), input_bytes_with_both_groups);
+        }
     }
     ASSERT_EQ(expected_rows.size(), consumed);
 }
@@ -892,15 +1420,19 @@ class CompactThriftFooter {
         }
     }
 
-    // Enter the body of the first element of the list at the cursor; the element
+    // Enter the body of the specified element of the list at the cursor; each element
     // must be a struct.
-    bool EnterFirstListElement() {
+    bool EnterListStruct(uint64_t index) {
         uint64_t header = 0;
         if (!ReadByte(&header)) return false;
         uint64_t size = (header >> 4) & 0x0F;
         if ((header & 0x0F) != kStruct) return false;
         if (size == 15 && !ReadVarint(&size)) return false;
-        return size > 0;  // Cursor is now at the first element's struct body.
+        if (index >= size) return false;
+        for (uint64_t i = 0; i < index; ++i) {
+            if (!SkipValue(kStruct)) return false;
+        }
+        return true;
     }
 
     static constexpr uint8_t kI64 = 6;
@@ -1034,10 +1566,11 @@ class CompactThriftFooter {
 
 // A corrupt footer may carry negative column chunk offsets. GetPreBufferRanges must
 // reject them instead of casting them into huge uint64_t ranges that would blow up
-// the downstream range coalescing.
-TEST_F(FileReaderWrapperTest, GetPreBufferRangesRejectsNegativeMetadataOffset) {
+// downstream range coalescing, and Next() must defer reporting a lookahead group's
+// invalid range until that group is reached.
+TEST_F(FileReaderWrapperTest, RejectsInvalidPrefetchRangesWhenNeeded) {
     std::string file_path = PathUtil::JoinPath(dir_->Str(), "test.parquet");
-    PrepareParquetFile(file_path, /*row_count=*/100);
+    PrepareParquetFile(file_path, /*row_count=*/1100);
 
     std::ifstream file(file_path, std::ios::binary);
     std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -1054,13 +1587,13 @@ TEST_F(FileReaderWrapperTest, GetPreBufferRangesRejectsNegativeMetadataOffset) {
     ASSERT_LT(static_cast<uint64_t>(footer_length) + 8, content.size());
     size_t footer_start = tail - 8 - footer_length;
 
-    // Walk to FileMetaData.row_groups[0].columns[0].meta_data.data_page_offset and
+    // Walk to FileMetaData.row_groups[1].columns[0].meta_data.data_page_offset and
     // flip the sign of its zigzag varint (positive -> negative, byte length kept).
     CompactThriftFooter footer(&content, footer_start);
     ASSERT_TRUE(footer.SeekField(/*FileMetaData.row_groups=*/4, CompactThriftFooter::kList));
-    ASSERT_TRUE(footer.EnterFirstListElement());
+    ASSERT_TRUE(footer.EnterListStruct(1));
     ASSERT_TRUE(footer.SeekField(/*RowGroup.columns=*/1, CompactThriftFooter::kList));
-    ASSERT_TRUE(footer.EnterFirstListElement());
+    ASSERT_TRUE(footer.EnterListStruct(0));
     ASSERT_TRUE(footer.SeekField(/*ColumnChunk.meta_data=*/3, CompactThriftFooter::kStruct));
     ASSERT_TRUE(footer.SeekField(/*ColumnMetaData.data_page_offset=*/9, CompactThriftFooter::kI64));
     size_t offset_pos = footer.pos();
@@ -1072,12 +1605,152 @@ TEST_F(FileReaderWrapperTest, GetPreBufferRangesRejectsNegativeMetadataOffset) {
     corrupt_file.write(content.data(), static_cast<std::streamsize>(content.size()));
     corrupt_file.close();
 
-    ASSERT_OK_AND_ASSIGN(auto reader_wrapper, PrepareReaderWrapper(corrupt_path));
-    ASSERT_OK(reader_wrapper->PrepareForReadingLazy(
-        {TargetRowGroup(/*rg_index=*/0, /*is_partially_matched=*/false,
-                        /*ranges=*/RowRanges())},
-        /*column_indices=*/{0, 1, 2}));
-    ASSERT_NOK_WITH_MSG(reader_wrapper->GetPreBufferRanges(), "pre-buffer range offset");
+    ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapper(corrupt_path));
+    ASSERT_NOK_WITH_MSG(reader->GetPreBufferRanges(), "pre-buffer range offset");
+    int64_t rows_read = 0;
+    while (rows_read < 1000) {
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->Next());
+        ASSERT_NE(nullptr, batch);
+        ASSERT_EQ(rows_read, reader->GetPreviousBatchFirstRowNumber().value());
+        rows_read += batch->num_rows();
+    }
+    ASSERT_EQ(1000, rows_read);
+    ASSERT_NOK_WITH_MSG(reader->Next(), "pre-buffer range offset");
+}
+
+TEST_F(FileReaderWrapperTest, ReusesBatchReaderAcrossFullyMatchedRowGroups) {
+    std::string file_path = PathUtil::JoinPath(dir_->Str(), "reuse_batch_reader.parquet");
+    PrepareParquetFile(file_path, /*row_count=*/4000, /*enable_page_index=*/true);
+
+    for (int64_t budget : {int64_t{0}, DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT}) {
+        SCOPED_TRACE(budget);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path));
+        auto input_pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+        ASSERT_OK_AND_ASSIGN(
+            auto reader_wrapper,
+            PrepareReaderWrapperOnStream(input, /*wrapper_batch_size=*/600,
+                                         /*enable_offset_index_cache=*/false, budget, input_pool));
+        const int64_t baseline_input_bytes = input_pool->bytes_allocated();
+
+        std::vector<TargetRowGroup> targets = {
+            TargetRowGroup(/*rg_index=*/0, /*is_partially_matched=*/false, RowRanges()),
+            TargetRowGroup(/*rg_index=*/1, /*is_partially_matched=*/true,
+                           RowRanges(RowRanges::Range(10, 29))),
+            TargetRowGroup(/*rg_index=*/2, /*is_partially_matched=*/false, RowRanges()),
+            TargetRowGroup(/*rg_index=*/3, /*is_partially_matched=*/false, RowRanges())};
+        ASSERT_OK(reader_wrapper->PrepareForReading(targets, /*column_indices=*/{0, 1, 2}));
+
+        const arrow::RecordBatchReader* initial_batch_reader = nullptr;
+        int64_t total_rows = 0;
+        while (true) {
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::RecordBatch> batch, reader_wrapper->Next());
+            if (!batch) {
+                break;
+            }
+            ASSERT_OK_AND_ASSIGN(uint64_t first_row,
+                                 reader_wrapper->GetPreviousBatchFirstRowNumber());
+            const auto& strings = checked_cast<const arrow::StringArray&>(*batch->column(0));
+            ASSERT_EQ(fmt::format("str_{}", first_row), strings.GetString(0));
+            ASSERT_EQ(fmt::format("str_{}", first_row + batch->num_rows() - 1),
+                      strings.GetString(batch->num_rows() - 1));
+            if (initial_batch_reader == nullptr) {
+                initial_batch_reader = reader_wrapper->batch_reader_.get();
+                ASSERT_NE(nullptr, initial_batch_reader);
+            } else if (reader_wrapper->current_row_group_idx_ < targets.size()) {
+                ASSERT_EQ(initial_batch_reader, reader_wrapper->batch_reader_.get());
+            }
+            total_rows += batch->num_rows();
+        }
+        ASSERT_EQ(3020, total_rows);
+        ASSERT_EQ(nullptr, reader_wrapper->batch_reader_.get());
+        const int64_t bytes_after_first_scan = input_pool->bytes_allocated();
+
+        ASSERT_OK(reader_wrapper->SeekToRow(2000));
+        int64_t seek_rows = 0;
+        const arrow::RecordBatchReader* seek_batch_reader = nullptr;
+        while (true) {
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::RecordBatch> batch, reader_wrapper->Next());
+            if (!batch) {
+                break;
+            }
+            ASSERT_OK_AND_ASSIGN(uint64_t first_row,
+                                 reader_wrapper->GetPreviousBatchFirstRowNumber());
+            ASSERT_EQ(static_cast<uint64_t>(2000 + seek_rows), first_row);
+            const auto& strings = checked_cast<const arrow::StringArray&>(*batch->column(0));
+            ASSERT_EQ(fmt::format("str_{}", first_row), strings.GetString(0));
+            if (seek_batch_reader == nullptr) {
+                seek_batch_reader = reader_wrapper->batch_reader_.get();
+                ASSERT_NE(nullptr, seek_batch_reader);
+            } else if (reader_wrapper->current_row_group_idx_ < targets.size()) {
+                ASSERT_EQ(seek_batch_reader, reader_wrapper->batch_reader_.get());
+            }
+            seek_rows += batch->num_rows();
+        }
+        ASSERT_EQ(2000, seek_rows);
+        ASSERT_EQ(nullptr, reader_wrapper->batch_reader_.get());
+        ASSERT_EQ(bytes_after_first_scan, input_pool->bytes_allocated());
+        reader_wrapper.reset();
+        ASSERT_EQ(baseline_input_bytes, input_pool->bytes_allocated());
+    }
+
+    auto nested_type = arrow::struct_(
+        {arrow::field("s", arrow::utf8()), arrow::field("items", arrow::list(arrow::int32()))});
+    auto nested_schema = arrow::schema({arrow::field("nested", nested_type)});
+    arrow::StringBuilder str_builder(arrow_pool_.get());
+    arrow::ListBuilder list_builder(arrow_pool_.get(),
+                                    std::make_shared<arrow::Int32Builder>(arrow_pool_.get()));
+    auto* item_builder = checked_cast<arrow::Int32Builder*>(list_builder.value_builder());
+    constexpr int32_t kNestedRows = 30;
+    for (int32_t i = 0; i < kNestedRows; ++i) {
+        ASSERT_TRUE(str_builder.Append(fmt::format("nested_{}", i)).ok());
+        ASSERT_TRUE(list_builder.Append().ok());
+        ASSERT_TRUE(item_builder->Append(i).ok());
+        ASSERT_TRUE(item_builder->Append(i + 1).ok());
+    }
+    auto nested_struct = arrow::StructArray::Make({str_builder.Finish().ValueOrDie(),
+                                                   list_builder.Finish().ValueOrDie()},
+                                                  nested_type->fields())
+                             .ValueOrDie();
+    auto nested_batch = arrow::RecordBatch::Make(nested_schema, kNestedRows, {nested_struct});
+    const std::string nested_path = PathUtil::JoinPath(dir_->Str(), "reuse_nested.parquet");
+    {
+        auto out = arrow::io::FileOutputStream::Open(nested_path).ValueOrDie();
+        auto writer =
+            ::parquet::arrow::FileWriter::Open(*nested_schema, arrow_pool_.get(), out).ValueOrDie();
+        for (int32_t rg = 0; rg < 3; ++rg) {
+            ASSERT_OK(ToPaimonStatus(writer->NewBufferedRowGroup()));
+            ASSERT_OK(ToPaimonStatus(writer->WriteRecordBatch(*nested_batch->Slice(rg * 10, 10))));
+        }
+        ASSERT_OK(ToPaimonStatus(writer->Close()));
+        ASSERT_OK(ToPaimonStatus(out->Close()));
+    }
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> nested_input, fs_->Open(nested_path));
+    auto nested_input_pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+    ASSERT_OK_AND_ASSIGN(
+        auto nested_reader,
+        PrepareReaderWrapperOnStream(nested_input, /*wrapper_batch_size=*/6,
+                                     /*enable_offset_index_cache=*/false,
+                                     DEFAULT_PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT,
+                                     nested_input_pool));
+    const int64_t nested_baseline = nested_input_pool->bytes_allocated();
+    const arrow::RecordBatchReader* nested_batch_reader = nullptr;
+    int64_t nested_rows_read = 0;
+    while (true) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::RecordBatch> batch, nested_reader->Next());
+        if (!batch) {
+            break;
+        }
+        if (nested_batch_reader == nullptr) {
+            nested_batch_reader = nested_reader->batch_reader_.get();
+            ASSERT_NE(nullptr, nested_batch_reader);
+        } else if (nested_reader->current_row_group_idx_ < 3) {
+            ASSERT_EQ(nested_batch_reader, nested_reader->batch_reader_.get());
+        }
+        ASSERT_TRUE(batch->Equals(*nested_batch->Slice(nested_rows_read, batch->num_rows())));
+        nested_rows_read += batch->num_rows();
+    }
+    ASSERT_EQ(kNestedRows, nested_rows_read);
+    ASSERT_EQ(nested_baseline, nested_input_pool->bytes_allocated());
 }
 
 }  // namespace paimon::parquet::test

@@ -89,8 +89,7 @@ class AbstractSplitRead : public SplitRead {
     virtual Result<std::unique_ptr<FileBatchReader>> CreatePreciseFileIndexReader(
         const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
         const std::shared_ptr<arrow::Schema>& read_schema,
-        const std::shared_ptr<Predicate>& predicate,
-        const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
+        const std::shared_ptr<Predicate>& predicate, DeletionVector::Factory dv_factory,
         const std::optional<std::vector<Range>>& row_ranges,
         const std::shared_ptr<DataFilePathFactory>& path_factory,
         const std::map<std::string, std::string>& extra_format_options) const;

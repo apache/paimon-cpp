@@ -438,7 +438,9 @@ Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateReader(
     } else {
         PAIMON_ASSIGN_OR_RAISE(batch_reader, CreateMergeReader(data_split, data_file_path_factory));
     }
-    return std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), arrow_pool_);
+    batch_reader =
+        std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), arrow_pool_);
+    return batch_reader;
 }
 
 Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateRealtimeReader(
@@ -679,14 +681,10 @@ Result<std::shared_ptr<Predicate>> MergeFileSplitRead::GenerateKeyPredicates(
     }
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_key_fields,
                            table_schema.TrimmedPrimaryKeys());
-    std::set<std::string> non_primary_keys;
-    for (const auto& field_name : table_schema.FieldNames()) {
-        auto iter = std::find(trimmed_key_fields.begin(), trimmed_key_fields.end(), field_name);
-        if (iter == trimmed_key_fields.end()) {
-            non_primary_keys.insert(field_name);
-        }
-    }
-    return PredicateUtils::ExcludePredicateWithFields(predicate, non_primary_keys);
+    // Only key predicates are safe before merging. Virtual fields such as _SEQUENCE_NUMBER
+    // are absent from the table schema and must also be excluded from pre-merge filtering.
+    return PredicateUtils::CreatePickedFieldFilter(
+        predicate, ObjectUtils::CreateIdentifierToIndexMap(trimmed_key_fields));
 }
 
 Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateReaderForSection(

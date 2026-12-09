@@ -298,7 +298,7 @@ Status SnapshotManager::CommitHint(int64_t snapshot_id, const std::string& file_
     int32_t loop_time = 3;
     Status s;
     while (loop_time-- > 0) {
-        s = fs_->WriteFile(path, snapshot_id_str, /*overwrite=*/true);
+        s = fs_->OverwriteHintFile(path, snapshot_id_str);
         if (s.ok()) {
             return s;
         } else {

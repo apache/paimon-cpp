@@ -232,6 +232,7 @@ TEST_F(RestTokenFileSystemTest, DelegatesWithTheLoadedToken) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<OutputStream> out,
                          fs->Create(temp_dir_->Str() + "/written", /*overwrite=*/true));
     ASSERT_OK(out->Close());
+    ASSERT_OK(fs->OverwriteHintFile(temp_dir_->Str() + "/LATEST", "1"));
 
     // credentials that are not about to expire are loaded once
     ASSERT_EQ(1, state_->request_count.load());
@@ -444,7 +445,7 @@ TEST(CredentialProviderMergeOptionsWithCredentials, OverrideCanReshapeTheMergedO
             const std::map<std::string, std::string>& credentials) const override {
             std::map<std::string, std::string> merged;
             for (const auto& [key, value] : base_options) {
-                if (key.rfind("fs.oss.bucket.", 0) == 0) {
+                if (key.starts_with("fs.oss.bucket.")) {
                     continue;
                 }
                 merged[key] = value;
@@ -842,6 +843,79 @@ TEST_F(RestTokenFileSystemTest, RefreshedTokenThatCannotBuildDelegateFails) {
     ASSERT_OK(fs->ReadFile(path, &content));
     ASSERT_EQ("paimon", content);
     ASSERT_EQ(3, state_->request_count.load());
+}
+
+TEST(RestTokenFileSystemDispatchTest, OverwriteHintFileForwardsToDelegate) {
+    class HintRecordingFileSystem : public LocalFileSystem {
+     public:
+        Status OverwriteHintFile(const std::string& path, const std::string& content) override {
+            calls_.emplace_back(path, content);
+            if (!next_status_.ok()) {
+                return next_status_;
+            }
+            return LocalFileSystem::OverwriteHintFile(path, content);
+        }
+
+        void SetNextStatus(const Status& status) {
+            next_status_ = status;
+        }
+
+        const std::vector<std::pair<std::string, std::string>>& Calls() const {
+            return calls_;
+        }
+
+     private:
+        std::vector<std::pair<std::string, std::string>> calls_;
+        Status next_status_ = Status::OK();
+    };
+
+    auto temp_dir = UniqueTestDirectory::Create("local");
+    ASSERT_NE(nullptr, temp_dir);
+    static constexpr int64_t kNowMillis = 1'000'000'000'000LL;
+    static constexpr int64_t kExpiresAtMillis =
+        kNowMillis + 10 * RestApi::kTokenExpirationSafeTimeMillis;
+    auto provider = std::make_shared<RestCredentialProvider>(
+        []() -> Result<GetTableTokenResponse> {
+            return GetTableTokenResponse({{"fs.oss.accessKeyId", "ak-1"}}, kExpiresAtMillis);
+        },
+        Identifier("db", "tbl"),
+        []() {
+            return std::chrono::system_clock::time_point(std::chrono::milliseconds(kNowMillis));
+        });
+    std::shared_ptr<RestTokenFileSystemCache> cache = RestTokenFileSystem::CreateFileSystemCache();
+    auto fs = std::make_shared<RestTokenFileSystem>(provider, std::map<std::string, std::string>{},
+                                                    cache);
+    ASSERT_OK_AND_ASSIGN(RestToken token, fs->ValidToken());
+    auto delegate = std::make_shared<HintRecordingFileSystem>();
+    ASSERT_OK(cache->Get(token, [&delegate](const RestToken&) { return delegate; }).status());
+
+    const std::string latest_path = temp_dir->Str() + "/LATEST";
+    const std::string earliest_path = temp_dir->Str() + "/EARLIEST";
+    ASSERT_OK(fs->OverwriteHintFile(latest_path, "9"));
+    ASSERT_OK(fs->OverwriteHintFile(earliest_path, "2"));
+    ASSERT_EQ(2u, delegate->Calls().size());
+    ASSERT_EQ(std::make_pair(latest_path, std::string("9")), delegate->Calls()[0]);
+    ASSERT_EQ(std::make_pair(earliest_path, std::string("2")), delegate->Calls()[1]);
+
+    std::string content;
+    ASSERT_OK(temp_dir->GetFileSystem()->ReadFile(latest_path, &content));
+    ASSERT_EQ("9", content);
+    ASSERT_OK(temp_dir->GetFileSystem()->ReadFile(earliest_path, &content));
+    ASSERT_EQ("2", content);
+
+    delegate->SetNextStatus(Status::IOError("delegate hint failure"));
+    ASSERT_NOK_WITH_MSG(fs->OverwriteHintFile(latest_path, "10"), "delegate hint failure");
+    ASSERT_EQ(3u, delegate->Calls().size());
+
+    auto failing_provider = std::make_shared<RestCredentialProvider>(
+        []() -> Result<GetTableTokenResponse> { return Status::IOError("token unavailable"); },
+        Identifier("db", "tbl"),
+        []() {
+            return std::chrono::system_clock::time_point(std::chrono::milliseconds(kNowMillis));
+        });
+    RestTokenFileSystem failing_fs(failing_provider, std::map<std::string, std::string>{},
+                                   RestTokenFileSystem::CreateFileSystemCache());
+    ASSERT_NOK_WITH_MSG(failing_fs.OverwriteHintFile(latest_path, "11"), "token unavailable");
 }
 
 TEST(RestTokenTest, EqualCredentialsShareOneFileSystemKey) {

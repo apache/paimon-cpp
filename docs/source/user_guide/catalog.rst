@@ -23,8 +23,10 @@ Paimon C++ provides a :ref:`Catalog abstraction <cpp-api-catalog>` to manage the
 abstraction provides a series of ways to help you better integrate with computing engines. We always
 recommend that you use Catalog to access the Paimon table.
 
-Paimon C++ supports two metastores, selected with the catalog option
-``metastore``: the filesystem metastore (default) and the REST metastore.
+Paimon C++ supports two built-in metastores, selected with the catalog option
+``metastore``: the filesystem metastore (default) and the REST metastore. External
+engines can also register custom ``CatalogFactory`` implementations to plug in
+additional metastores.
 
 Filesystem Catalog
 ~~~~~~~~~~~~~~~~~~
@@ -759,3 +761,37 @@ bucket-scoped variants the fresh credentials replace.
 All factories share one identifier space, so an identifier a file system factory
 already takes — ``oss``, ``s3``, ``local``, ``jindo`` — would replace it; name the
 provider after where its credentials come from instead.
+
+Custom Catalog
+~~~~~~~~~~~~~~
+If an engine manages catalog metadata outside the built-in ``filesystem`` and ``rest``
+metastores, implement ``CatalogFactory`` and register it with
+``REGISTER_PAIMON_FACTORY``. ``Catalog::Create`` lowercases ``CatalogOptions::METASTORE``
+before looking up the factory, so register a lowercase identifier.
+
+.. code-block:: cpp
+
+   class MyCatalogFactory : public paimon::CatalogFactory {
+    public:
+       const char* Identifier() const override {
+           return "my-catalog";
+       }
+
+       paimon::Result<std::unique_ptr<paimon::Catalog>> Create(
+           const std::string& root_path, const std::map<std::string, std::string>& options,
+           const std::shared_ptr<paimon::FileSystem>& file_system,
+           const std::map<std::string, std::string>& fs_scheme_to_identifier_map) const override {
+           return std::make_unique<MyCatalog>(root_path, options, file_system);
+       }
+   };
+
+   REGISTER_PAIMON_FACTORY(MyCatalogFactory);
+
+   std::map<std::string, std::string> options = {{"metastore", "my-catalog"}};
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::Catalog> catalog,
+                          paimon::Catalog::Create(/*root_path=*/"/", options));
+
+Because ``CatalogFactory`` shares the global ``FactoryCreator`` registry with file system,
+file format, credential provider, and index factories, choose an identifier that does not
+collide with built-in names such as ``filesystem``, ``rest``, ``local``, ``oss``, ``s3``,
+or ``parquet``.

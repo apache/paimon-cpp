@@ -3383,6 +3383,15 @@ TEST_P(DataEvolutionTableTest, TestDataEvolutionPredicatePushDownBoundaries) {
                               /*row_ranges=*/{Range(0l, 4l)},
                               /*check_scan_plan_when_empty_result=*/true,
                               /*apply_predicate_to_scan=*/false));
+        // The indexed predicate column is an internal dependency when only row ids are requested.
+        expected_array = std::dynamic_pointer_cast<arrow::StructArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(
+                arrow::struct_({SpecialFields::RowId().ArrowField()}), "[[4]]")
+                .ValueOrDie());
+        ASSERT_OK(ScanAndRead(table_path, {"_ROW_ID"}, expected_array, predicate,
+                              /*row_ranges=*/{Range(0l, 4l)},
+                              /*check_scan_plan_when_empty_result=*/true,
+                              /*apply_predicate_to_scan=*/false));
     }
 }
 
@@ -4551,6 +4560,83 @@ TEST_P(DataEvolutionTableTest, TestLimitPushDownDisabledByNonPartitionFilter) {
     ASSERT_EQ(limited.splits.size(), 2);
     ASSERT_OK_AND_ASSIGN(std::vector<int32_t> values, CollectF0Values(limited.rows));
     ASSERT_EQ(values, (std::vector<int32_t>{100, 101, 102, 103}));
+}
+
+TEST_P(DataEvolutionTableTest, TestLimitPushDownDisabledByRowTrackingFilter) {
+    for (bool data_evolution_enabled : {false, true}) {
+        auto table_dir = UniqueTestDirectory::Create("local");
+        std::map<std::string, std::string> options = {
+            {Options::FILE_FORMAT, FileFormat()},
+            {Options::BUCKET, "-1"},
+            {Options::ROW_TRACKING_ENABLED, "true"},
+            {Options::DATA_EVOLUTION_ENABLED, data_evolution_enabled ? "true" : "false"},
+            {Options::SOURCE_SPLIT_TARGET_SIZE, "1"}};
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<TestHelper> helper,
+            TestHelper::Create(table_dir->Str(), arrow::schema(fields_), /*partition_keys=*/{"f1"},
+                               /*primary_keys=*/{}, options, /*is_streaming_mode=*/false));
+        helper.reset();
+        const std::string table_path = PathUtil::JoinPath(table_dir->Str(), "foo.db/bar");
+        // Separate commits produce two files with distinct row ids and sequence numbers.
+        for (int32_t value : {0, 1}) {
+            auto array =
+                arrow::ipc::internal::json::ArrayFromJSON(
+                    arrow::struct_(fields_), fmt::format(R"([[{}, "p0", "value"]])", value))
+                    .ValueOrDie();
+            ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> commit_msgs,
+                                 WriteArray(table_path, /*partition=*/{{"f1", "p0"}},
+                                            arrow::schema(fields_)->field_names(), array));
+            ASSERT_OK(Commit(table_path, commit_msgs));
+        }
+        const std::vector<std::string> read_fields = {"f0", "_ROW_ID", "_SEQUENCE_NUMBER"};
+        ASSERT_OK_AND_ASSIGN(LimitScanResult all,
+                             ScanAndReadWithLimit(table_path, read_fields, /*limit=*/100));
+        ASSERT_EQ(all.splits.size(), 2);
+        ASSERT_TRUE(all.rows);
+        ASSERT_EQ(all.rows->length(), 2);
+
+        // Discover which split a limit of one keeps, without relying on manifest file order.
+        ASSERT_OK_AND_ASSIGN(LimitScanResult first,
+                             ScanAndReadWithLimit(table_path, read_fields, /*limit=*/1));
+        ASSERT_EQ(first.splits.size(), 1);
+        ASSERT_TRUE(first.rows);
+        ASSERT_EQ(first.rows->length(), 1);
+        ASSERT_OK_AND_ASSIGN(std::vector<int32_t> first_values, CollectF0Values(first.rows));
+        ASSERT_EQ(first_values.size(), 1);
+        ASSERT_OK_AND_ASSIGN(std::vector<int32_t> expected_values, CollectF0Values(all.rows));
+        auto first_value_iter =
+            std::find(expected_values.begin(), expected_values.end(), first_values.front());
+        ASSERT_NE(first_value_iter, expected_values.end());
+        expected_values.erase(first_value_iter);
+        auto first_row = checked_pointer_cast<arrow::StructArray>(first.rows->chunk(0));
+
+        for (const std::string field_name : {"_ROW_ID", "_SEQUENCE_NUMBER"}) {
+            auto first_column =
+                checked_pointer_cast<arrow::Int64Array>(first_row->GetFieldByName(field_name));
+            ASSERT_EQ(first_column->null_count(), 0);
+            auto system_predicate = PredicateBuilder::NotEqual(
+                /*field_index=*/77, field_name, FieldType::BIGINT, Literal(first_column->Value(0)));
+            auto impossible =
+                PredicateBuilder::LessThan(/*field_index=*/0, "f0", FieldType::INT, Literal(0));
+            auto partition = PredicateBuilder::Equal(/*field_index=*/1, "f1", FieldType::STRING,
+                                                     Literal(FieldType::STRING, "p0", 2));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> disjunction,
+                                 PredicateBuilder::Or({system_predicate, impossible}));
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> conjunction,
+                                 PredicateBuilder::And({partition, system_predicate}));
+            for (const auto& predicate : {system_predicate, disjunction, conjunction}) {
+                // Only the other split matches. Counting the first split's unfiltered row
+                // would discard that match before the read can apply the virtual predicate.
+                ASSERT_OK_AND_ASSIGN(
+                    LimitScanResult limited,
+                    ScanAndReadWithLimit(table_path, {"f0"}, /*limit=*/1, predicate,
+                                         /*row_ranges=*/{}, /*enable_predicate_filter=*/true));
+                ASSERT_EQ(limited.splits.size(), all.splits.size());
+                ASSERT_OK_AND_ASSIGN(std::vector<int32_t> values, CollectF0Values(limited.rows));
+                ASSERT_EQ(values, expected_values);
+            }
+        }
+    }
 }
 
 TEST_P(DataEvolutionTableTest, TestLimitPushDownKeptByPartitionFilter) {

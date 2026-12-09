@@ -132,8 +132,8 @@ class LuminaIndexReader : public GlobalIndexReader {
 
     ~LuminaIndexReader() override = default;
 
-    /// @note `VisitVectorSearch` is thread-safe (not coroutine-safe) while other `VisitXXX` is not
-    /// thread-safe.
+    /// @note `VisitVectorSearch` supports concurrent calls from multiple threads, but not
+    /// coroutine re-entry. Other `Visit*` methods are unsupported and return nullptr results.
     Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitVectorSearch(
         const std::shared_ptr<VectorSearch>& vector_search) override;
 

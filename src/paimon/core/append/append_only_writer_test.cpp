@@ -41,13 +41,19 @@
 #include "paimon/common/data/blob_view_struct.h"
 #include "paimon/common/data/shredding/map_shared_shredding_utils.h"
 #include "paimon/common/data/shredding/map_shredding_defs.h"
+#include "paimon/common/factories/io_hook.h"
 #include "paimon/common/fs/external_path_provider.h"
+#include "paimon/common/reader/concat_batch_reader.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
+#include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/common/utils/path_util.h"
+#include "paimon/core/append/append_write_buffer.h"
 #include "paimon/core/compact/compact_deletion_file.h"
 #include "paimon/core/compact/compact_result.h"
 #include "paimon/core/compact/noop_compact_manager.h"
 #include "paimon/core/core_options.h"
+#include "paimon/core/disk/io_manager.h"
 #include "paimon/core/io/compact_increment.h"
 #include "paimon/core/io/data_file_path_factory.h"
 #include "paimon/core/io/data_increment.h"
@@ -62,6 +68,8 @@
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/reader/batch_reader.h"
+#include "paimon/reader/file_batch_reader.h"
 #include "paimon/record_batch.h"
 #include "paimon/testing/utils/binary_row_generator.h"
 #include "paimon/testing/utils/read_result_collector.h"
@@ -319,9 +327,10 @@ class AppendOnlyWriterTest : public testing::Test {
         const std::shared_ptr<DataFilePathFactory>& path_factory,
         const std::shared_ptr<CompactManager>& compact_manager,
         const std::shared_ptr<MemoryPool>& memory_pool) const {
-        return std::make_unique<AppendOnlyWriter>(options, schema_id, write_schema, write_cols,
-                                                  max_sequence_number, path_factory,
-                                                  compact_manager, memory_pool);
+        return std::make_unique<AppendOnlyWriter>(
+            options, schema_id, write_schema, write_cols, max_sequence_number, path_factory,
+            compact_manager, /*use_write_buffer=*/false, /*io_manager=*/nullptr,
+            /*enable_multi_thread_spill=*/false, /*files_reader_factory=*/nullptr, memory_pool);
     }
 
  protected:
@@ -947,10 +956,6 @@ TEST_F(AppendOnlyWriterTest, TestWriteInvalidBlobViewFieldRejected) {
 
     auto schema =
         arrow::schema({arrow::field("f0", arrow::int32()), BlobUtils::ToArrowField("view", true)});
-    ASSERT_OK_AND_ASSIGN(
-        auto writer, CreateAppendOnlyWriter(
-                         options, /*schema_id=*/0, schema, /*write_cols=*/std::nullopt,
-                         /*max_sequence_number=*/-1, path_factory, compact_manager_, memory_pool_));
 
     // Build f0 column
     arrow::Int32Builder int_builder;
@@ -962,9 +967,600 @@ TEST_F(AppendOnlyWriterTest, TestWriteInvalidBlobViewFieldRejected) {
     ASSERT_TRUE(view_builder.Append("not_a_valid_blob_view_or_descriptor").ok());
     auto view_array = view_builder.Finish().ValueOrDie();
 
-    ASSERT_NOK_WITH_MSG(writer->Write(CreateStructBatch(schema, {int_array, view_array})),
-                        "BLOB inline field view require values to be set as corresponding type.");
+    for (bool use_write_buffer : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "use_write_buffer=" << use_write_buffer);
+        auto writer = std::make_unique<AppendOnlyWriter>(
+            options, /*schema_id=*/0, schema, /*write_cols=*/std::nullopt,
+            /*max_sequence_number=*/-1, path_factory, compact_manager_, use_write_buffer,
+            /*io_manager=*/nullptr, /*enable_multi_thread_spill=*/false,
+            /*files_reader_factory=*/nullptr, memory_pool_);
+        ASSERT_NOK_WITH_MSG(
+            writer->Write(CreateStructBatch(schema, {int_array, view_array})),
+            "BLOB inline field view require values to be set as corresponding type.");
+        ASSERT_OK(writer->Close());
+    }
+}
+
+class AppendOnlyWriterBufferTest : public AppendOnlyWriterTest {
+ public:
+    void SetUp() override {
+        AppendOnlyWriterTest::SetUp();
+        schema_ =
+            arrow::schema({arrow::field("id", arrow::int32()), arrow::field("v", arrow::int64())});
+        data_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(data_dir_);
+        tmp_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(tmp_dir_);
+        io_manager_ = std::make_shared<IOManager>(tmp_dir_->Str(), tmp_dir_->GetFileSystem());
+        files_reader_factory_ = [this](const std::vector<std::shared_ptr<DataFileMeta>>& files) {
+            return ReadDataFiles(files);
+        };
+    }
+
+    std::unique_ptr<AppendOnlyWriter> CreateWriter(const CoreOptions& options,
+                                                   bool use_write_buffer,
+                                                   const std::shared_ptr<IOManager>& io_manager) {
+        path_factory_ = CreatePathFactory(data_dir_->Str(), kFormat, options);
+        return std::make_unique<AppendOnlyWriter>(
+            options, /*schema_id=*/0, schema_, /*write_cols=*/std::nullopt,
+            /*max_sequence_number=*/-1, path_factory_, compact_manager_, use_write_buffer,
+            io_manager, /*enable_multi_thread_spill=*/false, files_reader_factory_, memory_pool_);
+    }
+
+    /// Opens a data file of the writer created last with its file schema.
+    std::unique_ptr<FileBatchReader> OpenDataFile(const std::shared_ptr<DataFileMeta>& file) const {
+        std::unique_ptr<FileBatchReader> reader =
+            OpenFormatReader(path_factory_->ToPath(file->file_name), kFormat);
+        EXPECT_OK_AND_ASSIGN(std::unique_ptr<ArrowSchema> c_file_schema, reader->GetFileSchema());
+        EXPECT_OK(reader->SetReadSchema(c_file_schema.get(), /*predicate=*/nullptr,
+                                        /*selection_bitmap=*/std::nullopt));
+        return reader;
+    }
+
+    /// Reads the given data files of the writer created last, in order.
+    Result<std::unique_ptr<BatchReader>> ReadDataFiles(
+        const std::vector<std::shared_ptr<DataFileMeta>>& files) const {
+        std::vector<std::unique_ptr<BatchReader>> readers;
+        for (const auto& file : files) {
+            readers.push_back(OpenDataFile(file));
+        }
+        return std::make_unique<ConcatBatchReader>(std::move(readers), GetArrowPool(memory_pool_));
+    }
+
+    /// Reads the `id` column of the new data files in commit order.
+    std::vector<int32_t> ReadNewFileIds(const CommitIncrement& increment) const {
+        std::vector<int32_t> ids;
+        for (const auto& file : increment.GetNewFilesIncrement().NewFiles()) {
+            std::unique_ptr<FileBatchReader> reader = OpenDataFile(file);
+            EXPECT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                                 ReadResultCollector::CollectResult(std::move(reader)));
+            EXPECT_NE(nullptr, result);
+            if (!result) {
+                continue;
+            }
+            EXPECT_EQ(file->row_count, result->length());
+            for (const auto& chunk : result->chunks()) {
+                auto struct_array = checked_pointer_cast<arrow::StructArray>(chunk);
+                auto id_array = checked_pointer_cast<arrow::Int32Array>(struct_array->field(0));
+                for (int64_t i = 0; i < id_array->length(); ++i) {
+                    ids.push_back(id_array->Value(i));
+                }
+            }
+        }
+        return ids;
+    }
+
+    bool AnySpillFileExists(const std::vector<FileIOChannel::ID>& channels) const {
+        for (const FileIOChannel::ID& channel : channels) {
+            if (tmp_dir_->GetFileSystem()->Exists(channel.GetPath()).value()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Returns an IOManager whose spill directory cannot be created, as a regular file is in the
+    /// way.
+    std::shared_ptr<IOManager> CreateUnavailableIOManager() const {
+        std::shared_ptr<FileSystem> fs = tmp_dir_->GetFileSystem();
+        const std::string blocker = PathUtil::JoinPath(tmp_dir_->Str(), "blocker");
+        EXPECT_OK_AND_ASSIGN(auto output, fs->Create(blocker, /*overwrite=*/true));
+        EXPECT_OK(output->Close());
+        return std::make_shared<IOManager>(PathUtil::JoinPath(blocker, "tmp"), fs);
+    }
+
+    /// Returns the names of the files in the data directory, sorted.
+    std::vector<std::string> ListDataFileNames() const {
+        std::vector<BasicFileStatus> statuses;
+        EXPECT_OK(data_dir_->GetFileSystem()->ListDir(data_dir_->Str(), &statuses));
+        std::vector<std::string> names;
+        for (const BasicFileStatus& status : statuses) {
+            if (!status.IsDir()) {
+                names.push_back(PathUtil::GetName(status.GetPath()));
+            }
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+
+ protected:
+    static constexpr const char* kFormat = "orc";
+
+    std::shared_ptr<arrow::Schema> schema_;
+    std::unique_ptr<UniqueTestDirectory> data_dir_;
+    std::unique_ptr<UniqueTestDirectory> tmp_dir_;
+    std::shared_ptr<IOManager> io_manager_;
+    std::shared_ptr<DataFilePathFactory> path_factory_;
+    AppendOnlyWriter::FilesReaderFactory files_reader_factory_;
+};
+
+TEST_F(AppendOnlyWriterBufferTest, TestSpillAndReplayOnPrepareCommit) {
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                               /*use_write_buffer=*/true, io_manager_);
+    const AppendWriteBuffer* buffer = writer->GetWriteBuffer();
+    ASSERT_NE(nullptr, buffer);
+    ASSERT_TRUE(buffer->IsSpillable());
+
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+    ASSERT_GT(writer->GetMemoryUsage(), 0);
+
+    // Under memory pressure the rows are spilled to a temporary file, not written as data files.
+    ASSERT_OK(writer->FlushMemory());
+    ASSERT_EQ(0, writer->GetMemoryUsage());
+    std::vector<FileIOChannel::ID> channels = buffer->GetSpillChannels();
+    ASSERT_EQ(1, channels.size());
+    ASSERT_TRUE(AnySpillFileExists(channels));
+
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[3, 30]]")));
+    ASSERT_GT(writer->GetMemoryUsage(), 0);
+
+    ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+    ASSERT_EQ(1, inc.GetNewFilesIncrement().NewFiles().size());
+    ASSERT_EQ(std::vector<int32_t>({1, 2, 3}), ReadNewFileIds(inc));
+    ASSERT_FALSE(buffer->HasData());
+    ASSERT_EQ(0, writer->GetMemoryUsage());
+    ASSERT_FALSE(AnySpillFileExists(channels));
     ASSERT_OK(writer->Close());
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestMemoryUsageCountsImportedBufferRanges) {
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                               /*use_write_buffer=*/true, /*io_manager=*/nullptr);
+    constexpr int32_t kRows = 1000;
+    arrow::Int32Builder id_builder;
+    arrow::Int64Builder v_builder;
+    for (int32_t i = 0; i < kRows; ++i) {
+        ASSERT_TRUE(id_builder.Append(i).ok());
+        ASSERT_TRUE(v_builder.Append(i * 10).ok());
+    }
+    std::shared_ptr<arrow::Array> ids = id_builder.Finish().ValueOrDie();
+    std::shared_ptr<arrow::Array> values = v_builder.Finish().ValueOrDie();
+    // Writes a batch whose columns are one-row slices of the larger columns at `offset`.
+    auto write_slice = [&](int64_t offset) -> Status {
+        std::shared_ptr<arrow::StructArray> struct_array =
+            arrow::StructArray::Make({ids->Slice(offset, 1), values->Slice(offset, 1)},
+                                     schema_->fields())
+                .ValueOrDie();
+        ::ArrowArray c_array;
+        if (!arrow::ExportArray(*struct_array, &c_array).ok()) {
+            return Status::Invalid("failed to export the batch");
+        }
+        RecordBatchBuilder batch_builder(&c_array);
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<RecordBatch> batch, batch_builder.Finish());
+        return writer->Write(std::move(batch));
+    };
+    const uint64_t column_bytes = kRows * (sizeof(int32_t) + sizeof(int64_t));
+
+    // The C data interface does not carry the allocated capacity: imported buffers end at the
+    // last row of the batch. Slices at the start of the columns keep both columns alive but
+    // count only their own row.
+    ASSERT_OK(write_slice(/*offset=*/0));
+    uint64_t first_usage = writer->GetMemoryUsage();
+    ASSERT_GT(first_usage, 0);
+    ASSERT_LT(first_usage, column_bytes / 10);
+    // Slices at the end of the columns count every row before them as well.
+    ASSERT_OK(write_slice(/*offset=*/kRows - 1));
+    ASSERT_GE(writer->GetMemoryUsage() - first_usage, column_bytes);
+
+    ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+    ASSERT_EQ(std::vector<int32_t>({0, kRows - 1}), ReadNewFileIds(inc));
+    ASSERT_OK(writer->Close());
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestNonSpillableBufferFlushesDataFiles) {
+    for (bool spill_directory_unavailable : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "spill_directory_unavailable=" << spill_directory_unavailable);
+        data_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(data_dir_);
+        auto writer =
+            CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                         /*use_write_buffer=*/true,
+                         spill_directory_unavailable ? CreateUnavailableIOManager() : nullptr);
+        ASSERT_NE(nullptr, writer->GetWriteBuffer());
+        ASSERT_EQ(spill_directory_unavailable, writer->GetWriteBuffer()->IsSpillable());
+
+        // A buffer whose spill directory cannot be created still has every row, so it flushes
+        // them to a data file and stops spilling.
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10]]")));
+        ASSERT_OK(writer->FlushMemory());
+        ASSERT_EQ(0, writer->GetMemoryUsage());
+        ASSERT_FALSE(writer->GetWriteBuffer()->HasData());
+        ASSERT_FALSE(writer->GetWriteBuffer()->IsSpillable());
+        ASSERT_EQ(1, ListDataFileNames().size());
+
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[2, 20]]")));
+        ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+        ASSERT_EQ(2, inc.GetNewFilesIncrement().NewFiles().size());
+        ASSERT_EQ(std::vector<int32_t>({1, 2}), ReadNewFileIds(inc));
+        ASSERT_EQ(2, ListDataFileNames().size());
+        ASSERT_OK(writer->Close());
+    }
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestFlushDataFilesWhenSpillBudgetExhausted) {
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat},
+                                              {Options::WRITE_BUFFER_SPILL_MAX_DISK_SIZE, "1b"}}),
+                               /*use_write_buffer=*/true, io_manager_);
+    const AppendWriteBuffer* buffer = writer->GetWriteBuffer();
+    ASSERT_NE(nullptr, buffer);
+
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10]]")));
+    ASSERT_OK(writer->FlushMemory());
+    std::vector<FileIOChannel::ID> channels = buffer->GetSpillChannels();
+    ASSERT_EQ(1, channels.size());
+
+    // The spill budget is used up, so the next flush writes the spilled and in-memory rows to a
+    // data file and releases the spill file.
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[2, 20]]")));
+    ASSERT_OK(writer->FlushMemory());
+    ASSERT_EQ(0, writer->GetMemoryUsage());
+    ASSERT_FALSE(buffer->HasData());
+    ASSERT_FALSE(AnySpillFileExists(channels));
+
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[3, 30]]")));
+    ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+    ASSERT_EQ(2, inc.GetNewFilesIncrement().NewFiles().size());
+    ASSERT_EQ(std::vector<int32_t>({1, 2, 3}), ReadNewFileIds(inc));
+    ASSERT_OK(writer->Close());
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestSwitchToSpillableBuffer) {
+    for (bool use_write_buffer : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "use_write_buffer=" << use_write_buffer);
+        data_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(data_dir_);
+        auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                                   use_write_buffer, /*io_manager=*/nullptr);
+        const AppendWriteBuffer* original_buffer = writer->GetWriteBuffer();
+        ASSERT_EQ(use_write_buffer, original_buffer != nullptr);
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+        if (use_write_buffer) {
+            ASSERT_GT(writer->GetMemoryUsage(), 0);
+        } else {
+            ASSERT_EQ(0, writer->GetMemoryUsage());
+        }
+
+        ASSERT_OK(writer->SwitchToSpillableBuffer(io_manager_, /*check_memory=*/nullptr));
+        const AppendWriteBuffer* buffer = writer->GetWriteBuffer();
+        ASSERT_NE(nullptr, buffer);
+        ASSERT_TRUE(buffer->IsSpillable());
+        if (use_write_buffer) {
+            // An existing buffer is reused and keeps its rows.
+            ASSERT_EQ(original_buffer, buffer);
+        }
+        // Rows written directly before the switch are read back into the buffer, and their data
+        // file is deleted.
+        ASSERT_GT(writer->GetMemoryUsage(), 0);
+        ASSERT_TRUE(ListDataFileNames().empty());
+
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[3, 30]]")));
+        ASSERT_OK(writer->FlushMemory());
+        ASSERT_EQ(1, buffer->GetSpillChannels().size());
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[4, 40]]")));
+
+        ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+        // Every row goes to one data file, in write order.
+        const auto& new_files = inc.GetNewFilesIncrement().NewFiles();
+        ASSERT_EQ(1, new_files.size());
+        ASSERT_EQ(std::vector<int32_t>({1, 2, 3, 4}), ReadNewFileIds(inc));
+        ASSERT_EQ(std::vector<std::string>({new_files[0]->file_name}), ListDataFileNames());
+        ASSERT_OK(writer->Close());
+    }
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestSwitchFlushesRowsReadBack) {
+    enum class FlushBy { kSpill, kDataFile, kCheckMemory };
+    for (FlushBy flush_by : {FlushBy::kSpill, FlushBy::kDataFile, FlushBy::kCheckMemory}) {
+        SCOPED_TRACE(::testing::Message() << "flush_by=" << static_cast<int>(flush_by));
+        data_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(data_dir_);
+        // Rolls a data file every two rows, so the rows come back in several batches, each
+        // flushed at write-buffer-size or when `check_memory` releases it: by spilling, or by
+        // writing data files once the first spill file uses up the disk budget.
+        std::map<std::string, std::string> options = {{Options::FILE_FORMAT, kFormat},
+                                                      {Options::TARGET_FILE_ROW_NUM, "2"}};
+        if (flush_by != FlushBy::kCheckMemory) {
+            options[Options::WRITE_BUFFER_SIZE] = "1b";
+        }
+        if (flush_by == FlushBy::kDataFile) {
+            options[Options::WRITE_BUFFER_SPILL_MAX_DISK_SIZE] = "1b";
+        }
+        auto writer = CreateWriter(CreateOptions(options), /*use_write_buffer=*/false,
+                                   /*io_manager=*/nullptr);
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[3, 30], [4, 40]]")));
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[5, 50]]")));
+
+        // Stands in for the write memory manager, which may flush this writer after each batch.
+        std::vector<uint64_t> memory_usages;
+        auto check_memory = [&]() -> Status {
+            memory_usages.push_back(writer->GetMemoryUsage());
+            return flush_by == FlushBy::kCheckMemory ? writer->FlushMemory() : Status::OK();
+        };
+        ASSERT_OK(writer->SwitchToSpillableBuffer(io_manager_, check_memory));
+        // Called with each batch in the buffer, before the next one is read back.
+        ASSERT_GE(memory_usages.size(), 3);
+        for (uint64_t memory_usage : memory_usages) {
+            ASSERT_EQ(flush_by == FlushBy::kCheckMemory, memory_usage > 0);
+        }
+        const AppendWriteBuffer* buffer = writer->GetWriteBuffer();
+        ASSERT_NE(nullptr, buffer);
+        ASSERT_EQ(0, writer->GetMemoryUsage());
+        std::vector<FileIOChannel::ID> channels = buffer->GetSpillChannels();
+        ASSERT_FALSE(channels.empty());
+        // Only the data files flushed while reading back are left.
+        ASSERT_EQ(flush_by == FlushBy::kDataFile, !ListDataFileNames().empty());
+
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[6, 60]]")));
+        ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+        ASSERT_EQ(std::vector<int32_t>({1, 2, 3, 4, 5, 6}), ReadNewFileIds(inc));
+        // The data files read back are deleted, so only the committed ones remain.
+        std::vector<std::string> new_file_names;
+        for (const auto& file : inc.GetNewFilesIncrement().NewFiles()) {
+            new_file_names.push_back(file->file_name);
+        }
+        std::sort(new_file_names.begin(), new_file_names.end());
+        ASSERT_EQ(new_file_names, ListDataFileNames());
+        ASSERT_FALSE(AnySpillFileExists(channels));
+        ASSERT_OK(writer->Close());
+    }
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestSwitchWithoutReaderKeepsWritingDataFiles) {
+    files_reader_factory_ = nullptr;
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                               /*use_write_buffer=*/false, /*io_manager=*/nullptr);
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10]]")));
+
+    ASSERT_OK(writer->SwitchToSpillableBuffer(io_manager_, /*check_memory=*/nullptr));
+    ASSERT_EQ(nullptr, writer->GetWriteBuffer());
+
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[2, 20]]")));
+    ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+    ASSERT_EQ(1, inc.GetNewFilesIncrement().NewFiles().size());
+    ASSERT_EQ(std::vector<int32_t>({1, 2}), ReadNewFileIds(inc));
+    ASSERT_OK(writer->Close());
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestSwitchFailsAndDeletesDataFilesWhenReadBackFails) {
+    // Hands over every row, then fails, so the rows read so far must not be committed again.
+    class FailAtEofBatchReader : public BatchReader {
+     public:
+        explicit FailAtEofBatchReader(std::unique_ptr<BatchReader> reader)
+            : reader_(std::move(reader)) {}
+        Result<ReadBatch> NextBatch() override {
+            PAIMON_ASSIGN_OR_RAISE(ReadBatch batch, reader_->NextBatch());
+            if (IsEofBatch(batch)) {
+                return Status::IOError("read back failed");
+            }
+            return batch;
+        }
+        std::shared_ptr<Metrics> GetReaderMetrics() const override {
+            return reader_->GetReaderMetrics();
+        }
+        void Close() override {
+            reader_->Close();
+        }
+
+     private:
+        std::unique_ptr<BatchReader> reader_;
+    };
+
+    enum class FailAt { kOpen, kRead, kCheckMemory };
+    for (FailAt fail_at : {FailAt::kOpen, FailAt::kRead, FailAt::kCheckMemory}) {
+        SCOPED_TRACE(::testing::Message() << "fail_at=" << static_cast<int>(fail_at));
+        data_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(data_dir_);
+        files_reader_factory_ = [this,
+                                 fail_at](const std::vector<std::shared_ptr<DataFileMeta>>& files)
+            -> Result<std::unique_ptr<BatchReader>> {
+            if (fail_at == FailAt::kOpen) {
+                return Status::IOError("open failed");
+            }
+            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader, ReadDataFiles(files));
+            if (fail_at == FailAt::kCheckMemory) {
+                return reader;
+            }
+            return std::make_unique<FailAtEofBatchReader>(std::move(reader));
+        };
+        // Spills while reading back, so Close() must delete the spill files of the failed writer.
+        auto writer = CreateWriter(
+            CreateOptions({{Options::FILE_FORMAT, kFormat}, {Options::WRITE_BUFFER_SIZE, "1b"}}),
+            /*use_write_buffer=*/false, /*io_manager=*/nullptr);
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+
+        // As in Paimon Java, the data file is deleted although its rows were not read back, and
+        // the writer fails instead of committing without them or with them twice.
+        const std::string expected_error = fail_at == FailAt::kOpen   ? "open failed"
+                                           : fail_at == FailAt::kRead ? "read back failed"
+                                                                      : "check memory failed";
+        auto check_memory = [fail_at]() -> Status {
+            return fail_at == FailAt::kCheckMemory ? Status::IOError("check memory failed")
+                                                   : Status::OK();
+        };
+        ASSERT_NOK_WITH_MSG(writer->SwitchToSpillableBuffer(io_manager_, check_memory),
+                            expected_error);
+        ASSERT_TRUE(ListDataFileNames().empty());
+        ASSERT_NOK_WITH_MSG(writer->Write(CreateBatch(schema_, "[[3, 30]]")), expected_error);
+        ASSERT_NOK_WITH_MSG(writer->PrepareCommit(/*wait_compaction=*/true), expected_error);
+        std::vector<FileIOChannel::ID> channels = writer->GetWriteBuffer()->GetSpillChannels();
+        ASSERT_OK(writer->Close());
+        ASSERT_TRUE(ListDataFileNames().empty());
+        ASSERT_FALSE(AnySpillFileExists(channels));
+    }
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestRetryFailedReplayDoesNotDuplicateRows) {
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                               /*use_write_buffer=*/true, io_manager_);
+    const AppendWriteBuffer* buffer = writer->GetWriteBuffer();
+    ASSERT_NE(nullptr, buffer);
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10]]")));
+    ASSERT_OK(writer->FlushMemory());
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[2, 20]]")));
+    ASSERT_OK(writer->FlushMemory());
+    std::vector<FileIOChannel::ID> channels = buffer->GetSpillChannels();
+    ASSERT_EQ(2, channels.size());
+
+    // Hide the second spill file, so the replay fails after the rows of the first one were
+    // written to a data file.
+    std::shared_ptr<FileSystem> fs = tmp_dir_->GetFileSystem();
+    const std::string spill_path = channels[1].GetPath();
+    const std::string hidden_path = spill_path + ".hidden";
+    ASSERT_OK(fs->Rename(spill_path, hidden_path));
+    ASSERT_FALSE(writer->PrepareCommit(/*wait_compaction=*/true).ok());
+    // The partial data file is discarded and the buffer keeps every row for the retry.
+    ASSERT_TRUE(ListDataFileNames().empty());
+    ASSERT_TRUE(buffer->HasData());
+    ASSERT_EQ(2, buffer->GetSpillChannels().size());
+
+    ASSERT_OK(fs->Rename(hidden_path, spill_path));
+    ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+    const auto& new_files = inc.GetNewFilesIncrement().NewFiles();
+    ASSERT_EQ(1, new_files.size());
+    ASSERT_EQ(std::vector<int32_t>({1, 2}), ReadNewFileIds(inc));
+    ASSERT_EQ(std::vector<std::string>({new_files[0]->file_name}), ListDataFileNames());
+    ASSERT_FALSE(buffer->HasData());
+    ASSERT_FALSE(AnySpillFileExists(channels));
+    ASSERT_OK(writer->Close());
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestCloseDeletesSpillAndUncommittedDataFiles) {
+    for (bool sync_fails : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "sync_fails=" << sync_fails);
+        data_dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(data_dir_);
+        auto compact_manager = std::make_shared<FakeCompactManager>();
+        compact_manager_ = compact_manager;
+        // A buffer that cannot spill flushes the rows written so far as a data file of the
+        // pending commit, then the switch lets it spill.
+        auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                                   /*use_write_buffer=*/true, /*io_manager=*/nullptr);
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+        ASSERT_OK(writer->FlushMemory());
+        ASSERT_EQ(1, ListDataFileNames().size());
+        ASSERT_OK(writer->SwitchToSpillableBuffer(io_manager_, /*check_memory=*/nullptr));
+
+        ASSERT_OK(writer->Write(CreateBatch(schema_, "[[3, 30]]")));
+        ASSERT_OK(writer->FlushMemory());
+        std::vector<FileIOChannel::ID> channels = writer->GetWriteBuffer()->GetSpillChannels();
+        ASSERT_EQ(1, channels.size());
+        ASSERT_TRUE(AnySpillFileExists(channels));
+
+        // Closing without PrepareCommit() leaves neither the data file nor the spill file
+        // behind, even when the compaction sync fails.
+        if (sync_fails) {
+            compact_manager->queued_results.emplace_back(Status::IOError("sync failed"));
+            ASSERT_NOK_WITH_MSG(writer->Close(), "sync failed");
+        } else {
+            ASSERT_OK(writer->Close());
+        }
+        ASSERT_TRUE(ListDataFileNames().empty());
+        ASSERT_FALSE(AnySpillFileExists(channels));
+    }
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestFlushTracksDataFilesWhenCompactionSyncFails) {
+    auto compact_manager = std::make_shared<FakeCompactManager>();
+    compact_manager->queued_results.emplace_back(Status::IOError("sync failed"));
+    compact_manager_ = compact_manager;
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                               /*use_write_buffer=*/true, /*io_manager=*/nullptr);
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+
+    // The data file is closed and the buffer cleared before the compaction sync fails, so the
+    // retry must still commit the file.
+    ASSERT_NOK_WITH_MSG(writer->PrepareCommit(/*wait_compaction=*/true), "sync failed");
+    ASSERT_FALSE(writer->GetWriteBuffer()->HasData());
+    ASSERT_OK_AND_ASSIGN(CommitIncrement inc, writer->PrepareCommit(/*wait_compaction=*/true));
+    ASSERT_EQ(std::vector<int32_t>({1, 2}), ReadNewFileIds(inc));
+    ASSERT_OK(writer->Close());
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestRetryPrepareCommitAfterDataFileCloseFails) {
+    auto io_hook = IOHook::GetInstance();
+    for (bool use_write_buffer : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "use_write_buffer=" << use_write_buffer);
+        bool close_failed = false;
+        bool committed = false;
+        for (int64_t pos = 0; pos < 200 && !committed; ++pos) {
+            SCOPED_TRACE(::testing::Message() << "io error position=" << pos);
+            data_dir_ = UniqueTestDirectory::Create();
+            ASSERT_TRUE(data_dir_);
+            auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                                       use_write_buffer, /*io_manager=*/nullptr);
+            ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10], [2, 20]]")));
+
+            io_hook->Reset(pos, IOHook::Mode::RETURN_ERROR);
+            Result<CommitIncrement> inc = writer->PrepareCommit(/*wait_compaction=*/true);
+            io_hook->Clear();
+            if (inc.ok()) {
+                ASSERT_EQ(std::vector<int32_t>({1, 2}), ReadNewFileIds(inc.value()));
+                committed = true;
+            } else if (use_write_buffer) {
+                // The buffer keeps every row, so the retry commits them exactly once.
+                ASSERT_OK_AND_ASSIGN(CommitIncrement retry,
+                                     writer->PrepareCommit(/*wait_compaction=*/true));
+                ASSERT_EQ(std::vector<int32_t>({1, 2}), ReadNewFileIds(retry));
+                close_failed = true;
+            } else {
+                // The rows existed only in the discarded data file, so the retry fails instead
+                // of committing without them.
+                ASSERT_NOK_WITH_MSG(writer->PrepareCommit(/*wait_compaction=*/true),
+                                    "Append-only writer failed after accepting rows");
+                close_failed = true;
+            }
+            ASSERT_OK(writer->Close());
+        }
+        ASSERT_TRUE(close_failed);
+        ASSERT_TRUE(committed);
+    }
+}
+
+TEST_F(AppendOnlyWriterBufferTest, TestFailedSpillFailsWriter) {
+    auto writer = CreateWriter(CreateOptions({{Options::FILE_FORMAT, kFormat}}),
+                               /*use_write_buffer=*/true, io_manager_);
+    ASSERT_OK(writer->Write(CreateBatch(schema_, "[[1, 10]]")));
+    ASSERT_OK_AND_ASSIGN(std::string spill_dir, io_manager_->GetSpillDir());
+
+    // Creating the spill file fails although its directory exists. The batch was accepted
+    // before, so flushing again, retrying it or committing must fail rather than commit the row
+    // twice.
+    auto io_hook = IOHook::GetInstance();
+    io_hook->Reset(0, IOHook::Mode::RETURN_ERROR);
+    Status status = writer->FlushMemory();
+    io_hook->Clear();
+    ASSERT_NOK_WITH_MSG(status, "io hook triggered io error");
+    const std::string writer_failed = "Append-only writer failed after accepting rows";
+    ASSERT_NOK_WITH_MSG(writer->FlushMemory(), writer_failed);
+    ASSERT_NOK_WITH_MSG(writer->Write(CreateBatch(schema_, "[[1, 10]]")), writer_failed);
+    ASSERT_NOK_WITH_MSG(writer->PrepareCommit(/*wait_compaction=*/true), writer_failed);
+    ASSERT_OK(writer->Close());
+    ASSERT_TRUE(ListDataFileNames().empty());
+    std::vector<BasicFileStatus> spill_files;
+    ASSERT_OK(tmp_dir_->GetFileSystem()->ListDir(spill_dir, &spill_files));
+    ASSERT_TRUE(spill_files.empty());
 }
 
 /// Parameterized test class for shared-shredding tests, parameterized by file format.
@@ -1520,7 +2116,8 @@ TEST_P(AppendOnlyWriterShreddingTest, TestSharedShreddingMapFirstFileUsesConfigu
 
     auto writer = std::make_unique<AppendOnlyWriter>(
         options, /*schema_id=*/0, logical_schema, /*write_cols=*/std::nullopt,
-        /*max_sequence_number=*/-1, path_factory, compact_manager_, memory_pool_);
+        /*max_sequence_number=*/-1, path_factory, compact_manager_, /*use_write_buffer=*/false,
+        /*io_manager=*/nullptr, /*enable_multi_thread_spill=*/false, nullptr, memory_pool_);
 
     auto batch = CreateBatch(logical_schema, R"([
         [1, [["a", 10], ["b", 20], ["c", 30]]]

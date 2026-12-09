@@ -27,7 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include "arrow/c/abi.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/realtime/offset_range.h"
 #include "paimon/record_batch.h"
