@@ -50,6 +50,8 @@
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
+#include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/format/column_stats.h"
@@ -277,10 +279,17 @@ class VortexFileFormatTest : public ::testing::Test {
         return path;
     }
 
-    Result<std::unique_ptr<FileBatchReader>> CreateReader(const std::string& path,
-                                                          int32_t batch_size = 2) const {
+    Result<std::unique_ptr<FileBatchReader>> CreateReader(
+        const std::string& path, int32_t batch_size = 2,
+        std::optional<uint32_t> workers = std::nullopt) const {
+        std::shared_ptr<FileFormat> format = format_;
+        if (workers.has_value()) {
+            PAIMON_ASSIGN_OR_RAISE(
+                format, FileFormatFactory::Get("vortex",
+                                               {{kVortexWorkerThreads, std::to_string(*workers)}}));
+        }
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
-                               format_->CreateReaderBuilder(batch_size));
+                               format->CreateReaderBuilder(batch_size));
         builder->WithMemoryPool(pool_);
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, file_system_->Open(path));
         return builder->Build(input);
@@ -657,6 +666,26 @@ TEST_F(VortexFileFormatTest, WriteThenRead) {
 
     ASSERT_OK(WriteFile(path, schema, expected, /*batch_size=*/2));
     AssertReadWithBatchSizes(path, schema, expected, {1, 2, 3, 5, 8});
+}
+
+TEST_F(VortexFileFormatTest, WritersAndReadersShareRuntimeWorkersInSameProcess) {
+    const auto schema = ReaderTestSchema();
+    const std::shared_ptr<arrow::Array> data =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
+                                                  R"([[1,"one"],[2,null],[3,"three"]])")
+            .ValueOrDie();
+    uint32_t expected_workers = 8;
+    ASSERT_OK_AND_ASSIGN(format_,
+                         FileFormatFactory::Get(
+                             "vortex", {{kVortexWorkerThreads, std::to_string(expected_workers)}}));
+    const std::string path =
+        PathUtil::JoinPath(directory_->Str(), std::to_string(expected_workers));
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    ASSERT_EQ(expected_workers, vx_runtime_worker_count());
+
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", {{kVortexWorkerThreads, "0"}}));
+    AssertReadWithBatchSizes(path, schema, data, {2});
+    ASSERT_EQ(expected_workers, vx_runtime_worker_count());
 }
 
 TEST_F(VortexFileFormatTest, WriteEditionOption) {
@@ -1954,6 +1983,57 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
     ASSERT_NOK_WITH_MSG(reader->GetPreviousBatchFileRowId(0), "last Vortex batch was EOF");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> repeated_eof, ReadNextBatch(reader.get()));
     ASSERT_EQ(repeated_eof, nullptr);
+}
+
+TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    size_t expected_workers = vx_runtime_worker_count();
+    for (uint32_t workers : {0u, 6u, 2u}) {
+        SCOPED_TRACE(workers);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreateReader(path, /*batch_size=*/2, workers));
+        ASSERT_EQ(workers,
+                  checked_cast<const VortexFileBatchReader*>(reader.get())->prefetch_workers_);
+        ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema()));
+        ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> rows, CollectNativeRowIds(std::move(reader)));
+        expected_workers = std::max<size_t>(expected_workers, workers);
+        ASSERT_EQ(expected_workers, vx_runtime_worker_count());
+        ASSERT_EQ((std::vector<uint64_t>{0, 1, 2, 3, 4, 5}), rows);
+    }
+}
+
+TEST_F(VortexFileFormatTest, WorkerSettingsPreserveBatchesWithDeletionVector) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> zero_workers,
+                         CreateReader(path, /*batch_size=*/2, /*workers=*/0));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> default_workers, CreateReader(path));
+    const auto predicate = PredicateBuilder::GreaterThan(0, "id", FieldType::INT, Literal(0));
+    auto deleted = std::make_shared<BitmapDeletionVector>(RoaringBitmap32::From({3, 4}));
+    for (auto* reader : {&zero_workers, &default_workers}) {
+        ASSERT_OK(ConfigureReader(reader->get(), ReaderTestSchema(), predicate,
+                                  RoaringBitmap32::From({0, 1, 3, 4, 5})));
+        *reader = std::make_unique<ApplyDeletionVectorBatchReader>(std::move(*reader), deleted);
+    }
+    std::vector<uint64_t> surviving;
+    while (true) {
+        ASSERT_OK_AND_ASSIGN(auto expected, zero_workers->NextBatchWithBitmap());
+        ASSERT_OK_AND_ASSIGN(auto actual, default_workers->NextBatchWithBitmap());
+        ASSERT_EQ(BatchReader::IsEofBatch(expected), BatchReader::IsEofBatch(actual));
+        if (BatchReader::IsEofBatch(expected)) {
+            break;
+        }
+        auto import = [](BatchReader::ReadBatch& batch) {
+            return arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
+        };
+        ASSERT_TRUE(import(actual.first)->Equals(import(expected.first)));
+        ASSERT_EQ(actual.second, expected.second);
+        for (auto it = actual.second.Begin(); it != actual.second.End(); ++it) {
+            ASSERT_OK_AND_ASSIGN(uint64_t id, default_workers->GetPreviousBatchFileRowId(*it));
+            ASSERT_EQ(zero_workers->GetPreviousBatchFileRowId(*it).value(), id);
+            surviving.push_back(id);
+        }
+    }
+    ASSERT_EQ((std::vector<uint64_t>{1, 5}), surviving);
 }
 
 TEST_F(VortexFileFormatTest, CombinedSelectionAndFilterPreservePhysicalRowsAfterProjection) {

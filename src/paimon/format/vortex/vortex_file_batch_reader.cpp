@@ -227,13 +227,14 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
 }
 
 VortexFileBatchReader::VortexFileBatchReader(
-    const std::shared_ptr<InputStream>& input, int32_t batch_size,
+    const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
     std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
     VxDataSourcePtr data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
     uint64_t total_rows, const VortexPredicateOptions& predicate_options,
     const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : input_(input),
       batch_size_(batch_size),
+      prefetch_workers_(prefetch_workers),
       input_context_(std::move(input_context)),
       session_(std::move(session)),
       data_source_(std::move(data_source)),
@@ -247,7 +248,7 @@ VortexFileBatchReader::VortexFileBatchReader(
 Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
     const std::shared_ptr<InputStream>& input, int32_t batch_size,
     const VortexPredicateOptions& predicate_options,
-    const VortexIoCoalesceOptions& coalesce_options,
+    const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
     const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
     if (input == nullptr || arrow_pool == nullptr || batch_size <= 0) {
         return Status::Invalid(
@@ -284,9 +285,10 @@ Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
 
     // The scan is created lazily on first read (and re-created by SetReadSchema), since a Vortex
     // scan may be consumed only once.
-    return std::unique_ptr<VortexFileBatchReader>(new VortexFileBatchReader(
-        input, batch_size, std::move(input_context), std::move(session), std::move(data_source),
-        VxScanPtr(), file_schema, total_rows, predicate_options, arrow_pool));
+    return std::unique_ptr<VortexFileBatchReader>(
+        new VortexFileBatchReader(input, batch_size, prefetch_workers, std::move(input_context),
+                                  std::move(session), std::move(data_source), VxScanPtr(),
+                                  file_schema, total_rows, predicate_options, arrow_pool));
 }
 
 VortexFileBatchReader::~VortexFileBatchReader() {
@@ -352,9 +354,9 @@ Result<bool> VortexFileBatchReader::OpenNextPartitionStream() {
     }
     // Arrow stream export consumes the partition (even on error), so release ownership here.
     ::ArrowArrayStream stream{};
-    if (vx_partition_scan_arrow_with_batch_size(session_.get(), partition.release(),
-                                                static_cast<size_t>(batch_size_), &stream,
-                                                &error) != 0) {
+    if (vx_paimon_partition_scan_arrow(session_.get(), partition.release(),
+                                       static_cast<size_t>(batch_size_), prefetch_workers_, &stream,
+                                       &error) != 0) {
         return VortexFfiError("scan Vortex partition to Arrow", error);
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(current_reader_, arrow::ImportRecordBatchReader(&stream));
@@ -472,6 +474,7 @@ Status VortexFileBatchReader::SetReadSchema(
     current_batch_.reset();
     current_batch_offset_ = 0;
     scan_.reset();
+    input_context_->ClearCallbackStatus();
     row_position_.Reset();
     return Status::OK();
 }

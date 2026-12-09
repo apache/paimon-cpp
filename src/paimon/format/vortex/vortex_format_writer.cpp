@@ -160,7 +160,8 @@ VortexFormatWriter::VortexFormatWriter(std::shared_ptr<OutputStream> output,
 
 Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     const std::shared_ptr<OutputStream>& output, const std::shared_ptr<arrow::Schema>& schema,
-    const std::string& edition, const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    const std::string& edition, uint32_t worker_threads,
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
     if (output == nullptr || schema == nullptr || arrow_pool == nullptr) {
         return Status::Invalid("Vortex writer requires non-null output, schema and arrow pool");
     }
@@ -182,8 +183,9 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     VxDtypePtr dtype(vx_dtype_from_arrow_schema(session.get(), &ffi_schema, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("convert Arrow schema to Vortex dtype", error));
     auto output_context = std::make_shared<VortexOutputContext>(output);
-    vx_callback_sink* sink = vx_callback_sink_open(
-        session.get(), VortexOutputContext::MakeCallbacks(output_context), dtype.get(), &error);
+    vx_callback_sink* sink =
+        vx_callback_sink_open(session.get(), VortexOutputContext::MakeCallbacks(output_context),
+                              dtype.get(), worker_threads, &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
                                              output_context->GetCallbackStatus()));
     return std::unique_ptr<VortexFormatWriter>(new VortexFormatWriter(
