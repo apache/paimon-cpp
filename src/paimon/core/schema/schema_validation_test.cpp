@@ -826,10 +826,23 @@ TEST(SchemaValidationTest, TestRowTracking) {
     // such a table may also enable deletion vectors, which another engine issues and this one
     // only reads
     options.emplace(Options::DELETION_VECTORS_ENABLED, "true");
+    options.emplace(Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED, "false");
+    options.emplace(Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, "false");
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<TableSchema> deletion_vector_table_schema,
         TableSchema::Create(/*schema_id=*/0, schema, partition_keys, primary_keys, options));
     ASSERT_OK(SchemaValidation::ValidateTableSchema(*deletion_vector_table_schema));
+
+    for (const char* key : {Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED,
+                            Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED}) {
+        options[key] = "true";
+        ASSERT_OK_AND_ASSIGN(
+            table_schema,
+            TableSchema::Create(/*schema_id=*/0, schema, partition_keys, primary_keys, options));
+        ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*table_schema),
+                            std::string("only supports ") + key + "=false");
+        options[key] = "false";
+    }
 }
 
 TEST(SchemaValidationTest, TestContainerBlobRowTracking) {

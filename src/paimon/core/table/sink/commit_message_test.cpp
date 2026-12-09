@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <map>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -37,6 +38,8 @@
 #include "paimon/common/data/data_define.h"
 #include "paimon/common/utils/linked_hash_map.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/core/global_index/centroid_index_meta.h"
+#include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/index/deletion_vector_meta.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/io/compact_increment.h"
@@ -65,9 +68,117 @@ TEST(CommitMessageTest, TestCurrentVersion) {
     ASSERT_EQ(CommitMessageSerializer::CURRENT_VERSION, CommitMessage::CurrentVersion());
 }
 
+TEST(CommitMessageTest, TestCentroidRouterVersion14GeneratedByJava) {
+    auto pool = GetDefaultPool();
+    LocalFileSystem fs;
+    std::string bytes;
+    ASSERT_OK(fs.ReadFile(
+        PathUtil::JoinPath(
+            GetDataDir(),
+            "parquet/centroid_vector.db/centroid_vector/commit_messages/commit_messages-01"),
+        &bytes));
+    ASSERT_OK_AND_ASSIGN(
+        auto message, CommitMessage::Deserialize(/*version=*/14, bytes.data(), bytes.size(), pool));
+    auto router = std::dynamic_pointer_cast<CommitMessageImpl>(message);
+    ASSERT_TRUE(router);
+    ASSERT_EQ(router->CheckFromSnapshot(), 1);
+    const auto& files = router->GetNewFilesIncrement().NewIndexFiles();
+    ASSERT_EQ(files.size(), 1u);
+    const auto& file = files.front();
+    ASSERT_EQ(file->IndexType(), "lumina");
+    const auto& meta = file->GetGlobalIndexMeta();
+    ASSERT_TRUE(meta && meta->index_meta && meta->source_meta);
+    ASSERT_EQ(meta->index_field_id, 2);
+    ASSERT_EQ(meta->row_range_start, 0);
+    ASSERT_EQ(meta->row_range_end, 7);
+    ASSERT_TRUE(CentroidIndexMeta::IsWrapped(meta->index_meta));
+    ASSERT_EQ(CentroidIndexMeta::kHeaderSize, 30u);
+    ASSERT_OK_AND_ASSIGN(auto descriptor, CentroidIndexMeta::File(*meta->index_meta));
+    ASSERT_EQ(descriptor.role, CentroidIndexMeta::kRouter);
+    ASSERT_EQ(descriptor.count_or_id, 4);
+    ASSERT_EQ(descriptor.row_id_offset, 0);
+    ASSERT_EQ(descriptor.row_range_size, 0);
+    ASSERT_EQ(descriptor.payload, "l2");
+
+    ASSERT_OK_AND_ASSIGN(auto source, DataEvolutionIndexSourceMeta::FromIndexFile(*file));
+    ASSERT_EQ(source.ScanSnapshotId(), 1);
+    ASSERT_EQ(source.SourceSchemaId(), 0);
+    ASSERT_OK_AND_ASSIGN(auto encoded_source, source.Serialize(pool));
+    ASSERT_EQ(*encoded_source, *meta->source_meta);
+
+    ASSERT_OK_AND_ASSIGN(auto encoded, CommitMessage::Serialize(message, pool));
+    ASSERT_EQ(encoded, bytes);
+
+    ASSERT_OK_AND_ASSIGN(auto updated, message->WithCheckFromSnapshot(42));
+    ASSERT_OK_AND_ASSIGN(auto updated_bytes, CommitMessage::Serialize(updated, pool));
+    ASSERT_OK_AND_ASSIGN(auto restored, CommitMessage::Deserialize(14, updated_bytes.data(),
+                                                                   updated_bytes.size(), pool));
+    auto copy = std::dynamic_pointer_cast<CommitMessageImpl>(restored);
+    ASSERT_TRUE(copy);
+    ASSERT_EQ(copy->CheckFromSnapshot(), 42);
+    ASSERT_EQ(copy->GetNewFilesIncrement(), router->GetNewFilesIncrement());
+    ASSERT_EQ(copy->GetCompactIncrement(), router->GetCompactIncrement());
+    ASSERT_EQ(router->CheckFromSnapshot(), 1);
+}
+
+TEST(CommitMessageTest, TestCentroidMessageListVersion14GeneratedByJava) {
+    // Java serializeList: the fixture router, a shard with legacy DEIX V1, then a bitmap.
+    auto pool = GetDefaultPool();
+    LocalFileSystem fs;
+    std::string bytes;
+    ASSERT_OK(fs.ReadFile(
+        PathUtil::JoinPath(GetDataDir(), "compatibility/commit_message/commit_message-list-v14"),
+        &bytes));
+    ASSERT_OK_AND_ASSIGN(auto messages, CommitMessage::DeserializeList(
+                                            /*version=*/14, bytes.data(), bytes.size(), pool));
+    ASSERT_EQ(messages.size(), 3u);
+    const std::vector<std::optional<int64_t>> snapshots = {1, std::nullopt, 0};
+    std::vector<std::shared_ptr<IndexFileMeta>> files;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        SCOPED_TRACE(i);
+        auto message = std::dynamic_pointer_cast<CommitMessageImpl>(messages[i]);
+        ASSERT_TRUE(message);
+        ASSERT_EQ(message->CheckFromSnapshot(), snapshots[i]);
+        const auto& indexes = message->GetNewFilesIncrement().NewIndexFiles();
+        ASSERT_EQ(indexes.size(), 1u);
+        const auto& meta = indexes.front()->GetGlobalIndexMeta();
+        ASSERT_TRUE(meta && meta->index_meta);
+        files.push_back(indexes.front());
+    }
+    ASSERT_OK_AND_ASSIGN(auto encoded, CommitMessage::SerializeList(messages, pool));
+    ASSERT_EQ(encoded, bytes);
+
+    ASSERT_OK_AND_ASSIGN(auto legacy, DataEvolutionIndexSourceMeta::FromIndexFile(*files[1]));
+    ASSERT_EQ(legacy.ScanSnapshotId(), 3);
+    ASSERT_EQ(legacy.SourceSchemaId(), DataEvolutionIndexSourceMeta::kUnknownSchemaId);
+    const auto& java_shard = files[1]->GetGlobalIndexMeta()->index_meta;
+    ASSERT_OK_AND_ASSIGN(auto shard, CentroidIndexMeta::File(*java_shard));
+    ASSERT_EQ(shard.role, CentroidIndexMeta::kShard);
+    ASSERT_EQ(shard.count_or_id, 3);
+    ASSERT_EQ(shard.row_id_offset, 8);
+    ASSERT_EQ(shard.row_range_size, 3);
+    ASSERT_EQ(shard.payload, std::string_view("\x01\0\x02", 3));
+    GlobalIndexIOMeta file("shard.index", 64, 2, java_shard);
+    auto raw = shard.Unwrap(file, pool.get());
+    ASSERT_TRUE(raw.metadata);
+    ASSERT_EQ(std::string_view(raw.metadata->data(), raw.metadata->size()), shard.payload);
+    ASSERT_OK_AND_ASSIGN(auto wrapped, CentroidIndexMeta::Shard(raw, 3, 8, 3, pool));
+    ASSERT_TRUE(wrapped.metadata);
+    ASSERT_EQ(*wrapped.metadata, *java_shard);
+
+    ASSERT_OK_AND_ASSIGN(auto bitmap,
+                         CentroidIndexMeta::File(*files[2]->GetGlobalIndexMeta()->index_meta));
+    ASSERT_EQ(bitmap.role, CentroidIndexMeta::kBitmap);
+    ASSERT_EQ(bitmap.count_or_id, 1);
+    ASSERT_EQ(bitmap.row_id_offset, 8);
+    ASSERT_EQ(bitmap.row_range_size, 3);
+    ASSERT_EQ(bitmap.payload, std::string_view("\x04\0\x05", 3));
+}
+
 TEST(CommitMessageTest, TestDeserializeVersion13GeneratedByJava) {
     // Generated by CommitMessageSerializer::serialize from Apache Paimon Java master.
-    std::string data_path = paimon::test::GetDataDir() + "/compatibility/commit_message-v13";
+    std::string data_path =
+        paimon::test::GetDataDir() + "/compatibility/commit_message/commit_message-v13";
     auto file_system = std::make_shared<LocalFileSystem>();
     auto buffer_length = file_system->GetFileStatus(data_path).value().GetLen();
     ASSERT_GT(buffer_length, 0);
@@ -78,11 +189,12 @@ TEST(CommitMessageTest, TestDeserializeVersion13GeneratedByJava) {
     ASSERT_OK(in_stream->Close());
 
     auto pool = GetDefaultPool();
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CommitMessage> result,
-                         CommitMessage::Deserialize(CommitMessage::CurrentVersion(), buffer.data(),
-                                                    buffer.size(), pool));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<CommitMessage> result,
+        CommitMessage::Deserialize(/*version=*/13, buffer.data(), buffer.size(), pool));
     auto result_message = std::dynamic_pointer_cast<CommitMessageImpl>(result);
     ASSERT_NE(result_message, nullptr);
+    ASSERT_FALSE(result_message->CheckFromSnapshot().has_value());
     ASSERT_EQ(result_message->Partition(),
               BinaryRowGenerator::GenerateRow({std::string("aaaaa")}, pool.get()));
     ASSERT_EQ(result_message->Bucket(), 20);
@@ -100,7 +212,8 @@ TEST(CommitMessageTest, TestDeserializeVersion13GeneratedByJava) {
               (std::vector<int64_t>{15, 100, 150, 200}));
 
     ASSERT_OK_AND_ASSIGN(std::string serialized_bytes, CommitMessage::Serialize(result, pool));
-    ASSERT_EQ(serialized_bytes, std::string(buffer.data(), buffer.size()));
+    // V14 appends a false presence flag for the absent checkFromSnapshot.
+    ASSERT_EQ(serialized_bytes, std::string(buffer.data(), buffer.size()) + '\0');
 }
 
 TEST(CommitMessageTest, TestCompatibleWithVersion12) {

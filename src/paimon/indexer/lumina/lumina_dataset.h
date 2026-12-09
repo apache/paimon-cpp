@@ -33,7 +33,7 @@ class LuminaDataset final : public ::lumina::api::Dataset {
  public:
     LuminaDataset(int64_t element_count, uint32_t dimension,
                   const std::vector<std::shared_ptr<arrow::FloatArray>>& arrays,
-                  const std::vector<int64_t>& start_ids);
+                  const std::vector<std::vector<int64_t>>& segment_ids);
 
     uint32_t Dim() const noexcept override;
 
@@ -47,7 +47,7 @@ class LuminaDataset final : public ::lumina::api::Dataset {
     int64_t element_count_;
     uint32_t dimension_;
     std::vector<std::shared_ptr<arrow::FloatArray>> arrays_;
-    std::vector<int64_t> start_ids_;
+    const std::vector<std::vector<int64_t>>& segment_ids_;
     size_t cursor_ = 0;
 };
 
@@ -57,7 +57,7 @@ class LuminaDatasetWithTag final : public ::lumina::extensions::experimental::Da
 
     LuminaDatasetWithTag(int64_t element_count, uint32_t dimension,
                          const std::vector<std::shared_ptr<arrow::FloatArray>>& arrays,
-                         const std::vector<int64_t>& start_ids,
+                         const std::vector<std::vector<int64_t>>& segment_ids,
                          const std::vector<std::vector<TagDimensionData>>& tag_data);
 
     uint32_t Dim() const noexcept override;
@@ -72,7 +72,7 @@ class LuminaDatasetWithTag final : public ::lumina::extensions::experimental::Da
     int64_t element_count_;
     uint32_t dimension_;
     std::vector<std::shared_ptr<arrow::FloatArray>> arrays_;
-    std::vector<int64_t> start_ids_;
+    const std::vector<std::vector<int64_t>>& segment_ids_;
     std::vector<std::vector<TagDimensionData>> tag_data_;
     size_t cursor_ = 0;
 };

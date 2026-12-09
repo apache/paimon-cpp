@@ -179,6 +179,8 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_FALSE(core_options.RowTrackingEnabled());
     ASSERT_TRUE(core_options.RowTrackingPartitionGroupOnCommit());
     ASSERT_FALSE(core_options.DataEvolutionEnabled());
+    ASSERT_FALSE(core_options.DataEvolutionNestedFieldEnabled());
+    ASSERT_FALSE(core_options.DataEvolutionWriteColsOptimizationEnabled());
     ASSERT_TRUE(core_options.GetBlobFields().empty());
     ASSERT_TRUE(core_options.GetBlobDescriptorFields().empty());
     ASSERT_TRUE(core_options.GetBlobViewFields().empty());
@@ -314,6 +316,8 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::ROW_TRACKING_ENABLED, "true"},
         {Options::ROW_TRACKING_PARTITION_GROUP_ON_COMMIT, "false"},
         {Options::DATA_EVOLUTION_ENABLED, "true"},
+        {Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED, "true"},
+        {Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, "true"},
         {Options::BLOB_FIELD, "blob1,blob2"},
         {Options::BLOB_DESCRIPTOR_FIELD, "blob3,blob4"},
         {Options::BLOB_AS_DESCRIPTOR, "true"},
@@ -492,6 +496,8 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_TRUE(core_options.RowTrackingEnabled());
     ASSERT_FALSE(core_options.RowTrackingPartitionGroupOnCommit());
     ASSERT_TRUE(core_options.DataEvolutionEnabled());
+    ASSERT_TRUE(core_options.DataEvolutionNestedFieldEnabled());
+    ASSERT_TRUE(core_options.DataEvolutionWriteColsOptimizationEnabled());
     ASSERT_EQ(core_options.GetBlobFields(), std::vector<std::string>({"blob1", "blob2"}));
     ASSERT_EQ(core_options.GetBlobDescriptorFields(), std::vector<std::string>({"blob3", "blob4"}));
     ASSERT_FALSE(core_options.BlobSplitByFileSize());

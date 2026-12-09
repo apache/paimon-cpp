@@ -60,6 +60,7 @@ class ManifestEntryChanges {
         const std::vector<IndexManifestEntry>& index_file_changes);
 
  public:
+    std::optional<int64_t> check_from_snapshot;
     std::vector<ManifestEntry> append_table_files;
     std::vector<ManifestEntry> append_changelog;
     std::vector<IndexManifestEntry> append_index_files;

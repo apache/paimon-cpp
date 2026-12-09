@@ -159,13 +159,6 @@ Result<bool> FormatTableFileStoreCommit::RollbackToAsLatest(int64_t target_snaps
     return UnsupportedFormatTableOperation("there is no snapshot to roll back to");
 }
 
-FileStoreCommit& FormatTableFileStoreCommit::RowIdCheckConflict(
-    std::optional<int64_t> row_id_check_from_snapshot) {
-    // The interface returns a reference and cannot report a refusal, so this is the one call that
-    // has to be a no-op. A format table records no row ids, so there is no conflict to check.
-    return *this;
-}
-
 std::shared_ptr<Metrics> FormatTableFileStoreCommit::GetCommitMetrics() const {
     // Empty rather than null, as on the write side's `GetMetrics()`.
     return std::make_shared<MetricsImpl>();

@@ -1526,6 +1526,64 @@ TEST_F(LuminaGlobalIndexTest, TestWriteWithNullAndFilter) {
     }
 }
 
+TEST_F(LuminaGlobalIndexTest, RejectInvalidVectorDimensionAndRowIds) {
+    auto root = paimon::test::UniqueTestDirectory::Create();
+    ASSERT_TRUE(root);
+    auto files = std::make_shared<GlobalIndexFileManager>(
+        fs_, std::make_shared<FakeIndexPathFactory>(root->Str()), nullptr);
+    LuminaGlobalIndex index(options_);
+    auto wrong_dimension =
+        arrow::struct_({arrow::field("f0", arrow::fixed_size_list(arrow::float32(), 3))});
+    ASSERT_NOK_WITH_MSG(
+        index.CreateWriter("f0", CreateArrowSchema(wrong_dimension).get(), files, pool_),
+        "dimension differs");
+    ASSERT_OK_AND_ASSIGN(
+        auto writer, index.CreateWriter("f0", CreateArrowSchema(data_type_).get(), files, pool_));
+    ArrowArray batch;
+    ASSERT_TRUE(arrow::ExportArray(*array_, &batch).ok());
+    ASSERT_NOK_WITH_MSG(writer->AddBatch(&batch, {0, 1, 2}), "length");
+    ASSERT_TRUE(arrow::ExportArray(*array_, &batch).ok());
+    ASSERT_NOK_WITH_MSG(writer->AddBatch(&batch, {0, -1, 2, 3}), "negative Lumina vector ID");
+}
+
+TEST_F(LuminaGlobalIndexTest, SparseRowIdsAcrossSlicedBatches) {
+    for (const auto& type :
+         {arrow::list(arrow::float32()), arrow::fixed_size_list(arrow::float32(), 4)}) {
+        SCOPED_TRACE(type->ToString());
+        auto root = paimon::test::UniqueTestDirectory::Create();
+        ASSERT_TRUE(root);
+        auto struct_type = arrow::struct_({arrow::field("f0", type)});
+        auto array = arrow::ipc::internal::json::ArrayFromJSON(struct_type, R"([
+            [[9,9,9,9]], [[0,0,0,0]], [null], [[1,0,1,0]], [[1,1,1,1]], [[0,1,0,1]]
+        ])")
+                         .ValueOrDie();
+        auto files = std::make_shared<GlobalIndexFileManager>(
+            fs_, std::make_shared<FakeIndexPathFactory>(root->Str()), nullptr);
+        LuminaGlobalIndex index(options_);
+        ASSERT_OK_AND_ASSIGN(
+            auto writer,
+            index.CreateWriter("f0", CreateArrowSchema(struct_type).get(), files, pool_));
+        ArrowArray batch;
+        ASSERT_TRUE(arrow::ExportArray(*array->Slice(1, 3), &batch).ok());
+        ASSERT_OK(writer->AddBatch(&batch, {41, 9, 17}));
+        ASSERT_TRUE(arrow::ExportArray(*array->Slice(4, 2), &batch).ok());
+        ASSERT_OK(writer->AddBatch(&batch, {83, 2}));
+        ASSERT_OK_AND_ASSIGN(auto metas, writer->Finish());
+        ASSERT_EQ(metas.size(), 1u);
+        ASSERT_OK_AND_ASSIGN(auto reader, CreateGlobalIndexReader(root->Str(), struct_type,
+                                                                  options_, metas.front()));
+        ASSERT_OK_AND_ASSIGN(auto result,
+                             reader->VisitVectorSearch(std::make_shared<VectorSearch>(
+                                 "f0", 5, query_, nullptr, nullptr, std::nullopt, options_)));
+        CheckResult(result, {83, 2, 17, 41}, {0.01f, 2.01f, 2.21f, 4.21f});
+        auto filter = [](int64_t id) { return id == 17 || id == 41; };
+        ASSERT_OK_AND_ASSIGN(auto filtered,
+                             reader->VisitVectorSearch(std::make_shared<VectorSearch>(
+                                 "f0", 1, query_, filter, nullptr, std::nullopt, options_)));
+        CheckResult(filtered, {17}, {2.21f});
+    }
+}
+
 TEST_F(LuminaGlobalIndexTest, TestWriteWithNullAcrossMultipleBatches) {
     auto test_root_dir = paimon::test::UniqueTestDirectory::Create();
     ASSERT_TRUE(test_root_dir);

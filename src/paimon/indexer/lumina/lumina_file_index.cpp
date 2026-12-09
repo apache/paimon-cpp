@@ -20,6 +20,7 @@
 
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <utility>
 
 #include "arrow/c/bridge.h"
@@ -102,8 +103,10 @@ Status LuminaFileIndexWriter::AddBatch(::ArrowArray* batch) {
         return Status::Invalid("Lumina File Index field must be a list array");
     }
 
+    std::vector<int64_t> relative_row_ids(array->length());
+    std::iota(relative_row_ids.begin(), relative_row_ids.end(), row_count_);
     PAIMON_RETURN_NOT_OK(accumulator_.AddBatch(struct_array, vectors, index_info_.dimension,
-                                               tag_fields_, row_count_));
+                                               tag_fields_, relative_row_ids));
     row_count_ += array->length();
     return Status::OK();
 }

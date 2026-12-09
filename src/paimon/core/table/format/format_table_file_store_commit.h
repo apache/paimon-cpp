@@ -41,8 +41,7 @@ class Metrics;
 /// `FormatTable.newBatchWriteBuilder()`.
 ///
 /// Most of `FileStoreCommit` is about snapshots and manifests, which a format table keeps none
-/// of, so each such call is refused rather than quietly doing nothing. `RowIdCheckConflict()` is
-/// the exception, returning a reference with no way to report one.
+/// of, so each such call is refused.
 class FormatTableFileStoreCommit : public FileStoreCommit {
  public:
     static Result<std::unique_ptr<FormatTableFileStoreCommit>> Create(
@@ -83,8 +82,6 @@ class FormatTableFileStoreCommit : public FileStoreCommit {
     Status TruncateTable(int64_t commit_identifier) override;
 
     Result<bool> RollbackToAsLatest(int64_t target_snapshot_id) override;
-
-    FileStoreCommit& RowIdCheckConflict(std::optional<int64_t> row_id_check_from_snapshot) override;
 
     std::shared_ptr<Metrics> GetCommitMetrics() const override;
 

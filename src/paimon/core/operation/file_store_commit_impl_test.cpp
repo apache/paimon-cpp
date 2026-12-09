@@ -49,6 +49,7 @@
 #include "paimon/core/catalog/commit_table_request.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
+#include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/index/deletion_vector_meta.h"
 #include "paimon/core/index/global_index_meta.h"
 #include "paimon/core/index/index_file_meta.h"
@@ -330,6 +331,21 @@ class FileStoreCommitImplTest : public testing::Test {
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> competitor,
                              FileStoreCommit::Create(std::move(context)));
         ASSERT_OK(competitor->Commit(CommitMessagesOfRound(round), commit_identifier));
+    }
+
+    Result<Snapshot> MakeHistorySnapshot(int64_t id, const Snapshot::CommitKind& kind,
+                                         const std::vector<ManifestEntry>& entries,
+                                         FileStoreCommitImpl* impl) {
+        PAIMON_ASSIGN_OR_RAISE(std::vector<ManifestFileMeta> manifests,
+                               impl->manifest_file_->Write(entries));
+        std::pair<std::string, int64_t> delta_list;
+        PAIMON_ASSIGN_OR_RAISE(delta_list, impl->manifest_list_->Write(manifests));
+        return Snapshot(id, /*schema_id=*/0, /*base_manifest_list=*/"", std::nullopt,
+                        delta_list.first, delta_list.second, std::nullopt, std::nullopt,
+                        std::nullopt, "history-writer", id, kind, /*time_millis=*/0,
+                        /*total_record_count=*/100,
+                        /*delta_record_count=*/0, std::nullopt, std::nullopt, std::nullopt,
+                        std::nullopt, /*next_row_id=*/100);
     }
 
     struct CatalogCommitSpec {
@@ -1855,10 +1871,67 @@ TEST_F(FileStoreCommitImplTest, TestCommitRefusesARowIdCheckMissingItsSchema) {
 
     spec.append_commit_check_conflict = true;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> second_commit, CreateCatalogCommit(spec));
-    second_commit->RowIdCheckConflict(1);
-    ASSERT_NOK_WITH_MSG(second_commit->Commit({CreateRowIdCommitMessage("row-id-data", 0, 1)}, 2),
-                        "schema 1 is not there");
+    ASSERT_OK_AND_ASSIGN(auto message,
+                         CreateRowIdCommitMessage("row-id-data", 0, 1)->WithCheckFromSnapshot(1));
+    ASSERT_NOK_WITH_MSG(second_commit->Commit({message}, 2), "schema 1 is not there");
     ASSERT_EQ(catalog->AcceptedSnapshots().size(), 1u);
+}
+
+TEST_F(FileStoreCommitImplTest, TestMessageBaselineValidation) {
+    auto catalog = CreateCatalog();
+    catalog->CheckBaseSnapshotUuid();
+    CatalogCommitSpec spec;
+    spec.catalog = catalog;
+    spec.options = {{Options::DATA_EVOLUTION_ENABLED, "true"},
+                    {Options::ROW_TRACKING_ENABLED, "true"}};
+    ASSERT_OK_AND_ASSIGN(auto commit, CreateCatalogCommit(spec));
+    ASSERT_OK(commit->Commit({CreateRowIdCommitMessage("base-first", std::nullopt),
+                              CreateRowIdCommitMessage("base-second", std::nullopt)},
+                             1));
+    ASSERT_EQ(catalog->AcceptedSnapshots().size(), 1u);
+    ASSERT_EQ(catalog->AcceptedSnapshots().back().NextRowId(), 20);
+
+    auto first = CreateRowIdCommitMessage("first", 0);
+    auto second = CreateRowIdCommitMessage("second", 10);
+    ASSERT_OK_AND_ASSIGN(auto negative, first->WithCheckFromSnapshot(-1));
+    ASSERT_NOK_WITH_MSG(commit->Commit({negative}, 2), "Invalid row-id check snapshot: -1");
+    ASSERT_OK_AND_ASSIGN(auto tagged, first->WithCheckFromSnapshot(1));
+    ASSERT_OK_AND_ASSIGN(auto different, second->WithCheckFromSnapshot(2));
+    ASSERT_NOK_WITH_MSG(commit->Commit({tagged, different}, 2), "different row-id check snapshots");
+    ASSERT_NOK_WITH_MSG(commit->Commit({tagged, second}, 2), "missing its check-from snapshot");
+    ASSERT_NOK_WITH_MSG(commit->Commit({second, tagged}, 2), "missing its check-from snapshot");
+
+    ASSERT_OK_AND_ASSIGN(auto same, second->WithCheckFromSnapshot(1));
+    auto append = CreateRowIdCommitMessage("append", std::nullopt);
+    ASSERT_OK(commit->Commit({tagged, same, append}, 2));
+    ASSERT_EQ(catalog->AcceptedSnapshots().size(), 2u);
+    ASSERT_EQ(catalog->AcceptedSnapshots().back().NextRowId(), 30);
+}
+
+TEST_F(FileStoreCommitImplTest, TestMessageBaselineClearedAfterCommit) {
+    auto catalog = CreateCatalogServingSchemaId(7);
+    catalog->CheckBaseSnapshotUuid();
+    CatalogCommitSpec spec;
+    spec.catalog = catalog;
+    spec.options = {{Options::DATA_EVOLUTION_ENABLED, "true"},
+                    {Options::ROW_TRACKING_ENABLED, "true"}};
+    ASSERT_OK_AND_ASSIGN(auto commit, CreateCatalogCommit(spec));
+    auto* impl = dynamic_cast<FileStoreCommitImpl*>(commit.get());
+    ASSERT_TRUE(impl);
+    ASSERT_OK(commit->Commit({CreateRowIdCommitMessage("base", std::nullopt)}, 1));
+    ASSERT_OK_AND_ASSIGN(auto update,
+                         CreateRowIdCommitMessage("update", 0)->WithCheckFromSnapshot(1));
+    ASSERT_OK(commit->Commit({update}, 2));
+    ASSERT_FALSE(impl->conflict_detection_.HasRowIdCheckFromSnapshot());
+    ASSERT_OK(commit->Commit({CreateRowIdCommitMessage("after-success", std::nullopt)}, 3));
+
+    // Fail after the baseline has been installed, while loading the missing snapshot.
+    ASSERT_OK_AND_ASSIGN(auto invalid,
+                         CreateRowIdCommitMessage("invalid", 0)->WithCheckFromSnapshot(99));
+    ASSERT_NOK_WITH_MSG(commit->Commit({invalid}, 4), "snapshot-99");
+    ASSERT_FALSE(impl->conflict_detection_.HasRowIdCheckFromSnapshot());
+    ASSERT_OK(commit->Commit({CreateRowIdCommitMessage("after-failure", std::nullopt)}, 5));
+    ASSERT_EQ(catalog->AcceptedSnapshots().size(), 4u);
 }
 
 TEST_F(FileStoreCommitImplTest, TestRowIdChecksUseCatalogLatestAndPublishedHistory) {
@@ -1878,16 +1951,18 @@ TEST_F(FileStoreCommitImplTest, TestRowIdChecksUseCatalogLatestAndPublishedHisto
 
     spec.append_commit_check_conflict = true;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> second_commit, CreateCatalogCommit(spec));
-    second_commit->RowIdCheckConflict(1);
-    ASSERT_OK(second_commit->Commit({CreateRowIdCommitMessage("first-update", 0)}, 2));
+    ASSERT_OK_AND_ASSIGN(auto first_update,
+                         CreateRowIdCommitMessage("first-update", 0)->WithCheckFromSnapshot(1));
+    ASSERT_OK(second_commit->Commit({first_update}, 2));
     ASSERT_EQ(catalog->AcceptedSnapshots().size(), 2u);
     ASSERT_EQ(catalog->AcceptedSnapshots().back().SchemaId(), 7);
 
     spec.commit_user = "concurrent-writer";
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> concurrent_commit,
                          CreateCatalogCommit(spec));
-    concurrent_commit->RowIdCheckConflict(1);
-    auto concurrent_message = CreateRowIdCommitMessage("concurrent-update", 0);
+    ASSERT_OK_AND_ASSIGN(
+        auto concurrent_message,
+        CreateRowIdCommitMessage("concurrent-update", 0)->WithCheckFromSnapshot(1));
     ASSERT_NOK_WITH_MSG(concurrent_commit->Commit({concurrent_message}, 3), "snapshot-1");
     ASSERT_OK_AND_ASSIGN(std::string first_snapshot_json,
                          catalog->AcceptedSnapshots().front().ToJsonString());
@@ -1921,19 +1996,6 @@ TEST_F(FileStoreCommitImplTest, TestRowIdConflictChecksSnapshotBoundsAndHistory)
     const ManifestEntry update = make_entry("update", FileKind::Add(), 0, "f2");
     ASSERT_OK_AND_ASSIGN(auto checker, RowIdColumnConflictChecker::FromDataFiles(
                                            impl->schema_manager_, {update.File()}));
-    auto make_snapshot = [&](int64_t id, const Snapshot::CommitKind& kind,
-                             const std::vector<ManifestEntry>& entries) -> Result<Snapshot> {
-        PAIMON_ASSIGN_OR_RAISE(std::vector<ManifestFileMeta> manifests,
-                               impl->manifest_file_->Write(entries));
-        std::pair<std::string, int64_t> delta_list;
-        PAIMON_ASSIGN_OR_RAISE(delta_list, impl->manifest_list_->Write(manifests));
-        return Snapshot(id, /*schema_id=*/0, /*base_manifest_list=*/"", std::nullopt,
-                        delta_list.first, delta_list.second, std::nullopt, std::nullopt,
-                        std::nullopt, "history-writer", id, kind, /*time_millis=*/0,
-                        /*total_record_count=*/100,
-                        /*delta_record_count=*/0, std::nullopt, std::nullopt, std::nullopt,
-                        std::nullopt, /*next_row_id=*/100);
-    };
     std::vector<ManifestEntry> history = {
         make_entry("deleted", FileKind::Delete(), 0, "f2"),
         make_entry("untracked", FileKind::Add(), std::nullopt, "f2"),
@@ -1942,9 +2004,9 @@ TEST_F(FileStoreCommitImplTest, TestRowIdConflictChecksSnapshotBoundsAndHistory)
     for (int64_t id : {-1, 1, 2}) {
         ASSERT_OK_AND_ASSIGN(
             Snapshot snapshot,
-            make_snapshot(
+            MakeHistorySnapshot(
                 id, id == 2 ? Snapshot::CommitKind::Compact() : Snapshot::CommitKind::Append(),
-                id == 1 ? history : std::vector<ManifestEntry>{}));
+                id == 1 ? history : std::vector<ManifestEntry>{}, impl));
         ASSERT_OK_AND_ASSIGN(std::string json, snapshot.ToJsonString());
         ASSERT_OK(file_system_->AtomicStore(impl->snapshot_manager_->SnapshotPath(id), json));
     }
@@ -1952,26 +2014,105 @@ TEST_F(FileStoreCommitImplTest, TestRowIdConflictChecksSnapshotBoundsAndHistory)
         SCOPED_TRACE(conflicts);
         ASSERT_OK_AND_ASSIGN(
             Snapshot latest,
-            make_snapshot(3, Snapshot::CommitKind::Append(),
-                          {make_entry("latest", FileKind::Add(), 0, conflicts ? "f2" : "f3")}));
+            MakeHistorySnapshot(3, Snapshot::CommitKind::Append(),
+                                {make_entry("latest", FileKind::Add(), 0, conflicts ? "f2" : "f3")},
+                                impl));
         for (int64_t from_snapshot : {-1, 1}) {
             SCOPED_TRACE(from_snapshot);
-            detection.SetRowIdCheckFromSnapshot(from_snapshot);
+            auto baseline_guard = detection.UseMessageBaseline(from_snapshot);
             Status status = detection.CheckForRowIdFromSnapshot(latest, {update}, {}, checker);
-            if (conflicts) {
+            // Snapshot 1 deleted the same rows and column as the pending update.
+            if (from_snapshot < 1 || conflicts) {
                 ASSERT_NOK_WITH_MSG(status, "updating the same file");
             } else {
                 ASSERT_OK(status);
             }
         }
-        for (int64_t from_snapshot : {3, 4}) {
-            detection.SetRowIdCheckFromSnapshot(from_snapshot);
+        {
+            auto baseline_guard = detection.UseMessageBaseline(3);
             ASSERT_OK(detection.CheckForRowIdFromSnapshot(latest, {update}, {}, checker));
         }
-        detection.SetRowIdCheckFromSnapshot(1);
+        {
+            auto baseline_guard = detection.UseMessageBaseline(4);
+            ASSERT_NOK_WITH_MSG(detection.CheckForRowIdFromSnapshot(latest, {update}, {}, checker),
+                                "snapshot-4");
+        }
+        auto baseline_guard = detection.UseMessageBaseline(1);
         ASSERT_OK(detection.CheckForRowIdFromSnapshot(latest, {}, {}, checker));
         ASSERT_OK(detection.CheckForRowIdFromSnapshot(latest, {update}, {}, std::nullopt));
     }
+}
+
+TEST_F(FileStoreCommitImplTest, TestCentroidSourceChanges) {
+    CatalogCommitSpec spec;
+    spec.catalog = CreateCatalog();
+    spec.options = {{Options::DATA_EVOLUTION_ENABLED, "true"},
+                    {Options::ROW_TRACKING_ENABLED, "true"}};
+    ASSERT_OK_AND_ASSIGN(auto commit, CreateCatalogCommit(spec));
+    auto* impl = dynamic_cast<FileStoreCommitImpl*>(commit.get());
+    ASSERT_TRUE(impl);
+    auto& detection = impl->conflict_detection_;
+    const BinaryRow partition = CreateIntRow(10);
+    ASSERT_OK_AND_ASSIGN(auto source, DataEvolutionIndexSourceMeta::Create(1, 0));
+    ASSERT_OK_AND_ASSIGN(auto source_bytes, source.Serialize(GetDefaultPool()));
+    auto index = [&](const FileKind& kind, const char role, int64_t end) {
+        // Java v1 descriptor: magic, version, role, nlist/centroid, offset, size.
+        std::string descriptor("PAIMCENT\x01", 9);
+        descriptor.push_back(role);
+        descriptor.resize(30, '\0');
+        descriptor[13] = 1;
+        descriptor[29] = role == 'S' ? 10 : 0;
+        auto meta = GlobalIndexMeta(10, end, /*index_field_id=*/2, std::nullopt,
+                                    std::make_shared<Bytes>(descriptor, GetDefaultPool().get()),
+                                    source_bytes);
+        return IndexManifestEntry(
+            kind, partition, 0,
+            std::make_shared<IndexFileMeta>("lumina", "index", 100, 10, std::nullopt, std::nullopt,
+                                            meta));
+    };
+    auto change = [&](const FileKind& kind, const BinaryRow& part, int64_t first,
+                      const std::string& column) {
+        auto file = CreateAppendDataFileMeta("changed", 10);
+        file->first_row_id = first;
+        file->schema_id = 0;
+        file->write_cols = std::vector<std::string>{column};
+        return ManifestEntry(kind, part, 0, 2, file);
+    };
+    auto router = index(FileKind::Add(), 'R', 29);
+    const auto matching = change(FileKind::Add(), partition, 29, "f2");
+    for (const auto& kind : {FileKind::Add(), FileKind::Delete()}) {
+        ASSERT_OK_AND_ASSIGN(auto snapshot,
+                             MakeHistorySnapshot(2, Snapshot::CommitKind::Compact(),
+                                                 {change(kind, partition, 29, "f2")}, impl));
+        ASSERT_NOK_WITH_MSG(detection.CheckCentroidSourceChanges(snapshot, {router}),
+                            "source rows changed in snapshot 2");
+        ASSERT_OK(
+            detection.CheckCentroidSourceChanges(snapshot, {index(FileKind::Add(), 'S', 29)}));
+    }
+    ASSERT_OK_AND_ASSIGN(auto unrelated,
+                         MakeHistorySnapshot(2, Snapshot::CommitKind::Append(),
+                                             {change(FileKind::Add(), CreateIntRow(11), 29, "f2"),
+                                              change(FileKind::Add(), partition, 30, "f2"),
+                                              change(FileKind::Add(), partition, 29, "f3")},
+                                             impl));
+    ASSERT_OK(detection.CheckCentroidSourceChanges(unrelated, {router}));
+
+    // The extension was planned after snapshot 2. An unrelated replacement must still check it.
+    ASSERT_OK_AND_ASSIGN(auto before_plan,
+                         MakeHistorySnapshot(2, Snapshot::CommitKind::Append(), {matching}, impl));
+    ASSERT_OK_AND_ASSIGN(auto json, before_plan.ToJsonString());
+    ASSERT_OK(file_system_->AtomicStore(impl->snapshot_manager_->SnapshotPath(2), json));
+    auto guard = detection.UseMessageBaseline(2);
+    auto old_router = index(FileKind::Delete(), 'R', 19);
+    ASSERT_OK_AND_ASSIGN(auto clean,
+                         MakeHistorySnapshot(3, Snapshot::CommitKind::Append(), {}, impl));
+    ASSERT_OK(detection.CheckCentroidSourceChanges(clean, {router, old_router}));
+    ASSERT_NOK_WITH_MSG(detection.CheckCentroidSourceChanges(clean, {router}),
+                        "source rows changed in snapshot 2");
+    ASSERT_OK_AND_ASSIGN(auto after_plan,
+                         MakeHistorySnapshot(3, Snapshot::CommitKind::Append(), {matching}, impl));
+    ASSERT_NOK_WITH_MSG(detection.CheckCentroidSourceChanges(after_plan, {router, old_router}),
+                        "source rows changed in snapshot 3");
 }
 
 TEST_F(FileStoreCommitImplTest, TestCatalogSnapshotLoaderFailurePropagates) {
@@ -5092,19 +5233,12 @@ TEST_F(FileStoreCommitImplTest, MaxSequenceNumberReturnsNulloptForEmptyManifests
     ASSERT_FALSE(max_seq.has_value());
 }
 
-TEST_F(FileStoreCommitImplTest, RowIdCheckConflictSetsCheckSnapshotAndReturnsSelf) {
-    CommitContextBuilder context_builder(table_path_, "commit_user_1");
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> commit_context,
-                         context_builder.AddOption(Options::FILE_SYSTEM, "local").Finish());
-    ASSERT_OK_AND_ASSIGN(auto commit, FileStoreCommit::Create(std::move(commit_context)));
-    auto commit_impl = std::dynamic_pointer_cast<FileStoreCommitImpl>(
-        std::shared_ptr<FileStoreCommit>(std::move(commit)));
-
-    ASSERT_FALSE(commit_impl->conflict_detection_.HasRowIdCheckFromSnapshot());
-    // RowIdCheckConflict records the snapshot to verify against and returns *this for chaining.
-    FileStoreCommit& returned = commit_impl->RowIdCheckConflict(/*row_id_check_from_snapshot=*/5);
-    ASSERT_EQ(commit_impl.get(), &returned);
-    ASSERT_TRUE(commit_impl->conflict_detection_.HasRowIdCheckFromSnapshot());
+TEST_F(FileStoreCommitImplTest, WithCheckFromSnapshotCopiesMessage) {
+    auto original = CreateRowIdCommitMessage("row-id-data", 0);
+    ASSERT_OK_AND_ASSIGN(auto tagged, original->WithCheckFromSnapshot(5));
+    ASSERT_EQ(std::static_pointer_cast<CommitMessageImpl>(original)->CheckFromSnapshot(),
+              std::nullopt);
+    ASSERT_EQ(std::static_pointer_cast<CommitMessageImpl>(tagged)->CheckFromSnapshot(), 5);
 }
 
 }  // namespace paimon::test

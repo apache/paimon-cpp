@@ -405,12 +405,6 @@ Result<bool> FileStoreCommitImpl::RollbackToAsLatest(int64_t target_snapshot_id)
     return success;
 }
 
-FileStoreCommit& FileStoreCommitImpl::RowIdCheckConflict(
-    std::optional<int64_t> row_id_check_from_snapshot) {
-    conflict_detection_.SetRowIdCheckFromSnapshot(row_id_check_from_snapshot);
-    return *this;
-}
-
 Result<int32_t> FileStoreCommitImpl::FilterAndCommit(
     const std::map<int64_t, std::vector<std::shared_ptr<CommitMessage>>>&
         commit_identifier_and_messages,
@@ -706,6 +700,7 @@ Status FileStoreCommitImpl::ExecuteOverwrite(
     ManifestEntryChanges* changes, int64_t identifier, std::optional<int64_t> watermark,
     const std::shared_ptr<ManifestCommittable>& committable, int32_t* generated_snapshot,
     int32_t* attempt) {
+    auto baseline_guard = conflict_detection_.UseMessageBaseline(changes->check_from_snapshot);
     if (!changes->append_changelog.empty() || !changes->compact_changelog.empty()) {
         std::string warning =
             "Overwrite mode currently does not commit any changelog.\n"
@@ -915,6 +910,7 @@ Status FileStoreCommitImpl::Commit(
 
     PAIMON_ASSIGN_OR_RAISE(ManifestEntryChanges changes,
                            CollectChanges(committable->FileCommittables()));
+    auto baseline_guard = conflict_detection_.UseMessageBaseline(changes.check_from_snapshot);
     ScopeGuard report_guard([&]() {
         PAIMON_LOG_INFO(logger_,
                         "Finished (Uncertain of success) commit to table %s%s, duration %ld ms",
@@ -1067,6 +1063,7 @@ Result<int64_t> FileStoreCommitImpl::CommitWithProgress(
                                     /*retry_on_conflict=*/true, realtime_ranges));
     } else {
         PAIMON_ASSIGN_OR_RAISE(ManifestEntryChanges changes, CollectChanges(commit_messages));
+        auto baseline_guard = conflict_detection_.UseMessageBaseline(changes.check_from_snapshot);
         auto provider = std::make_shared<RealtimeDeduplicateCommitChangesProvider>(
             changes, deleted_offsets, table_schema_, path_factory_, commit_scanner_, options_,
             memory_pool_);
@@ -1745,8 +1742,35 @@ std::shared_ptr<ManifestCommittable> FileStoreCommitImpl::CreateManifestCommitta
 Result<ManifestEntryChanges> FileStoreCommitImpl::CollectChanges(
     const std::vector<std::shared_ptr<CommitMessage>>& commit_messages) {
     ManifestEntryChanges changes(num_bucket_, options_.ManifestDeleteFileDropStats());
+    bool untagged_row_id_changes = false;
     for (const auto& message : commit_messages) {
         PAIMON_RETURN_NOT_OK(changes.Collect(message));
+        if (!options_.DataEvolutionEnabled()) {
+            continue;
+        }
+        const auto& impl = static_cast<const CommitMessageImpl&>(*message);
+        const std::optional<int64_t> baseline = impl.CheckFromSnapshot();
+        if (baseline) {
+            if (*baseline < 0) {
+                return Status::Invalid(fmt::format("Invalid row-id check snapshot: {}", *baseline));
+            }
+            if (changes.check_from_snapshot && changes.check_from_snapshot != baseline) {
+                return Status::Invalid(
+                    fmt::format("Commit messages have different row-id check snapshots: {} and {}",
+                                *changes.check_from_snapshot, *baseline));
+            }
+            changes.check_from_snapshot = baseline;
+        } else if (!untagged_row_id_changes) {
+            const auto has_row_id = [](const auto& file) { return file->first_row_id.has_value(); };
+            const auto& increment = impl.GetNewFilesIncrement();
+            const auto& added = increment.NewFiles();
+            const auto& deleted = increment.DeletedFiles();
+            untagged_row_id_changes = std::any_of(added.begin(), added.end(), has_row_id) ||
+                                      std::any_of(deleted.begin(), deleted.end(), has_row_id);
+        }
+    }
+    if (changes.check_from_snapshot && untagged_row_id_changes) {
+        return Status::Invalid("A row-id commit message is missing its check-from snapshot.");
     }
     PAIMON_LOG_INFO(logger_, "Finished collecting changes, including: %s",
                     changes.ToString().c_str());

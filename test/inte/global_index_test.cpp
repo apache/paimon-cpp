@@ -44,6 +44,7 @@
 #include "paimon/core/deletionvectors/deletion_vector.h"
 #include "paimon/core/global_index/global_index_scan_impl.h"
 #include "paimon/core/global_index/indexed_split_impl.h"
+#include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/source/data_split_impl.h"
@@ -1957,6 +1958,44 @@ class GlobalIndexTest : public ::testing::Test, public ::testing::WithParamInter
         return Status::OK();
     }
 
+#ifdef PAIMON_ENABLE_LUMINA
+    std::map<std::string, std::string> centroid_options_ = {{"lumina.index.dimension", "2"},
+                                                            {"lumina.index.type", "bruteforce"},
+                                                            {"lumina.distance.metric", "l2"},
+                                                            {"lumina.encoding.type", "rawf32"}};
+
+    struct CentroidBuild {
+        explicit CentroidBuild(const std::string& path)
+            : context{path, {}, Range(0, 7), "embedding", {}, "lumina", {}, std::nullopt} {}
+
+        GlobalIndexWriteTask::VectorShardWriteContext context;
+        std::shared_ptr<arrow::StructArray> vectors;
+        std::shared_ptr<arrow::Int64Array> row_ids;
+    };
+
+    struct CentroidQuery {
+        std::vector<float> vector;
+        int32_t centroid_id;
+        std::vector<int64_t> expected_ids;
+    };
+
+    void CheckCentroidQueries(const GlobalIndexScan& scan, const CentroidIndexFields& index,
+                              int32_t limit, const std::vector<CentroidQuery>& queries) const;
+    void ReadCentroidRows(CentroidBuild* build) const;
+    void PrepareCentroidShards(const CentroidBuild& build,
+                               const std::map<int32_t, std::vector<int64_t>>& assignments,
+                               const std::shared_ptr<CommitMessage>& router_change,
+                               std::vector<std::shared_ptr<CommitMessage>>* messages) const;
+
+    Result<std::unique_ptr<GlobalIndexWriteTask::VectorIndexWriter>> CreateCentroidWriter(
+        const CentroidBuild& build, int32_t centroid_id) const;
+    void PrepareJavaCentroidIndex(CentroidBuild* build,
+                                  std::vector<std::shared_ptr<CommitMessage>>* messages);
+    void BuildJavaCentroidIndex(CentroidBuild* build);
+    void AppendCentroidShards(CentroidBuild& build, const std::string& rows_json,
+                              const std::map<int32_t, std::vector<int64_t>>& assignments);
+#endif
+
  private:
     std::string file_format_;
     std::unique_ptr<UniqueTestDirectory> dir_;
@@ -1971,6 +2010,337 @@ class GlobalIndexTest : public ::testing::Test, public ::testing::WithParamInter
 };
 
 #ifdef PAIMON_ENABLE_LUMINA
+
+Result<std::unique_ptr<GlobalIndexWriteTask::VectorIndexWriter>>
+GlobalIndexTest::CreateCentroidWriter(const CentroidBuild& build, int32_t centroid_id) const {
+    ArrowSchema exported;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportType(*build.vectors->type(), &exported));
+    ScopeGuard release([&]() { ArrowSchemaRelease(&exported); });
+    return GlobalIndexWriteTask::CreateVectorIndexWriter(build.context, centroid_id, &exported,
+                                                         centroid_options_, pool_, fs_);
+}
+
+void GlobalIndexTest::ReadCentroidRows(CentroidBuild* build) const {
+    const auto& path = build->context.table_path;
+    ScanContextBuilder scan_builder(path);
+    scan_builder.WithFileSystem(fs_).SetGlobalIndexResult(
+        BitmapGlobalIndexResult::FromRanges({build->context.row_range}));
+    ASSERT_OK_AND_ASSIGN(auto scan_context, scan_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+    ReadContextBuilder builder(path);
+    builder.WithFileSystem(fs_).SetReadFieldNames({"embedding", SpecialFields::RowId().Name()});
+    ASSERT_OK_AND_ASSIGN(auto read_context, builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(auto data, ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_TRUE(data);
+    ASSERT_EQ(data->length(), build->context.row_range.Count());
+    auto rows = std::dynamic_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(data->chunks()).ValueOrDie());
+    ASSERT_TRUE(rows);
+    build->row_ids = std::dynamic_pointer_cast<arrow::Int64Array>(
+        rows->GetFieldByName(SpecialFields::RowId().Name()));
+    ASSERT_TRUE(build->row_ids);
+    auto embeddings = rows->GetFieldByName("embedding");
+    ASSERT_TRUE(embeddings);
+    build->vectors = arrow::StructArray::Make({embeddings}, {"embedding"}).ValueOrDie();
+}
+
+void GlobalIndexTest::PrepareCentroidShards(
+    const CentroidBuild& build, const std::map<int32_t, std::vector<int64_t>>& assignments,
+    const std::shared_ptr<CommitMessage>& router_change,
+    std::vector<std::shared_ptr<CommitMessage>>* messages) const {
+    *messages = {router_change};
+    for (const auto& [centroid_id, positions] : assignments) {
+        ASSERT_OK_AND_ASSIGN(auto writer, CreateCentroidWriter(build, centroid_id));
+        for (int64_t position : positions) {
+            ArrowArray batch;
+            ASSERT_TRUE(arrow::ExportArray(*build.vectors->Slice(position, 1), &batch).ok());
+            ASSERT_OK(writer->AddBatch(&batch, {build.row_ids->Value(position)}));
+        }
+        ASSERT_OK_AND_ASSIGN(auto message, writer->Finish());
+        messages->push_back(std::move(message));
+    }
+}
+
+void GlobalIndexTest::PrepareJavaCentroidIndex(
+    CentroidBuild* build, std::vector<std::shared_ptr<CommitMessage>>* messages) {
+    const std::string fixture =
+        PathUtil::JoinPath(GetDataDir(), "parquet/centroid_vector.db/centroid_vector");
+    const auto& path = build->context.table_path;
+    ASSERT_TRUE(TestUtil::CopyDirectory(fixture, path));
+
+    // The Java router is pending. Commit it together with the C++ shards for snapshot 1.
+    std::string bytes;
+    ASSERT_OK(dir_->GetFileSystem()->ReadFile(
+        PathUtil::JoinPath(path, "commit_messages/commit_messages-01"), &bytes));
+    ASSERT_OK_AND_ASSIGN(
+        auto router, CommitMessage::Deserialize(/*version=*/14, bytes.data(), bytes.size(), pool_));
+    auto router_message = std::dynamic_pointer_cast<CommitMessageImpl>(router);
+    ASSERT_TRUE(router_message);
+    const auto& files = router_message->GetNewFilesIncrement().NewIndexFiles();
+    ASSERT_FALSE(files.empty());
+    const auto& meta = files.front()->GetGlobalIndexMeta();
+    ASSERT_TRUE(meta && meta->source_meta);
+    build->context.row_range = Range(meta->row_range_start, meta->row_range_end);
+    build->context.source_meta.assign(meta->source_meta->data(), meta->source_meta->size());
+    ASSERT_NO_FATAL_FAILURE(ReadCentroidRows(build));
+    ASSERT_EQ(build->vectors->length(), 8);
+    ASSERT_EQ(build->vectors->field(0)->null_count(), 1);
+    ASSERT_TRUE(build->vectors->field(0)->IsNull(3));
+
+    // Replay Java's assignments after shuffle. Centroid 1 is empty and row 3 is null.
+    PrepareCentroidShards(*build, {{0, {2, 6}}, {2, {1, 5}}, {3, {0, 4, 7}}}, router, messages);
+}
+
+void GlobalIndexTest::BuildJavaCentroidIndex(CentroidBuild* build) {
+    std::vector<std::shared_ptr<CommitMessage>> messages;
+    ASSERT_NO_FATAL_FAILURE(PrepareJavaCentroidIndex(build, &messages));
+    ASSERT_OK(Commit(build->context.table_path, messages));
+}
+
+void GlobalIndexTest::CheckCentroidQueries(const GlobalIndexScan& scan,
+                                           const CentroidIndexFields& index, int32_t limit,
+                                           const std::vector<CentroidQuery>& queries) const {
+    for (const auto& query : queries) {
+        SCOPED_TRACE(query.centroid_id);
+        auto search = std::make_shared<VectorSearch>(index.field_name, limit, query.vector, nullptr,
+                                                     nullptr, std::nullopt, centroid_options_);
+        ASSERT_OK_AND_ASSIGN(auto ids, scan.RouteCentroids(index, *search, /*nprobe=*/1));
+        ASSERT_EQ(ids, std::vector<int32_t>{query.centroid_id});
+        ASSERT_OK_AND_ASSIGN(auto reader, scan.CreateReader(index, ids.front()));
+        ASSERT_OK_AND_ASSIGN(auto hits, reader->VisitVectorSearch(search));
+        ASSERT_TRUE(hits);
+        ASSERT_OK_AND_ASSIGN(auto rows, ToScoredRows(hits));
+        ASSERT_EQ(RowIdsOf(rows), query.expected_ids);
+    }
+}
+
+TEST_P(GlobalIndexTest, TestJavaCentroidRouterWithLuminaShards) {
+    if (file_format_ != "parquet") {
+        GTEST_SKIP() << "The Java centroid fixture uses Parquet";
+    }
+    const std::string path = PathUtil::JoinPath(dir_->Str(), "centroid_vector");
+    CentroidBuild build(path);
+    ASSERT_NO_FATAL_FAILURE(BuildJavaCentroidIndex(&build));
+    ASSERT_OK_AND_ASSIGN(
+        auto scan, GlobalIndexScan::Create(path, /*snapshot_id=*/std::nullopt,
+                                           /*partitions=*/std::nullopt, centroid_options_, fs_,
+                                           /*executor=*/nullptr, pool_));
+    ASSERT_OK_AND_ASSIGN(auto indexes, scan->GetCentroidIndexFields("embedding"));
+    ASSERT_EQ(indexes.size(), 1u);
+    const auto& index = indexes.front();
+    ASSERT_EQ(index.field_name, "embedding");
+    ASSERT_EQ(index.index_type, "lumina");
+    ASSERT_EQ(index.row_range, build.context.row_range);
+    ASSERT_TRUE(index.extra_field_names.empty());
+    ASSERT_TRUE(index.partition.empty());
+
+    CheckCentroidQueries(*scan, index, /*limit=*/1,
+                         {{{1, 10}, 0, {6}}, {{9, 0}, 2, {5}}, {{1, 0}, 3, {7}}});
+
+    // The nearest centroid has no shard, so there is no work to dispatch.
+    VectorSearch empty_search("embedding", 1, {10, 10}, nullptr, nullptr, std::nullopt,
+                              centroid_options_);
+    ASSERT_OK_AND_ASSIGN(auto ids, scan->RouteCentroids(index, empty_search, /*nprobe=*/1));
+    ASSERT_TRUE(ids.empty());
+    ASSERT_NOK_WITH_MSG(scan->CreateReader(index, 1), "No populated shard");
+
+    ASSERT_OK_AND_ASSIGN(auto empty_writer, CreateCentroidWriter(build, 1));
+    ArrowArray batch;
+    ASSERT_TRUE(arrow::ExportArray(*build.vectors->Slice(3, 1), &batch).ok());
+    ASSERT_OK(empty_writer->AddBatch(&batch, {3}));
+    ASSERT_NOK(empty_writer->Finish());
+    for (auto invalid_ids : std::vector<std::vector<int64_t>>{{0}, {-1, 1}, {0, 8}}) {
+        ASSERT_OK_AND_ASSIGN(auto invalid_writer, CreateCentroidWriter(build, 3));
+        ASSERT_TRUE(arrow::ExportArray(*build.vectors->Slice(0, 2), &batch).ok());
+        ASSERT_NOK(invalid_writer->AddBatch(&batch, std::move(invalid_ids)));
+        ASSERT_NOK(invalid_writer->Finish());
+    }
+    build.context.extra_field_names = {"category"};
+    ASSERT_NOK_WITH_MSG(CreateCentroidWriter(build, 3), "extra fields are not supported");
+}
+
+TEST_P(GlobalIndexTest, TestCentroidRoutingAndSearchWithDeletionVector) {
+    if (file_format_ != "parquet") {
+        GTEST_SKIP() << "The Java centroid fixture uses Parquet";
+    }
+    const std::string path = PathUtil::JoinPath(dir_->Str(), "centroid_vector");
+    CentroidBuild build(path);
+    ASSERT_NO_FATAL_FAILURE(BuildJavaCentroidIndex(&build));
+
+    auto options = centroid_options_;
+    options[Options::DELETION_VECTORS_ENABLED] = "true";
+    auto check_latest = [&](const std::vector<CentroidQuery>& queries) {
+        ASSERT_OK_AND_ASSIGN(auto scan,
+                             GlobalIndexScan::Create(path, /*snapshot_id=*/std::nullopt,
+                                                     /*partitions=*/std::nullopt, options, fs_,
+                                                     /*executor=*/nullptr, pool_));
+        ASSERT_OK_AND_ASSIGN(auto indexes, scan->GetCentroidIndexFields("embedding"));
+        ASSERT_EQ(indexes.size(), 1u);
+        CheckCentroidQueries(*scan, indexes.front(), /*limit=*/1, queries);
+    };
+    ASSERT_NO_FATAL_FAILURE(check_latest({{{1, 10}, 0, {6}}, {{1, 0}, 3, {7}}}));
+
+    // Delete both rows in centroid 0 and the nearest neighbor in centroid 3.
+    ASSERT_OK_AND_ASSIGN(auto split, ScanData(path, /*partition_filters=*/{}));
+    ASSERT_OK_AND_ASSIGN(auto anchors,
+                         DeletionVectorTestHelper::RetrieveAnchorFileNames(split->DataFiles()));
+    ASSERT_EQ(anchors.size(), 1u);
+    auto base = std::make_shared<CommitMessageImpl>(
+        split->Partition(), split->Bucket(), split->TotalBuckets(), DataIncrement({}, {}, {}),
+        CompactIncrement({}, {}, {}));
+    ASSERT_OK_AND_ASSIGN(auto dv, DeletionVectorTestHelper::CreateDeletionVectorCommitMessage(
+                                      dir_->GetFileSystem(), path, file_format_, base,
+                                      {{anchors.front(), {2, 6, 7}}}, pool_));
+    ASSERT_OK(Commit(path, {dv}));
+
+    // Routing still selects both centroids. The readers apply the DV before ranking.
+    check_latest({{{1, 10}, 0, {}}, {{1, 0}, 3, {0}}});
+}
+
+TEST_P(GlobalIndexTest, TestCentroidCommitAfterConcurrentColumnUpdate) {
+    if (file_format_ != "parquet") {
+        GTEST_SKIP() << "The Java centroid fixture uses Parquet";
+    }
+    for (bool update_embedding : {true, false}) {
+        const std::string column = update_embedding ? "embedding" : "category";
+        SCOPED_TRACE(column);
+        const auto path = PathUtil::JoinPath(dir_->Str(), column);
+        CentroidBuild build(path);
+        std::vector<std::shared_ptr<CommitMessage>> pending;
+        ASSERT_NO_FATAL_FAILURE(PrepareJavaCentroidIndex(&build, &pending));
+
+        // Overwrite the same eight row IDs before publishing the snapshot 1 index.
+        auto type = update_embedding ? arrow::list(arrow::float32()) : arrow::utf8();
+        const auto json =
+            update_embedding
+                ? R"([[[10,10]], [[10,0]], [[0,10]], [null], [[0,1]], [[9,0]], [[1,10]], [[1,0]]])"
+                : R"([["toy"], ["toy"], ["book"], ["game"], ["toy"], ["book"], ["game"], ["toy"]])";
+        auto rows = arrow::ipc::internal::json::ArrayFromJSON(
+                        arrow::struct_({arrow::field(column, type)}), json)
+                        .ValueOrDie();
+        ASSERT_OK_AND_ASSIGN(auto updates, WriteArray(path, {column}, rows));
+        ASSERT_EQ(updates.size(), 1u);
+        auto update = std::dynamic_pointer_cast<CommitMessageImpl>(updates.front());
+        ASSERT_TRUE(update);
+        const auto& files = update->GetNewFilesIncrement().NewFiles();
+        ASSERT_EQ(files.size(), 1u);
+        files.front()->AssignFirstRowId(build.context.row_range.from);
+        ASSERT_OK(Commit(path, updates));
+
+        if (update_embedding) {
+            ASSERT_NOK_WITH_MSG(Commit(path, pending),
+                                "Centroid index source rows changed in snapshot 2");
+            SnapshotManager snapshots(dir_->GetFileSystem(), path);
+            ASSERT_OK_AND_ASSIGN(auto latest, snapshots.LatestSnapshot());
+            ASSERT_TRUE(latest);
+            ASSERT_EQ(latest->Id(), 2);
+            ASSERT_FALSE(latest->IndexManifest());
+        } else {
+            ASSERT_OK(Commit(path, pending));
+            ASSERT_OK_AND_ASSIGN(auto scan,
+                                 GlobalIndexScan::Create(path, std::nullopt, std::nullopt,
+                                                         centroid_options_, fs_, nullptr, pool_));
+            ASSERT_OK_AND_ASSIGN(auto indexes, scan->GetCentroidIndexFields("embedding"));
+            ASSERT_EQ(indexes.size(), 1u);
+            CheckCentroidQueries(*scan, indexes.front(), /*limit=*/1, {{{0, 0}, 3, {0}}});
+        }
+    }
+}
+
+void GlobalIndexTest::AppendCentroidShards(
+    CentroidBuild& build, const std::string& rows_json,
+    const std::map<int32_t, std::vector<int64_t>>& assignments) {
+    const auto& path = build.context.table_path;
+    auto schema = arrow::schema({arrow::field("item_id", arrow::int64()),
+                                 arrow::field("category", arrow::utf8()),
+                                 arrow::field("embedding", arrow::list(arrow::float32()))});
+    auto appended =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()), rows_json)
+            .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto data_messages, WriteArray(path, schema->field_names(), appended));
+    ASSERT_OK(Commit(path, data_messages));
+    SnapshotManager snapshots(dir_->GetFileSystem(), path);
+    ASSERT_OK_AND_ASSIGN(auto snapshot, snapshots.LatestSnapshot());
+    ASSERT_TRUE(snapshot && snapshot->NextRowId());
+    ASSERT_EQ(*snapshot->NextRowId(), 8 + appended->length());
+
+    ASSERT_OK_AND_ASSIGN(
+        auto before, GlobalIndexScan::Create(path, snapshot->Id(), std::nullopt, centroid_options_,
+                                             fs_, nullptr, pool_));
+    ASSERT_OK_AND_ASSIGN(auto old_indexes, before->GetCentroidIndexFields("embedding"));
+    ASSERT_EQ(old_indexes.size(), 1u);
+    const auto& old_index = old_indexes.front();
+    ASSERT_EQ(old_index.row_range, Range(0, 7));
+    auto* scan_impl = dynamic_cast<GlobalIndexScanImpl*>(before.get());
+    ASSERT_TRUE(scan_impl);
+    ASSERT_OK_AND_ASSIGN(auto group, scan_impl->FindCentroidGroup(old_index));
+
+    // Mirror Java extendRange: replace the entire group, retaining file names and local ranges.
+    const Range source_range(old_index.row_range.to + 1, *snapshot->NextRowId() - 1);
+    const Range index_range(old_index.row_range.from, source_range.to);
+    std::vector<std::shared_ptr<IndexFileMeta>> removed = {group->router};
+    for (const auto& [id, shards] : group->shards) {
+        for (const auto& [offset, file] : shards) {
+            removed.push_back(file);
+        }
+    }
+    std::vector<std::shared_ptr<IndexFileMeta>> retained;
+    for (const auto& file : removed) {
+        auto meta = file->GetGlobalIndexMeta().value();
+        meta.row_range_end = index_range.to;
+        retained.push_back(std::make_shared<IndexFileMeta>(
+            file->IndexType(), file->FileName(), file->FileSize(), file->RowCount(),
+            file->DvRanges(), file->ExternalPath(), meta));
+    }
+    DataIncrement extension({}, {}, {}, std::move(retained), std::move(removed));
+    auto router_change =
+        std::make_shared<CommitMessageImpl>(BinaryRow::EmptyRow(), 0, std::nullopt, extension,
+                                            CompactIncrement({}, {}, {}), snapshot->Id());
+    ASSERT_OK_AND_ASSIGN(
+        auto source, DataEvolutionIndexSourceMeta::Create(snapshot->Id(), snapshot->SchemaId()));
+    ASSERT_OK_AND_ASSIGN(auto bytes, source.Serialize(pool_));
+    build.context.row_range = source_range;
+    build.context.index_range = index_range;
+    build.context.source_meta.assign(bytes->data(), bytes->size());
+    ASSERT_NO_FATAL_FAILURE(ReadCentroidRows(&build));
+
+    std::vector<std::shared_ptr<CommitMessage>> messages;
+    ASSERT_NO_FATAL_FAILURE(PrepareCentroidShards(build, assignments, router_change, &messages));
+    ASSERT_OK(Commit(path, messages));
+}
+
+TEST_P(GlobalIndexTest, TestAppendLuminaShardsWithJavaCentroidRouter) {
+    if (file_format_ != "parquet") {
+        GTEST_SKIP() << "The Java centroid fixture uses Parquet";
+    }
+    const std::string path = PathUtil::JoinPath(dir_->Str(), "centroid_vector");
+    CentroidBuild build(path);
+    ASSERT_NO_FATAL_FAILURE(BuildJavaCentroidIndex(&build));
+
+    // Batch positions 0 and 2 extend centroid 3. Position 1 populates the empty centroid 1.
+    ASSERT_NO_FATAL_FAILURE(AppendCentroidShards(build, R"([
+            [1009, "book", [2, 0]],
+            [1010, "toy", [10, 10]],
+            [1011, "game", [0, 2]]
+        ])",
+                                                 {{3, {0, 2}}, {1, {1}}}));
+
+    ASSERT_OK_AND_ASSIGN(
+        auto scan, GlobalIndexScan::Create(path, std::nullopt, std::nullopt, centroid_options_, fs_,
+                                           nullptr, pool_));
+    ASSERT_OK_AND_ASSIGN(auto indexes, scan->GetCentroidIndexFields("embedding"));
+    ASSERT_EQ(indexes.size(), 1u);
+    const auto& index = indexes.front();
+    ASSERT_EQ(index.row_range, Range(0, 10));
+
+    // Centroid 1 was empty after the initial build. Its first shard now contains global row ID 9.
+    // Centroid 3 has both original and appended rows. Centroid 0 has only its original rows.
+    CheckCentroidQueries(*scan, index, /*limit=*/5,
+                         {{{2, 0}, 3, {0, 4, 7, 8, 10}}, {{10, 10}, 1, {9}}, {{1, 10}, 0, {2, 6}}});
+}
 
 TEST_P(GlobalIndexTest, TestWriteLuminaIndex) {
     arrow::FieldVector fields = {arrow::field("f0", arrow::utf8()),
@@ -2028,6 +2398,66 @@ TEST_P(GlobalIndexTest, TestWriteLuminaIndex) {
         /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0, /*total_buckets=*/std::nullopt,
         expected_data_increment, CompactIncrement({}, {}, {}));
     ASSERT_TRUE(expected_commit_message->TEST_Equal(*index_commit_msg_impl));
+}
+
+TEST_P(GlobalIndexTest, TestLuminaCheckpointPerCentroid) {
+    if (file_format_ != "parquet") {
+        GTEST_SKIP() << "The Java centroid fixture uses Parquet";
+    }
+    // Observe the actual checkpoint files before Finish cleans them up.
+    class CheckpointFileSystem : public LocalFileSystem {
+     public:
+        Result<std::unique_ptr<OutputStream>> Create(const std::string& path,
+                                                     bool overwrite) const override {
+            auto stream = LocalFileSystem::Create(path, overwrite);
+            if (stream.ok() && path.ends_with(".index.ckpt")) {
+                checkpoints.insert(path);
+            }
+            return stream;
+        }
+
+        mutable std::set<std::string> checkpoints;
+    };
+    auto fs = std::make_shared<CheckpointFileSystem>();
+    fs_ = fs;
+    const auto path = PathUtil::JoinPath(dir_->Str(), "centroid_vector");
+    CentroidBuild build(path);
+    ASSERT_NO_FATAL_FAILURE(BuildJavaCentroidIndex(&build));
+
+    // Lumina brute force needs at least four vectors per shard for one checkpoint.
+    centroid_options_["lumina.extension.build.ckpt.count"] = "1";
+    centroid_options_["lumina.extension.build.ckpt.threshold"] = "1";
+    build.context.checkpoint_task_id = "task-1";
+    ASSERT_NO_FATAL_FAILURE(
+        AppendCentroidShards(build, R"([
+            [1009, "book", [2, 10]], [1010, "book", [3, 10]],
+            [1011, "book", [0, 9]],  [1012, "book", [1, 9]],
+            [1013, "toy", [8, 0]],   [1014, "toy", [7, 0]],
+            [1015, "toy", [10, 1]],  [1016, "toy", [9, 1]],
+            [1017, "game", [2, 0]],  [1018, "game", [3, 0]],
+            [1019, "game", [0, 2]],  [1020, "game", [1, 1]]
+        ])",
+                             {{0, {0, 1, 2, 3}}, {2, {4, 5, 6, 7}}, {3, {8, 9, 10, 11}}}));
+
+    const auto directory = PathUtil::JoinPath(path, "index/checkpoint/task-1");
+    for (int32_t id : {0, 2, 3}) {
+        const auto checkpoint = PathUtil::JoinPath(
+            directory,
+            fmt::format("lumina-global-index-embedding-8-19-centroid-{}-0.index.ckpt", id));
+        ASSERT_TRUE(fs->checkpoints.count(checkpoint)) << checkpoint;
+    }
+    std::vector<BasicFileStatus> remaining;
+    ASSERT_OK(fs->ListDir(directory, &remaining));
+    ASSERT_TRUE(remaining.empty());
+
+    ASSERT_OK_AND_ASSIGN(
+        auto scan, GlobalIndexScan::Create(path, std::nullopt, std::nullopt, centroid_options_, fs_,
+                                           nullptr, pool_));
+    ASSERT_OK_AND_ASSIGN(auto indexes, scan->GetCentroidIndexFields("embedding"));
+    ASSERT_EQ(indexes.size(), 1u);
+    // Each shard returns its top hit, and the union reader keeps both hits.
+    CheckCentroidQueries(*scan, indexes.front(), /*limit=*/1,
+                         {{{2, 10}, 0, {6, 8}}, {{8, 0}, 2, {5, 12}}, {{2, 0}, 3, {7, 16}}});
 }
 
 TEST_P(GlobalIndexTest, TestWriteLuminaIndexWithCheckpoint) {

@@ -40,6 +40,17 @@ int32_t CommitMessage::CurrentVersion() {
 
 CommitMessage::~CommitMessage() = default;
 
+Result<std::shared_ptr<CommitMessage>> CommitMessage::WithCheckFromSnapshot(
+    int64_t snapshot_id) const {
+    const auto* message = dynamic_cast<const CommitMessageImpl*>(this);
+    if (!message) {
+        return Status::NotImplemented("Row-id conflict checks require a file-store commit message");
+    }
+    return std::make_shared<CommitMessageImpl>(
+        message->Partition(), message->Bucket(), message->TotalBuckets(),
+        message->GetNewFilesIncrement(), message->GetCompactIncrement(), snapshot_id);
+}
+
 Result<std::string> CommitMessage::Serialize(const std::shared_ptr<CommitMessage>& commit_message,
                                              const std::shared_ptr<MemoryPool>& pool) {
     CommitMessageSerializer serializer(pool);

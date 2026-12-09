@@ -19,18 +19,17 @@
 #include "paimon/indexer/lumina/lumina_dataset.h"
 
 #include <cstring>
-#include <numeric>
 #include <utility>
 
 namespace paimon::lumina {
 
 LuminaDataset::LuminaDataset(int64_t element_count, uint32_t dimension,
                              const std::vector<std::shared_ptr<arrow::FloatArray>>& arrays,
-                             const std::vector<int64_t>& start_ids)
+                             const std::vector<std::vector<int64_t>>& segment_ids)
     : element_count_(element_count),
       dimension_(dimension),
       arrays_(arrays),
-      start_ids_(start_ids) {}
+      segment_ids_(segment_ids) {}
 
 uint32_t LuminaDataset::Dim() const noexcept {
     return dimension_;
@@ -52,9 +51,8 @@ uint64_t LuminaDataset::TotalSize() const noexcept {
     vector_buffer.resize(static_cast<size_t>(value_count));
     std::memcpy(vector_buffer.data(), values->raw_values(),
                 sizeof(float) * static_cast<size_t>(value_count));
-    id_buffer.resize(static_cast<size_t>(vector_count));
-    std::iota(id_buffer.begin(), id_buffer.end(),
-              static_cast<::lumina::core::vector_id_t>(start_ids_[cursor_]));
+    const auto& ids = segment_ids_[cursor_];
+    id_buffer.assign(ids.begin(), ids.end());
 
     // release the array when copy to vector_buffer
     values.reset();
@@ -65,12 +63,12 @@ uint64_t LuminaDataset::TotalSize() const noexcept {
 LuminaDatasetWithTag::LuminaDatasetWithTag(
     int64_t element_count, uint32_t dimension,
     const std::vector<std::shared_ptr<arrow::FloatArray>>& arrays,
-    const std::vector<int64_t>& start_ids,
+    const std::vector<std::vector<int64_t>>& segment_ids,
     const std::vector<std::vector<TagDimensionData>>& tag_data)
     : element_count_(element_count),
       dimension_(dimension),
       arrays_(arrays),
-      start_ids_(start_ids),
+      segment_ids_(segment_ids),
       tag_data_(tag_data) {}
 
 uint32_t LuminaDatasetWithTag::Dim() const noexcept {
@@ -93,9 +91,8 @@ uint64_t LuminaDatasetWithTag::TotalSize() const noexcept {
     vector_buffer.resize(static_cast<size_t>(value_count));
     std::memcpy(vector_buffer.data(), values->raw_values(),
                 sizeof(float) * static_cast<size_t>(value_count));
-    id_buffer.resize(static_cast<size_t>(vector_count));
-    std::iota(id_buffer.begin(), id_buffer.end(),
-              static_cast<::lumina::core::vector_id_t>(start_ids_[cursor_]));
+    const auto& ids = segment_ids_[cursor_];
+    id_buffer.assign(ids.begin(), ids.end());
     tag_dimensions_data = std::move(tag_data_[cursor_]);
     values.reset();
     ++cursor_;

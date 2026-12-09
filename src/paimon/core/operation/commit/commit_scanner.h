@@ -73,6 +73,8 @@ class CommitScanner {
     Result<std::vector<ManifestEntry>> ReadAllEntriesFromChangedPartitions(
         const Snapshot& snapshot, const std::vector<BinaryRow>& changed_partitions) const;
 
+    Result<std::shared_ptr<TableSchema>> ReadSchema(int64_t schema_id) const;
+
     Result<std::vector<ManifestEntry>> ReadIncrementalEntries(
         const Snapshot& snapshot, const std::vector<BinaryRow>& changed_partitions) const;
 

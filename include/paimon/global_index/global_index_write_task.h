@@ -19,11 +19,14 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
+#include "paimon/commit_message.h"
 #include "paimon/global_index/indexed_split.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/result.h"
@@ -31,12 +34,62 @@
 #include "paimon/utils/range.h"
 #include "paimon/visibility.h"
 
+struct ArrowArray;
+struct ArrowSchema;
+
 namespace paimon {
 /// Writes a range-level global index for a specific data split and field.
 class PAIMON_EXPORT GlobalIndexWriteTask {
  public:
     GlobalIndexWriteTask() = delete;
     ~GlobalIndexWriteTask() = delete;
+
+    /// Identifies a single Java centroid build group. All its shards share the same range and
+    /// source.
+    struct PAIMON_EXPORT VectorShardWriteContext {
+        std::string table_path;
+        std::map<std::string, std::string> partition;
+        Range row_range;  // Inclusive source range. File-local row ID zero maps to row_range.from.
+        std::string field_name;
+        std::vector<std::string> extra_field_names;  // Reserved. Currently must be empty.
+        std::string index_type;
+        std::string source_meta;  // Serialized Java DataEvolutionIndexSourceMeta.
+
+        /// Unique build group ID, reused on retry. Enable checkpoints only if Spark can replay
+        /// every (global row ID, vector) pair in the same order for each centroid. Otherwise
+        /// leave this unset and disable indexer checkpoints. Concurrent attempts of the same
+        /// shard must use separate IDs.
+        std::optional<std::string> checkpoint_task_id;
+        /// Inclusive row ID range recorded in the manifest for the whole index group.
+        /// Leave unset to use this batch's row_range. For example, when appending rows
+        /// [1100, 1149] to an index covering [1000, 1099], set row_range to [1100, 1149]
+        /// and index_range to [1000, 1149]. The new shard's row_id_offset is 1100 - 1000 = 100.
+        std::optional<Range> index_range = std::nullopt;
+    };
+
+    class PAIMON_EXPORT VectorIndexWriter {
+     public:
+        virtual ~VectorIndexWriter() = default;
+
+        /// Consumes one Arrow struct array and its source row IDs. The underlying buffers may
+        /// be retained until Finish(). A failed batch closes the writer.
+        virtual Status AddBatch(::ArrowArray* batch, std::vector<int64_t>&& global_row_ids) = 0;
+
+        /// Closes the writer and returns the index increment for the Spark driver.
+        virtual Result<std::shared_ptr<CommitMessage>> Finish() = 0;
+    };
+
+    /// Create the writer when the first non-null vector for this centroid arrives after shuffle.
+    /// An empty centroid has no shard file or shard commit message. Calling Finish() on a writer
+    /// with no indexed vectors returns an error.
+    /// Consumes arrow_schema on writer creation.
+    /// A custom pool must outlive the writer and its returned commit message.
+    /// Pass nullptr to use the default pool or filesystem.
+    static Result<std::unique_ptr<VectorIndexWriter>> CreateVectorIndexWriter(
+        const VectorShardWriteContext& context, int32_t centroid_id, ::ArrowSchema* arrow_schema,
+        const std::map<std::string, std::string>& options, const std::shared_ptr<MemoryPool>& pool,
+        const std::shared_ptr<FileSystem>& file_system);
+
     /// Builds and writes a global index for the specified data range.
     ///
     /// @param table_path   Path to the table root directory where index files are stored.
@@ -55,8 +108,8 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
     ///                     configuration, or build source code changes, use a new identifier;
     ///                     otherwise, the index build may fail. Pass nullopt when checkpoints are
     ///                     disabled. Index types without checkpoint support ignore this value.
-    /// @param pool         Memory pool for temporary allocations during index construction.
-    ///                     If `nullptr`, the system's default memory pool will be used.
+    /// @param pool         Memory pool for index construction. A custom pool must outlive the
+    ///                     returned commit message. Pass `nullptr` to use the default pool.
     /// @param file_system  Specifies the file system for file operations.
     ///                     If `nullptr`, use default file system.
     /// @return A `Result` containing a shared pointer to the `CommitMessage` with index metadata,
@@ -72,7 +125,8 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
     /// task is no longer building or being retried.
     ///
     /// @param table_path   Path to the table root directory used for the build.
-    /// @param task_id      Non-empty, unique task identifier passed to `WriteIndex`.
+    /// @param task_id      Task ID passed to `WriteIndex` or the centroid group's
+    ///                     checkpoint_task_id.
     /// @param options      Configuration overrides. Used to load the schema, then merged with
     ///                     schema options, with these overrides taking precedence. Checkpoints
     ///                     are deleted from the configured global index external path, or from
