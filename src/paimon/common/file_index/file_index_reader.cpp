@@ -20,18 +20,24 @@
 
 #include <utility>
 
-#include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/status.h"
 
 namespace paimon {
+Result<FileIndexWindowResult> FileIndexReader::EvaluateWindow(const std::shared_ptr<LeafPredicate>&,
+                                                              const RoaringBitmap32*, uint64_t,
+                                                              uint64_t, bool) {
+    return Status::NotImplemented("File index reader does not support window evaluation");
+}
+
 Result<std::shared_ptr<FileIndexResult>> FileIndexReader::Evaluate(
     const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32* candidates) {
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<FileIndexResult> result,
         PredicateUtils::VisitPredicate<std::shared_ptr<FileIndexResult>>(predicate, this));
-    return IndexReaderUtils::RestrictScalarResult(result, candidates);
+    return IndexResultUtils::FilterScalarResult(result, candidates);
 }
 
 Result<std::shared_ptr<FileIndexResult>> FileIndexReader::VisitIsNotNull() {

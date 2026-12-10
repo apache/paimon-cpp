@@ -520,6 +520,14 @@ struct PAIMON_EXPORT Options {
     /// "file-index.format.version" - File index container write version, 1 or 2. Defaults to 1.
     static const char FILE_INDEX_FORMAT_VERSION[];
 
+    /// "precise-file-index.limit-per-file" - Optional maximum number of exact output rows per
+    /// data file. Unset means no additional limit.
+    static const char PRECISE_FILE_INDEX_LIMIT_PER_FILE[];
+
+    /// "precise-file-index.window-size" - Optional positive number of physical rows per file-index
+    /// query window. Requires "precise-file-index.limit-per-file" and defaults to its value.
+    static const char PRECISE_FILE_INDEX_WINDOW_SIZE[];    
+
     /// "data-file.external-paths" - The external paths where the data of this table will be
     /// written, multiple elements separated by commas.
     static const char DATA_FILE_EXTERNAL_PATHS[];

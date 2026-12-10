@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "paimon/result.h"
@@ -85,6 +87,14 @@ class PAIMON_EXPORT SkipIndexResult : public IndexResult<Bitmap> {
     Result<std::shared_ptr<IndexResult<Bitmap>>> Or(
         const std::shared_ptr<IndexResult<Bitmap>>& other) override;
     std::string ToString() const override;
+};
+
+/// Index results for one complete window. Shared by file row positions and real-time offsets.
+template <typename Bitmap>
+struct PAIMON_EXPORT IndexWindowResult {
+    std::shared_ptr<IndexResult<Bitmap>> result;
+    /// Safe next position at or after the exclusive window end, or nullopt when exhausted.
+    std::optional<uint64_t> next_start;
 };
 
 }  // namespace paimon

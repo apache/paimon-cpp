@@ -171,6 +171,8 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_TRUE(core_options.FileIndexWriteEnabled());
     ASSERT_EQ(500, core_options.FileIndexInManifestThreshold());
     ASSERT_EQ(1, core_options.FileIndexFormatVersion());
+    ASSERT_FALSE(core_options.GetPreciseFileIndexLimitPerFile());
+    ASSERT_FALSE(core_options.GetPreciseFileIndexWindowSize());
     ASSERT_EQ(std::nullopt, core_options.GetDataFileExternalPaths());
     ASSERT_EQ(ExternalPathStrategy::NONE, core_options.GetExternalPathStrategy());
     ASSERT_TRUE(core_options.EnableAdaptivePrefetchStrategy());
@@ -305,6 +307,8 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::FILE_INDEX_WRITE_ENABLED, "false"},
         {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "2KB"},
         {Options::FILE_INDEX_FORMAT_VERSION, "2"},
+        {Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "100"},
+        {Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "4096"},
         {Options::DATA_FILE_EXTERNAL_PATHS, "FILE:///tmp/index"},
         {Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY, "round-robin"},
         {Options::FILE_COMPRESSION, "snappy"},
@@ -479,6 +483,8 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_FALSE(core_options.FileIndexWriteEnabled());
     ASSERT_EQ(2 * 1024, core_options.FileIndexInManifestThreshold());
     ASSERT_EQ(2, core_options.FileIndexFormatVersion());
+    ASSERT_EQ(core_options.GetPreciseFileIndexLimitPerFile(), 100);
+    ASSERT_EQ(core_options.GetPreciseFileIndexWindowSize(), 4096);
     ASSERT_EQ(core_options.GetDataFileExternalPaths(),
               std::optional<std::string>("FILE:///tmp/index"));
     ASSERT_EQ(core_options.GetExternalPathStrategy(), ExternalPathStrategy::ROUND_ROBIN);
@@ -556,6 +562,14 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(128, core_options.GetMapSharedShreddingMaxColumns("metrics").value());
     ASSERT_EQ(MapSharedShreddingColumnPlacementPolicy::LRU,
               core_options.GetMapSharedShreddingColumnPlacementPolicy("metrics").value());
+
+    for (uint64_t limit : {uint64_t{0}, uint64_t{100}, std::numeric_limits<uint64_t>::max()}) {
+        ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                             CoreOptions::FromMap({{Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE,
+                                                    std::to_string(limit)}}));
+        ASSERT_EQ(options.GetPreciseFileIndexLimitPerFile(), limit);
+        ASSERT_EQ(options.GetPreciseFileIndexWindowSize(), limit);
+    }
 }
 
 TEST(CoreOptionsTest, TestInvalidCase) {

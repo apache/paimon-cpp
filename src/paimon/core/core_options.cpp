@@ -356,6 +356,8 @@ struct CoreOptions::Impl {
     int64_t manifest_full_compaction_file_size = 16 * 1024 * 1024;
     int64_t file_index_in_manifest_threshold = 500;
     int32_t file_index_format_version = 1;
+    std::optional<uint64_t> precise_file_index_limit_per_file;
+    std::optional<uint64_t> precise_file_index_window_size;
     int64_t write_buffer_size = 256 * 1024 * 1024;
     int64_t commit_timeout = std::numeric_limits<int64_t>::max();
     int64_t commit_min_retry_wait = 10;
@@ -945,6 +947,14 @@ struct CoreOptions::Impl {
             parser.Parse<bool>(Options::FILE_INDEX_READ_ENABLED, &file_index_read_enabled));
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::FILE_INDEX_WRITE_ENABLED, &file_index_write_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<uint64_t>(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE,
+                                                    &precise_file_index_limit_per_file));
+        PAIMON_RETURN_NOT_OK(parser.Parse<uint64_t>(Options::PRECISE_FILE_INDEX_WINDOW_SIZE,
+                                                    &precise_file_index_window_size));
+        if (precise_file_index_window_size && precise_file_index_window_size.value() == 0) {
+            return Status::Invalid(
+                fmt::format("{} must be positive", Options::PRECISE_FILE_INDEX_WINDOW_SIZE));
+        }
         // Parse index-file-in-data-file-dir - whether index file in data file directory
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::INDEX_FILE_IN_DATA_FILE_DIR, &index_file_in_data_file_dir));
@@ -1865,6 +1875,17 @@ std::string CoreOptions::GetBranch() const {
 
 bool CoreOptions::FileIndexReadEnabled() const {
     return impl_->file_index_read_enabled;
+}
+
+std::optional<uint64_t> CoreOptions::GetPreciseFileIndexLimitPerFile() const {
+    return impl_->precise_file_index_limit_per_file;
+}
+
+std::optional<uint64_t> CoreOptions::GetPreciseFileIndexWindowSize() const {
+    if (impl_->precise_file_index_window_size) {
+        return impl_->precise_file_index_window_size;
+    }
+    return GetPreciseFileIndexLimitPerFile();
 }
 
 bool CoreOptions::FileIndexWriteEnabled() const {

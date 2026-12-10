@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,21 +29,17 @@
 #include <utility>
 #include <vector>
 
-#include "arrow/type.h"
 #include "fmt/format.h"
-#include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/predicate/full_text_match_predicate.h"
-#include "paimon/common/table/special_fields.h"
 #include "paimon/macros.h"
 #include "paimon/predicate/compound_predicate.h"
-#include "paimon/predicate/full_text_search.h"
 #include "paimon/predicate/leaf_predicate.h"
-#include "paimon/predicate/vector_search.h"
 
 namespace paimon {
 
 /// Shared precise evaluation over file row positions or real-time offsets.
-/// Storage adapters supply readers and physical scans; this class owns tree and leaf semantics.
+/// Storage adapters query indexes and scan values; this class owns all exact predicate semantics.
 template <typename Bitmap>
 class PreciseIndexEvaluator {
  public:
@@ -52,13 +49,23 @@ class PreciseIndexEvaluator {
         // root TopK are complete.
         std::map<std::string, std::shared_ptr<ScoredIndexResult<Bitmap>>> scores;
     };
-    using LeafEvaluator =
-        std::function<Result<Evaluation>(const std::shared_ptr<LeafPredicate>&, const Bitmap&)>;
+    struct WindowEvaluation {
+        Evaluation evaluation;
+        std::optional<uint64_t> next_start;
+    };
+    using IndexEvaluator = std::function<Result<IndexWindowResult<Bitmap>>(
+        const std::shared_ptr<LeafPredicate>&, const Bitmap&, std::optional<uint64_t>,
+        std::optional<uint64_t>)>;
+    using ScalarScanner =
+        std::function<Result<Bitmap>(const std::shared_ptr<LeafPredicate>&, const Bitmap&)>;
     using LeafEstimator =
         std::function<Result<std::optional<double>>(const std::shared_ptr<LeafPredicate>&)>;
 
-    PreciseIndexEvaluator(LeafEvaluator evaluate_leaf, LeafEstimator estimate_leaf)
-        : evaluate_leaf_(std::move(evaluate_leaf)), estimate_leaf_(std::move(estimate_leaf)) {}
+    PreciseIndexEvaluator(IndexEvaluator evaluate_index, ScalarScanner scan_scalar,
+                          LeafEstimator estimate_leaf)
+        : evaluate_index_(std::move(evaluate_index)),
+          scan_scalar_(std::move(scan_scalar)),
+          estimate_leaf_(std::move(estimate_leaf)) {}
 
     template <typename PrepareLeaf>
     static Status Prepare(const std::shared_ptr<Predicate>& predicate, PrepareLeaf prepare_leaf) {
@@ -86,80 +93,20 @@ class PreciseIndexEvaluator {
         return prepare_leaf(leaf);
     }
 
-    /// Field mapping and physical scans remain with the storage adapter. Exact index
-    /// results avoid scalar scans; inexact results narrow the candidates before rechecking.
-    /// @param predicate Original predicate in the query's logical schema, used for exact
-    /// scalar filtering and binding scores to the original field name.
-    /// @param index_predicate Predicate mapped to the source's physical schema for index
-    /// lookup. May be null when no indexed field maps to the logical field; scalar filtering
-    /// still uses predicate. Real-time sources currently use the original predicate directly.
-    /// @param candidates Rows still eligible after earlier predicates, ranges and deletions.
-    /// @param needs_scores Whether full-text matching must also return scores.
-    /// @param scan_scalar Callback that precisely filters candidate rows using stored values.
-    /// @param indexes Provider of scalar and search index readers for this source.
-    /// @return Selected rows and optional scores, or an error.
-    template <typename Reader, typename Indexes, typename ScalarScanner>
-    static Result<Evaluation> EvaluateLeaf(const std::shared_ptr<LeafPredicate>& predicate,
-                                           const std::shared_ptr<LeafPredicate>& index_predicate,
-                                           const Bitmap& candidates, bool needs_scores,
-                                           ScalarScanner scan_scalar, Indexes* indexes) {
-        Evaluation result{candidates, {}};
-        if (predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
-            auto full_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(index_predicate);
-            if (!full_text) {
-                return Status::Invalid("Full-text predicate has no matching indexed field");
-            }
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<Reader> reader,
-                indexes->GetSearchReader(index_predicate->FieldName(),
-                                         IndexReaderCapabilities::SearchType::FULL_TEXT_MATCH));
-            using FullTextResult = IndexReaderUtils::FullTextResult<Bitmap>;
-            PAIMON_ASSIGN_OR_RAISE(
-                FullTextResult indexed,
-                IndexReaderUtils::VisitFullTextMatch(reader, full_text->GetFullTextMatch(),
-                                                     candidates, needs_scores));
-            result.rows &= indexed.rows;
-            if (needs_scores) {
-                result.scores.emplace(predicate->FieldName(), std::move(indexed.scores));
-            }
-            return result;
-        }
-        if (index_predicate) {
-            PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<Reader>> readers,
-                                   indexes->GetReaders(index_predicate->FieldName()));
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<IndexResult<Bitmap>> indexed,
-                IndexReaderUtils::EvaluateScalar<Bitmap>(readers, index_predicate, &candidates));
-            PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> rows,
-                                   IndexReaderUtils::GetScalarRows(indexed));
-            if (indexed->IsExact()) {
-                if (!rows) {
-                    return Status::Invalid("Exact scalar index result has no row positions");
-                }
-                return Evaluation{std::move(*rows), {}};
-            }
-            if (rows) {
-                result.rows = std::move(*rows);
-            }
-        }
-        if (!result.rows.IsEmpty()) {
-            PAIMON_ASSIGN_OR_RAISE(result.rows, scan_scalar(predicate, result.rows));
-        }
-        return result;
-    }
-
     Result<Evaluation> Evaluate(const std::shared_ptr<Predicate>& predicate,
                                 const Bitmap& candidates) const {
         if (!predicate || candidates.IsEmpty()) {
             return Evaluation{candidates, {}};
         }
         if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
-            return evaluate_leaf_(leaf, candidates);
+            PAIMON_ASSIGN_OR_RAISE(WindowEvaluation result,
+                                   EvaluateLeaf(leaf, candidates, std::nullopt, std::nullopt));
+            return std::move(result.evaluation);
         }
         if (auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
             return EvaluateCompound(compound, candidates);
         }
-        return Status::Invalid(fmt::format("unsupported file predicate {}", predicate->ToString()));
+        return Status::Invalid(fmt::format("unsupported predicate {}", predicate->ToString()));
     }
 
     Result<Evaluation> EvaluateCompound(const std::shared_ptr<CompoundPredicate>& predicate,
@@ -177,32 +124,74 @@ class PreciseIndexEvaluator {
         }
         if (type != Function::Type::AND) {
             return Status::Invalid(
-                fmt::format("unsupported compound file predicate {}", predicate->ToString()));
+                fmt::format("unsupported compound predicate {}", predicate->ToString()));
         }
 
-        struct Child {
-            std::shared_ptr<Predicate> predicate;
-            std::optional<double> selectivity;
-        };
-        std::vector<Child> children;
-        children.reserve(predicate->Children().size());
-        for (const auto& child : predicate->Children()) {
-            PAIMON_ASSIGN_OR_RAISE(std::optional<double> selectivity, EstimateSelectivity(child));
-            children.push_back({child, selectivity});
-        }
-        std::stable_sort(children.begin(), children.end(), [](const Child& lhs, const Child& rhs) {
-            if (!lhs.selectivity) {
-                return false;
-            }
-            return !rhs.selectivity || *lhs.selectivity < *rhs.selectivity;
-        });
+        PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<Predicate>> children,
+                               SortPredicatesBySelectivity(predicate->Children()));
 
         Evaluation result{candidates, {}};
         for (const auto& child : children) {
-            PAIMON_ASSIGN_OR_RAISE(Evaluation child_result, Evaluate(child.predicate, result.rows));
+            PAIMON_ASSIGN_OR_RAISE(Evaluation child_result, Evaluate(child, result.rows));
             result.rows = std::move(child_result.rows);
             result.scores.insert(child_result.scores.begin(), child_result.scores.end());
             if (result.rows.IsEmpty()) {
+                break;
+            }
+        }
+        return result;
+    }
+
+    Result<WindowEvaluation> EvaluateWindow(const std::shared_ptr<Predicate>& predicate,
+                                            const Bitmap& candidates, uint64_t start,
+                                            uint64_t end) const {
+        if (start >= end) {
+            return Status::Invalid("Invalid precise index window bounds");
+        }
+        if (!predicate || candidates.IsEmpty()) {
+            return WindowEvaluation{Evaluation{candidates, {}}, end};
+        }
+        if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
+            return EvaluateLeaf(leaf, candidates, start, end);
+        }
+        auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate);
+        if (!compound) {
+            return Status::Invalid(fmt::format("Unsupported predicate {} in EvaluateWindow", predicate->ToString()));
+        }
+        Function::Type type = compound->GetFunction().GetType();
+        if (type == Function::Type::OR) {
+            WindowEvaluation result{Evaluation{}, std::nullopt};
+            for (const auto& child : compound->Children()) {
+                PAIMON_ASSIGN_OR_RAISE(WindowEvaluation evaluated,
+                                       EvaluateWindow(child, candidates, start, end));
+                result.evaluation.rows |= evaluated.evaluation.rows;
+                result.evaluation.scores.insert(evaluated.evaluation.scores.begin(),
+                                                evaluated.evaluation.scores.end());
+                if (evaluated.next_start &&
+                    (!result.next_start || *evaluated.next_start < *result.next_start)) {
+                    result.next_start = evaluated.next_start;
+                }
+            }
+            return result;
+        }
+        if (type != Function::Type::AND) {
+            return Status::Invalid("Unsupported predicate, only support And/Or functions");
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<Predicate>> children,
+                               SortPredicatesBySelectivity(compound->Children()));
+        WindowEvaluation result{Evaluation{candidates, {}}, end};
+        for (const auto& child : children) {
+            PAIMON_ASSIGN_OR_RAISE(WindowEvaluation evaluated,
+                                   EvaluateWindow(child, result.evaluation.rows, start, end));
+            result.evaluation.rows = std::move(evaluated.evaluation.rows);
+            result.evaluation.scores.insert(evaluated.evaluation.scores.begin(),
+                                            evaluated.evaluation.scores.end());
+            if (!result.next_start || !evaluated.next_start) {
+                result.next_start.reset();
+            } else {
+                result.next_start = std::max(*result.next_start, *evaluated.next_start);
+            }
+            if (result.evaluation.rows.IsEmpty()) {
                 break;
             }
         }
@@ -223,13 +212,12 @@ class PreciseIndexEvaluator {
         }
         auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate);
         if (!compound) {
-            return Status::Invalid(
-                fmt::format("unsupported file predicate {}", predicate->ToString()));
+            return Status::Invalid(fmt::format("unsupported predicate {}", predicate->ToString()));
         }
         const Function::Type type = compound->GetFunction().GetType();
         if (type != Function::Type::AND && type != Function::Type::OR) {
             return Status::Invalid(
-                fmt::format("unsupported compound file predicate {}", predicate->ToString()));
+                fmt::format("unsupported compound predicate {}", predicate->ToString()));
         }
         std::optional<double> estimate =
             type == Function::Type::AND ? std::nullopt : std::make_optional(0.0);
@@ -254,116 +242,71 @@ class PreciseIndexEvaluator {
         return estimate;
     }
 
-    static std::shared_ptr<VectorSearch> FilterVectorSearch(
-        const std::shared_ptr<VectorSearch>& search, const Bitmap& rows) {
-        auto eligible = std::make_shared<Bitmap>(rows);
-        auto user_filter = search->pre_filter;
-        return search->ReplacePreFilter([eligible, user_filter](int64_t row) {
-            return row >= 0 && row < Bitmap::MAX_VALUE && eligible->Contains(row) &&
-                   (!user_filter || user_filter(row));
-        });
-    }
-
-    static std::shared_ptr<FullTextSearch> FilterFullTextSearch(
-        const std::shared_ptr<FullTextSearch>& search, const Bitmap& rows) {
-        RoaringBitmap64 eligible(rows);
-        if (search->include_row_ids) {
-            eligible &= *search->include_row_ids;
-        }
-        auto filtered = std::make_shared<FullTextSearch>(*search);
-        filtered->include_row_ids = std::move(eligible);
-        return filtered;
-    }
-
-    template <typename Reader, typename Indexes>
-    static Status ApplyRootSearch(const std::shared_ptr<VectorSearch>& vector_search,
-                                  const std::shared_ptr<FullTextSearch>& full_text_search,
-                                  const std::optional<std::string>& score_field, Indexes* indexes,
-                                  Evaluation* evaluated) {
-        if (!vector_search && !full_text_search) {
-            return Status::OK();
-        }
-        if (!score_field) {
-            return Status::Invalid("Root search field name is missing");
-        }
-        std::shared_ptr<ScoredIndexResult<Bitmap>> scored;
-        if (vector_search) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<Reader> reader,
-                indexes->GetSearchReader(vector_search->field_name,
-                                         IndexReaderCapabilities::SearchType::VECTOR_SEARCH));
-            PAIMON_ASSIGN_OR_RAISE(scored, reader->VisitVectorSearch(
-                                               FilterVectorSearch(vector_search, evaluated->rows)));
-        } else if (full_text_search) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<Reader> reader,
-                indexes->GetSearchReader(full_text_search->field_name,
-                                         IndexReaderCapabilities::SearchType::FULL_TEXT_SEARCH));
-            PAIMON_ASSIGN_OR_RAISE(scored, reader->VisitFullTextSearch(FilterFullTextSearch(
-                                               full_text_search, evaluated->rows)));
-        }
-        if (!scored) {
-            return Status::Invalid("Root search returned a null result");
-        }
-        evaluated->rows &= scored->GetRowPositions();
-        evaluated->scores.emplace(score_field.value(), std::move(scored));
-        return Status::OK();
-    }
-
-    static Result<std::vector<float>> AlignScores(
-        const std::shared_ptr<ScoredIndexResult<Bitmap>>& source, const Bitmap& rows) {
-        if (!source) {
-            return Status::Invalid("Projected search source did not return scores");
-        }
-        std::vector<float> aligned;
-        aligned.reserve(rows.Cardinality());
-        size_t score = 0;
-        for (auto iter = source->GetRowPositions().Begin(); iter != source->GetRowPositions().End();
-             ++iter, ++score) {
-            if (rows.Contains(*iter)) {
-                aligned.push_back(source->GetScores()[score]);
-            }
-        }
-        if (aligned.size() != static_cast<size_t>(rows.Cardinality())) {
-            return Status::Invalid("Projected scores do not cover all selected file rows");
-        }
-        return aligned;
-    }
-
-    template <typename ScoreBindings>
-    static Result<std::map<std::string, std::vector<float>>> CreateOutputScores(
-        const Evaluation& evaluated, const ScoreBindings& bindings,
-        const std::shared_ptr<arrow::Schema>& output_schema,
-        const std::optional<std::string>& root_search_field_name) {
-        std::map<std::string, std::vector<float>> scores;
-        for (const auto& [position, source] : bindings) {
-            auto found = evaluated.scores.find(source.field_name);
-            if (found == evaluated.scores.end()) {
-                return Status::Invalid("Projected search field did not return scores: ",
-                                       source.field_name);
-            }
-            PAIMON_ASSIGN_OR_RAISE(std::vector<float> aligned,
-                                   AlignScores(found->second, evaluated.rows));
-            scores.emplace(output_schema->field(position)->name(), std::move(aligned));
-        }
-        if (root_search_field_name) {
-            const std::string score_name =
-                SpecialFields::IndexScoreFieldName(root_search_field_name.value());
-            if (scores.find(score_name) == scores.end()) {
-                auto found = evaluated.scores.find(root_search_field_name.value());
-                if (found == evaluated.scores.end()) {
-                    return Status::Invalid("Root search did not return scores");
-                }
-                PAIMON_ASSIGN_OR_RAISE(std::vector<float> aligned,
-                                       AlignScores(found->second, evaluated.rows));
-                scores.emplace(score_name, std::move(aligned));
-            }
-        }
-        return scores;
-    }
-
  private:
-    LeafEvaluator evaluate_leaf_;
+    Result<WindowEvaluation> EvaluateLeaf(const std::shared_ptr<LeafPredicate>& predicate,
+                                          const Bitmap& candidates, std::optional<uint64_t> start,
+                                          std::optional<uint64_t> end) const {
+        PAIMON_ASSIGN_OR_RAISE(IndexWindowResult<Bitmap> indexed,
+                               evaluate_index_(predicate, candidates, start, end));
+        if (end && indexed.next_start && *indexed.next_start < *end) {
+            return Status::Invalid("Index query returned a non-advancing window position");
+        }
+        Evaluation evaluated{candidates, {}};
+        if (predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
+            // The source adapter validates requested scores. Preserve any returned score source
+            // under the logical field name, independently of storage field mapping.
+            PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> rows,
+                                   IndexResultUtils::GetRows(indexed.result));
+            if (!rows) {
+                return Status::Invalid("Full-text index did not return row positions");
+            }
+            evaluated.rows &= *rows;
+            if (auto scored =
+                    std::dynamic_pointer_cast<ScoredIndexResult<Bitmap>>(indexed.result)) {
+                evaluated.scores.emplace(predicate->FieldName(), std::move(scored));
+            }
+        } else {
+            PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> rows,
+                                   IndexResultUtils::GetUnscoredRows(indexed.result));
+            if (rows) {
+                evaluated.rows &= *rows;
+            }
+            if (!indexed.result->IsExact() && !evaluated.rows.IsEmpty()) {
+                PAIMON_ASSIGN_OR_RAISE(evaluated.rows, scan_scalar_(predicate, evaluated.rows));
+            }
+        }
+        return WindowEvaluation{std::move(evaluated), indexed.next_start};
+    }
+
+    Result<std::vector<std::shared_ptr<Predicate>>> SortPredicatesBySelectivity(
+        const std::vector<std::shared_ptr<Predicate>>& predicates) const {
+        struct Child {
+            std::shared_ptr<Predicate> predicate;
+            std::optional<double> selectivity;
+        };
+        std::vector<Child> children;
+        children.reserve(predicates.size());
+        for (const auto& child : predicates) {
+            PAIMON_ASSIGN_OR_RAISE(std::optional<double> selectivity, EstimateSelectivity(child));
+            children.push_back({child, selectivity});
+        }
+        std::stable_sort(children.begin(), children.end(), [](const Child& lhs, const Child& rhs) {
+            if (!lhs.selectivity) {
+                return false;
+            }
+            return !rhs.selectivity || *lhs.selectivity < *rhs.selectivity;
+        });
+
+        std::vector<std::shared_ptr<Predicate>> ordered;
+        ordered.reserve(children.size());
+        for (auto& child : children) {
+            ordered.push_back(std::move(child.predicate));
+        }
+        return ordered;
+    }
+
+    IndexEvaluator evaluate_index_;
+    ScalarScanner scan_scalar_;
     LeafEstimator estimate_leaf_;
 };
 

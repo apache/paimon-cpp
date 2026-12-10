@@ -30,6 +30,8 @@
 #include "arrow/c/abi.h"
 #include "arrow/type.h"
 #include "fmt/format.h"
+#include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/reader/complete_index_score_file_batch_reader.h"
 #include "paimon/common/reader/predicate_batch_reader.h"
 #include "paimon/common/reader/reader_utils.h"
@@ -247,42 +249,24 @@ Result<RoaringBitmap32> PreciseFileIndexRead::CreateCandidates(
     return candidates;
 }
 
-Result<std::optional<double>> PreciseFileIndexRead::EstimateLeafSelectivity(
-    const std::shared_ptr<LeafPredicate>& predicate) const {
-    auto iter = mapped_leaves_.find(predicate);
-    if (iter == mapped_leaves_.end()) {
+Result<FileIndexWindowResult> PreciseFileIndexRead::QueryIndex(
+    const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32& candidates,
+    std::optional<uint64_t> start, std::optional<uint64_t> end) const {
+    auto mapped = mapped_leaves_.find(predicate);
+    if (mapped == mapped_leaves_.end()) {
         return Status::Invalid("File predicate mapping was not prepared");
     }
-    if (!iter->second) {
-        return std::optional<double>();
-    }
-    return indexes_->EstimateSelectivity(iter->second);
-}
-
-Result<PreciseFileIndexRead::Evaluation> PreciseFileIndexRead::EvaluateLeaf(
-    const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32& candidates) const {
-    auto iter = mapped_leaves_.find(predicate);
-    if (iter == mapped_leaves_.end()) {
-        return Status::Invalid("File predicate mapping was not prepared");
+    if (!mapped->second) {
+        return FileIndexWindowResult{FileIndexResult::Remain(), end};
     }
     bool needs_scores = split_read_.context_->NeedsScores(
         {InternalReadContext::IndexScoreSource::Type::FULL_TEXT_MATCH, predicate->FieldName()});
-    return Evaluator::EvaluateLeaf<FileIndexReader>(
-        predicate, iter->second, candidates, needs_scores,
-        [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows) {
-            return ScanScalar(leaf, rows);
-        },
-        indexes_.get());
-}
-
-Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateSelectedFileReader(
-    const RoaringBitmap32& selection, const FieldMappingBuilder* field_mapping_builder) const {
-    PAIMON_ASSIGN_OR_RAISE(std::string format, file_->FileFormat());
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
-                           split_read_.PrepareReaderBuilder(format, extra_format_options_));
-    return split_read_.CreateFieldMappingReader(path_factory_->ToPath(file_), file_, partition_,
-                                                std::move(builder), field_mapping_builder, nullptr,
-                                                std::nullopt, path_factory_, &selection);
+    if (start) {
+        return indexes_->QueryLeafWindow(mapped->second, needs_scores, &candidates, *start, *end);
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> result,
+                           indexes_->QueryLeaf(mapped->second, needs_scores, &candidates));
+    return FileIndexWindowResult{std::move(result), std::nullopt};
 }
 
 Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
@@ -328,21 +312,144 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
     return matches;
 }
 
+Result<std::optional<double>> PreciseFileIndexRead::EstimateLeafSelectivity(
+    const std::shared_ptr<LeafPredicate>& predicate) const {
+    auto iter = mapped_leaves_.find(predicate);
+    if (iter == mapped_leaves_.end()) {
+        return Status::Invalid("File predicate mapping was not prepared");
+    }
+    if (!iter->second) {
+        return std::optional<double>();
+    }
+    return indexes_->EstimateSelectivity(iter->second);
+}
+
+Result<PreciseFileIndexRead::Evaluation> PreciseFileIndexRead::CollectMatchesInWindows(
+    const Evaluator& evaluator, const RoaringBitmap32& candidates, uint64_t window_size,
+    uint64_t limit) const {
+    Evaluation result;
+    // Each window contributes disjoint ascending positions and correspondingly aligned scores.
+    std::map<std::string, std::pair<RoaringBitmap32, std::vector<float>>> scores;
+    uint64_t row_count = static_cast<uint64_t>(file_->row_count);
+    uint64_t start = 0;
+    while (start < row_count && static_cast<uint64_t>(result.rows.Cardinality()) < limit) {
+        auto eligible = candidates.NextValue(static_cast<int32_t>(start));
+        if (!eligible) {
+            break;
+        }
+        start = static_cast<uint64_t>(*eligible);
+        uint64_t end = start + std::min(window_size, row_count - start);
+        RoaringBitmap32 window_rows;
+        window_rows.AddRange(static_cast<int32_t>(start), static_cast<int32_t>(end));
+        window_rows &= candidates;
+        PAIMON_ASSIGN_OR_RAISE(WindowEvaluation window,
+                               evaluator.EvaluateWindow(predicate_, window_rows, start, end));
+        ApplyLimit(limit - static_cast<uint64_t>(result.rows.Cardinality()), &window.evaluation);
+        result.rows |= window.evaluation.rows;
+        for (const auto& [field, source] : window.evaluation.scores) {
+            RoaringBitmap32 selected =
+                RoaringBitmap32::And(source->GetRowPositions(), window.evaluation.rows);
+            PAIMON_ASSIGN_OR_RAISE(std::vector<float> aligned,
+                                   IndexResultUtils::AlignScores(source, selected));
+            auto& accumulated = scores[field];
+            accumulated.first |= selected;
+            accumulated.second.insert(accumulated.second.end(), aligned.begin(), aligned.end());
+        }
+        if (!window.next_start) {
+            break;
+        }
+        if (*window.next_start < end || *window.next_start > row_count) {
+            return Status::Invalid(fmt::format("Invalid precise window continuation, next start is {}", *window.next_start));
+        }
+        start = *window.next_start;
+    }
+    for (auto& [field, accumulated] : scores) {
+        PAIMON_ASSIGN_OR_RAISE(result.scores[field],
+                               ScoredFileIndexResult::Create(std::move(accumulated.first),
+                                                             std::move(accumulated.second),
+                                                             /*is_exact=*/true));
+    }
+    return result;
+}
+
+void PreciseFileIndexRead::ApplyLimit(uint64_t limit, Evaluation* evaluated) {
+    if (static_cast<uint64_t>(evaluated->rows.Cardinality()) <= limit) {
+        return;
+    }
+    RoaringBitmap32 selected;
+    uint64_t count = 0;
+    for (auto iter = evaluated->rows.Begin(); iter != evaluated->rows.End() && count < limit;
+         ++iter, ++count) {
+        selected.Add(*iter);
+    }
+    evaluated->rows = std::move(selected);
+}
+
 Status PreciseFileIndexRead::ApplyRootSearch(Evaluation* evaluated) const {
-    return Evaluator::ApplyRootSearch<FileIndexReader>(
-        vector_search_, full_text_search_, root_search_field_name_, indexes_.get(), evaluated);
+    if (!vector_search_ && !full_text_search_) {
+        return Status::OK();
+    }
+    std::shared_ptr<ScoredFileIndexResult> scored;
+    if (vector_search_) {
+        PAIMON_ASSIGN_OR_RAISE(scored, indexes_->SearchVector(IndexReaderUtils::RewriteVectorSearch(
+                                           vector_search_, evaluated->rows)));
+    } else {
+        PAIMON_ASSIGN_OR_RAISE(scored,
+                               indexes_->SearchFullText(IndexReaderUtils::RewriteFullTextSearch(
+                                   full_text_search_, evaluated->rows)));
+    }
+    if (!scored) {
+        return Status::Invalid("Root search returned a null result");
+    }
+    evaluated->rows &= scored->GetRowPositions();
+    auto limit = split_read_.context_->GetCoreOptions().GetPreciseFileIndexLimitPerFile();
+    int32_t top_k = vector_search_ ? vector_search_->limit : full_text_search_->limit;
+    if (limit && *limit < static_cast<uint64_t>(top_k)) {
+        ApplyLimit(*limit, evaluated);
+    }
+    evaluated->scores.emplace(*root_search_field_name_, std::move(scored));
+    return Status::OK();
+}
+
+Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateSelectedFileReader(
+    const RoaringBitmap32& selection, const FieldMappingBuilder* field_mapping_builder) const {
+    PAIMON_ASSIGN_OR_RAISE(std::string format, file_->FileFormat());
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
+                           split_read_.PrepareReaderBuilder(format, extra_format_options_));
+    return split_read_.CreateFieldMappingReader(path_factory_->ToPath(file_), file_, partition_,
+                                                std::move(builder), field_mapping_builder, nullptr,
+                                                std::nullopt, path_factory_, &selection);
 }
 
 Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
     const DeletionVector::Factory& dv_factory,
     const std::optional<std::vector<Range>>& row_ranges) const {
+    auto limit = split_read_.context_->GetCoreOptions().GetPreciseFileIndexLimitPerFile();
+    auto window_size = split_read_.context_->GetCoreOptions().GetPreciseFileIndexWindowSize();
+    if (limit == 0) {
+        return std::unique_ptr<FileBatchReader>();
+    }
     PAIMON_ASSIGN_OR_RAISE(RoaringBitmap32 candidates, CreateCandidates(dv_factory, row_ranges));
-    Evaluator evaluator([this](const std::shared_ptr<LeafPredicate>& leaf,
-                               const RoaringBitmap32& rows) { return EvaluateLeaf(leaf, rows); },
-                        [this](const std::shared_ptr<LeafPredicate>& leaf) {
-                            return EstimateLeafSelectivity(leaf);
-                        });
-    PAIMON_ASSIGN_OR_RAISE(Evaluation evaluated, evaluator.Evaluate(predicate_, candidates));
+    Evaluator evaluator(
+        [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows,
+               std::optional<uint64_t> start,
+               std::optional<uint64_t> end) { return QueryIndex(leaf, rows, start, end); },
+        [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows) {
+            return ScanScalar(leaf, rows);
+        },
+        [this](const std::shared_ptr<LeafPredicate>& leaf) {
+            return EstimateLeafSelectivity(leaf);
+        });
+    Evaluation evaluated;
+    bool has_root_search = vector_search_ || full_text_search_;
+    if (limit && !has_root_search) {
+        PAIMON_ASSIGN_OR_RAISE(
+            evaluated, CollectMatchesInWindows(evaluator, candidates, *window_size, *limit));
+    } else {
+        // TopK must see every eligible match; a physical-window LIMIT could discard the
+        // highest-ranked rows. Apply its per-file LIMIT only after the root search.
+        PAIMON_ASSIGN_OR_RAISE(evaluated, evaluator.Evaluate(predicate_, candidates));
+    }
     if (evaluated.rows.IsEmpty()) {
         return std::unique_ptr<FileBatchReader>();
     }
@@ -351,10 +458,11 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
         return std::unique_ptr<FileBatchReader>();
     }
     std::map<std::string, std::vector<float>> output_scores;
-    PAIMON_ASSIGN_OR_RAISE(output_scores,
-                           Evaluator::CreateOutputScores(
-                               evaluated, split_read_.context_->GetIndexScoreBindings(),
-                               split_read_.context_->GetReadSchema(), root_search_field_name_));
+    PAIMON_ASSIGN_OR_RAISE(
+        output_scores,
+        IndexResultUtils::CreateOutputScores(
+            evaluated.rows, evaluated.scores, split_read_.context_->GetIndexScoreBindings(),
+            split_read_.context_->GetReadSchema(), root_search_field_name_));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
                            CreateSelectedFileReader(evaluated.rows, field_mapping_builder_));
     if (!output_scores.empty()) {

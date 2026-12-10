@@ -1047,6 +1047,7 @@ if(PAIMON_BUILD_TESTS)
                     core/operation/key_value_file_store_write_test.cpp
                     core/realtime/precise_realtime_index_read_test.cpp
                     core/operation/precise_file_index_read_test.cpp
+                    core/operation/precise_index_evaluator_test.cpp
                     core/operation/internal_read_context_test.cpp
                     core/operation/abstract_split_read_test.cpp
                     core/operation/append_only_file_store_write_test.cpp

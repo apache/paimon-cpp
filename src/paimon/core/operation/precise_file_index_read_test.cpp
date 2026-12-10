@@ -33,6 +33,7 @@
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/file_index/bitmap/bitmap_file_index.h"
 #include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/core/deletionvectors/bitmap64_deletion_vector.h"
@@ -46,7 +47,9 @@
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/stats/simple_stats.h"
+#include "paimon/core/table/source/topk_batch_reader.h"
 #include "paimon/core/utils/field_mapping.h"
+#include "paimon/core/utils/file_store_path_factory.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/factories/factory_creator.h"
 #include "paimon/file_index/file_index_result.h"
@@ -79,7 +82,7 @@ class TestScalarFileIndexReader : public FileIndexReader {
     Result<std::shared_ptr<FileIndexResult>> Evaluate(const std::shared_ptr<LeafPredicate>&,
                                                       const RoaringBitmap32* candidates) override {
         ++evaluate_count_;
-        return IndexReaderUtils::RestrictScalarResult(result_, candidates);
+        return IndexResultUtils::FilterScalarResult(result_, candidates);
     }
 
  private:
@@ -213,6 +216,9 @@ class PreciseFileIndexReadTest : public ::testing::Test {
             auto reader = std::make_shared<TestScalarFileIndexReader>(scalar_index_result_);
             precise_read->indexes_->field_readers_["f3"] = {std::move(reader)};
         }
+        if (window_scalar_reader_) {
+            precise_read->indexes_->field_readers_["f3"] = {window_scalar_reader_};
+        }
         if (!deletion_vector) {
             deletion_vector = std::make_shared<BitmapDeletionVector>(deleted_rows);
         }
@@ -252,6 +258,7 @@ class PreciseFileIndexReadTest : public ::testing::Test {
     }
 
     std::shared_ptr<FileIndexResult> scalar_index_result_;
+    std::shared_ptr<FileIndexReader> window_scalar_reader_;
     std::shared_ptr<MemoryPool> pool_ = GetDefaultPool();
     const std::string statistics_index_type_ = "precise-read-statistics-full-text";
     std::shared_ptr<MockSearchFileIndex::Statistics> statistics_ =
@@ -259,37 +266,49 @@ class PreciseFileIndexReadTest : public ::testing::Test {
 };
 
 TEST_F(PreciseFileIndexReadTest, FullTextMatchPushesDownCandidates) {
-    using MatchResult = IndexReaderUtils::FullTextResult<RoaringBitmap32>;
     auto reader = std::make_shared<MockSearchFileIndexReader>(
         "f0", SearchIndexType::FULL_TEXT,
         MockSearchFileIndex::ScoredRows{{2, 0.9f}, {0, 0.8f}, {1, 0.7f}}, statistics_);
     auto match = std::make_shared<FullTextMatch>("f0", "all", RoaringBitmap64::From({0, 1}));
     auto candidates = RoaringBitmap32::From({0, 2});
     for (bool needs_scores : {false, true}) {
-        ASSERT_OK_AND_ASSIGN(MatchResult result, IndexReaderUtils::VisitFullTextMatch(
-                                                     reader, match, candidates, needs_scores));
+        ASSERT_OK_AND_ASSIGN(auto result_indexed, IndexReaderUtils::VisitFullTextMatch(
+                                                      reader, match, candidates, needs_scores));
+        ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> rows,
+                             IndexResultUtils::GetRows(result_indexed));
+        auto scored = std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap32>>(result_indexed);
         // Inspect the adapter result before the evaluator's final intersection.
-        ASSERT_EQ(result.rows, RoaringBitmap32::From({0}));
+        ASSERT_TRUE(rows);
+        ASSERT_EQ(*rows, RoaringBitmap32::From({0}));
         if (needs_scores) {
-            ASSERT_NE(result.scores, nullptr);
-            ASSERT_EQ(result.scores->GetScores(), (std::vector<float>{0.8f}));
+            ASSERT_NE(scored, nullptr);
+            ASSERT_EQ(scored->GetScores(), (std::vector<float>{0.8f}));
         } else {
-            ASSERT_EQ(result.scores, nullptr);
+            ASSERT_EQ(scored, nullptr);
         }
         ASSERT_EQ(*match->include_row_ids, RoaringBitmap64::From({0, 1}));
     }
     auto unrestricted = std::make_shared<FullTextMatch>("f0", "all", std::nullopt);
-    ASSERT_OK_AND_ASSIGN(MatchResult result, IndexReaderUtils::VisitFullTextMatch(
-                                                 reader, unrestricted, candidates, true));
-    ASSERT_EQ(result.rows, candidates);
-    ASSERT_NE(result.scores, nullptr);
-    ASSERT_EQ(result.scores->GetScores(), (std::vector<float>{0.8f, 0.9f}));
+    ASSERT_OK_AND_ASSIGN(auto result_indexed, IndexReaderUtils::VisitFullTextMatch(
+                                                  reader, unrestricted, candidates, true));
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> rows,
+                         IndexResultUtils::GetRows(result_indexed));
+    auto scored = std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap32>>(result_indexed);
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(*rows, candidates);
+    ASSERT_NE(scored, nullptr);
+    ASSERT_EQ(scored->GetScores(), (std::vector<float>{0.8f, 0.9f}));
     ASSERT_FALSE(unrestricted->include_row_ids.has_value());
-    ASSERT_OK_AND_ASSIGN(MatchResult empty, IndexReaderUtils::VisitFullTextMatch(
-                                                reader, match, RoaringBitmap32(), true));
-    ASSERT_TRUE(empty.rows.IsEmpty());
-    ASSERT_NE(empty.scores, nullptr);
-    ASSERT_TRUE(empty.scores->GetScores().empty());
+    ASSERT_OK_AND_ASSIGN(auto empty_indexed, IndexReaderUtils::VisitFullTextMatch(
+                                                 reader, match, RoaringBitmap32(), true));
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap32> empty_rows,
+                         IndexResultUtils::GetRows(empty_indexed));
+    auto empty_scored =
+        std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap32>>(empty_indexed);
+    ASSERT_TRUE(empty_rows);
+    ASSERT_TRUE(empty_rows->IsEmpty());
+    ASSERT_NE(empty_scored, nullptr);
+    ASSERT_TRUE(empty_scored->GetScores().empty());
 }
 
 TEST_F(PreciseFileIndexReadTest, TestMixedPredicateNestedAndOrWithPartitionConstants) {
@@ -1057,6 +1076,209 @@ TEST_F(PreciseFileIndexReadTest, TestPreciseEvaluationAtBitmap32Limit) {
                           has_predicate ? R"([["Emily",13.1],["Tony",14.1]])"
                                         : R"([["Bob",12.1],["Emily",13.1],["Tony",14.1]])");
     }
+}
+
+TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithLimit) {
+    auto match = std::make_shared<FullTextMatch>("f0", "all");
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(0, match));
+    ASSERT_OK_AND_ASSIGN(auto index,
+                         MockSearchFileIndex::MakeQueryIndex(
+                             "f0", statistics_index_type_,
+                             {{"all", {{{2, 0.9f}, {0, 0.2f}, {1, 0.5f}}, 0.5}}}, pool_));
+    for (uint64_t window_size : {1, 2, 3}) {
+        for (uint64_t limit : {0, 1, 2, 3, 10}) {
+            statistics_->executions.clear();
+            ASSERT_OK_AND_ASSIGN(
+                std::shared_ptr<ReadContext> context,
+                ReadContextBuilder(SearchTablePath())
+                    .EnablePreciseFileIndexEvaluate(true)
+                    .SetReadFieldNames({"f0", "_f0_INDEX_SCORE"})
+                    .SetPredicate(predicate)
+                    .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, std::to_string(limit))
+                    .AddOption(Options::PRECISE_FILE_INDEX_WINDOW_SIZE, std::to_string(window_size))
+                    .Finish());
+            ASSERT_OK_AND_ASSIGN(auto result, ReadWithFileIndex(context, index));
+            if (limit == 0) {
+                ASSERT_FALSE(result);
+                ASSERT_TRUE(statistics_->executions.empty());
+                continue;
+            }
+            std::string json = limit == 1   ? R"([["Bob",0.2]])"
+                                     : limit == 2 ? R"([["Bob",0.2],["Emily",0.5]])"
+                                                  : R"([["Bob",0.2],["Emily",0.5],["Tony",0.9]])";
+            CheckSearchResult(result,
+                              {arrow::field("f0", arrow::utf8()),
+                               arrow::field("_f0_INDEX_SCORE", arrow::float32())},
+                              json);
+            for (const auto& execution : statistics_->executions) {
+                ASSERT_TRUE(execution.window);
+                ASSERT_TRUE(execution.needs_scores);
+            }
+        }
+    }
+}
+
+TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithCompoundPredicate) {
+    auto match = std::make_shared<FullTextMatch>("f0", "first");
+    ASSERT_OK_AND_ASSIGN(auto first, PredicateBuilder::FullTextMatch(0, match));
+    match = std::make_shared<FullTextMatch>("f0", "second", RoaringBitmap64::From({1, 2}));
+    ASSERT_OK_AND_ASSIGN(auto second, PredicateBuilder::FullTextMatch(0, match));
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({first, second}));
+    ASSERT_OK_AND_ASSIGN(
+        auto index, MockSearchFileIndex::MakeQueryIndex("f0", statistics_index_type_,
+                                                        {{"first", {{{0, 0.2f}, {2, 0.9f}}, 0.1}},
+                                                         {"second", {{{1, 0.3f}, {2, 0.8f}}, 0.5}}},
+                                                        pool_));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context,
+                         ReadContextBuilder(SearchTablePath())
+                             .EnablePreciseFileIndexEvaluate(true)
+                             .SetReadFieldNames({"f0"})
+                             .SetPredicate(predicate)
+                             .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1")
+                             .AddOption(Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "2")
+                             .Finish());
+    ASSERT_OK_AND_ASSIGN(auto result, ReadWithFileIndex(context, index));
+    CheckSearchResult(result, {arrow::field("f0", arrow::utf8())}, R"([["Tony"]])");
+    ASSERT_EQ(statistics_->executions.size(), 4u);
+    ASSERT_EQ(statistics_->executions[1].include_row_ids, RoaringBitmap64::From({0}));
+    ASSERT_EQ(statistics_->executions[2].window->first, 2u);
+    ASSERT_EQ(match->include_row_ids, RoaringBitmap64::From({1, 2}));
+}
+
+TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithLimitWithDvWithScanScalar) {
+    ASSERT_OK_AND_ASSIGN(auto text, PredicateBuilder::FullTextMatch(
+                                        0, std::make_shared<FullTextMatch>("f0", "all")));
+    auto scalar = PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(12.5));
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({text, scalar}));
+    ASSERT_OK_AND_ASSIGN(auto index,
+                         MockSearchFileIndex::MakeQueryIndex(
+                             "f0", statistics_index_type_,
+                             {{"all", {{{0, 0.2f}, {1, 0.5f}, {2, 0.9f}}, 0.1}}}, pool_));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context,
+                         ReadContextBuilder(SearchTablePath())
+                             .EnablePreciseFileIndexEvaluate(true)
+                             .SetReadFieldNames({"f0", "f3", "_f0_INDEX_SCORE"})
+                             .SetPredicate(predicate)
+                             .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1")
+                             .AddOption(Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "1")
+                             .Finish());
+    ASSERT_OK_AND_ASSIGN(auto result, ReadWithFileIndex(context, index));
+    CheckSearchResult(result,
+                      {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64()),
+                       arrow::field("_f0_INDEX_SCORE", arrow::float32())},
+                      R"([["Emily",13.1,0.5]])");
+    ASSERT_EQ(statistics_->executions.size(), 2u);
+    ASSERT_OK_AND_ASSIGN(result, ReadWithFileIndex(context, index, RoaringBitmap32::From({1}),
+                                                   nullptr, std::vector<Range>{Range(1, 2)}));
+    CheckSearchResult(result,
+                      {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64()),
+                       arrow::field("_f0_INDEX_SCORE", arrow::float32())},
+                      R"([["Tony",14.1,0.9]])");
+}
+
+TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithLimitWithDvWithInexactResultScanScalar) {
+    class InexactWindowReader : public FileIndexReader {
+     public:
+        Result<FileIndexWindowResult> EvaluateWindow(const std::shared_ptr<LeafPredicate>&,
+                                                     const RoaringBitmap32* candidates,
+                                                     uint64_t start, uint64_t end,
+                                                     bool needs_scores) override {
+            starts.push_back(start);
+            if (needs_scores) {
+                return Status::Invalid("Scalar window must not request scores");
+            }
+            // The first window deliberately contains a false positive. Future matches of
+            // f3 > 13.5 are known to start at physical row 2.
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<BitmapIndexResult> result,
+                                   BitmapIndexResult::Create(*candidates, false));
+            return FileIndexWindowResult{std::move(result),
+                                         end <= 2 ? std::optional<uint64_t>(2) : std::nullopt};
+        }
+        std::vector<uint64_t> starts;
+    };
+    auto reader = std::make_shared<InexactWindowReader>();
+    window_scalar_reader_ = reader;
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<ReadContext> context,
+        ReadContextBuilder(SearchTablePath())
+            .EnablePreciseFileIndexEvaluate(true)
+            .SetReadFieldNames({"f0", "f3"})
+            .SetPredicate(PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(13.5)))
+            .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1")
+            .AddOption(Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "1")
+            .Finish());
+    ASSERT_OK_AND_ASSIGN(auto result, ReadWithFileIndex(context, nullptr));
+    CheckSearchResult(result,
+                      {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64())},
+                      R"([["Tony",14.1]])");
+    ASSERT_EQ(reader->starts, (std::vector<uint64_t>{0, 2}));
+}
+
+TEST_F(PreciseFileIndexReadTest, TestFullTextSearchWithLimit) {
+    MockSearchFileIndex::ScoredRows matches{{2, 0.9f}, {0, 0.5f}, {1, 0.1f}};
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Bytes> index,
+        MockSearchFileIndex::MakeQueryIndex("f0", statistics_index_type_,
+                                            {{"ranked", {matches, std::nullopt}}}, pool_));
+    for (uint64_t limit : {0, 1, 2, 4}) {
+        statistics_->executions.clear();
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<ReadContext> context,
+            ReadContextBuilder(SearchTablePath())
+                .EnablePreciseFileIndexEvaluate(true)
+                .SetReadFieldNames({"f0", "_f0_INDEX_SCORE"})
+                .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, std::to_string(limit))
+                .SetFullTextSearch(std::make_shared<FullTextSearch>("f0", "ranked", 2))
+                .Finish());
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                             ReadWithFileIndex(context, index));
+        if (limit == 0) {
+            ASSERT_FALSE(result);
+            ASSERT_TRUE(statistics_->executions.empty());
+            continue;
+        }
+        CheckSearchResult(
+            result,
+            {arrow::field("f0", arrow::utf8()), arrow::field("_f0_INDEX_SCORE", arrow::float32())},
+            limit == 1 ? R"([["Bob",0.5]])" : R"([["Bob",0.5],["Tony",0.9]])");
+        ASSERT_EQ(statistics_->executions.size(), 1u);
+        ASSERT_FALSE(statistics_->executions.front().window);
+    }
+}
+
+TEST_F(PreciseFileIndexReadTest, TestFullTextSearchDoNotTruncate) {
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> text,
+        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", "eligible")));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> predicate,
+        PredicateBuilder::And(
+            {text, PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(12.5))}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> index,
+                         MockSearchFileIndex::MakeQueryIndex(
+                             "f0", statistics_index_type_,
+                             {{"eligible", {{{0, 0.2f}, {1, 0.5f}, {2, 0.9f}}, 0.1}},
+                              {"ranked", {{{0, 0.9f}, {2, 0.8f}, {1, 0.7f}}, std::nullopt}}},
+                             pool_));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context,
+                         ReadContextBuilder(SearchTablePath())
+                             .EnablePreciseFileIndexEvaluate(true)
+                             .SetReadFieldNames({"f0", "f3"})
+                             .SetPredicate(predicate)
+                             .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1")
+                             .AddOption(Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "1")
+                             .SetFullTextSearch(std::make_shared<FullTextSearch>("f0", "ranked", 2))
+                             .Finish());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                         ReadWithFileIndex(context, index));
+    CheckSearchResult(result,
+                      {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64())},
+                      R"([["Emily",13.1]])");
+    ASSERT_EQ(statistics_->executions.size(), 2u);
+    for (const auto& execution : statistics_->executions) {
+        ASSERT_FALSE(execution.window);
+    }
+    ASSERT_EQ(statistics_->executions.back().include_row_ids, RoaringBitmap64::From({1, 2}));
 }
 
 }  // namespace paimon::test
