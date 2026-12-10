@@ -152,6 +152,8 @@ class PAIMON_EXPORT CoreOptions {
     bool DynamicPartitionOverwrite() const;
     bool OverwriteUpgrade() const;
     int32_t GetCompactionMinFileNum() const;
+    int32_t GetCompactionPrefetchBatchCount() const;
+    int32_t GetCompactionPrefetchMaxParallelNum() const;
     int32_t GetCompactionMaxSizeAmplificationPercent() const;
     int32_t GetCompactionSizeRatio() const;
     int32_t GetNumSortedRunsCompactionTrigger() const;

@@ -288,7 +288,7 @@ TEST(QueryAuthSplitTest, TestRoundTripsAndRefusesMalformedBytes) {
         std::string no_rules,
         Split::Serialize(
             std::make_shared<QueryAuthSplit>(data_split, no_rules_result, QueryAuthScope()), pool));
-    ASSERT_OK(Split::Deserialize(no_rules.data(), no_rules.size(), pool).status());
+    ASSERT_OK(Split::Deserialize(no_rules.data(), no_rules.size(), pool));
     const size_t envelope_header_size = 12;
     const size_t empty_scope_size = 4 * sizeof(int32_t);
     const std::string java_format_bytes = no_rules.substr(

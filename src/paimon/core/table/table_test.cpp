@@ -843,7 +843,7 @@ TEST(TableTest, TestQueryAuthTableRefusesColumnsChangedSinceThePlan) {
     rapidjson::StringBuffer buffer;
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
     document.Accept(writer);
-    ASSERT_OK(TableSchema::CreateFromJson(buffer.GetString()).status());
+    ASSERT_OK(TableSchema::CreateFromJson(buffer.GetString()));
     ASSERT_OK(dir->GetFileSystem()->AtomicStore(
         PathUtil::JoinPath(SchemaManager(dir->GetFileSystem(), path).SchemaDirectory(), "schema-1"),
         buffer.GetString()));
@@ -893,13 +893,11 @@ TEST(TableTest, TestQueryAuthTableAsksForTheRulesOfTheBranchPlanned) {
     dev_options[Options::BRANCH] = "dev";
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, "dev")
                   .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
-                               table_options)
-                  .status());
+                               table_options));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestHelper> dev_helper,
                          TestHelper::Create(path, dev_options, /*is_streaming_mode=*/false));
     ASSERT_OK(WriteQueryAuthRows(dev_helper.get(), R"([[7, "dave", "13700007777", 700]])",
-                                 /*commit_identifier=*/0)
-                  .status());
+                                 /*commit_identifier=*/0));
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<MockQueryAuthCatalog> catalog,
                          CreateQueryAuthCatalog(*helper, dir->GetFileSystem()));
@@ -973,8 +971,7 @@ TEST(TableTest, TestQueryAuthTableIsNotSkippedThroughAStaleCachedSchema) {
 
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, "dev")
                   .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
-                               {{Options::QUERY_AUTH_ENABLED, "false"}})
-                  .status());
+                               {{Options::QUERY_AUTH_ENABLED, "false"}}));
     ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(path)
                                            .WithBranch("dev")
                                            .SetTableSchema(stale_schema)
@@ -1138,8 +1135,7 @@ TEST(TableTest, TestQueryAuthScanPushesTheLimitPastARowFilterOnPartitionKeys) {
             TestHelper::MakeRecordBatch(arrow::struct_(QueryAuthTableSchema()->fields()),
                                         partitions[i].second, {{"name", partitions[i].first}},
                                         /*bucket=*/0, /*row_kinds=*/{}));
-        ASSERT_OK(helper->WriteAndCommit(std::move(batch), static_cast<int64_t>(i), std::nullopt)
-                      .status());
+        ASSERT_OK(helper->WriteAndCommit(std::move(batch), static_cast<int64_t>(i), std::nullopt));
     }
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<MockQueryAuthCatalog> catalog,
                          CreateQueryAuthCatalog(*helper, dir->GetFileSystem()));
@@ -1191,8 +1187,7 @@ TEST(TableTest, TestQueryAuthRefusesToIgnoreAMaskOnALevelColumn) {
         std::unique_ptr<RecordBatch> batch,
         TestHelper::MakeRecordBatch(arrow::struct_(schema->fields()), R"([[1, "secret"]])",
                                     /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
-    ASSERT_OK(
-        helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt).status());
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<MockQueryAuthCatalog> catalog,
                          CreateQueryAuthCatalog(*helper, dir->GetFileSystem()));
     const std::string path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
@@ -1267,11 +1262,9 @@ TEST(TableTest, TestQueryAuthPrimaryKeyTableAuthorizesTheMergedRows) {
                                                    [3, "carol", "13700003333", 300]])",
                               R"([[2, "bob", "13900002222", 50]])"}));
     ASSERT_OK(WriteQueryAuthRows(helper.get(), R"([[3, "carol", "13700003333", 50]])",
-                                 /*commit_identifier=*/2, {RecordBatch::RowKind::DELETE})
-                  .status());
+                                 /*commit_identifier=*/2, {RecordBatch::RowKind::DELETE}));
     ASSERT_OK(WriteQueryAuthRows(helper.get(), R"([[1, "alice", "13800001111", 400]])",
-                                 /*commit_identifier=*/3)
-                  .status());
+                                 /*commit_identifier=*/3));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<MockQueryAuthCatalog> catalog,
                          CreateQueryAuthCatalog(*helper, dir->GetFileSystem()));
     catalog->filter = {kSalaryAbove150};
@@ -1499,7 +1492,7 @@ TEST(TableTest, TestQueryAuthScanReadsOnlyTheLocationOfTheAuthorizedTable) {
                              ScanContextBuilder(path).WithCatalog(catalog, identifier).Finish());
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
                              TableScan::Create(std::move(scan_context)));
-        ASSERT_OK(scan->CreatePlan().status());
+        ASSERT_OK(scan->CreatePlan());
     }
 
     // The identifier is rebound to another table between the scan and its first plan.
@@ -1587,8 +1580,7 @@ TEST(TableTest, TestQueryAuthReadRejectsSplitsAuthorizedForAnotherBranch) {
                          CreateQueryAuthCatalog(*helper, dir->GetFileSystem()));
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, "dev")
                   .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
-                               QueryAuthTableOptions("orc"))
-                  .status());
+                               QueryAuthTableOptions("orc")));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan,
                          PlanQueryAuth(path, catalog, /*predicate=*/nullptr, std::nullopt));
     ASSERT_FALSE(plan->Splits().empty());
@@ -1663,11 +1655,11 @@ TEST(TableTest, TestCatalogDisablesQueryAuthOnlyForTheTableAtItsLocation) {
             ASSERT_OK_AND_ASSIGN(scan_context, ScanContextBuilder(disabled->TablePath() + suffix)
                                                    .WithCatalog(catalog, identifier)
                                                    .Finish());
-            ASSERT_OK(TableScan::Create(std::move(scan_context)).status());
+            ASSERT_OK(TableScan::Create(std::move(scan_context)));
             ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(disabled->TablePath() + suffix)
                                                    .WithCatalog(catalog, identifier)
                                                    .Finish());
-            ASSERT_OK(TableRead::Create(std::move(read_context)).status());
+            ASSERT_OK(TableRead::Create(std::move(read_context)));
         }
     }
     ASSERT_TRUE(auth_catalog->auth_identifiers.empty());
@@ -1812,8 +1804,7 @@ TEST(TableTest, TestQueryAuthTableRefusesWhatCannotApplyItsRules) {
                         "'query-auth.enabled=true'",
                         system_table));
     }
-    ASSERT_OK(
-        SystemTableLoader::LoadFromPath(dir->GetFileSystem(), path + "$options", {}).status());
+    ASSERT_OK(SystemTableLoader::LoadFromPath(dir->GetFileSystem(), path + "$options", {}));
 }
 
 TEST(TableTest, TestQueryAuthRefusesFallbackReadsAcrossBranches) {
@@ -1825,8 +1816,7 @@ TEST(TableTest, TestQueryAuthRefusesFallbackReadsAcrossBranches) {
         const std::string branch = "fallback_" + enabled;
         ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, branch)
                       .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{},
-                                   /*primary_keys=*/{}, {{Options::QUERY_AUTH_ENABLED, enabled}})
-                      .status());
+                                   /*primary_keys=*/{}, {{Options::QUERY_AUTH_ENABLED, enabled}}));
         ASSERT_OK_AND_ASSIGN(
             std::unique_ptr<ReadContext> context,
             ReadContextBuilder(path).AddOption(Options::SCAN_FALLBACK_BRANCH, branch).Finish());
@@ -1838,12 +1828,10 @@ TEST(TableTest, TestQueryAuthRefusesFallbackReadsAcrossBranches) {
     auto fallback_schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false)});
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), fallback_path)
                   .CreateTable(fallback_schema, /*partition_keys=*/{}, /*primary_keys=*/{},
-                               /*options=*/{})
-                  .status());
+                               /*options=*/{}));
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), fallback_path, "fallback")
                   .CreateTable(fallback_schema, /*partition_keys=*/{}, /*primary_keys=*/{},
-                               /*options=*/{{Options::QUERY_AUTH_ENABLED, "true"}})
-                  .status());
+                               /*options=*/{{Options::QUERY_AUTH_ENABLED, "true"}}));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> fallback_read_context,
                          ReadContextBuilder(fallback_path)
                              .AddOption(Options::SCAN_FALLBACK_BRANCH, "fallback")
@@ -1863,12 +1851,10 @@ TEST(TableTest, TestQueryAuthSystemTablesValidateTheBranchRead) {
                                           /*primary_keys=*/{}, /*options=*/{}));
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, "dev")
                   .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
-                               {{Options::QUERY_AUTH_ENABLED, "true"}})
-                  .status());
+                               {{Options::QUERY_AUTH_ENABLED, "true"}}));
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, "restricted")
                   .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
-                               /*options=*/{})
-                  .status());
+                               /*options=*/{}));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> restricted_catalog_schema,
                          TableSchema::Create(/*schema_id=*/0, QueryAuthTableSchema(),
                                              /*partition_keys=*/{}, /*primary_keys=*/{},
@@ -1916,15 +1902,15 @@ TEST(TableTest, TestQueryAuthSystemTablesValidateTheBranchRead) {
     }
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> main_read_context,
                          ReadContextBuilder(path + "$files").Finish());
-    ASSERT_OK(TableRead::Create(std::move(main_read_context)).status());
+    ASSERT_OK(TableRead::Create(std::move(main_read_context)));
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<ScanContext> main_scan_context,
         ScanContextBuilder(path + "$files").WithCatalog(catalog, identifier).Finish());
-    ASSERT_OK(TableScan::Create(std::move(main_scan_context)).status());
+    ASSERT_OK(TableScan::Create(std::move(main_scan_context)));
     ASSERT_OK_AND_ASSIGN(
         main_read_context,
         ReadContextBuilder(path + "$files").WithCatalog(catalog, identifier).Finish());
-    ASSERT_OK(TableRead::Create(std::move(main_read_context)).status());
+    ASSERT_OK(TableRead::Create(std::move(main_read_context)));
     ASSERT_NOK_WITH_MSG(
         SystemTableLoader::LoadFromPath(dir->GetFileSystem(), path + "$branch_dev$files",
                                         {{Options::BRANCH, "other"}}),

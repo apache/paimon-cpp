@@ -4324,8 +4324,7 @@ TEST_F(RealtimeWriteInteTest, TestPkRealtimeReadOptimizedScanUnsupported) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context, scan_builder.Finish());
     Result<std::unique_ptr<TableScan>> scan = TableScan::Create(std::move(scan_context));
     ASSERT_TRUE(scan.status().IsNotImplemented()) << scan.status().ToString();
-    ASSERT_NE(std::string::npos, scan.status().ToString().find(
-                                     "PK real-time union read does not support read-optimized"));
+    ASSERT_NOK_WITH_MSG(scan, "PK real-time union read does not support read-optimized");
     ASSERT_OK(writer->Close());
 }
 

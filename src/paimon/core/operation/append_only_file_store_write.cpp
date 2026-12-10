@@ -509,8 +509,8 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyFileStoreWrite::CreateFilesReader
     context_builder.SetOptions(options_.ToMap())
         .WithFileSystem(options_.GetFileSystem())
         .EnablePrefetch(true)
-        .SetPrefetchMaxParallelNum(1)
-        .SetPrefetchBatchCount(3)
+        .SetPrefetchMaxParallelNum(options_.GetCompactionPrefetchMaxParallelNum())
+        .SetPrefetchBatchCount(options_.GetCompactionPrefetchBatchCount())
         .WithMemoryPool(pool_);
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadContext> read_context, context_builder.Finish());
     std::map<std::string, std::string> options = options_.ToMap();
@@ -534,7 +534,7 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyFileStoreWrite::CreateFilesReader
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InternalReadContext> internal_read_context,
                            InternalReadContext::Create(read_context, table_schema_, options));
     auto read = std::make_unique<RawFileSplitRead>(file_store_path_factory_, internal_read_context,
-                                                   pool_, compact_executor_);
+                                                   pool_, read_context->GetExecutor());
 
     return read->CreateReader(partition, bucket, files, dv_factory,
                               /*local_row_ranges=*/std::nullopt);

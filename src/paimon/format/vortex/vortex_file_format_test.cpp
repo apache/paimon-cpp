@@ -1689,7 +1689,7 @@ TEST_F(VortexFileFormatTest, IoCoalesceOptionsValidateLimitsAtReaderBuild) {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system_->Open(path));
         Result<std::unique_ptr<FileBatchReader>> result = builder->Build(input);
         if (test_case.error == nullptr) {
-            ASSERT_OK(result.status());
+            ASSERT_OK(result);
             ASSERT_NE(result.value(), nullptr);
         } else {
             ASSERT_NOK_WITH_MSG(

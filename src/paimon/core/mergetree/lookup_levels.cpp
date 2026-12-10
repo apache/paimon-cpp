@@ -56,13 +56,12 @@ Result<std::unique_ptr<LookupLevels<T>>> LookupLevels<T>::Create(
                            table_schema->GetFields(table_schema->PartitionKeys()));
     auto partition_schema = DataField::ConvertDataFieldsToArrowSchema(partition_fields);
 
-    // TODO(xinyu.lxy): set executor
     ReadContextBuilder read_context_builder(path_factory->RootPath());
     read_context_builder.SetOptions(options.ToMap())
         .WithFileSystem(options.GetFileSystem())
         .EnablePrefetch(true)
-        .SetPrefetchMaxParallelNum(1)
-        .SetPrefetchBatchCount(3)
+        .SetPrefetchMaxParallelNum(options.GetCompactionPrefetchMaxParallelNum())
+        .SetPrefetchBatchCount(options.GetCompactionPrefetchBatchCount())
         .WithMemoryPool(pool);
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadContext> read_context,
                            read_context_builder.Finish());
@@ -70,7 +69,7 @@ Result<std::unique_ptr<LookupLevels<T>>> LookupLevels<T>::Create(
         std::shared_ptr<InternalReadContext> internal_read_context,
         InternalReadContext::Create(read_context, table_schema, options.ToMap()));
     auto split_read = std::make_unique<RawFileSplitRead>(path_factory, internal_read_context, pool,
-                                                         CreateDefaultExecutor());
+                                                         read_context->GetExecutor());
 
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> data_file_path_factory,
                            path_factory->CreateDataFilePathFactory(partition, bucket));

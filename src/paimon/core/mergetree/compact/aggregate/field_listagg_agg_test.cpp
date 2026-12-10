@@ -198,9 +198,7 @@ TEST_F(FieldListaggAggTest, TestDistinctFalse) {
 TEST_F(FieldListaggAggTest, TestInvalidType) {
     EXPECT_OK_AND_ASSIGN(auto options, CoreOptions::FromMap({}));
     auto result = FieldListaggAgg::Create(arrow::int32(), options, "f", GetDefaultPool());
-    ASSERT_FALSE(result.ok());
-    ASSERT_TRUE(result.status().ToString().find("supposed to be string") != std::string::npos)
-        << result.status().ToString();
+    ASSERT_NOK_WITH_MSG(result, "supposed to be string");
 }
 
 }  // namespace paimon::test

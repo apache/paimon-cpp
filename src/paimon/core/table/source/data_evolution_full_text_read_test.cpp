@@ -820,20 +820,17 @@ TEST_F(DataEvolutionFullTextReadTest, TestRejectsInvalidSplits) {
                         "no global indexer is registered for index type no-such-index; while "
                         "searching the split of column content in snapshot 1 over rows [0, 15] "
                         "with no-such-index index files [c.index]");
-    ASSERT_NE(
-        failed.status().message().find("schema 0, 4 search ranges, first [[0, 1], [4, 5], [8, 9]]"),
-        std::string::npos);
+    ASSERT_NOK_WITH_MSG(failed, "schema 0, 4 search ranges, first [[0, 1], [4, 5], [8, 9]]");
     ASSERT_EQ(failed.status().message().find("[12, 13]"), std::string::npos);
     ASSERT_OK_AND_ASSIGN(raw_split,
                          RawFullTextSearchSplitImpl::Create(
                              1, "content", "no-such-index",
                              {Range(2, 3), Range(6, 7), Range(10, 11), Range(14, 15)}, 1, 0));
     failed = read->Read({raw_split});
-    ASSERT_FALSE(failed.ok());
-    ASSERT_NE(failed.status().message().find(
-                  "while searching column content in snapshot 1 with a temporary no-such-index "
-                  "index over 4 unindexed row ranges, first [[2, 3], [6, 7], [10, 11]]"),
-              std::string::npos);
+    ASSERT_NOK_WITH_MSG(
+        failed,
+        "while searching column content in snapshot 1 with a temporary no-such-index "
+        "index over 4 unindexed row ranges, first [[2, 3], [6, 7], [10, 11]]");
     ASSERT_EQ(failed.status().message().find("[14, 15]"), std::string::npos);
 }
 

@@ -514,7 +514,7 @@ TEST_F(CleanInteTest, TestDropPartitionAndExpireSnapshotWithIOException) {
             }
             ASSERT_OK(commit->Expire());
         } else {
-            ASSERT_OK(expire_result.status());
+            ASSERT_OK(expire_result);
             expire_snapshot_scanned_all_io_hook = true;
         }
         ASSERT_OK_AND_ASSIGN(snapshot_exist, commit_impl->snapshot_manager_->SnapshotExists(1));

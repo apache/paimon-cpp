@@ -229,8 +229,8 @@ TEST_F(RestCredentialProviderTest, ConcurrentRefreshReusesTheTokenLoadedByAnothe
     ASSERT_TRUE(readers_synchronized);
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(second.has_value());
-    ASSERT_OK(first->status());
-    ASSERT_OK(second->status());
+    ASSERT_OK(*first);
+    ASSERT_OK(*second);
     ASSERT_EQ("ak-2", first->value().token.at("fs.oss.accessKeyId"));
     ASSERT_EQ("ak-2", second->value().token.at("fs.oss.accessKeyId"));
     ASSERT_EQ(refreshed_expiration, first->value().expires_at_millis);
@@ -248,8 +248,8 @@ TEST_F(RestCredentialProviderTest, ExpiredTokenReloadsOnEveryCall) {
     std::shared_ptr<RestCredentialProvider> provider = CreateProvider();
     ASSERT_NE(nullptr, provider);
 
-    ASSERT_OK(provider->ValidToken().status());
-    ASSERT_OK(provider->ValidToken().status());
+    ASSERT_OK(provider->ValidToken());
+    ASSERT_OK(provider->ValidToken());
     ASSERT_EQ(2, state_->request_count.load());
 }
 

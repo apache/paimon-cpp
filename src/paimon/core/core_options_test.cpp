@@ -130,6 +130,8 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_EQ(CoreOptions::SequenceNumberInitMode::SCAN,
               core_options.WriteSequenceNumberInitMode());
     ASSERT_EQ(5, core_options.GetCompactionMinFileNum());
+    ASSERT_EQ(3, core_options.GetCompactionPrefetchBatchCount());
+    ASSERT_EQ(1, core_options.GetCompactionPrefetchMaxParallelNum());
     ASSERT_FALSE(core_options.CompactionForceRewriteAllFiles());
     ASSERT_FALSE(core_options.CompactionForceUpLevel0());
     ASSERT_EQ(std::nullopt, core_options.GetFieldsDefaultFunc());
@@ -331,6 +333,8 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::BUCKET_APPEND_ORDERED, "false"},
         {Options::WRITE_SEQUENCE_NUMBER_INIT_MODE, "snapshot"},
         {Options::COMPACTION_MIN_FILE_NUM, "10"},
+        {Options::COMPACTION_PREFETCH_BATCH_COUNT, "8"},
+        {Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, "4"},
         {Options::COMPACTION_FORCE_REWRITE_ALL_FILES, "true"},
         {Options::COMPACTION_FORCE_UP_LEVEL_0, "true"},
         {Options::COMPACTION_MAX_SIZE_AMPLIFICATION_PERCENT, "123"},
@@ -518,6 +522,9 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(CoreOptions::SequenceNumberInitMode::SNAPSHOT,
               core_options.WriteSequenceNumberInitMode());
     ASSERT_EQ(10, core_options.GetCompactionMinFileNum());
+    ASSERT_EQ(8, core_options.GetCompactionPrefetchBatchCount());
+    ASSERT_EQ(4, core_options.GetCompactionPrefetchMaxParallelNum());
+    ASSERT_OK(CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, "3"}}));
     ASSERT_EQ(123, core_options.GetCompactionMaxSizeAmplificationPercent());
     ASSERT_EQ(9, core_options.GetCompactionSizeRatio());
     ASSERT_EQ(11, core_options.GetNumSortedRunsCompactionTrigger());
@@ -559,6 +566,30 @@ TEST(CoreOptionsTest, TestFromMap) {
 }
 
 TEST(CoreOptionsTest, TestInvalidCase) {
+    for (const std::string value : {"0", "-1"}) {
+        SCOPED_TRACE(value);
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, value}}),
+            "compaction.prefetch.max-parallel-num must be positive");
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_BATCH_COUNT, value}}),
+            "compaction.prefetch.batch-count must be greater than or equal to "
+            "compaction.prefetch.max-parallel-num");
+    }
+    ASSERT_NOK_WITH_MSG(
+        CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_BATCH_COUNT, "2"},
+                              {Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, "3"}}),
+        "compaction.prefetch.batch-count must be greater than or equal to "
+        "compaction.prefetch.max-parallel-num");
+    for (const std::string value : {"invalid", "1.5", "2147483648"}) {
+        SCOPED_TRACE(value);
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_BATCH_COUNT, value}}),
+            "Invalid Config [compaction.prefetch.batch-count:");
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, value}}),
+            "Invalid Config [compaction.prefetch.max-parallel-num:");
+    }
     ASSERT_NOK_WITH_MSG(
         CoreOptions::FromMap({{Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "2147483648B"}}),
         "file index inline threshold");

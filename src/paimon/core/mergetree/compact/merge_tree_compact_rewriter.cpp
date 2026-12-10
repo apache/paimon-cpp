@@ -72,13 +72,12 @@ Result<std::unique_ptr<MergeTreeCompactRewriter>> MergeTreeCompactRewriter::Crea
     auto data_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
     auto write_schema = SpecialFields::CompleteSequenceAndValueKindField(data_schema);
 
-    // TODO(xinyu.lxy): set executor
     ReadContextBuilder read_context_builder(path_factory_cache->RootPath());
     read_context_builder.SetOptions(options.ToMap())
         .WithFileSystem(options.GetFileSystem())
         .EnablePrefetch(true)
-        .SetPrefetchMaxParallelNum(1)
-        .SetPrefetchBatchCount(3)
+        .SetPrefetchMaxParallelNum(options.GetCompactionPrefetchMaxParallelNum())
+        .SetPrefetchBatchCount(options.GetCompactionPrefetchBatchCount())
         .WithMemoryPool(pool);
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadContext> read_context,
                            read_context_builder.Finish());
@@ -88,9 +87,9 @@ Result<std::unique_ptr<MergeTreeCompactRewriter>> MergeTreeCompactRewriter::Crea
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<FileStorePathFactory> path_factory,
         path_factory_cache->GetOrCreatePathFactory(options.GetFileFormat()->Identifier()));
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<MergeFileSplitRead> merge_file_split_read,
-        MergeFileSplitRead::Create(path_factory, internal_context, pool, CreateDefaultExecutor()));
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<MergeFileSplitRead> merge_file_split_read,
+                           MergeFileSplitRead::Create(path_factory, internal_context, pool,
+                                                      read_context->GetExecutor()));
     auto merge_function_wrapper_factory =
         []() -> Result<std::shared_ptr<MergeFunctionWrapper<KeyValue>>> {
         return std::shared_ptr<MergeFunctionWrapper<KeyValue>>();

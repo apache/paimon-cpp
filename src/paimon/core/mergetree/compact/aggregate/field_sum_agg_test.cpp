@@ -147,9 +147,6 @@ TEST(FieldSumAggTest, TestVariantType) {
 
 TEST(FieldSumAggTest, TestInvalidType) {
     auto field_sum_agg = FieldSumAgg::Create(arrow::boolean(), GetDefaultPool());
-    ASSERT_FALSE(field_sum_agg.ok());
-    ASSERT_TRUE(field_sum_agg.status().ToString().find("type bool not support in FieldSumAgg") !=
-                std::string::npos)
-        << field_sum_agg.status().ToString();
+    ASSERT_NOK_WITH_MSG(field_sum_agg, "type bool not support in FieldSumAgg");
 }
 }  // namespace paimon::test
