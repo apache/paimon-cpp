@@ -21,6 +21,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "paimon/catalog/identifier.h"
@@ -42,6 +43,7 @@ class ManifestFile;
 class ManifestList;
 class RealtimeContext;
 class SplitGenerator;
+class VersionManagedCatalog;
 
 /// Managed table backed by snapshots and manifests.
 /// Shares operator setup across append-only and primary-key tables, selected from the schema.
@@ -100,8 +102,23 @@ class FileStoreTable : public Table {
 
  private:
     friend class TableFactory;
+    struct PrefetchedSnapshotMetadata {
+        const Catalog* catalog = nullptr;
+        Identifier identifier;
+        std::string location;
+        std::string uuid;
+        bool manages_snapshots = true;
+    };
     // Only the legacy static factory may use its context to load the fallback branch.
     bool loaded_from_read_context_ = false;
+    // One-shot metadata loaded by TableFactory so static Create() avoids redundant catalog GETs.
+    mutable std::optional<PrefetchedSnapshotMetadata> prefetched_snapshot_metadata_;
+
+    Result<VersionManagedCatalog*> ResolveSnapshotCatalog(
+        const std::shared_ptr<Catalog>& catalog,
+        const std::optional<Identifier>& catalog_identifier,
+        const std::optional<std::string>& table_uuid,
+        const std::optional<std::string>& root_path) const;
 
     Result<std::unique_ptr<TableScan>> NewScan(const std::shared_ptr<ScanContext>& context,
                                                bool query_auth_applied) const;

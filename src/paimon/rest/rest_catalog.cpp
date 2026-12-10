@@ -33,6 +33,7 @@
 #include "paimon/core/catalog/catalog_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/options/table_type.h"
+#include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/schema_validation.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/file_store_table.h"
@@ -74,6 +75,18 @@ std::optional<std::string> NormalizeBranch(std::optional<std::string> branch) {
 Result<Identifier> ToLoadIdentifier(const Identifier& identifier) {
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> branch, identifier.GetBranchName());
     return CatalogUtils::BranchIdentifier(identifier, branch.value_or(std::string()));
+}
+
+bool IsTableNotFoundError(const Status& status) {
+    if (!status.IsNotExist()) {
+        return false;
+    }
+    const std::shared_ptr<StatusDetail>& detail = status.detail();
+    if (detail == nullptr || std::string(detail->type_id()) != RestErrorDetail::kTypeId) {
+        return false;
+    }
+    return checked_cast<const RestErrorDetail*>(detail.get())->GetResourceType() ==
+           ErrorResponse::kResourceTypeTable;
 }
 
 }  // namespace
@@ -356,13 +369,16 @@ Result<std::unique_ptr<TableSchema>> RestCatalog::ToTableSchema(
 
 Result<std::shared_ptr<TableSchema>> RestCatalog::LoadDataTableSchema(
     const Identifier& data_identifier, const std::optional<std::string>& branch,
-    std::string* table_path, std::string* table_id) const {
+    std::string* table_path, std::string* table_id, bool* is_external) const {
     PAIMON_ASSIGN_OR_RAISE(GetTableResponse response, api_->GetTable(data_identifier));
     if (table_path != nullptr) {
         *table_path = response.GetPath();
     }
     if (table_id != nullptr) {
         *table_id = response.GetId();
+    }
+    if (is_external != nullptr) {
+        *is_external = response.IsExternal();
     }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> schema, ToTableSchema(response, branch));
     return std::shared_ptr<TableSchema>(std::move(schema));
@@ -459,15 +475,16 @@ Result<std::shared_ptr<SystemTable>> RestCatalog::LoadSystemTable(
         return Status::NotExist(fmt::format("{} not exist", identifier.ToString()));
     }
     std::string data_table_path;
+    bool is_external = false;
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> latest_schema,
                            LoadDataTableSchema(load_identifier, branch, &data_table_path,
-                                               /*table_id=*/nullptr));
+                                               /*table_id=*/nullptr, &is_external));
     std::map<std::string, std::string> dynamic_options;
     if (branch) {
         dynamic_options[Options::BRANCH] = branch.value();
     }
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> table_file_system,
-                           GetTableFileSystem(identifier));
+                           GetTableFileSystem(load_identifier, is_external));
     return SystemTableLoader::Load(identifier, table_file_system, data_table_path, latest_schema,
                                    dynamic_options, fs_scheme_to_identifier_map_);
 }
@@ -506,15 +523,17 @@ Result<std::shared_ptr<Table>> RestCatalog::GetTable(const Identifier& identifie
     PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
     std::string uuid;
     std::string table_path;
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> schema,
-                           LoadDataTableSchema(load_identifier, branch, &table_path, &uuid));
+    bool is_external = false;
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<TableSchema> schema,
+        LoadDataTableSchema(load_identifier, branch, &table_path, &uuid, &is_external));
     std::shared_ptr<DataSchema> data_schema = std::dynamic_pointer_cast<DataSchema>(schema);
     if (data_schema != nullptr) {
         PAIMON_ASSIGN_OR_RAISE(bool is_format_table,
                                TableTypeDefine::IsFormatTable(data_schema->Options()));
         if (is_format_table) {
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> table_file_system,
-                                   GetTableFileSystem(identifier));
+                                   GetTableFileSystem(load_identifier, is_external));
             return FormatTable::Create(table_file_system, table_path, identifier, data_schema,
                                        /*location_carries_paimon_metadata=*/false,
                                        /*dynamic_options=*/{});
@@ -522,10 +541,10 @@ Result<std::shared_ptr<Table>> RestCatalog::GetTable(const Identifier& identifie
     }
     PAIMON_RETURN_NOT_OK(
         CatalogUtils::CheckManagedTableType(identifier, schema, "Catalog::GetTable"));
-    // The table holds the file system its own data is served by, which a server issuing data
-    // tokens binds to this table.
+    // The table holds the file system its own data is served by: internal tables use per-table
+    // data tokens when enabled, while external tables use the configured catalog file system.
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> table_file_system,
-                           GetTableFileSystem(identifier));
+                           GetTableFileSystem(load_identifier, is_external));
     return FileStoreTable::Create(table_file_system, table_path, schema, identifier, uuid,
                                   branch.value_or(Identifier::kDefaultMainBranch),
                                   fs_scheme_to_identifier_map_);
@@ -540,18 +559,10 @@ std::shared_ptr<FileSystem> RestCatalog::GetFileSystem() const {
 }
 
 Result<std::shared_ptr<FileSystem>> RestCatalog::GetTableFileSystem(
-    const Identifier& identifier) const {
-    // A file system the caller supplied to `Catalog::Create` authenticates its own accesses
-    // and is used as-is, so it is handed out even when the server issues data tokens:
-    // rebuilding a delegate from the options would discard it together with the
-    // `CredentialProvider` it signs with, and could send a custom scheme to the default
-    // backend. Without data tokens the catalog-wide file system serves the data as well.
-    if (!data_token_enabled_ || fs_explicitly_supplied_) {
+    const Identifier& load_identifier, bool is_external) const {
+    if (is_external || !data_token_enabled_ || fs_explicitly_supplied_) {
         return fs_;
     }
-    // The credentials are issued for the data table, so a system table shares those of
-    // the table it belongs to.
-    PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
     // Building the file system asks the server for nothing, the credentials are loaded on
     // the first access, so nothing is keyed by the table here: the file systems built from
     // the credentials are what a cache reuses and bounds. Keying an instance by its table
@@ -565,6 +576,56 @@ Result<std::shared_ptr<FileSystem>> RestCatalog::GetTableFileSystem(
         std::make_shared<RestCredentialProvider>(api_, load_identifier);
     return std::make_shared<RestTokenFileSystem>(std::move(provider), catalog_options,
                                                  token_fs_cache_, fs_scheme_to_identifier_map_);
+}
+
+Result<GetTableResponse> RestCatalog::GetTableOrExternalMainTable(
+    const Identifier& load_identifier, bool* fell_back_to_external_main) const {
+    if (fell_back_to_external_main != nullptr) {
+        *fell_back_to_external_main = false;
+    }
+    Result<GetTableResponse> response = api_->GetTable(load_identifier);
+    if (response.ok()) {
+        return response;
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> branch, load_identifier.GetBranchName());
+    branch = NormalizeBranch(std::move(branch));
+    if (!branch || !IsTableNotFoundError(response.status())) {
+        return response.status();
+    }
+    // External Paimon tables manage branches on the file system, so a branch absent from REST
+    // falls back to the main table's registration once confirmed external.
+    PAIMON_ASSIGN_OR_RAISE(std::string data_table_name, load_identifier.GetDataTableName());
+    Identifier main_identifier(load_identifier.GetDatabaseName(), data_table_name);
+    Result<GetTableResponse> main_response = api_->GetTable(main_identifier);
+    if (main_response.ok() && main_response.value().IsExternal()) {
+        if (fell_back_to_external_main != nullptr) {
+            *fell_back_to_external_main = true;
+        }
+        return main_response;
+    }
+    if (!main_response.ok() && !main_response.status().IsNotExist()) {
+        return main_response.status();
+    }
+    return response.status();
+}
+
+Result<std::shared_ptr<FileSystem>> RestCatalog::GetTableFileSystem(
+    const Identifier& identifier) const {
+    // A file system the caller supplied to `Catalog::Create` authenticates its own accesses
+    // and is used as-is, so it is handed out even when the server issues data tokens:
+    // rebuilding a delegate from the options would discard it together with the
+    // `CredentialProvider` it signs with, and could send a custom scheme to the default
+    // backend. Without data tokens, or for global system tables, the catalog-wide file
+    // system serves the data as well.
+    if (!data_token_enabled_ || fs_explicitly_supplied_ ||
+        CatalogUtils::IsSystemDatabase(identifier.GetDatabaseName())) {
+        return fs_;
+    }
+    // The credentials are issued for the data table, so a system table shares those of
+    // the table it belongs to.
+    PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
+    PAIMON_ASSIGN_OR_RAISE(GetTableResponse response, GetTableOrExternalMainTable(load_identifier));
+    return GetTableFileSystem(load_identifier, response.IsExternal());
 }
 
 Result<std::vector<SnapshotInfo>> RestCatalog::ListSnapshots(const Identifier& identifier,
@@ -610,7 +671,7 @@ Result<std::shared_ptr<TableQueryAuthResult>> RestCatalog::AuthTableQuery(
     PAIMON_RETURN_NOT_OK(CatalogUtils::CheckNotSystemTable(identifier, "authTable"));
     PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
     // As in Java, an external table has no catalog to ask and is read without rules.
-    PAIMON_ASSIGN_OR_RAISE(GetTableResponse table, api_->GetTable(load_identifier));
+    PAIMON_ASSIGN_OR_RAISE(GetTableResponse table, GetTableOrExternalMainTable(load_identifier));
     if (table.IsExternal()) {
         return TableQueryAuthResult::Create(/*filter=*/{}, /*column_masking=*/{});
     }
@@ -621,7 +682,36 @@ Result<std::shared_ptr<TableQueryAuthResult>> RestCatalog::AuthTableQuery(
 
 Result<std::shared_ptr<Schema>> RestCatalog::LoadTableSchemaAndLocation(
     const Identifier& identifier, std::string* location) const {
-    return LoadTableSchema(identifier, /*table_id=*/nullptr, location);
+    if (CatalogUtils::IsSystemDatabase(identifier.GetDatabaseName())) {
+        return LoadTableSchema(identifier, /*table_id=*/nullptr, location);
+    }
+    PAIMON_ASSIGN_OR_RAISE(bool is_system_table, identifier.IsSystemTable());
+    if (is_system_table) {
+        return LoadTableSchema(identifier, /*table_id=*/nullptr, location);
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> branch, identifier.GetBranchName());
+    branch = NormalizeBranch(std::move(branch));
+    PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
+    bool fell_back_to_external_main = false;
+    PAIMON_ASSIGN_OR_RAISE(
+        GetTableResponse response,
+        GetTableOrExternalMainTable(load_identifier, &fell_back_to_external_main));
+    if (location != nullptr) {
+        *location = response.GetPath();
+    }
+    if (fell_back_to_external_main) {
+        SchemaManager schema_manager(fs_, response.GetPath(), branch.value());
+        PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> branch_schema,
+                               schema_manager.Latest());
+        if (!branch_schema) {
+            return Status::NotExist(
+                fmt::format("branch '{}' of external table '{}' not found at '{}'", branch.value(),
+                            identifier.GetFullName(), response.GetPath()));
+        }
+        return checked_pointer_cast<Schema>(branch_schema.value());
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> schema, ToTableSchema(response, branch));
+    return std::shared_ptr<Schema>(std::move(schema));
 }
 
 Result<bool> RestCatalog::CommitSnapshot(const Identifier& identifier,
@@ -652,6 +742,41 @@ Result<std::unique_ptr<CommitLock>> RestCatalog::CreateCommitLock(
                            RestCommitLock::Create(api_, load_identifier, table_uuid, commit_user,
                                                   options.GetCommitTimeout()));
     return std::unique_ptr<CommitLock>(std::move(lock));
+}
+
+Result<bool> RestCatalog::ManagesTableSnapshots(const Identifier& identifier,
+                                                const std::optional<std::string>& table_uuid,
+                                                const std::optional<std::string>& root_path) const {
+    PAIMON_RETURN_NOT_OK(CatalogUtils::CheckNotSystemTable(identifier, "managesTableSnapshots"));
+    PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
+    PAIMON_ASSIGN_OR_RAISE(GetTableResponse response, GetTableOrExternalMainTable(load_identifier));
+    if (response.IsExternal()) {
+        PAIMON_RETURN_NOT_OK(CheckExternalTableRegistration(
+            identifier, response.GetId(), response.GetPath(), table_uuid, root_path));
+        return false;
+    }
+    return true;
+}
+
+Result<std::optional<TableSnapshotMetadata>> RestCatalog::LoadTableSnapshotMetadata(
+    const Identifier& identifier, bool need_file_system) const {
+    PAIMON_RETURN_NOT_OK(
+        CatalogUtils::CheckNotSystemTable(identifier, "loadTableSnapshotMetadata"));
+    PAIMON_ASSIGN_OR_RAISE(std::optional<std::string> branch, identifier.GetBranchName());
+    branch = NormalizeBranch(std::move(branch));
+    PAIMON_ASSIGN_OR_RAISE(Identifier load_identifier, ToLoadIdentifier(identifier));
+    PAIMON_ASSIGN_OR_RAISE(GetTableResponse response, api_->GetTable(load_identifier));
+    TableSnapshotMetadata metadata;
+    metadata.location = response.GetPath();
+    metadata.uuid = response.GetId();
+    metadata.manages_snapshots = !response.IsExternal();
+    if (need_file_system) {
+        PAIMON_ASSIGN_OR_RAISE(metadata.file_system,
+                               GetTableFileSystem(load_identifier, response.IsExternal()));
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> schema, ToTableSchema(response, branch));
+    metadata.schema = std::shared_ptr<Schema>(std::move(schema));
+    return std::optional<TableSnapshotMetadata>(std::move(metadata));
 }
 
 }  // namespace paimon

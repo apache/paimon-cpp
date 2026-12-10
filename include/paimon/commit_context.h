@@ -187,8 +187,12 @@ class PAIMON_EXPORT CommitContextBuilder {
     CommitContextBuilder& UseRESTCatalogCommit(bool use_rest_catalog_commit);
 
     /// Loads the current schema from `catalog`. Catalogs with version management also load and
-    /// commit snapshots, rebasing on conflicts. Other catalogs use file-system snapshot commits.
-    /// Mutually exclusive with `UseRESTCatalogCommit()`.
+    /// commit snapshots for catalog-managed tables, rebasing on conflicts. Non-version-managed
+    /// catalogs use file-system snapshot commits while still reading the main branch's schema ID
+    /// from `catalog`. External tables registered in a REST catalog publish snapshots to the file
+    /// system, verify the root path (and any supplied `WithTableId()`) against the catalog's
+    /// current registration when the commit is created, and record the table directory's latest
+    /// schema ID. Mutually exclusive with `UseRESTCatalogCommit()`.
     ///
     /// Data and manifests remain on the file system. Recovery, rollback and row-id checks require
     /// historical snapshots there; row-id checks also require the inspected data files' schemas.
@@ -207,7 +211,11 @@ class PAIMON_EXPORT CommitContextBuilder {
     /// Sets the catalog table UUID sent as `tableId` to detect table recreation (default is unset).
     ///
     /// Capture `Table::CatalogUuid()` before preparing changes. `Table::Uuid()` may fall back to
-    /// the table name. An unset ID is sent as null and validated by the server.
+    /// the table name. Server-side `tableId` validation during commit applies to catalog-managed
+    /// snapshot commits (and `UseRESTCatalogCommit()`, where an unset ID is sent as null and
+    /// validated by the server). For a REST external table publishing snapshots to the file
+    /// system, a supplied ID is verified against the catalog's current registration when the
+    /// commit is created rather than enforced server-side during atomic file-system publication.
     /// Requires `WithCatalog()` or `UseRESTCatalogCommit()`.
     /// @param table_id Catalog UUID of the table to commit to.
     /// @return Reference to this builder for method chaining.

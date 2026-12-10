@@ -81,14 +81,14 @@ class RestCatalog : public Catalog, public VersionManagedCatalog, public QueryAu
     std::string GetRootPath() const override;
     std::shared_ptr<FileSystem> GetFileSystem() const override;
     /// Returns a file system that refreshes the temporary credentials the server issues
-    /// for the table when `CatalogOptions::DATA_TOKEN_ENABLED` is set, and the
-    /// catalog-level file system otherwise. A file system the caller supplied to
-    /// `Catalog::Create` is that catalog-level file system and is returned as-is, data
-    /// tokens or not, so its own `CredentialProvider` keeps signing its accesses. Every
-    /// call returns an instance bound to the table it was asked for, whose credentials are
-    /// loaded on the first access; the file systems built from them are shared through a
-    /// bounded cache, so the tables the server issues the same credentials for share one
-    /// file system.
+    /// for an internal table when `CatalogOptions::DATA_TOKEN_ENABLED` is set, and the
+    /// catalog-level file system otherwise (including for external tables and global system
+    /// tables). A file system the caller supplied to `Catalog::Create` is that catalog-level
+    /// file system and is returned as-is, data tokens or not, so its own `CredentialProvider`
+    /// keeps signing its accesses. When data tokens are enabled and no file system was supplied,
+    /// this checks table metadata to distinguish external tables from internal ones; for an
+    /// internal table, every call returns an instance bound to the table it was asked for whose
+    /// credentials are loaded on the first access, sharing delegates through a bounded cache.
     Result<std::shared_ptr<FileSystem>> GetTableFileSystem(
         const Identifier& identifier) const override;
     Result<std::shared_ptr<Table>> GetTable(const Identifier& identifier) const override;
@@ -115,6 +115,13 @@ class RestCatalog : public Catalog, public VersionManagedCatalog, public QueryAu
     Result<std::unique_ptr<CommitLock>> CreateCommitLock(
         const Identifier& identifier, const std::optional<std::string>& table_uuid,
         const std::string& commit_user, const CoreOptions& options) override;
+
+    Result<bool> ManagesTableSnapshots(
+        const Identifier& identifier, const std::optional<std::string>& table_uuid = std::nullopt,
+        const std::optional<std::string>& root_path = std::nullopt) const override;
+
+    Result<std::optional<TableSnapshotMetadata>> LoadTableSnapshotMetadata(
+        const Identifier& identifier, bool need_file_system) const override;
 
     /// Loads the row filters and column masks of one query of a table from the server, mirroring
     /// Java `RESTCatalog.authTableQuery`. A 404 is `NotExist`, a 403 an `IOError` carrying a
@@ -152,10 +159,20 @@ class RestCatalog : public Catalog, public VersionManagedCatalog, public QueryAu
                                                     std::string* table_path) const;
 
     /// Loads the schema with table path, audit and branch options.
-    /// Fills `table_path` and `table_id` when supplied.
+    /// Fills `table_path`, `table_id` and `is_external` when supplied.
     Result<std::shared_ptr<TableSchema>> LoadDataTableSchema(
         const Identifier& data_identifier, const std::optional<std::string>& branch,
-        std::string* table_path, std::string* table_id) const;
+        std::string* table_path, std::string* table_id, bool* is_external = nullptr) const;
+
+    Result<std::shared_ptr<FileSystem>> GetTableFileSystem(const Identifier& load_identifier,
+                                                           bool is_external) const;
+
+    /// Loads table metadata for `load_identifier`. When a non-main branch returns a table-level
+    /// 404 and the main table is registered as `isExternal: true`, falls back to returning the
+    /// main table's registration metadata (location, UUID, and external flag) while callers still
+    /// load the branch's actual schema and snapshots from the branch directory.
+    Result<GetTableResponse> GetTableOrExternalMainTable(
+        const Identifier& load_identifier, bool* fell_back_to_external_main = nullptr) const;
 
     /// Converts a `GetTableResponse` into a `TableSchema`, applying the table path, audit
     /// and branch options.

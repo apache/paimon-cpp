@@ -65,6 +65,22 @@ class MockVersionManagedCatalog : public Catalog, public VersionManagedCatalog {
         supports_version_management_ = supports_version_management;
     }
 
+    Result<bool> ManagesTableSnapshots(
+        const Identifier& identifier, const std::optional<std::string>& table_uuid = std::nullopt,
+        const std::optional<std::string>& root_path = std::nullopt) const override {
+        PAIMON_ASSIGN_OR_RAISE(bool manages, manages_table_snapshots_);
+        if (!manages) {
+            PAIMON_RETURN_NOT_OK(CheckExternalTableRegistration(
+                identifier, table_uuid_, table_location_.value_or(""),
+                check_table_uuid_ ? table_uuid : std::nullopt, root_path));
+        }
+        return manages;
+    }
+
+    void SetManagesTableSnapshots(Result<bool> manages_table_snapshots) {
+        manages_table_snapshots_ = std::move(manages_table_snapshots);
+    }
+
     Result<bool> CommitSnapshot(const Identifier& identifier,
                                 const std::optional<std::string>& table_uuid,
                                 const std::optional<std::string>& base_snapshot_uuid,
@@ -319,6 +335,7 @@ class MockVersionManagedCatalog : public Catalog, public VersionManagedCatalog {
     std::shared_ptr<FileSystem> table_file_system_;
     mutable std::vector<Identifier> table_file_system_requests_;
     bool supports_version_management_ = true;
+    Result<bool> manages_table_snapshots_ = true;
     std::function<void()> on_commit_;
     bool check_table_uuid_ = false;
     bool check_base_snapshot_uuid_ = false;

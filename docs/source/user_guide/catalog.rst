@@ -123,9 +123,11 @@ through the regular ``Catalog`` API, and table snapshots can be listed through
 Committing through the catalog
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 A REST catalog reports ``Catalog::SupportsVersionManagement() == true`` and
-publishes snapshots through the server. Pass the catalog and table identifier
-to ``CommitContextBuilder::WithCatalog`` to commit on local or object storage
-without an atomic snapshot-file rename:
+publishes snapshots through the server for catalog-managed (internal) tables.
+For those tables, pass the catalog and table identifier to
+``CommitContextBuilder::WithCatalog`` to commit on local or object storage
+without an atomic snapshot-file rename, with server-side UUID validation when
+``WithTableId`` is set:
 
 .. code-block:: cpp
 
@@ -136,7 +138,7 @@ without an atomic snapshot-file rename:
    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<paimon::Table> table,
                           shared_catalog->GetTable(paimon::Identifier("db", "tbl")));
 
-   paimon::CommitContextBuilder builder(table_path, "commit-user");
+   paimon::CommitContextBuilder builder(table->GetRootPath(), "commit-user");
    builder.WithCatalog(shared_catalog, paimon::Identifier("db", "tbl"));
    // CatalogUuid() stays null when the server supplies no id.
    if (std::optional<std::string> table_uuid = table->CatalogUuid()) {
@@ -147,13 +149,14 @@ without an atomic snapshot-file rename:
                           paimon::FileStoreCommit::Create(std::move(context)));
    PAIMON_RETURN_NOT_OK(commit->Commit(commit_messages));
 
-Configure native writers with the same catalog and identifier. They load the
-current schema and latest snapshot from the catalog, including committed
-offsets when a real-time writer is created:
+Configure native writers with the same catalog, identifier, and registered root
+path (``table->GetRootPath()``) as the committer. They load the current schema
+from the catalog and, for catalog-managed tables, recover the latest snapshot
+(including committed offsets for real-time writers) from the catalog:
 
 .. code-block:: cpp
 
-   paimon::WriteContextBuilder write_builder(table_path, "commit-user");
+   paimon::WriteContextBuilder write_builder(table->GetRootPath(), "commit-user");
    write_builder.WithCatalog(shared_catalog, paimon::Identifier("db", "tbl"));
    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::WriteContext> write_context,
                           write_builder.Finish());
@@ -200,6 +203,21 @@ it; writers also allow ``WithFileSystemSchemeToIdentifierMap`` to override
 file-system selection. For format tables, use ``WriteContextBuilder(FormatTable)``
 instead.
 
+For a REST-registered external Paimon table (``isExternal: true``), the catalog
+still provides the table's schema, location and identity, while snapshots are
+read from and published directly to the table directory (recording the table
+directory's latest schema ID without REST snapshot, commit or commit-lock
+requests) and data access uses the catalog's configured file system instead of
+per-table data tokens. Writers and committers check the root path (and
+committers also check any supplied ``WithTableId``) against the catalog's
+current registration at creation time rather than enforcing them server-side
+during atomic file-system publication. Direct object-store commits remain
+unsupported by default for external Paimon tables. For non-main branches with ``WithCatalog``, catalog-managed tables require the
+branch metadata to exist in REST, whereas for an external Paimon table whose
+branch exists only in the table directory, writers, committers, scans and reads
+fall back to the main table's REST registration for path, UUID and file system
+while loading the schema and snapshots from the branch directory.
+
 A file system passed to ``WithFileSystem`` is used exactly as it is: neither the
 built-in file systems nor the table's own credentials are involved, so a custom
 one has to authenticate its own accesses. Draw credentials that expire from a
@@ -223,9 +241,10 @@ can tell a commit that raced another. A commit which lost such a race is
 rebased on the new latest snapshot and retried, bounded by ``commit.max-retries``
 and ``commit.timeout`` as a file-system commit is.
 
-A REST catalog can also give a writer a commit lease, so concurrent writers take
-turns instead of racing. The table property ``rest.commit.lock-enabled = true``
-turns on lease enforcement on the server, and a writer that sets
+For tables whose snapshots are managed by the REST catalog, the server can also
+give a writer a commit lease, so concurrent writers take turns instead of
+racing. The table property ``rest.commit.lock-enabled = true`` turns on lease
+enforcement on the server, and a writer that sets
 ``rest.commit.acquire-lock = true``, usually as a commit context option, acquires
 a lease for each publication attempt. Both default to ``false``; enabling the
 table property alone does not make writers acquire, and asking to acquire without
@@ -243,7 +262,7 @@ keep it across recovery.
    if (!table_uuid) {
        return paimon::Status::Invalid("a commit lease needs the table UUID");
    }
-   paimon::CommitContextBuilder builder(table_path, "writer-1");
+   paimon::CommitContextBuilder builder(table->GetRootPath(), "writer-1");
    builder.WithCatalog(shared_catalog, paimon::Identifier("db", "tbl"))
        .WithTableId(table_uuid.value())
        .AddOption(paimon::Options::REST_COMMIT_ACQUIRE_LOCK, "true");
