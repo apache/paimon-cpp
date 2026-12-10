@@ -70,6 +70,7 @@ class PreciseFileIndexRead {
  private:
     using Evaluator = PreciseIndexEvaluator<RoaringBitmap32>;
     using Evaluation = Evaluator::Evaluation;
+    using WindowEvaluation = Evaluator::WindowEvaluation;
 
     PreciseFileIndexRead(const RawFileSplitRead& split_read, const BinaryRow& partition,
                          const std::shared_ptr<DataFileMeta>& file,
@@ -88,8 +89,13 @@ class PreciseFileIndexRead {
     Result<RoaringBitmap32> CreateCandidates(
         const DeletionVector::Factory& dv_factory,
         const std::optional<std::vector<Range>>& row_ranges) const;
-    Result<Evaluation> EvaluateLeaf(const std::shared_ptr<LeafPredicate>& predicate,
-                                    const RoaringBitmap32& candidates) const;
+    Result<FileIndexWindowResult> QueryIndex(const std::shared_ptr<LeafPredicate>& predicate,
+                                             const RoaringBitmap32& candidates,
+                                             std::optional<uint64_t> start,
+                                             std::optional<uint64_t> end) const;
+    Result<Evaluation> CollectMatchesInWindows(const Evaluator& evaluator,
+                                               const RoaringBitmap32& candidates,
+                                               uint64_t window_size, uint64_t limit) const;
     Result<std::optional<double>> EstimateLeafSelectivity(
         const std::shared_ptr<LeafPredicate>& predicate) const;
     /// Opens a fresh mapped reader for selected physical rows without re-evaluating indexes,
@@ -99,6 +105,7 @@ class PreciseFileIndexRead {
     Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<LeafPredicate>& predicate,
                                        const RoaringBitmap32& candidates) const;
     Status ApplyRootSearch(Evaluation* evaluated) const;
+    static void ApplyLimit(uint64_t limit, Evaluation* evaluated);
 
  private:
     const RawFileSplitRead& split_read_;

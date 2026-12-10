@@ -35,6 +35,7 @@
 #include "arrow/ipc/json_simple.h"
 #include "fmt/format.h"
 #include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/scope_guard.h"
@@ -80,7 +81,7 @@ class RealtimeIndexTest : public testing::Test {
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<RealtimeIndexResult> result,
             RealtimeIndexEvaluator::Evaluate(index_, predicate, range, GetDefaultPool()));
-        return IndexReaderUtils::GetScalarRows(result);
+        return IndexResultUtils::GetUnscoredRows(result);
     }
 
     Status Add(const std::string& json, const OffsetRange& range) const {
@@ -136,7 +137,7 @@ TEST_F(RealtimeIndexTest, ScalarResultsIntersectCandidatesAndPreferExactMatches)
     const auto predicate = std::dynamic_pointer_cast<LeafPredicate>(EqualId(1));
     ASSERT_OK_AND_ASSIGN(auto result, IndexReaderUtils::EvaluateScalar<RoaringBitmap64>(
                                           readers, predicate, nullptr));
-    ASSERT_OK_AND_ASSIGN(auto rows, IndexReaderUtils::GetScalarRows(result));
+    ASSERT_OK_AND_ASSIGN(auto rows, IndexResultUtils::GetUnscoredRows(result));
     ASSERT_TRUE(rows.has_value());
     ASSERT_EQ(*rows, RoaringBitmap64::From({offset + 1}));
     ASSERT_FALSE(result->IsExact());
@@ -309,32 +310,32 @@ TEST_F(RealtimeIndexTest, FieldReadersBindIndependentRangesAndShareAppendOnlyPos
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeIndexResult> indexed,
                          first->VisitEqual(Literal(int64_t{1})));
     ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> candidates,
-                         IndexReaderUtils::GetScalarRows(indexed));
+                         IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({10}), *candidates);
     ASSERT_OK_AND_ASSIGN(indexed, second->VisitIn({Literal(int64_t{1}), Literal(int64_t{2})}));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({20}), *candidates);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeIndexReader> later,
                          key_index->CreateReader(OffsetRange(25, 26), GetDefaultPool()));
     ASSERT_OK_AND_ASSIGN(indexed, later->VisitEqual(Literal(int64_t{1})));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({25}), *candidates);
     ASSERT_OK_AND_ASSIGN(indexed, first->VisitEqual(Literal(int64_t{1})));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({10}), *candidates);
     ASSERT_OK_AND_ASSIGN(indexed, first->VisitGreaterThan(Literal(int64_t{0})));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_FALSE(candidates.has_value());
     ASSERT_NOK(key_index->CreateReader(OffsetRange(-1, 20), GetDefaultPool()));
     ASSERT_NOK(key_index->CreateReader(OffsetRange(20, 10), GetDefaultPool()));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeIndexReader> empty,
                          key_index->CreateReader(OffsetRange(10, 10), GetDefaultPool()));
     ASSERT_OK_AND_ASSIGN(indexed, empty->VisitEqual(Literal(int64_t{1})));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_TRUE(candidates->IsEmpty());
 
@@ -344,7 +345,7 @@ TEST_F(RealtimeIndexTest, FieldReadersBindIndependentRangesAndShareAppendOnlyPos
     key_index.reset();
     index_.reset();
     ASSERT_OK_AND_ASSIGN(indexed, second->VisitEqual(Literal(int64_t{1})));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({20}), *candidates);
 }
@@ -399,7 +400,7 @@ TEST_F(RealtimeIndexTest, FactoryAcceptsOnlyOneIndexedFieldAndReaderNeedsNoField
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeIndexResult> indexed,
                          reader->VisitEqual(Literal(int64_t{1})));
     ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> candidates,
-                         IndexReaderUtils::GetScalarRows(indexed));
+                         IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_TRUE(candidates->IsEmpty());
     ASSERT_NOK_WITH_MSG(reader->VisitEqual(Literal(FieldType::STRING, "1", 1)),
@@ -417,7 +418,7 @@ TEST_F(RealtimeIndexTest, FactoryAcceptsOnlyOneIndexedFieldAndReaderNeedsNoField
     ASSERT_OK(index->AddBatch(&batch));
     ASSERT_OK_AND_ASSIGN(reader, index->CreateReader(OffsetRange(11, 31), GetDefaultPool()));
     ASSERT_OK_AND_ASSIGN(indexed, reader->VisitEqual(Literal(int64_t{1})));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({30}), *candidates);
 }
@@ -446,12 +447,12 @@ TEST_F(RealtimeIndexTest, IndexesTimeField) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeIndexResult> indexed,
                          reader->VisitEqual(Literal(FieldType::TIME, 45296123)));
     ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> candidates,
-                         IndexReaderUtils::GetScalarRows(indexed));
+                         IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({20, 40}), *candidates);
     ASSERT_OK_AND_ASSIGN(indexed, reader->VisitIn({Literal(FieldType::TIME, 0),
                                                    Literal(FieldType::TIME, 86399999)}));
-    ASSERT_OK_AND_ASSIGN(candidates, IndexReaderUtils::GetScalarRows(indexed));
+    ASSERT_OK_AND_ASSIGN(candidates, IndexResultUtils::GetUnscoredRows(indexed));
     ASSERT_TRUE(candidates.has_value());
     ASSERT_EQ(RoaringBitmap64::From({10, 30}), *candidates);
     ASSERT_NOK_WITH_MSG(reader->VisitEqual(Literal(int32_t{45296123})),

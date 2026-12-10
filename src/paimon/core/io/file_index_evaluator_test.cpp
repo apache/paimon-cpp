@@ -34,6 +34,8 @@
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/file_index/bitmap/bitmap_file_index.h"
 #include "paimon/common/fs/external_path_provider.h"
+#include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/scope_guard.h"
@@ -72,6 +74,9 @@ namespace {
 struct CandidateIndexState {
     std::shared_ptr<FileIndexResult> result = FileIndexResult::Remain();
     std::vector<std::optional<RoaringBitmap32>> candidates;
+    bool supports_windows = false;
+    std::optional<uint64_t> next_start;
+    Status window_status = Status::OK();
 };
 
 class CandidateIndexReader : public FileIndexReader {
@@ -85,6 +90,16 @@ class CandidateIndexReader : public FileIndexReader {
         state_->candidates.push_back(candidates ? std::optional<RoaringBitmap32>(*candidates)
                                                 : std::nullopt);
         return FileIndexReader::Evaluate(predicate, candidates);
+    }
+
+    Result<FileIndexWindowResult> EvaluateWindow(const std::shared_ptr<LeafPredicate>& predicate,
+                                                 const RoaringBitmap32* candidates, uint64_t start,
+                                                 uint64_t end, bool needs_scores) override {
+        if (!state_->supports_windows) {
+            return FileIndexReader::EvaluateWindow(predicate, candidates, start, end, needs_scores);
+        }
+        PAIMON_RETURN_NOT_OK(state_->window_status);
+        return FileIndexWindowResult{state_->result, state_->next_start};
     }
 
     Result<std::shared_ptr<FileIndexResult>> VisitEqual(const Literal&) override {
@@ -751,7 +766,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
     ASSERT_TRUE(leaf);
     ASSERT_OK_AND_ASSIGN(auto estimate, evaluator->EstimateSelectivity(leaf));
     ASSERT_EQ(estimate, 0.75);
-    ASSERT_OK_AND_ASSIGN(auto result, evaluator->EvaluateLeaf(leaf, true, nullptr));
+    ASSERT_OK_AND_ASSIGN(auto result, evaluator->QueryLeaf(leaf, true, nullptr));
     auto scored = std::dynamic_pointer_cast<ScoredFileIndexResult>(result);
     ASSERT_TRUE(scored);
     ASSERT_EQ(scored->GetRowPositions(), RoaringBitmap32::From({1, 2, 3}));
@@ -759,7 +774,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
     ASSERT_EQ(scored->GetScores(), std::vector<float>({0.5f, 0.3f, 0.9f}));
     ASSERT_EQ(statistics_->executions.size(), 1);
     ASSERT_TRUE(statistics_->executions.back().needs_scores);
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(leaf, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(leaf, false, nullptr));
     CheckResult(result, {1, 2, 3});
     ASSERT_TRUE(result->IsExact());
     ASSERT_FALSE(statistics_->executions.back().needs_scores);
@@ -794,10 +809,10 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
             1, std::make_shared<FullTextMatch>("title", "apple", RoaringBitmap64::From({1, 3}))));
     auto restricted_leaf = std::dynamic_pointer_cast<LeafPredicate>(restricted);
     ASSERT_TRUE(restricted_leaf);
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(restricted_leaf, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(restricted_leaf, false, nullptr));
     CheckResult(result, {1, 3});
     ASSERT_FALSE(statistics_->executions.back().needs_scores);
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(restricted_leaf, true, nullptr));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(restricted_leaf, true, nullptr));
     scored = std::dynamic_pointer_cast<ScoredFileIndexResult>(result);
     ASSERT_TRUE(scored);
     ASSERT_EQ(scored->GetRowPositions(), RoaringBitmap32::From({1, 3}));
@@ -805,7 +820,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
     ASSERT_TRUE(statistics_->executions.back().needs_scores);
     ASSERT_EQ(statistics_->executions.size(), 9);
     auto candidates = RoaringBitmap32::From({0, 3});
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(restricted_leaf, true, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(restricted_leaf, true, &candidates));
     scored = std::dynamic_pointer_cast<ScoredFileIndexResult>(result);
     ASSERT_TRUE(scored);
     ASSERT_TRUE(result->IsExact());
@@ -853,7 +868,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionScalarAndSearchReadersCanCoexist
     ASSERT_TRUE(scalar);
     ASSERT_OK_AND_ASSIGN(auto estimate, evaluator->EstimateSelectivity(scalar));
     ASSERT_FALSE(estimate.has_value());
-    ASSERT_OK_AND_ASSIGN(auto result, evaluator->EvaluateLeaf(scalar, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(auto result, evaluator->QueryLeaf(scalar, false, nullptr));
     CheckResult(result, {0, 2});
     ASSERT_TRUE(result->IsExact());
     ASSERT_OK_AND_ASSIGN(auto contains,
@@ -861,7 +876,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionScalarAndSearchReadersCanCoexist
                                                     Literal(FieldType::STRING, "a", 1)));
     auto unsupported = std::dynamic_pointer_cast<LeafPredicate>(contains);
     ASSERT_TRUE(unsupported);
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(unsupported, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(unsupported, false, nullptr));
     ASSERT_EQ(result, FileIndexResult::Remain());
     ASSERT_FALSE(result->IsExact());
     auto other =
@@ -921,7 +936,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestScalarIndexesUseFirstExactResult) {
     auto predicate = std::dynamic_pointer_cast<LeafPredicate>(
         PredicateBuilder::Equal(1, "title", FieldType::STRING, Literal(FieldType::STRING, "a", 1)));
     auto candidates = RoaringBitmap32::From({0, 1, 2});
-    ASSERT_OK_AND_ASSIGN(auto result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(auto result, evaluator->QueryLeaf(predicate, false, &candidates));
     CheckResult(result, {0, 2});
     ASSERT_TRUE(result->IsExact());
     ASSERT_EQ(first->candidates.size(), 1);
@@ -930,13 +945,13 @@ TEST_P(FileIndexSearchEvaluatorTest, TestScalarIndexesUseFirstExactResult) {
 
     // An exact empty result also stops evaluation of subsequent indexes.
     first->result = make_bitmap_result(RoaringBitmap32(), /*is_exact=*/true);
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
     CheckResult(result, {});
     ASSERT_TRUE(result->IsExact());
     ASSERT_TRUE(second->candidates.empty());
 
     first->result = FileIndexResult::Skip();
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
     ASSERT_EQ(result, FileIndexResult::Skip());
     ASSERT_TRUE(result->IsExact());
     ASSERT_TRUE(second->candidates.empty());
@@ -947,7 +962,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestScalarIndexesUseFirstExactResult) {
          {RoaringBitmap32::From({0, 2}), RoaringBitmap32::From({0, 1, 2})}) {
         first->result = make_bitmap_result(rows, /*is_exact=*/false);
         const size_t executions = second->candidates.size();
-        ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+        ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
         CheckResult(result, {2});
         ASSERT_TRUE(result->IsExact());
         ASSERT_EQ(second->candidates.size(), executions + 1);
@@ -956,7 +971,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestScalarIndexesUseFirstExactResult) {
 
     // An unsupported first index leaves the full input scope for the next index.
     first->result = FileIndexResult::Remain();
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
     CheckResult(result, {2});
     ASSERT_TRUE(result->IsExact());
     ASSERT_EQ(second->candidates.back(), candidates);
@@ -971,7 +986,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestScalarIndexesUseFirstExactResult) {
         }
         for (const RoaringBitmap32* scope :
              std::vector<const RoaringBitmap32*>{&candidates, nullptr}) {
-            ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, scope));
+            ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, scope));
             if (remain && !scope) {
                 CheckResult(result, {2, 3});
             } else {
@@ -982,29 +997,29 @@ TEST_P(FileIndexSearchEvaluatorTest, TestScalarIndexesUseFirstExactResult) {
         }
     }
     second->result = FileIndexResult::Remain();
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
     CheckResult(result, {0, 1, 2});
     ASSERT_FALSE(result->IsExact());
 
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, nullptr));
     ASSERT_EQ(result, FileIndexResult::Remain());
 
     // An empty superset proves that there are no matches and stops later readers.
     first->result = make_bitmap_result(RoaringBitmap32(), /*is_exact=*/false);
     const size_t executions = second->candidates.size();
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
     ASSERT_EQ(result, FileIndexResult::Skip());
     ASSERT_EQ(second->candidates.size(), executions);
 
     first->result = make_bitmap_result(RoaringBitmap32::From({0}), /*is_exact=*/false);
     second->result = make_bitmap_result(RoaringBitmap32::From({2}), /*is_exact=*/false);
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &candidates));
     ASSERT_EQ(result, FileIndexResult::Skip());
 
     RoaringBitmap32 empty_candidates;
     const size_t first_executions = first->candidates.size();
     const size_t second_executions = second->candidates.size();
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(predicate, false, &empty_candidates));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(predicate, false, &empty_candidates));
     ASSERT_EQ(result, FileIndexResult::Skip());
     ASSERT_TRUE(result->IsExact());
     ASSERT_EQ(first->candidates.size(), first_executions);
@@ -1043,7 +1058,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestPreservesReaderResultAndExactness) {
                 [rows]() -> Result<RoaringBitmap32> { return rows; }, is_exact);
             for (const auto& leaf : {scalar, full_text}) {
                 ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileIndexResult> result,
-                                     evaluator->EvaluateLeaf(leaf, false, nullptr));
+                                     evaluator->QueryLeaf(leaf, false, nullptr));
                 if (leaf == scalar && !is_exact && empty) {
                     ASSERT_EQ(result, FileIndexResult::Skip());
                     ASSERT_TRUE(result->IsExact());
@@ -1063,11 +1078,19 @@ TEST_P(FileIndexSearchEvaluatorTest, TestPreservesReaderResultAndExactness) {
                 state->result,
                 ScoredFileIndexResult::Create(RoaringBitmap32(rows), std::move(scores), is_exact));
             ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileIndexResult> result,
-                                 evaluator->EvaluateLeaf(full_text, true, nullptr));
+                                 evaluator->QueryLeaf(full_text, true, nullptr));
             ASSERT_EQ(result, state->result);
             ASSERT_EQ(result->IsExact(), is_exact);
         }
     }
+    state->supports_windows = true;
+    ASSERT_OK_AND_ASSIGN(state->result,
+                         BitmapIndexResult::Create(RoaringBitmap32::From({1}), true));
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(full_text, true, nullptr, 0, 2),
+                        "did not return requested scores");
+    state->result = FileIndexResult::Remain();
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(full_text, false, nullptr, 0, 2),
+                        "did not return row positions");
 }
 
 TEST_P(FileIndexSearchEvaluatorTest, TestSessionPrecheckAndMissingScalarIndex) {
@@ -1088,7 +1111,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionPrecheckAndMissingScalarIndex) {
     auto scalar = std::dynamic_pointer_cast<LeafPredicate>(
         PredicateBuilder::IsNull(0, "embedding", FieldType::ARRAY));
     ASSERT_TRUE(scalar);
-    ASSERT_OK_AND_ASSIGN(auto result, evaluator->EvaluateLeaf(scalar, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(auto result, evaluator->QueryLeaf(scalar, false, nullptr));
     ASSERT_EQ(result, FileIndexResult::Remain());
     ASSERT_FALSE(result->IsExact());
     ASSERT_OK_AND_ASSIGN(auto estimate, evaluator->EstimateSelectivity(scalar));
@@ -1102,7 +1125,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionPrecheckAndMissingScalarIndex) {
     ASSERT_NOK_WITH_MSG(
         evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_MATCH),
         "has no File Index");
-    ASSERT_OK_AND_ASSIGN(result, evaluator->EvaluateLeaf(scalar, false, nullptr));
+    ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(scalar, false, nullptr));
     ASSERT_EQ(result, FileIndexResult::Remain());
     ASSERT_FALSE(result->IsExact());
 }
@@ -1163,7 +1186,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptySearchIndexPreservesCapabilityAndS
                                              1, std::make_shared<FullTextMatch>("title", "apple")));
     auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate);
     ASSERT_TRUE(leaf);
-    ASSERT_OK_AND_ASSIGN(auto result, evaluator->EvaluateLeaf(leaf, true, nullptr));
+    ASSERT_OK_AND_ASSIGN(auto result, evaluator->QueryLeaf(leaf, true, nullptr));
     auto scored = std::dynamic_pointer_cast<ScoredFileIndexResult>(result);
     ASSERT_TRUE(scored);
     ASSERT_TRUE(scored->IsEmpty());
@@ -1576,6 +1599,82 @@ INSTANTIATE_TEST_SUITE_P(IndexStorage, FileIndexCacheEvaluatorTest, ::testing::B
                          [](const ::testing::TestParamInfo<bool>& info) {
                              return info.param ? "Embedded" : "External";
                          });
+
+TEST_F(FileIndexEvaluatorTest, NativeWindowValidationAndScalarCandidateIntersection) {
+    ASSERT_OK_AND_ASSIGN(
+        auto meta, DataFileMeta::ForAppend("data-window.orc", 0, 4, SimpleStats::EmptyStats(), 0, 3,
+                                           0, FileSource::Append(), std::nullopt, std::nullopt,
+                                           std::nullopt, std::nullopt));
+    auto path_factory = std::make_shared<DataFilePathFactory>();
+    ASSERT_OK(path_factory->Init("unused-bucket", "orc", "data-", nullptr));
+    ASSERT_OK_AND_ASSIGN(auto evaluator, FileIndexEvaluator::Create(data_schema_, {}, path_factory,
+                                                                    meta, fs_, nullptr, pool_));
+    auto predicate = std::dynamic_pointer_cast<LeafPredicate>(
+        PredicateBuilder::Equal(0, "f0", FieldType::STRING, Literal(FieldType::STRING, "a", 1)));
+    auto first = std::make_shared<CandidateIndexState>();
+    first->supports_windows = true;
+    first->next_start = 3;
+    auto second = std::make_shared<CandidateIndexState>();
+    second->supports_windows = true;
+    second->next_start = 3;
+    evaluator->field_readers_["f0"] = {std::make_shared<CandidateIndexReader>(first),
+                                       std::make_shared<CandidateIndexReader>(second)};
+    auto candidates = RoaringBitmap32::From({0, 1});
+    ASSERT_OK_AND_ASSIGN(first->result, BitmapIndexResult::Create(candidates, false));
+    ASSERT_OK_AND_ASSIGN(second->result,
+                         BitmapIndexResult::Create(RoaringBitmap32::From({1}), false));
+    ASSERT_OK_AND_ASSIGN(auto window,
+                         evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2));
+    CheckResult(window.result, {1});
+    ASSERT_FALSE(window.result->IsExact());
+    ASSERT_EQ(window.next_start, 3);
+
+    ASSERT_OK_AND_ASSIGN(second->result,
+                         BitmapIndexResult::Create(RoaringBitmap32::From({0}), true));
+    ASSERT_OK_AND_ASSIGN(window, evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2));
+    CheckResult(window.result, {0});
+    ASSERT_TRUE(window.result->IsExact());
+
+    evaluator->field_readers_["f0"].resize(1);
+    first->result = FileIndexResult::Skip();
+    ASSERT_OK_AND_ASSIGN(window, evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2));
+    ASSERT_EQ(window.next_start, 3);  // Empty current window is not EOF.
+    for (uint64_t next : {1, 4}) {
+        first->next_start = next;
+        ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2),
+                            "invalid next_start");
+    }
+    first->next_start.reset();
+    ASSERT_OK_AND_ASSIGN(first->result, BitmapIndexResult::Create(candidates, true));
+    ASSERT_OK_AND_ASSIGN(window, evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2));
+    ASSERT_FALSE(window.next_start);
+    CheckResult(window.result, {0, 1});
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(predicate, false, &candidates, 2, 2),
+                        "window bounds");
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 5),
+                        "window bounds");
+    ASSERT_OK_AND_ASSIGN(first->result,
+                         BitmapIndexResult::Create(RoaringBitmap32::From({2}), true));
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2),
+                        "outside its candidates");
+    first->result.reset();
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2),
+                        "null result");
+    first->window_status = Status::IOError("window index read failed");
+    ASSERT_NOK_WITH_MSG(evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2),
+                        "window index read failed");
+    first->supports_windows = false;
+    ASSERT_OK_AND_ASSIGN(first->result,
+                         BitmapIndexResult::Create(RoaringBitmap32::From({0, 1, 3}), true));
+    ASSERT_OK_AND_ASSIGN(window, evaluator->QueryLeafWindow(predicate, false, &candidates, 0, 2));
+    CheckResult(window.result, {0, 1});
+    ASSERT_EQ(window.next_start, 2);
+    ASSERT_EQ(first->candidates.back(), candidates);
+    ASSERT_OK_AND_ASSIGN(window, evaluator->QueryLeafWindow(predicate, false, nullptr, 1, 3));
+    CheckResult(window.result, {1});
+    ASSERT_EQ(window.next_start, 3);
+    ASSERT_EQ(first->candidates.back(), RoaringBitmap32::From({1, 2}));
+}
 
 INSTANTIATE_TEST_SUITE_P(IndexStorage, FileIndexSearchEvaluatorTest, ::testing::Bool(),
                          [](const ::testing::TestParamInfo<bool>& info) {
