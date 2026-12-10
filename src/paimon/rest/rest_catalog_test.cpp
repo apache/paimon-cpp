@@ -227,7 +227,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
         return MockError(state->force_error_code.value(), "", "", "injected failure");
     }
     const std::string base = std::string("/v1/") + kPrefix;
-    if (request.path.rfind(base, 0) != 0) {
+    if (!StringUtils::StartsWith(request.path, base)) {
         return MockError(404, "", "", "unknown path " + request.path);
     }
     std::string rest = request.path.substr(base.size());
@@ -280,7 +280,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
     }
 
     const std::string databases_prefix = "/databases/";
-    if (rest.rfind(databases_prefix, 0) != 0) {
+    if (!StringUtils::StartsWith(rest, databases_prefix)) {
         return MockError(404, "", "", "unknown path " + request.path);
     }
     std::string remainder = rest.substr(databases_prefix.size());
