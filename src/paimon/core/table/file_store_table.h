@@ -44,6 +44,7 @@ class ManifestFile;
 class ManifestList;
 class RealtimeContext;
 class SplitGenerator;
+class VersionManagedCatalog;
 
 /// Managed table backed by snapshots and manifests.
 /// Shares operator setup across append-only and primary-key tables, selected from the schema.
@@ -54,11 +55,13 @@ class FileStoreTable : public Table {
     /// @param schema Loaded table schema; must not be null.
     /// @param branch Branch used by all operators and metadata managers.
     /// @param fs_scheme_map URI scheme routing for option-based file system resolution.
+    /// @param is_external True when loaded as a REST-registered external table whose snapshots
+    ///        and data file schemas live in the table directory.
     static Result<std::shared_ptr<FileStoreTable>> Create(
         const std::shared_ptr<FileSystem>& specified_file_system, const std::string& root_path,
         const std::shared_ptr<TableSchema>& schema, const Identifier& identifier,
         const std::string& uuid, const std::string& branch,
-        const std::map<std::string, std::string>& fs_scheme_map = {});
+        const std::map<std::string, std::string>& fs_scheme_map = {}, bool is_external = false);
 
     /// Binds a resolved store without replacing the loaded schema's options.
     /// @param schema_manager Manager used to load this store's schema, preserving its cache.
@@ -102,6 +105,19 @@ class FileStoreTable : public Table {
 
  private:
     friend class TableFactory;
+    struct PrefetchedRegistrationMetadata {
+        const Catalog* catalog = nullptr;
+        Identifier identifier;
+        std::string location;
+        std::string uuid;
+        bool manages_snapshots = true;
+    };
+
+    Result<VersionManagedCatalog*> ResolveSnapshotCatalog(
+        const std::shared_ptr<Catalog>& catalog,
+        const std::optional<Identifier>& catalog_identifier,
+        const std::optional<std::string>& table_uuid,
+        const std::optional<std::string>& root_path) const;
 
     Result<std::unique_ptr<TableScan>> NewScan(const std::shared_ptr<ScanContext>& context,
                                                bool query_auth_applied) const;
@@ -132,6 +148,11 @@ class FileStoreTable : public Table {
 
     // Only the legacy static factory may use its context to load the fallback branch.
     bool loaded_from_read_context_ = false;
+    // Retained when loaded from a catalog as an external table so operators without WithCatalog()
+    // still require referenced data file schemas to exist in the table directory.
+    bool is_external_ = false;
+    // One-shot metadata loaded by TableFactory so static Create() avoids redundant catalog GETs.
+    mutable std::optional<PrefetchedRegistrationMetadata> prefetched_registration_metadata_;
 
     // Catalog metadata can be loaded before the data-format plugins are available.
     mutable std::mutex options_mutex_;

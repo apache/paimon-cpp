@@ -53,7 +53,18 @@ bool SameLocation(const Path& left, const Path& right) {
         std::string lower = StringUtils::ToLowerCase(path.scheme);
         return lower.empty() ? std::string("file") : lower;
     };
-    return scheme(left) == scheme(right) && left.authority == right.authority &&
+    auto authority = [](const Path& path, const std::string& normalized_scheme) {
+        if (normalized_scheme == "file" &&
+            (path.authority.empty() ||
+             StringUtils::EqualsIgnoreCase(path.authority, "localhost"))) {
+            return std::string();
+        }
+        return path.authority;
+    };
+    std::string left_scheme = scheme(left);
+    std::string right_scheme = scheme(right);
+    return left_scheme == right_scheme &&
+           authority(left, left_scheme) == authority(right, right_scheme) &&
            left.path == right.path;
 }
 
@@ -229,11 +240,11 @@ struct CatalogReadSchema {
     bool query_auth;
 };
 
-Result<CatalogReadSchema> LoadCatalogReadSchema(const std::shared_ptr<Catalog>& catalog,
-                                                const Identifier& identifier,
-                                                const std::map<std::string, std::string>& options,
-                                                const std::string& branch, const std::string& path,
-                                                const std::string& operation) {
+Result<CatalogReadSchema> LoadCatalogReadSchema(
+    const std::shared_ptr<Catalog>& catalog, const Identifier& identifier,
+    const std::map<std::string, std::string>& options, const std::string& branch,
+    const std::string& path, const std::string& operation,
+    const std::shared_ptr<FileSystem>& context_file_system) {
     PAIMON_RETURN_NOT_OK(BranchManager::CheckCatalogAddressableBranch(branch));
     PAIMON_ASSIGN_OR_RAISE(Identifier table_identifier,
                            CatalogUtils::BranchIdentifier(identifier, branch));
@@ -241,8 +252,9 @@ Result<CatalogReadSchema> LoadCatalogReadSchema(const std::shared_ptr<Catalog>& 
     std::shared_ptr<Schema> schema;
     std::optional<std::string> location;
     if (const QueryAuthCatalog* auth_catalog = AsQueryAuthCatalog(catalog)) {
-        PAIMON_ASSIGN_OR_RAISE(schema, auth_catalog->LoadTableSchemaAndLocation(
-                                           table_identifier, &location.emplace()));
+        PAIMON_ASSIGN_OR_RAISE(
+            schema, auth_catalog->LoadTableSchemaAndLocation(table_identifier, &location.emplace(),
+                                                             context_file_system));
     } else {
         PAIMON_ASSIGN_OR_RAISE(schema, catalog->LoadTableSchema(table_identifier));
     }
@@ -284,7 +296,8 @@ Result<std::shared_ptr<TableSchema>> CatalogUtils::LoadReadSchema(
     const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
     const std::map<std::string, std::string>& options, const std::string& branch,
     const std::shared_ptr<FileSystem>& file_system, const std::string& path,
-    const std::optional<std::string>& supplied, const std::string& operation) {
+    const std::optional<std::string>& supplied, const std::string& operation,
+    const std::shared_ptr<FileSystem>& context_file_system) {
     if (catalog) {
         PAIMON_RETURN_NOT_OK(CheckDataTableIdentifier(identifier, path, operation));
     }
@@ -294,9 +307,9 @@ Result<std::shared_ptr<TableSchema>> CatalogUtils::LoadReadSchema(
         return schema;
     }
     if (catalog) {
-        PAIMON_ASSIGN_OR_RAISE(
-            CatalogReadSchema loaded,
-            LoadCatalogReadSchema(catalog, *identifier, options, branch, path, operation));
+        PAIMON_ASSIGN_OR_RAISE(CatalogReadSchema loaded,
+                               LoadCatalogReadSchema(catalog, *identifier, options, branch, path,
+                                                     operation, context_file_system));
         if (auto schema = std::dynamic_pointer_cast<TableSchema>(loaded.schema)) {
             return schema;
         }
@@ -320,9 +333,9 @@ Result<bool> CatalogUtils::FallbackBranchQueryAuthEnabled(
     const std::shared_ptr<FileSystem>& file_system, const std::string& path) {
     if (catalog) {
         PAIMON_RETURN_NOT_OK(CheckDataTableIdentifier(identifier, path, "read"));
-        PAIMON_ASSIGN_OR_RAISE(
-            CatalogReadSchema loaded,
-            LoadCatalogReadSchema(catalog, *identifier, options, branch, path, "read"));
+        PAIMON_ASSIGN_OR_RAISE(CatalogReadSchema loaded,
+                               LoadCatalogReadSchema(catalog, *identifier, options, branch, path,
+                                                     "read", file_system));
         if (loaded.query_auth) {
             return true;
         }
@@ -338,7 +351,8 @@ Result<bool> CatalogUtils::FallbackBranchQueryAuthEnabled(
 Result<std::map<std::string, std::string>> CatalogUtils::ResolveSystemTableReadOptions(
     const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
     const std::map<std::string, std::string>& options, const std::string& branch,
-    const SystemTablePath& path, const std::string& operation) {
+    const SystemTablePath& path, const std::string& operation,
+    const std::shared_ptr<FileSystem>& context_file_system) {
     if (!catalog) {
         return options;
     }
@@ -362,7 +376,7 @@ Result<std::map<std::string, std::string>> CatalogUtils::ResolveSystemTableReadO
     }
     PAIMON_ASSIGN_OR_RAISE(CatalogReadSchema loaded,
                            LoadCatalogReadSchema(catalog, *identifier, options, read_branch,
-                                                 path.table_path, operation));
+                                                 path.table_path, operation, context_file_system));
     auto read_options = options;
     if (loaded.query_auth) {
         read_options[Options::QUERY_AUTH_ENABLED] = "true";

@@ -236,8 +236,12 @@ Status QueryAuthTableScan::ValidateAgainstCurrentSchemas(const TableQueryAuthRes
     // authorizes current names, so binding those names only to local field ids could expose an
     // old column that the catalog has dropped and replaced with another of the same name.
     std::string location;
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Schema> catalog_schema,
-                           auth_catalog_->LoadTableSchemaAndLocation(auth_identifier_, &location));
+    const std::shared_ptr<FileSystem>& schema_fs = context_->GetSpecificFileSystem() != nullptr
+                                                       ? context_->GetSpecificFileSystem()
+                                                       : file_system_;
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<Schema> catalog_schema,
+        auth_catalog_->LoadTableSchemaAndLocation(auth_identifier_, &location, schema_fs));
     // The identifier may have been bound to another table since the scan was created.
     PAIMON_RETURN_NOT_OK(CatalogUtils::CheckPathIsTableLocation(auth_identifier_, location,
                                                                 context_->GetPath(), "scan"));
