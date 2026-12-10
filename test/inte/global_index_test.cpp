@@ -1980,9 +1980,20 @@ void GlobalIndexTest::ReadCentroidRows(CentroidBuild* build) const {
     ASSERT_OK_AND_ASSIGN(auto data, ReadResultCollector::CollectResult(std::move(reader)));
     ASSERT_TRUE(data);
     ASSERT_EQ(data->length(), build->context.row_range.Count());
-    build->rows = std::dynamic_pointer_cast<arrow::StructArray>(
-        arrow::Concatenate(data->chunks()).ValueOrDie());
-    ASSERT_TRUE(build->rows);
+    auto combined = arrow::Concatenate(data->chunks());
+    ASSERT_TRUE(combined.ok()) << combined.status().ToString();
+    auto rows = std::dynamic_pointer_cast<arrow::StructArray>(*combined);
+    ASSERT_TRUE(rows);
+    // TableRead also returns _VALUE_KIND. Project the two columns sent to the shard writer.
+    const auto& row_id = SpecialFields::RowId().Name();
+    auto embeddings = rows->GetFieldByName(build->context.field_name);
+    auto ids = rows->GetFieldByName(row_id);
+    ASSERT_TRUE(embeddings);
+    ASSERT_TRUE(ids);
+    auto projected =
+        arrow::StructArray::Make({embeddings, ids}, {build->context.field_name, row_id});
+    ASSERT_TRUE(projected.ok()) << projected.status().ToString();
+    build->rows = *projected;
 }
 
 void GlobalIndexTest::PrepareCentroidShards(
