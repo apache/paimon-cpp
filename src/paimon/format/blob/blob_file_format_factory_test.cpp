@@ -26,6 +26,7 @@
 #include "arrow/c/bridge.h"
 #include "gtest/gtest.h"
 #include "paimon/common/data/blob_utils.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/data/blob.h"
@@ -46,6 +47,20 @@ TEST(BlobFileFormatFactoryTest, TestIdentifier) {
     ASSERT_EQ(std::string(factory.Identifier()), "blob");
     ASSERT_OK_AND_ASSIGN(auto file_format, factory.Create({}));
     ASSERT_EQ(file_format->Identifier(), "blob");
+}
+
+TEST(BlobFileFormatFactoryTest, RejectsGeospatialSchema) {
+    BlobFileFormatFactory factory;
+    ASSERT_OK_AND_ASSIGN(auto file_format, factory.Create({}));
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(file_format->CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(file_format->CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
 }
 
 TEST(BlobFileFormatFactoryTest, TestWriteNullOptionPropagation) {

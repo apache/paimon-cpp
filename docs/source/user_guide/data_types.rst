@@ -97,6 +97,14 @@ and `Arrow DataTypes <https://arrow.apache.org/docs/format/Columnar.html#data-ty
      - Binary
      - ``BYTES`` is a synonym for ``VARBINARY(2147483647)``.
 
+   * - ``GEOMETRY`` / ``GEOMETRY(crs)``
+     - Binary with ``geoarrow.wkb`` field metadata
+     - Planar WKB geometry. See `Geospatial types`_ for parameters and restrictions.
+
+   * - ``GEOGRAPHY`` / ``GEOGRAPHY(crs)`` / ``GEOGRAPHY(crs, algorithm)``
+     - Binary with ``geoarrow.wkb`` field metadata
+     - Geodetic WKB geometry. See `Geospatial types`_ for parameters and restrictions.
+
    * - ``DECIMAL``
 
        ``DECIMAL(p)``
@@ -481,3 +489,39 @@ and `Arrow DataTypes <https://arrow.apache.org/docs/format/Columnar.html#data-ty
        types or listed in ``blob-descriptor-field`` or ``blob-view-field``.
        Paimon C++ does not support compacting these tables yet. See :doc:`write`
        for writing BLOB columns.
+
+Geospatial types
+----------------
+
+``GEOMETRY`` and ``GEOGRAPHY`` store OGC Well-Known Binary (WKB) in Arrow
+``Binary`` arrays and preserve the original bytes. Both types support NULL and
+can appear inside ROW, ARRAY, and MAP. An empty geometry retains its WKB encoding
+as a non-null value. The table schema preserves declared MAP key nullability,
+although Arrow and Parquet require every stored key to have a value.
+
+The schema syntax is ``GEOMETRY(crs)`` or ``GEOGRAPHY(crs, algorithm)``.
+Omitting the parameters uses CRS ``OGC:CRS84`` and geography algorithm
+``spherical``. ``GEOGRAPHY(crs)`` also uses ``spherical``. The other supported
+algorithms are ``vincenty``, ``thomas``, ``andoyer``, and ``karney``.
+CRS strings must be nonempty and compare case-insensitively, matching Java.
+Quote CRS parameters containing whitespace or delimiters with single quotes.
+Escape a single quote by doubling it, for example
+``GEOMETRY('custom, ''quoted'' CRS')``.
+
+Arrow fields use ``ARROW:extension:name=geoarrow.wkb`` and JSON in
+``ARROW:extension:metadata`` (for example, ``{"crs":"EPSG:3857"}`` for geometry
+and ``{"edges":"karney","crs":"EPSG:4326"}`` for geography). When constructing
+nested schemas, attach the metadata to each geospatial leaf.
+``Schema::GetFieldType`` returns ``FieldType::GEOMETRY`` or
+``FieldType::GEOGRAPHY`` for these fields.
+
+Geospatial tables require ``file.format`` set to ``parquet`` (the default),
+including ``file.format.per.level`` and ``changelog-file.format`` overrides.
+Columns containing geospatial values (including nested values) cannot be
+primary, partition, or bucket keys, sequence or sequence-group ordering fields,
+or clustering/sort columns. Casts and schema evolution require the same logical
+type, CRS, and geography algorithm. ``BYTES``, ``GEOMETRY``, and ``GEOGRAPHY``
+are distinct logical types.
+
+Paimon retains null counts without min/max bounds for geospatial columns. Use
+``IS NULL`` or ``IS NOT NULL`` predicates to filter on nullability.

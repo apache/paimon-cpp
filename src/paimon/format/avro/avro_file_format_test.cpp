@@ -27,6 +27,7 @@
 #include "arrow/c/bridge.h"
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/format/avro/avro_reader_builder.h"
@@ -107,6 +108,21 @@ TEST(AvroReaderBuilderTest, RejectsNullMemoryPool) {
     AvroReaderBuilder builder(/*batch_size=*/1024);
     builder.WithMemoryPool(nullptr);
     ASSERT_NOK_WITH_MSG(builder.Build(nullptr), "Avro reader memory pool is nullptr");
+}
+
+TEST(AvroFileFormatValidationTest, RejectsGeospatialSchema) {
+    ASSERT_OK_AND_ASSIGN(auto format,
+                         FileFormatFactory::Get("avro", {{Options::FILE_FORMAT, "avro"}}));
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format->CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format->CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_NOK_WITH_MSG(format->CreateStatsExtractor(nullptr), "schema is nullptr");
 }
 
 INSTANTIATE_TEST_SUITE_P(Compression, AvroFileFormatTest,

@@ -172,6 +172,7 @@ set(PAIMON_COMMON_SRCS
     common/types/data_field.cpp
     common/types/data_type.cpp
     common/types/data_type_json_parser.cpp
+    common/types/geospatial_type.cpp
     common/types/row_kind.cpp
     common/types/row_type.cpp
     common/utils/file_type.cpp
@@ -572,6 +573,7 @@ add_paimon_lib(paimon
                ${PAIMON_CORE_SRCS}
                DEPENDENCIES
                arrow
+               re2::re2
                tbb
                glog
                fmt
@@ -584,6 +586,7 @@ add_paimon_lib(paimon
                DataSketches
                STATIC_LINK_LIBS
                arrow
+               re2::re2
                tbb
                glog
                fmt
@@ -596,6 +599,9 @@ add_paimon_lib(paimon
                ${PAIMON_REST_LINK_LIBS}
                SHARED_LINK_FLAGS
                ${PAIMON_VERSION_SCRIPT_FLAGS})
+target_include_directories(paimon_objlib SYSTEM BEFORE
+                           PRIVATE $<TARGET_PROPERTY:re2::re2,INTERFACE_INCLUDE_DIRECTORIES>
+)
 
 add_subdirectory(common/file_index)
 add_subdirectory(common/global_index)
@@ -769,6 +775,7 @@ if(PAIMON_BUILD_TESTS)
                     common/types/data_type_json_parser_test.cpp
                     common/types/row_kind_test.cpp
                     common/types/data_type_test.cpp
+                    common/types/geospatial_type_test.cpp
                     common/utils/file_type_test.cpp
                     common/utils/hadoop_compression_test.cpp
                     common/utils/row_range_index_test.cpp
