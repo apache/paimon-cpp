@@ -906,7 +906,8 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
                 std::unique_ptr<ParquetFileBatchReader> reader,
                 ParquetFileBatchReader::Create(
                     std::move(stream),
-                    {{PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, passthrough ? "true" : "false"}},
+                    {{PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, passthrough ? "true" : "false"},
+                     {PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
                     /*batch_size=*/8, /*file_metadata=*/nullptr, bytes, pool_,
                     /*hints=*/std::nullopt));
             const auto footer_bytes = bytes->load();
@@ -915,6 +916,20 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
             ASSERT_TRUE(ranges.has_value());
             ASSERT_EQ((std::vector<Range>{Range(0, 2)}), *ranges);
             ASSERT_EQ(footer_bytes, bytes->load());
+
+            auto check_row_groups = [&](const std::optional<RoaringBitmap32>& bitmap,
+                                        uint64_t expected_groups) {
+                ASSERT_OK_AND_ASSIGN(auto read_schema, reader->GetFileSchema());
+                ASSERT_OK(reader->SetReadSchema(read_schema.get(), predicate, bitmap));
+                auto metrics = reader->GetReaderMetrics();
+                ASSERT_OK_AND_ASSIGN(
+                    uint64_t groups,
+                    metrics->GetCounter(ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+                ASSERT_EQ(expected_groups, groups);
+            };
+            // Only the first group can contain new-3. The bitmap selects the second group.
+            ASSERT_NO_FATAL_FAILURE(check_row_groups(RoaringBitmap32::From({3}), 0));
+            ASSERT_NO_FATAL_FAILURE(check_row_groups(std::nullopt, 1));
             ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
             ASSERT_FALSE(BatchReader::IsEofBatch(batch));
             auto array = arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
@@ -930,6 +945,44 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
             }
             reader->Close();
         }
+    }
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestDictionaryStatisticsKeepEscapedLikeAndNaNMatches) {
+    auto schema =
+        arrow::schema({arrow::field("k", arrow::utf8()), arrow::field("v", arrow::float64())});
+    auto keys = arrow::ipc::internal::json::ArrayFromJSON(arrow::utf8(), R"(["a\\b", "a\\b"])")
+                    .ValueOrDie();
+    auto values =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::float64(), "[0, NaN]").ValueOrDie();
+    auto table = arrow::Table::Make(schema, {keys, values});
+    auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, pool_.get(), sink, /*chunk_size=*/2).ok());
+    auto buffer = sink->Finish().ValueOrDie();
+
+    ASSERT_OK_AND_ASSIGN(auto escaped_like,
+                         PredicateBuilder::Like(0, "k", FieldType::STRING,
+                                                Literal(FieldType::STRING, R"(a\\b%)", 5)));
+    // Paimon orders NaN above 10, while the footer records min = max = 0.
+    ASSERT_OK_AND_ASSIGN(
+        auto float_or_string,
+        PredicateBuilder::Or(
+            {PredicateBuilder::GreaterThan(1, "v", FieldType::DOUBLE, Literal(10.0)),
+             PredicateBuilder::Equal(0, "k", FieldType::STRING,
+                                     Literal(FieldType::STRING, "absent", 6))}));
+    for (const auto& predicate : {escaped_like, float_or_string}) {
+        SCOPED_TRACE(predicate->ToString());
+        auto reader = PrepareParquetFileBatchReader(
+            std::make_unique<arrow::io::BufferReader>(buffer),
+            {{PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, "true"},
+             {PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
+            schema, predicate, /*selection_bitmap=*/std::nullopt, /*batch_size=*/2);
+        ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
+        ASSERT_FALSE(BatchReader::IsEofBatch(batch));
+        auto array = arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
+        ASSERT_EQ(2, array->length());
+        ASSERT_EQ(arrow::Type::DICTIONARY,
+                  checked_pointer_cast<arrow::StructArray>(array)->field(0)->type_id());
     }
 }
 

@@ -87,7 +87,7 @@ class Predicate;
 namespace paimon::parquet {
 namespace {
 
-bool NeedsMergedRowGroupFallback(const std::shared_ptr<Predicate>& predicate) {
+bool NeedsRowGroupStatsFallback(const std::shared_ptr<Predicate>& predicate) {
     const auto type = predicate->GetFunction().GetType();
     if (type == Function::Type::IS_NULL) {
         // Arrow 17 treats an absent Parquet null count as zero when simplifying statistics.
@@ -105,7 +105,7 @@ bool NeedsMergedRowGroupFallback(const std::shared_ptr<Predicate>& predicate) {
     }
     if (const auto* compound = dynamic_cast<const CompoundPredicate*>(predicate.get())) {
         const auto& children = compound->Children();
-        return std::any_of(children.begin(), children.end(), NeedsMergedRowGroupFallback);
+        return std::any_of(children.begin(), children.end(), NeedsRowGroupStatsFallback);
     }
     return false;
 }
@@ -124,19 +124,22 @@ std::shared_ptr<arrow::Schema> DecodeDictionaryFields(
 
 Result<TargetRowGroups> FilterWithDecodedStatistics(const ::parquet::arrow::FileReader& file_reader,
                                                     const arrow::Schema& file_schema,
-                                                    const arrow::compute::Expression& bind_expr,
+                                                    const arrow::compute::Expression& expr,
                                                     const TargetRowGroups& src_row_groups) {
     // The data reader emits dictionary indices, but min/max describe values. Arrow's fragment
     // would use the data reader's dictionary type for both. Keep its physical column indices
     // and evaluate the same footer statistics against the decoded fields instead.
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr, expr.Bind(file_schema));
     const auto& manifest = file_reader.manifest();
     std::map<int32_t, std::shared_ptr<arrow::Field>> predicate_columns;
     for (const auto& ref : arrow::compute::FieldsInExpression(bind_expr)) {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::FieldPath path, ref.FindOne(file_schema));
         if (path.indices().size() == 1) {
             const auto& column = manifest.schema_fields[path[0]];
-            if (column.is_leaf()) {
-                predicate_columns.emplace(column.column_index, file_schema.field(path[0]));
+            const auto& field = file_schema.field(path[0]);
+            // Floating-point min/max can omit NaNs that satisfy the predicate.
+            if (column.is_leaf() && !arrow::is_floating(field->type()->id())) {
+                predicate_columns.emplace(column.column_index, field);
             }
         }
     }
@@ -505,9 +508,9 @@ Status ParquetFileBatchReader::SetReadSchema(
                 FilterRowGroupsByBitmap(selection_bitmap.value(), target_row_groups));
         }
         if (predicate && !target_row_groups.empty()) {
-            PAIMON_ASSIGN_OR_RAISE(target_row_groups, FilterRowGroupsByPredicate(
-                                                          predicate, file_schema, target_row_groups,
-                                                          /*use_decoded_statistics=*/false));
+            PAIMON_ASSIGN_OR_RAISE(
+                target_row_groups,
+                FilterRowGroupsByPredicate(predicate, file_schema, target_row_groups));
         }
         if (selection_bitmap) {
             if (enable_page_index_filter) {
@@ -581,14 +584,9 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
         }
 
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, reader_->GetSchema());
-        std::set<std::string> dictionary_fields;
         std::map<std::string, int32_t> physical_fields;
         for (int32_t i = 0; i < file_schema->num_fields(); ++i) {
             const auto& field = file_schema->field(i);
-            // A stored Arrow schema can select dictionary output even without passthrough.
-            if (field->type()->id() == arrow::Type::DICTIONARY) {
-                dictionary_fields.insert(field->name());
-            }
             // Parquet min/max can omit NaN, which can satisfy Paimon's floating-point predicates.
             if (!arrow::is_floating(field->type()->id())) {
                 physical_fields.emplace(field->name(), i);
@@ -598,28 +596,19 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
                                PredicateUtils::CreatePickedFieldFilter(predicate, physical_fields));
         auto conjuncts = PredicateUtils::SplitAnd(physical_predicate);
         conjuncts.erase(
-            std::remove_if(conjuncts.begin(), conjuncts.end(), NeedsMergedRowGroupFallback),
+            std::remove_if(conjuncts.begin(), conjuncts.end(), NeedsRowGroupStatsFallback),
             conjuncts.end());
         if (conjuncts.empty()) {
             return std::optional<std::vector<Range>>();
         }
         PAIMON_ASSIGN_OR_RAISE(physical_predicate, PredicateBuilder::And(conjuncts));
 
-        bool use_decoded_statistics = false;
-        if (!dictionary_fields.empty()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                use_decoded_statistics,
-                PredicateUtils::ContainAnyField(physical_predicate, dictionary_fields));
-            if (use_decoded_statistics) {
-                file_schema = DecodeDictionaryFields(file_schema);
-            }
-        }
         // TODO(linchen1101): Add page-index pruning for merged reads (apache/paimon#10394).
         const auto& row_group_ranges = reader_->GetAllRowGroupRanges();
         const auto all_row_groups = TargetRowGroup::MakeForAllRowGroups(row_group_ranges);
-        PAIMON_ASSIGN_OR_RAISE(TargetRowGroups selected_row_groups,
-                               FilterRowGroupsByPredicate(physical_predicate, file_schema,
-                                                          all_row_groups, use_decoded_statistics));
+        PAIMON_ASSIGN_OR_RAISE(
+            TargetRowGroups selected_row_groups,
+            FilterRowGroupsByPredicate(physical_predicate, file_schema, all_row_groups));
         if (selected_row_groups.size() == all_row_groups.size()) {
             return std::optional<std::vector<Range>>();
         }
@@ -652,8 +641,8 @@ std::shared_ptr<Metrics> ParquetFileBatchReader::GetSkippedReaderMetrics(
 }
 
 Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
-    const std::shared_ptr<Predicate>& predicate, const std::shared_ptr<arrow::Schema> file_schema,
-    const TargetRowGroups& src_row_groups, bool use_decoded_statistics) const {
+    const std::shared_ptr<Predicate>& predicate, const std::shared_ptr<arrow::Schema>& file_schema,
+    const TargetRowGroups& src_row_groups) const {
     if (!predicate) {
         return Status::Invalid("cannot pushdown an empty predicate");
     }
@@ -665,12 +654,26 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression expr,
                            PredicateConverter::Convert(predicate, predicate_node_count_limit,
                                                        file_schema.get(), arrow_pool_.get()));
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr, expr.Bind(*file_schema));
-
-    if (use_decoded_statistics) {
-        return FilterWithDecodedStatistics(*reader_->GetFileReader(), *file_schema, bind_expr,
-                                           src_row_groups);
+    // The manifest reflects dictionary output from both passthrough and a stored Arrow schema,
+    // even when the logical schema used for projection already exposes the underlying value type.
+    const auto& file_reader = *reader_->GetFileReader();
+    for (const auto& ref : arrow::compute::FieldsInExpression(expr)) {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::FieldPath path, ref.FindOne(*file_schema));
+        if (path.indices().size() == 1 &&
+            file_reader.manifest().schema_fields[path[0]].field->type()->id() ==
+                arrow::Type::DICTIONARY) {
+            if (NeedsRowGroupStatsFallback(predicate)) {
+                // Keep regular reads on the original fragment path for these predicates.
+                break;
+            }
+            const auto stats_schema =
+                file_schema->field(path[0])->type()->id() == arrow::Type::DICTIONARY
+                    ? DecodeDictionaryFields(file_schema)
+                    : file_schema;
+            return FilterWithDecodedStatistics(file_reader, *stats_schema, expr, src_row_groups);
+        }
     }
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr, expr.Bind(*file_schema));
     // prepare file source
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t file_length, input_stream_->GetSize());
     auto file_source = arrow::dataset::FileSource(input_stream_, /*size=*/file_length);

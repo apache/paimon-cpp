@@ -116,17 +116,16 @@ class ApplyBitmapIndexBatchReader : public FileBatchReader {
         if (first_file_row_id > static_cast<uint64_t>(RoaringBitmap32::MAX_VALUE)) {
             return result;
         }
-        // Physical row IDs increase within a batch but may have gaps after page filtering.
-        // Check the shortest possible span first so sparse selections need no extra row lookup.
-        const uint64_t contiguous_end = first_file_row_id + static_cast<uint64_t>(batch_size);
-        if (batch_size > 1 && bitmap_.ContainsRange(first_file_row_id, contiguous_end)) {
-            PAIMON_ASSIGN_OR_RAISE(uint64_t last_file_row_id,
+        uint64_t last_file_row_id = first_file_row_id;
+        if (batch_size > 1) {
+            PAIMON_ASSIGN_OR_RAISE(last_file_row_id,
                                    reader_->GetPreviousBatchFileRowId(batch_size - 1));
-            if (last_file_row_id <= static_cast<uint64_t>(RoaringBitmap32::MAX_VALUE) &&
-                bitmap_.ContainsRange(contiguous_end, last_file_row_id + 1)) {
-                result.AddRange(0, batch_size);
-                return result;
-            }
+        }
+        // Physical row IDs increase within a batch but may have gaps after page filtering.
+        if (last_file_row_id <= static_cast<uint64_t>(RoaringBitmap32::MAX_VALUE) &&
+            bitmap_.ContainsRange(first_file_row_id, last_file_row_id + 1)) {
+            result.AddRange(0, batch_size);
+            return result;
         }
 
         // Avoid rescanning bitmap entries before this batch while retaining a single linear
@@ -136,7 +135,9 @@ class ApplyBitmapIndexBatchReader : public FileBatchReader {
 
         for (int32_t i = 0; i < batch_size; ++i) {
             uint64_t file_row_id = first_file_row_id;
-            if (i > 0) {
+            if (i == batch_size - 1) {
+                file_row_id = last_file_row_id;
+            } else if (i > 0) {
                 PAIMON_ASSIGN_OR_RAISE(file_row_id, reader_->GetPreviousBatchFileRowId(i));
             }
             while (bitmap_iter != bitmap_end && static_cast<uint64_t>(*bitmap_iter) < file_row_id) {
