@@ -44,7 +44,11 @@ Result<std::unique_ptr<ReaderBuilder>> VortexFileFormat::CreateReaderBuilder(
     PAIMON_ASSIGN_OR_RAISE(coalesce_options.max_size, OptionsUtils::GetValueFromMap<uint64_t>(
                                                           options_, kVortexReadIoCoalesceMaxSize,
                                                           kDefaultVortexReadIoCoalesceMaxSize));
-    return std::make_unique<VortexReaderBuilder>(batch_size, predicate_options, coalesce_options);
+    PAIMON_ASSIGN_OR_RAISE(uint32_t worker_threads,
+                           OptionsUtils::GetValueFromMap<uint32_t>(options_, kVortexWorkerThreads,
+                                                                   kDefaultVortexWorkerThreads));
+    return std::make_unique<VortexReaderBuilder>(batch_size, predicate_options, coalesce_options,
+                                                 worker_threads);
 }
 
 Result<std::unique_ptr<WriterBuilder>> VortexFileFormat::CreateWriterBuilder(

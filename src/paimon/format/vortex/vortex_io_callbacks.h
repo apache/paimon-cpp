@@ -76,6 +76,9 @@ class VortexInputContext {
     /// @return The first error reported by a callback, or OK when none failed.
     Status GetCallbackStatus() const;
 
+    /// Start a new scan after the previous Arrow stream has finished.
+    void ClearCallbackStatus();
+
  private:
     void SetCallbackStatus(const Status& status);
 

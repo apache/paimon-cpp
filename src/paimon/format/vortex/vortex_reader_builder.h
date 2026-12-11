@@ -33,10 +33,12 @@ class VortexReaderBuilder : public ReaderBuilder {
  public:
     explicit VortexReaderBuilder(int32_t batch_size,
                                  const VortexPredicateOptions& predicate_options,
-                                 const VortexIoCoalesceOptions& coalesce_options)
+                                 const VortexIoCoalesceOptions& coalesce_options,
+                                 uint32_t worker_threads)
         : batch_size_(batch_size),
           predicate_options_(predicate_options),
           coalesce_options_(coalesce_options),
+          worker_threads_(worker_threads),
           pool_(GetDefaultPool()),
           arrow_pool_(GetArrowPool(pool_)) {}
 
@@ -56,13 +58,14 @@ class VortexReaderBuilder : public ReaderBuilder {
             return Status::Invalid("Vortex reader memory pool is nullptr");
         }
         return VortexFileBatchReader::Create(input, batch_size_, predicate_options_,
-                                             coalesce_options_, arrow_pool_);
+                                             coalesce_options_, worker_threads_, arrow_pool_);
     }
 
  private:
     int32_t batch_size_;
     VortexPredicateOptions predicate_options_;
     VortexIoCoalesceOptions coalesce_options_;
+    uint32_t worker_threads_;
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
 };

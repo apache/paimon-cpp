@@ -90,6 +90,24 @@ Prefetch is enabled when the estimated compressed size of the selected columns
 exceeds the configured threshold; otherwise the reader uses the normal
 single-reader path.
 
+Vortex
+======
+
+.. note::
+
+   Vortex currently handles prefetching in its Rust runtime, outside Paimon's
+   prefetch framework. Integration with that framework may be considered
+   in the future.
+
+Vortex readers and writers share a Rust worker pool. Opening a writer or
+starting a file scan on the first batch request grows the pool to
+``vortex.worker-threads`` (default 4) if it has fewer workers. A smaller
+value, including 0, reuses the existing workers. If the pool is empty,
+threads calling into Vortex drive the work.
+
+Each stream can prepare one Arrow batch ahead. Vortex slices compressed
+chunks to the configured read batch size before conversion.
+
 Sequential file preparation
 ===========================
 

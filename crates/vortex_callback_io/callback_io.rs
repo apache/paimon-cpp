@@ -29,6 +29,8 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr::write;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -67,6 +69,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::layout::scan::multi::MultiLayoutDataSource;
 use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
 
 use crate::data_source::vx_data_source;
 use crate::dtype::vx_dtype;
@@ -79,6 +82,8 @@ use crate::vx_array;
 use crate::vx_array_ref;
 use crate::vx_partition;
 use crate::vx_partition_into_array_stream;
+use crate::vx_runtime_set_worker_threads;
+use crate::vx_runtime_worker_count;
 use crate::vx_session;
 use crate::vx_session_ref;
 
@@ -379,6 +384,7 @@ unsafe fn callback_sink_open(
     session: *const vx_session,
     callbacks: vx_output_callbacks,
     dtype: *const vx_dtype,
+    worker_threads: u32,
 ) -> VortexResult<*mut vx_callback_sink> {
     // Take ownership before validation so errors also release the context.
     let target = Arc::new(CallbackTarget {
@@ -405,6 +411,7 @@ unsafe fn callback_sink_open(
 
     let strategy = WriteStrategyBuilder::from_session(session).build();
     let writer_session = session.clone();
+    ensure_runtime_workers(worker_threads as usize);
     let writer = session.handle().spawn(async move {
         writer_session
             .write_options()
@@ -424,7 +431,8 @@ unsafe fn callback_sink_open(
 ///
 /// The callbacks (and the context they carry) are owned by the returned sink and released when it is
 /// closed or aborted, including when this call fails. Write errors are reported when the sink is
-/// closed, since the bytes are produced by a background task.
+/// closed, since the bytes are produced by a background task. Opening the sink grows the shared
+/// worker pool to `worker_threads` if needed.
 ///
 /// On error, returns NULL and sets "err".
 ///
@@ -437,10 +445,11 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_open(
     session: *const vx_session,
     callbacks: vx_output_callbacks,
     dtype: *const vx_dtype,
+    worker_threads: u32,
     err: *mut *mut vx_error,
 ) -> *mut vx_callback_sink {
     try_or(err, std::ptr::null_mut(), || unsafe {
-        callback_sink_open(session, callbacks, dtype)
+        callback_sink_open(session, callbacks, dtype, worker_threads)
     })
 }
 
@@ -520,73 +529,78 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_abort(sink: *mut vx_callback_si
     drop(unsafe { Box::from_raw(sink) });
 }
 
-/// Retain the compressed input chunk until its row slices have been consumed. In particular,
-/// never materialize all of a dictionary's repeated values before applying the host's row limit.
-struct BoundedArrayIterator<I> {
-    input: I,
-    current: Option<ArrayRef>,
-    offset: usize,
-    batch_size: usize,
-    finished: bool,
+/// Releasing the Arrow stream waits for an active conversion and discards the ready batch.
+struct PrefetchedBatches<I: Iterator> {
+    inner: I,
+    stopped: Arc<AtomicBool>,
 }
 
-impl<I: Iterator<Item = VortexResult<ArrayRef>>> BoundedArrayIterator<I> {
-    fn new(input: I, batch_size: usize) -> VortexResult<Self> {
-        vortex_ensure!(batch_size > 0, "Vortex Arrow batch size must be positive");
-        Ok(Self {
-            input,
-            current: None,
-            offset: 0,
-            batch_size,
-            finished: false,
-        })
+impl<I: Iterator> Iterator for PrefetchedBatches<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
     }
 }
 
-impl<I: Iterator<Item = VortexResult<ArrayRef>>> Iterator for BoundedArrayIterator<I> {
-    type Item = VortexResult<ArrayRef>;
+impl<I: Iterator> Drop for PrefetchedBatches<I> {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.inner.by_ref().for_each(drop);
+    }
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-        loop {
-            if let Some(chunk) = &self.current {
-                // Subtract first so even a caller-provided usize::MAX row limit cannot overflow.
-                let length = self.batch_size.min(chunk.len() - self.offset);
-                let end = self.offset + length;
-                let sliced = chunk.slice(self.offset..end);
-                self.offset = end;
-                if end == chunk.len() || sliced.is_err() {
-                    self.current = None;
-                    self.offset = 0;
-                }
-                if sliced.is_err() {
-                    self.finished = true;
-                }
-                return Some(sliced);
+fn ensure_runtime_workers(requested: usize) {
+    // The shared FFI pool holds the current maximum. Serialize the check and resize so
+    // concurrent requests cannot apply a smaller request after a larger one.
+    static RESIZE: Mutex<()> = Mutex::new(());
+    let _guard = RESIZE.lock().unwrap_or_else(|err| err.into_inner());
+    if requested > vx_runtime_worker_count() {
+        vx_runtime_set_worker_threads(requested);
+    }
+}
+
+fn bounded_arrow_batches(
+    input: impl futures::Stream<Item = VortexResult<ArrayRef>> + Unpin + Send + 'static,
+    batch_size: usize,
+    convert: impl FnMut(ArrayRef) -> VortexResult<RecordBatch> + Send + 'static,
+) -> impl Iterator<Item = VortexResult<RecordBatch>> + Send {
+    // Keep the compressed input chunk until its last slice is consumed. Large dictionaries
+    // can exceed Arrow's offset limit if expanded before applying the host's row limit.
+    let slices = input
+        .map_ok(move |chunk| {
+            futures::stream::iter((0..chunk.len()).step_by(batch_size).map(move |start| {
+                chunk.slice(start..start.saturating_add(batch_size).min(chunk.len()))
+            }))
+        })
+        .try_flatten();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let batches = futures::stream::try_unfold(
+        (slices, convert, Arc::clone(&stopped)),
+        |(mut slices, mut convert, stopped)| async move {
+            if stopped.load(Ordering::Acquire) {
+                return Ok(None);
             }
-            match self.input.next() {
-                Some(Ok(chunk)) if chunk.is_empty() => continue,
-                Some(Ok(chunk)) => self.current = Some(chunk),
-                Some(Err(error)) => {
-                    self.finished = true;
-                    return Some(Err(error));
-                }
-                None => {
-                    self.finished = true;
-                    return None;
-                }
-            }
-        }
+            let Some(slice) = slices.try_next().await? else {
+                return Ok(None);
+            };
+            Ok(Some((convert(slice)?, (slices, convert, stopped))))
+        },
+    );
+
+    PrefetchedBatches {
+        inner: ffi_runtime().block_on_stream_prefetch(batches),
+        stopped,
     }
 }
 
 /// Scan a partition to standard Arrow arrays, slicing compressed chunks before conversion.
 ///
-/// Each exported batch contains at most `batch_size` rows. Conversion is lazy: requesting the
-/// next Arrow batch converts only its slice, not every slice of the current native chunk.
-/// This is a row limit, not a byte limit: each batch must still fit Arrow's Utf8/Binary offsets.
+/// Each batch contains at most `batch_size` rows and must fit Arrow's Utf8/Binary offsets.
+/// The stream keeps at most one converted batch ahead.
+///
+/// Vortex readers and writers share one worker pool. If it has fewer than `prefetch_workers`
+/// threads, Vortex grows it to that size. Passing zero uses any workers already in the pool.
 ///
 /// A non-null `partition` is consumed on success and failure, including a zero batch size. The
 /// caller must release a successful `stream` through the Arrow C stream release callback.
@@ -597,10 +611,11 @@ impl<I: Iterator<Item = VortexResult<ArrayRef>>> Iterator for BoundedArrayIterat
 /// a valid session handle. `stream` must be null or point to writable, uninitialized/released storage.
 /// On failure the stream storage is unchanged; error ownership follows the other Vortex FFI calls.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_scan_arrow_with_batch_size(
+pub unsafe extern "C-unwind" fn vx_paimon_partition_scan_arrow(
     session: *const vx_session,
     partition: *mut vx_partition,
     batch_size: usize,
+    prefetch_workers: u32,
     stream: *mut FFI_ArrowArrayStream,
     err: *mut *mut vx_error,
 ) -> c_int {
@@ -620,24 +635,14 @@ pub unsafe extern "C-unwind" fn vx_partition_scan_arrow_with_batch_size(
             session.arrow().to_arrow_schema(array_stream.dtype())?,
         ));
         let target = Field::new_struct("", schema.fields().clone(), false);
-        let mut chunks =
-            BoundedArrayIterator::new(ffi_runtime().block_on_stream(array_stream), batch_size)?;
-        let mut failed = false;
-        let iter = std::iter::from_fn(move || {
-            if failed {
-                return None;
-            }
-            let chunk = chunks.next()?;
-            let result = (|| -> VortexResult<RecordBatch> {
-                let mut ctx = session.create_execution_ctx();
-                let arrow = session
-                    .arrow()
-                    .execute_arrow(chunk?, Some(&target), &mut ctx)?;
-                Ok(RecordBatch::from(arrow.as_struct().clone()))
-            })();
-            failed = result.is_err();
-            Some(result.map_err(|error| ArrowError::ExternalError(Box::new(error))))
+        ensure_runtime_workers(prefetch_workers as usize);
+        let batches = bounded_arrow_batches(array_stream, batch_size, move |slice| {
+            let mut ctx = session.create_execution_ctx();
+            let arrow = slice.execute_arrow(Some(&target), &mut ctx)?;
+            Ok(RecordBatch::from(arrow.as_struct().clone()))
         });
+        let iter =
+            batches.map(|batch| batch.map_err(|error| ArrowError::ExternalError(Box::new(error))));
         let reader = RecordBatchIteratorAdapter::new(iter, schema);
         unsafe { write(stream, FFI_ArrowArrayStream::new(Box::new(reader))) };
         Ok(0)
@@ -724,6 +729,60 @@ mod tests {
     use crate::sink::vx_array_sink_push;
 
     #[test]
+    fn test_bounded_arrow_batch_lookahead() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let pool = ffi_runtime().new_pool();
+        pool.set_workers(1);
+        let (converted, observed) = mpsc::channel();
+        let chunk = PrimitiveArray::new(buffer![1i32, 2, 3, 4, 5], Validity::NonNullable);
+        let input = futures::stream::iter([Ok(chunk.into_array())]);
+        let mut batches = bounded_arrow_batches(input, 2, move |slice| {
+            let batch = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+            converted.send(slice.len()).unwrap();
+            Ok(batch)
+        });
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert_eq!(
+            observed.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        batches.next().unwrap().unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        // The last slice must not be converted when the consumer stops early.
+        drop(batches);
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn test_bounded_arrow_batch_error_ends_stream() {
+        let chunk = PrimitiveArray::new(buffer![1i32, 2, 3], Validity::NonNullable);
+        let input = futures::stream::iter([Ok(chunk.into_array())]);
+        let mut count = 0;
+        let mut batches = bounded_arrow_batches(input, 1, move |_| {
+            count += 1;
+            match count {
+                1 => Ok(RecordBatch::new_empty(Arc::new(
+                    arrow_schema::Schema::empty(),
+                ))),
+                2 => vortex_bail!("conversion failed"),
+                _ => panic!("converted a slice after an error"),
+            }
+        });
+        batches.next().unwrap().unwrap();
+        assert!(
+            batches
+                .next()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("conversion failed")
+        );
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
     fn test_arrow_export_failures_consume_partition() {
         struct TrackedPartition {
             executions: Arc<AtomicUsize>,
@@ -776,10 +835,11 @@ mod tests {
                     })));
                 let mut stream = FFI_ArrowArrayStream::empty();
                 let mut error = ptr::null_mut();
-                let status = vx_partition_scan_arrow_with_batch_size(
+                let status = vx_paimon_partition_scan_arrow(
                     if null_session { ptr::null() } else { session },
                     partition,
                     batch_size,
+                    0,
                     if null_stream {
                         ptr::null_mut()
                     } else {
@@ -798,7 +858,7 @@ mod tests {
                 vx_error_free(error);
                 assert_eq!(executions.load(Ordering::SeqCst), expected_executions);
                 assert_eq!(drops.load(Ordering::SeqCst), 1);
-                assert!(stream.release.is_none());
+                assert!(stream.release().is_none());
             }
             vx_session_free(session);
         }
@@ -942,6 +1002,7 @@ mod tests {
                     release_fn: Some(mark_released),
                 },
                 ptr::null(),
+                0,
                 &raw mut error,
             );
             assert!(sink.is_null());
@@ -1024,6 +1085,7 @@ mod tests {
                     release_fn: Some(buffer_release),
                 },
                 vx_dtype_ptr,
+                0,
                 &raw mut error,
             );
             assert!(error.is_null());

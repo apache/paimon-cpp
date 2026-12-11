@@ -39,7 +39,7 @@ diff --git a/vortex-ffi/src/scan.rs b/vortex-ffi/src/scan.rs
  use vortex::io::runtime::BlockingRuntime;
  use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
  use vortex::scan::DataSource;
-@@ -132,6 +133,10 @@
+@@ -134,6 +135,10 @@
      pub limit: u64,
      /// If true, return in storage order.
      pub ordered: bool,
@@ -50,7 +50,7 @@ diff --git a/vortex-ffi/src/scan.rs b/vortex-ffi/src/scan.rs
  }
 
  #[repr(C)]
-@@ -200,7 +205,11 @@
+@@ -205,7 +210,11 @@
      let limit = (opts.limit != 0).then_some(opts.limit);
 
      Ok(ScanRequest {
@@ -63,23 +63,10 @@ diff --git a/vortex-ffi/src/scan.rs b/vortex-ffi/src/scan.rs
          filter,
          row_range,
          selection,
-@@ -370,7 +379,11 @@
-
-         let session = vx_session::as_ref(session);
-
--        let schema = session.arrow().to_arrow_schema(dtype)?;
-+        // Use standard string/binary types expected by Paimon's C++ reader.
-+        // Pass the normalized schema to Arrow export so the output arrays match it.
-+        let schema = crate::callback_io::normalize_arrow_schema_views(
-+            session.arrow().to_arrow_schema(dtype)?,
-+        );
-         let schema = Arc::new(schema);
-         let target = Field::new_struct("", schema.fields().clone(), false);
-
 diff --git a/vortex-ffi/src/dtype.rs b/vortex-ffi/src/dtype.rs
 --- a/vortex-ffi/src/dtype.rs
 +++ b/vortex-ffi/src/dtype.rs
-@@ -272,7 +272,11 @@
+@@ -275,7 +275,11 @@
      try_or(err, 1, || {
          let session = vx_session::as_ref(session);
          let dtype = vx_dtype::as_ref(dtype);
@@ -95,7 +82,7 @@ diff --git a/vortex-ffi/src/dtype.rs b/vortex-ffi/src/dtype.rs
 diff --git a/vortex-ffi/cinclude/vortex.h b/vortex-ffi/cinclude/vortex.h
 --- a/vortex-ffi/cinclude/vortex.h
 +++ b/vortex-ffi/cinclude/vortex.h
-@@ -580,6 +580,12 @@
+@@ -581,6 +581,12 @@
       * If true, return in storage order.
       */
      bool ordered;
@@ -111,13 +98,12 @@ diff --git a/vortex-ffi/cinclude/vortex.h b/vortex-ffi/cinclude/vortex.h
 diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.rs
 --- a/vortex-arrow/src/executor/list.rs
 +++ b/vortex-arrow/src/executor/list.rs
-@@ -11,6 +11,13 @@
+@@ -11,6 +11,12 @@
  use vortex_array::ArrayRef;
  use vortex_array::Canonical;
  use vortex_array::ExecutionCtx;
 +use vortex_array::IntoArray;
 +use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
-+use vortex_array::arrays::list::ListArrayExt;
 +use vortex_array::arrays::listview::list_view_from_list;
 +use vortex_array::dtype::PType;
 +use vortex_array::validity::Validity;
@@ -125,24 +111,23 @@ diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.
  use vortex_array::arrays::List;
  use vortex_array::arrays::ListArray;
  use vortex_array::arrays::ListView;
-@@ -61,7 +68,15 @@
+@@ -63,7 +69,14 @@
 
      // If the Vortex array is already in List format, we can directly convert it.
      if let Some(list) = array.as_opt::<List>() {
--        return list_to_list::<O>(&list.into_owned(), elements_field, exporter, ctx);
+-        return list_to_list::<O>(&list.into_owned(), elements_field, options, ctx);
 +        let list = list.into_owned();
-+        // NULL list slots may own non-empty child ranges. They are not logically referenced
-+        // and must not be expanded even when they lie between two valid lists.
++        // Null lists may retain child ranges that are never logically referenced.
 +        let list = if list.validity()?.execute_no_nulls(list.len(), ctx)? {
 +            list
 +        } else {
 +            compact_list_view_elements(&list_view_from_list(list, ctx)?, ctx)?
 +        };
-+        return list_to_list::<O>(&list, elements_field, exporter, ctx);
++        return list_to_list::<O>(&list, elements_field, options, ctx);
      }
 
      // Otherwise the array is canonical: a ListViewArray, which we rebuild to ZCTL if needed.
-@@ -75,12 +90,7 @@
+@@ -77,12 +90,13 @@
          .vortex_expect("Must be ListView from Matcher")
          .into_owned();
 
@@ -151,59 +136,27 @@ diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.
 -    } else {
 -        list_view.rebuild(ListViewRebuildMode::MakeZeroCopyToList, ctx)?
 -    };
--    list_view_zctl::<O>(zctl, elements_field, exporter, ctx)
-+    list_view_to_list::<O>(list_view, elements_field, exporter, ctx)
+-    list_view_zctl::<O>(zctl, elements_field, options, ctx)
++    if !list_view.is_zero_copy_to_list()
++        || !list_view.validity()?.execute_no_nulls(list_view.len(), ctx)?
++    {
++        let list = compact_list_view_elements(&list_view, ctx)?;
++        return list_to_list::<O>(&list, elements_field, options, ctx);
++    }
++    list_view_zctl::<O>(list_view, elements_field, options, ctx)
  }
 
  #[allow(rustdoc::broken_intra_doc_links)]
-@@ -91,6 +101,11 @@
-     exporter: &ArrowExporter<'_>,
-     ctx: &mut ExecutionCtx,
- ) -> VortexResult<ArrowArrayRef> {
-+    // A sliced List may retain children outside its offset range. Trim those children
-+    // before Arrow export, and rebase offsets before narrowing their type to avoid
-+    // overflow caused solely by an unused leading prefix.
-+    let array = array.reset_offsets(false, ctx)?;
-+
-     // We must cast the offsets to the required offset type.
-     let offsets = array
-         .offsets()
-@@ -121,17 +136,21 @@
-     )))
- }
-
--fn list_view_zctl<O: OffsetSizeTrait + NativePType>(
-+fn list_view_to_list<O: OffsetSizeTrait + NativePType>(
-     array: ListViewArray,
-     elements_field: &FieldRef,
-     exporter: &ArrowExporter<'_>,
-     ctx: &mut ExecutionCtx,
- ) -> VortexResult<ArrowArrayRef> {
--    assert!(array.is_zero_copy_to_list());
-+    if !array.is_zero_copy_to_list() || !array.validity()?.execute_no_nulls(array.len(), ctx)? {
-+        return list_to_list::<O>(
-+            &compact_list_view_elements(&array, ctx)?, elements_field, exporter, ctx,
-+        );
-+    }
+@@ -139,7 +153,7 @@
+     assert!(array.is_zero_copy_to_list());
 
      if array.is_empty() {
-         let elements =
--            exporter.execute_arrow(array.elements().clone(), Some(elements_field.as_ref()), ctx)?;
-+            exporter.execute_arrow(array.elements().slice(0..0)?, Some(elements_field.as_ref()), ctx)?;
-         return Ok(Arc::new(GenericListArray::<O>::new(
-             Arc::clone(elements_field),
-             OffsetBuffer::new_empty(),
-@@ -140,6 +159,9 @@
-         )));
-     }
-
-+    // A zero-copy-to-List view may still retain unreferenced leading or trailing
-+    // elements. Trim them and rebase offsets before exporting children or narrowing offsets.
-+    let array = array.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
-     let ListViewDataParts {
-         elements,
-         offsets,
-@@ -199,6 +221,60 @@
+-        let elements = array.elements().clone().execute_arrow_with_options(
++        let elements = array.elements().slice(0..0)?.execute_arrow_with_options(
+             Some(elements_field.as_ref()),
+             options,
+             ctx,
+@@ -214,6 +228,60 @@
          elements,
          null_buffer,
      )))
@@ -267,43 +220,39 @@ diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.
 diff --git a/vortex-layout/src/layouts/dict/reader.rs b/vortex-layout/src/layouts/dict/reader.rs
 --- a/vortex-layout/src/layouts/dict/reader.rs
 +++ b/vortex-layout/src/layouts/dict/reader.rs
-@@ -53,8 +53,8 @@
-     values_len: usize,
+@@ -4,6 +4,7 @@
+ use std::ops::BitAnd;
+ use std::ops::Range;
+ use std::sync::Arc;
++use std::sync::OnceLock;
+
+ use futures::FutureExt;
+ use futures::TryFutureExt;
+@@ -60,7 +61,7 @@
      /// Cached dict values array
-     values_array: OnceLock<SharedArrayFuture>,
--    /// Cache of expression evaluation results on the values array by expression
--    values_evals: DashMap<ExactBoundExpr, SharedArrayFuture>,
-+    /// Expression results are only cached for filtering, not payload projection.
-+    values_evals: OnceLock<DashMap<ExactBoundExpr, SharedArrayFuture>>,
+     values_array: SharedFutureSlot<ArrayRef>,
+     /// Cache of expression evaluation results on the values array by expression
+-    values_evals: WeakExprCache<SharedArrayFuture>,
++    values_evals: OnceLock<WeakExprCache<SharedArrayFuture>>,
 
      values: LayoutReaderRef,
      codes: LayoutReaderRef,
-@@ -94,7 +94,7 @@
+@@ -100,7 +101,7 @@
              session,
              values_len,
              values_array: Default::default(),
--            values_evals: DashMap::with_hasher_and_shard_amount(Default::default(), 8),
-+            values_evals: Default::default(),
+-            values_evals: WeakExprCache::with_shard_amount(8),
++            values_evals: OnceLock::new(),
              values,
              codes,
          })
-@@ -154,12 +154,15 @@
+@@ -152,6 +153,7 @@
 
-         let key = ExactBoundExpr(expr.clone());
-
-+        let values_evals = self
-+            .values_evals
-+            .get_or_init(|| DashMap::with_hasher_and_shard_amount(Default::default(), 8));
-         // Check cache first with read-only lock
--        if let Some(fut) = self.values_evals.get(&key) {
-+        if let Some(fut) = values_evals.get(&key) {
-             return fut.clone();
-         }
-
--        self.values_evals
-+        values_evals
-             .entry(key)
-             .or_insert_with(|| {
+     fn values_eval(&self, expr: &BoundExpression) -> SharedArrayFuture {
+         self.values_evals
++            .get_or_init(|| WeakExprCache::with_shard_amount(8))
+             .get_or_insert_valid_with(expr, is_shared_future_usable, || {
+                 let expr = expr.detach_identity();
                  self.values_array_uncanonical()
 diff --git a/vortex-ffi/src/session.rs b/vortex-ffi/src/session.rs
 --- a/vortex-ffi/src/session.rs
