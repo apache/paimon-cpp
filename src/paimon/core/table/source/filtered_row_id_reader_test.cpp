@@ -30,10 +30,13 @@
 #include "arrow/api.h"
 #include "gtest/gtest.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/core/core_options.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
+#include "paimon/testing/utils/snapshot_test_helper.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/utils/roaring_bitmap64.h"
 
 namespace paimon::test {
 class FilteredRowIdReaderTest : public ::testing::Test {
@@ -103,6 +106,26 @@ TEST_F(FilteredRowIdReaderTest, TestCandidateOnlyLeavesAreNotExact) {
                          PredicateBuilder::StartsWith(1, "b", FieldType::STRING, BLiteral()));
     ASSERT_OK_AND_ASSIGN(bool exact, IsExact(starts_with, {1}));
     ASSERT_TRUE(exact);
+}
+
+TEST_F(FilteredRowIdReaderTest, TestLoadPlannedSnapshotAndRefineCandidates) {
+    ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap({}));
+    Snapshot planned = BuildTestSnapshot(7);
+    ASSERT_OK_AND_ASSIGN(Snapshot loaded,
+                         FilteredRowIdReader::LoadSnapshot(options, "/nonexistent", 7, planned));
+    ASSERT_EQ(loaded.Id(), 7);
+    ASSERT_NOK_WITH_MSG(FilteredRowIdReader::LoadSnapshot(options, "/nonexistent", 8, planned),
+                        "planned snapshot 7 does not match requested snapshot 8");
+
+    FilteredRowIdReader reader("/nonexistent", table_schema_, options, nullptr, AEquals(1), 7,
+                               nullptr, nullptr, planned);
+    ASSERT_OK_AND_ASSIGN(RoaringBitmap64 excluded,
+                         reader.RefineCandidates(RoaringBitmap64::From({1, 2}), false));
+    ASSERT_TRUE(excluded.IsEmpty());
+    ASSERT_OK_AND_ASSIGN(RoaringBitmap64 empty, reader.RefineCandidates(RoaringBitmap64(), false));
+    ASSERT_TRUE(empty.IsEmpty());
+    ASSERT_OK_AND_ASSIGN(empty, reader.RefineCandidates(RoaringBitmap64(), true));
+    ASSERT_TRUE(empty.IsEmpty());
 }
 
 }  // namespace paimon::test
