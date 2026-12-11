@@ -147,7 +147,7 @@ Result<std::unique_ptr<PreciseFileIndexRead>> PreciseFileIndexRead::Create(
         PAIMON_ASSIGN_OR_RAISE(file_schema,
                                split_read.schema_manager_->ReadSchema(file->schema_id));
     }
-    const auto data_schema = DataField::ConvertDataFieldsToArrowSchema(file_schema->Fields());
+    const auto data_schema = file_schema->LogicalArrowSchema();
     if (file->row_count < 0 || file->row_count > RoaringBitmap32::MAX_VALUE) {
         return Status::NotImplemented(
             "Precise file-index evaluation requires bitmap32 physical row positions");

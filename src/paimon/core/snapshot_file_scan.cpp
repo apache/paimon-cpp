@@ -322,11 +322,11 @@ Result<std::set<std::string>> SnapshotFileScan::ListFiles(
     if (!final_executor) {
         final_executor = CreateDefaultExecutor();
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions temporary_options,
-                           CoreOptions::FromMap(options, file_system));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(options, file_system));
     std::string normalized_branch = BranchManager::NormalizeBranch(branch);
-    auto snapshot_manager = std::make_shared<SnapshotManager>(temporary_options.GetFileSystem(),
-                                                              table_path, normalized_branch);
+    auto snapshot_manager =
+        std::make_shared<SnapshotManager>(metadata_fs, table_path, normalized_branch);
 
     std::optional<Snapshot> snapshot;
     if (snapshot_id) {
@@ -340,8 +340,8 @@ Result<std::set<std::string>> SnapshotFileScan::ListFiles(
         return std::set<std::string>();
     }
 
-    auto schema_manager = std::make_shared<SchemaManager>(temporary_options.GetFileSystem(),
-                                                          table_path, normalized_branch);
+    auto schema_manager =
+        std::make_shared<SchemaManager>(metadata_fs, table_path, normalized_branch);
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest_schema,
                            schema_manager->Latest());
     if (!latest_schema) {

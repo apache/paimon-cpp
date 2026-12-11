@@ -31,6 +31,7 @@
 #include "paimon/core/options/table_type.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/schema_validation.h"
+#include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/system/system_table.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/defs.h"
@@ -221,96 +222,151 @@ Identifier CatalogUtils::IdentifierFromPath(const std::string& table_path,
     return Identifier(Identifier::kUnknownDatabase, name, branch);
 }
 
-/// Returns `options` with `query-auth.enabled` turned on when the current settings of `branch`
-/// enable it: the options of the schema the catalog holds for that branch, as Java loads the table
-/// of the branch it reads, or, when the caller hands in a cached schema, those of the latest schema
-/// of the branch under `path`, so a stale cache cannot skip the rules. A system table path naming
-/// a branch, as `tbl$branch_dev$files`, reads that branch, so its settings are the ones looked up.
-/// @param operation The operation reading `path`, as "scan", named in the error messages.
-Result<std::map<std::string, std::string>> CatalogUtils::ResolveQueryAuthReadOptions(
+namespace {
+
+struct CatalogReadSchema {
+    std::shared_ptr<DataSchema> schema;
+    bool query_auth;
+};
+
+Result<CatalogReadSchema> LoadCatalogReadSchema(const std::shared_ptr<Catalog>& catalog,
+                                                const Identifier& identifier,
+                                                const std::map<std::string, std::string>& options,
+                                                const std::string& branch, const std::string& path,
+                                                const std::string& operation) {
+    PAIMON_RETURN_NOT_OK(BranchManager::CheckCatalogAddressableBranch(branch));
+    PAIMON_ASSIGN_OR_RAISE(Identifier table_identifier,
+                           CatalogUtils::BranchIdentifier(identifier, branch));
+    // Fetch schema and location together when the catalog supports it.
+    std::shared_ptr<Schema> schema;
+    std::optional<std::string> location;
+    if (const QueryAuthCatalog* auth_catalog = AsQueryAuthCatalog(catalog)) {
+        PAIMON_ASSIGN_OR_RAISE(schema, auth_catalog->LoadTableSchemaAndLocation(
+                                           table_identifier, &location.emplace()));
+    } else {
+        PAIMON_ASSIGN_OR_RAISE(schema, catalog->LoadTableSchema(table_identifier));
+    }
+    auto data_schema = std::dynamic_pointer_cast<DataSchema>(schema);
+    if (!data_schema) {
+        return Status::Invalid(
+            fmt::format("the catalog did not hand back a data table schema for {}",
+                        table_identifier.ToString()));
+    }
+    PAIMON_ASSIGN_OR_RAISE(bool enabled,
+                           SchemaValidation::QueryAuthReadEnabled(data_schema->Options(), options));
+    // An authorized scan checks the location itself and its reader accepts only authorized splits.
+    if (!enabled) {
+        PAIMON_RETURN_NOT_OK(CatalogUtils::CheckPathIsTableLocation(
+            table_identifier,
+            location ? Result<std::string>(*location) : catalog->GetTableLocation(table_identifier),
+            path, operation));
+    }
+    return CatalogReadSchema{data_schema, enabled};
+}
+
+Status CheckDataTableIdentifier(const std::optional<Identifier>& identifier,
+                                const std::string& path, const std::string& operation) {
+    if (!identifier) {
+        return Status::Invalid("a catalog read requires a table identifier");
+    }
+    if (CatalogUtils::IsSystemDatabase(identifier->GetDatabaseName())) {
+        return Status::Invalid(
+            fmt::format("Catalog identifier {} names a global system table, but the {} targets {}. "
+                        "Use the identifier of the data table being read.",
+                        identifier->ToString(), operation, path));
+    }
+    return Status::OK();
+}
+
+}  // namespace
+
+Result<std::shared_ptr<TableSchema>> CatalogUtils::LoadReadSchema(
     const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
     const std::map<std::string, std::string>& options, const std::string& branch,
     const std::shared_ptr<FileSystem>& file_system, const std::string& path,
-    bool has_specific_table_schema, const std::string& operation) {
-    PAIMON_ASSIGN_OR_RAISE(std::optional<SystemTablePath> system_table_path,
-                           SystemTableLoader::TryParsePath(path));
-    std::string read_branch = branch;
-    std::string table_path = path;
-    if (system_table_path && !system_table_path->is_global) {
-        table_path = system_table_path->table_path;
-        if (system_table_path->branch) {
-            // Resolved as `SystemTableLoader::LoadFromPath()` resolves the branch it loads.
-            std::map<std::string, std::string> named_branch;
-            if (!BranchManager::IsMainBranch(branch)) {
-                named_branch[Options::BRANCH] = branch;
-            }
-            PAIMON_ASSIGN_OR_RAISE(read_branch,
-                                   BranchManager::ResolveBranch(
-                                       /*identifier=*/std::nullopt, named_branch,
-                                       system_table_path->branch, "system table read"));
+    const std::optional<std::string>& supplied, const std::string& operation) {
+    if (catalog) {
+        PAIMON_RETURN_NOT_OK(CheckDataTableIdentifier(identifier, path, operation));
+    }
+    if (supplied && BranchManager::IsMainBranch(branch)) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> schema,
+                               TableSchema::CreateFromJson(*supplied));
+        return schema;
+    }
+    if (catalog) {
+        PAIMON_ASSIGN_OR_RAISE(
+            CatalogReadSchema loaded,
+            LoadCatalogReadSchema(catalog, *identifier, options, branch, path, operation));
+        if (auto schema = std::dynamic_pointer_cast<TableSchema>(loaded.schema)) {
+            return schema;
+        }
+        // External catalogs may implement only the public DataSchema interface.
+        PAIMON_ASSIGN_OR_RAISE(std::string json, loaded.schema->GetJsonSchema());
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> schema,
+                               TableSchema::CreateFromJson(json));
+        return schema;
+    }
+    SchemaManager manager(file_system, path, branch);
+    PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest, manager.Latest());
+    if (!latest) {
+        return Status::Invalid("not found latest schema in branch ", branch, " at ", path);
+    }
+    return *latest;
+}
+
+Result<bool> CatalogUtils::FallbackBranchQueryAuthEnabled(
+    const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
+    const std::map<std::string, std::string>& options, const std::string& branch,
+    const std::shared_ptr<FileSystem>& file_system, const std::string& path) {
+    if (catalog) {
+        PAIMON_RETURN_NOT_OK(CheckDataTableIdentifier(identifier, path, "read"));
+        PAIMON_ASSIGN_OR_RAISE(
+            CatalogReadSchema loaded,
+            LoadCatalogReadSchema(catalog, *identifier, options, branch, path, "read"));
+        if (loaded.query_auth) {
+            return true;
         }
     }
-    bool enabled = false;
-    if (catalog != nullptr) {
-        PAIMON_RETURN_NOT_OK(BranchManager::CheckCatalogAddressableBranch(read_branch));
-        if (!identifier) {
-            return Status::Invalid("a catalog read requires a table identifier");
-        }
-        if (CatalogUtils::IsSystemDatabase(identifier.value().GetDatabaseName())) {
-            // Only a global system table has no data table policy to load from the catalog.
-            if (!system_table_path || !system_table_path->is_global) {
-                return Status::Invalid(fmt::format(
-                    "Catalog identifier {} names a global system table, but the {} targets {}. "
-                    "Use the identifier of the data table being read.",
-                    identifier.value().ToString(), operation, path));
-            }
-        } else {
-            PAIMON_ASSIGN_OR_RAISE(Identifier table_identifier,
-                                   CatalogUtils::BranchIdentifier(identifier.value(), read_branch));
-            // A catalog that serves query auth hands the location back with the schema, so the
-            // two cannot come from different generations of a recreated table.
-            const QueryAuthCatalog* auth_catalog = AsQueryAuthCatalog(catalog);
-            std::shared_ptr<Schema> schema;
-            std::optional<std::string> location;
-            if (auth_catalog != nullptr) {
-                PAIMON_ASSIGN_OR_RAISE(schema, auth_catalog->LoadTableSchemaAndLocation(
-                                                   table_identifier, &location.emplace()));
-            } else {
-                PAIMON_ASSIGN_OR_RAISE(schema, catalog->LoadTableSchema(table_identifier));
-            }
-            std::shared_ptr<DataSchema> data_schema = std::dynamic_pointer_cast<DataSchema>(schema);
-            if (data_schema == nullptr) {
-                return Status::Invalid(
-                    fmt::format("the catalog did not hand back a data table schema for {}",
-                                table_identifier.ToString()));
-            }
-            PAIMON_ASSIGN_OR_RAISE(
-                enabled, SchemaValidation::QueryAuthReadEnabled(data_schema->Options(), options));
-            // An enabled setting needs no check here: the query auth scan checks the location and
-            // the read takes only its splits. A disabled one would leave another table unguarded.
-            if (!enabled) {
-                PAIMON_RETURN_NOT_OK(CatalogUtils::CheckPathIsTableLocation(
-                    table_identifier,
-                    location ? Result<std::string>(location.value())
-                             : catalog->GetTableLocation(table_identifier),
-                    table_path, operation));
-            }
-        }
+    SchemaManager manager(file_system, path, branch);
+    PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest, manager.Latest());
+    if (!latest) {
+        return false;
     }
-    if (!enabled && has_specific_table_schema && !system_table_path) {
-        SchemaManager schema_manager(file_system, path, read_branch);
-        PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest_schema,
-                               schema_manager.Latest());
-        if (latest_schema) {
-            PAIMON_ASSIGN_OR_RAISE(enabled, SchemaValidation::QueryAuthReadEnabled(
-                                                latest_schema.value()->Options(), options));
-        }
-    }
-    if (!enabled) {
+    return SchemaValidation::QueryAuthReadEnabled((*latest)->Options(), options);
+}
+
+Result<std::map<std::string, std::string>> CatalogUtils::ResolveSystemTableReadOptions(
+    const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
+    const std::map<std::string, std::string>& options, const std::string& branch,
+    const SystemTablePath& path, const std::string& operation) {
+    if (!catalog) {
         return options;
     }
-    std::map<std::string, std::string> read_options = options;
-    read_options[Options::QUERY_AUTH_ENABLED] = "true";
+    if (path.is_global) {
+        if (!identifier || !IsSystemDatabase(identifier->GetDatabaseName())) {
+            return Status::Invalid("Global system table sys.", path.system_table_name,
+                                   " requires a catalog identifier in the sys database");
+        }
+        return options;
+    }
+    PAIMON_RETURN_NOT_OK(CheckDataTableIdentifier(identifier, path.table_path, operation));
+    std::string read_branch = branch;
+    if (path.branch) {
+        std::map<std::string, std::string> named_branch;
+        if (!BranchManager::IsMainBranch(branch)) {
+            named_branch[Options::BRANCH] = branch;
+        }
+        PAIMON_ASSIGN_OR_RAISE(read_branch,
+                               BranchManager::ResolveBranch(std::nullopt, named_branch, path.branch,
+                                                            "system table read"));
+    }
+    PAIMON_ASSIGN_OR_RAISE(CatalogReadSchema loaded,
+                           LoadCatalogReadSchema(catalog, *identifier, options, read_branch,
+                                                 path.table_path, operation));
+    auto read_options = options;
+    if (loaded.query_auth) {
+        read_options[Options::QUERY_AUTH_ENABLED] = "true";
+    }
     return read_options;
 }
 

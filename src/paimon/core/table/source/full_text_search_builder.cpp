@@ -278,9 +278,12 @@ Result<FullTextSearchBuilder::Impl::LoadedTable> FullTextSearchBuilder::Impl::Lo
     if (root_path.empty()) {
         return Status::Invalid("cannot search with empty table path");
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options, CoreOptions::FromMap(options_, file_system_));
-    std::string branch = BranchManager::NormalizeBranch(tmp_options.GetBranch());
-    SchemaManager schema_manager(tmp_options.GetFileSystem(), root_path, branch);
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(options_, file_system_));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::string branch,
+        BranchManager::ResolveBranch(std::nullopt, options_, std::nullopt, "full-text search"));
+    SchemaManager schema_manager(metadata_fs, root_path, branch);
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest_schema,
                            schema_manager.Latest());
     if (!latest_schema) {
@@ -316,7 +319,7 @@ Result<FullTextSearchBuilder::Impl::ResolvedSearch> FullTextSearchBuilder::Impl:
     PAIMON_RETURN_NOT_OK(
         CheckNoPrimaryKeyFullTextIndex(*table_schema, options, text_field.value()));
 
-    auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
+    auto arrow_schema = table_schema->LogicalArrowSchema();
     PAIMON_ASSIGN_OR_RAISE(SearchFilters search_filters,
                            ResolveFilters(filters_, *arrow_schema, table_schema->PartitionKeys(),
                                           validate_data_filter));

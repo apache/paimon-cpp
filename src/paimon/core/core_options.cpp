@@ -100,6 +100,21 @@ class ConfigParser {
         return Status::OK();  // Return success even if the configuration does not exist
     }
 
+    Status ParseBlobDescriptorFields(std::vector<std::string>* fields) const {
+        PAIMON_RETURN_NOT_OK(ParseList(Options::BLOB_DESCRIPTOR_FIELD, Options::FIELDS_SEPARATOR,
+                                       fields, /*need_trim=*/true));
+        if (fields->empty()) {
+            return ParseList(Options::FALLBACK_BLOB_DESCRIPTOR_FIELD, Options::FIELDS_SEPARATOR,
+                             fields, /*need_trim=*/true);
+        }
+        return Status::OK();
+    }
+
+    Status ParseBlobViewFields(std::vector<std::string>* fields) const {
+        return ParseList(Options::BLOB_VIEW_FIELD, Options::FIELDS_SEPARATOR, fields,
+                         /*need_trim=*/true);
+    }
+
     // Parse memory size configurations
     template <typename T>
     Status ParseMemorySize(const std::string& key, T* value) const {
@@ -378,7 +393,6 @@ struct CoreOptions::Impl {
     std::shared_ptr<FileFormat> vector_file_format;
     std::shared_ptr<FileSystem> file_system;
     std::shared_ptr<FileFormat> manifest_file_format;
-    std::shared_ptr<Cache> cache;
     std::optional<int64_t> scan_snapshot_id;
     std::optional<int64_t> scan_timestamp_millis;
     std::optional<int64_t> optimized_compaction_interval;
@@ -613,18 +627,9 @@ struct CoreOptions::Impl {
         PAIMON_RETURN_NOT_OK(parser.ParseList<std::string>(
             Options::BLOB_FIELD, Options::FIELDS_SEPARATOR, &blob_fields, /*need_trim=*/true));
         // Parse blob-descriptor-field - BLOB fields stored inline as serialized descriptors
-        PAIMON_RETURN_NOT_OK(
-            parser.ParseList<std::string>(Options::BLOB_DESCRIPTOR_FIELD, Options::FIELDS_SEPARATOR,
-                                          &blob_descriptor_fields, /*need_trim=*/true));
-        if (blob_descriptor_fields.empty()) {
-            PAIMON_RETURN_NOT_OK(parser.ParseList<std::string>(
-                Options::FALLBACK_BLOB_DESCRIPTOR_FIELD, Options::FIELDS_SEPARATOR,
-                &blob_descriptor_fields, /*need_trim=*/true));
-        }
+        PAIMON_RETURN_NOT_OK(parser.ParseBlobDescriptorFields(&blob_descriptor_fields));
         // Parse blob-view-field - BLOB fields stored inline as serialized view metadata
-        PAIMON_RETURN_NOT_OK(parser.ParseList<std::string>(Options::BLOB_VIEW_FIELD,
-                                                           Options::FIELDS_SEPARATOR,
-                                                           &blob_view_fields, /*need_trim=*/true));
+        PAIMON_RETURN_NOT_OK(parser.ParseBlobViewFields(&blob_view_fields));
         // Parse blob-view.resolve.enabled - whether to resolve blob view fields at read time
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::BLOB_VIEW_RESOLVE_ENABLED, &blob_view_resolve_enabled));
@@ -1164,8 +1169,7 @@ Result<CoreOptions> CoreOptions::FromMap(
     const std::map<std::string, std::string>& options_map,
     const std::shared_ptr<FileSystem>& specified_file_system,
     const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
-    CoreOptions options;
-    auto& impl = options.impl_;
+    auto impl = std::make_shared<Impl>();
     impl->raw_options = options_map;
     ConfigParser parser(options_map);
 
@@ -1183,20 +1187,28 @@ Result<CoreOptions> CoreOptions::FromMap(
     PAIMON_RETURN_NOT_OK(impl->ParseCompactionOptions(parser));
     PAIMON_RETURN_NOT_OK(impl->ParseLookupOptions(parser));
     PAIMON_RETURN_NOT_OK(impl->ParseVariantOptions(parser));
-    return options;
+    return CoreOptions(std::move(impl));
 }
 
-CoreOptions::CoreOptions() : impl_(std::make_unique<Impl>()) {}
-
-CoreOptions::CoreOptions(const CoreOptions& rhs)
-    : impl_(std::make_unique<Impl>(*(rhs.impl_.get()))) {}
-
-CoreOptions& CoreOptions::operator=(const CoreOptions& rhs) {
-    if (this != &rhs) {
-        impl_ = std::make_unique<Impl>(*(rhs.impl_.get()));
-    }
-    return *this;
+Result<std::shared_ptr<FileSystem>> CoreOptions::ResolveFileSystem(
+    const std::map<std::string, std::string>& options,
+    const std::shared_ptr<FileSystem>& specified_file_system,
+    const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
+    std::shared_ptr<FileSystem> fs;
+    PAIMON_RETURN_NOT_OK(ConfigParser(options).ParseFileSystem(fs_scheme_to_identifier_map,
+                                                               specified_file_system, &fs));
+    return fs;
 }
+
+CoreOptions::CoreOptions() : impl_(std::make_shared<Impl>()) {}
+
+CoreOptions::CoreOptions(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+
+CoreOptions::CoreOptions(CoreOptions&&) noexcept = default;
+CoreOptions& CoreOptions::operator=(CoreOptions&&) noexcept = default;
+
+CoreOptions::CoreOptions(const CoreOptions&) = default;
+CoreOptions& CoreOptions::operator=(const CoreOptions&) = default;
 
 CoreOptions::~CoreOptions() = default;
 
@@ -1331,11 +1343,11 @@ int64_t CoreOptions::GetManifestTargetFileSize() const {
 }
 
 std::shared_ptr<Cache> CoreOptions::GetCache() const {
-    return impl_->cache;
+    return cache_;
 }
 
 CoreOptions& CoreOptions::WithCache(const std::shared_ptr<Cache>& cache) {
-    impl_->cache = cache;
+    cache_ = cache;
     return *this;
 }
 
@@ -2153,6 +2165,15 @@ const std::vector<std::string>& CoreOptions::GetBlobViewFields() const {
 
 bool CoreOptions::BlobViewResolveEnabled() const {
     return impl_->blob_view_resolve_enabled;
+}
+
+Result<std::vector<std::string>> CoreOptions::ResolveBlobInlineFields(
+    const std::map<std::string, std::string>& options) {
+    ConfigParser parser(options);
+    std::vector<std::string> fields;
+    PAIMON_RETURN_NOT_OK(parser.ParseBlobDescriptorFields(&fields));
+    PAIMON_RETURN_NOT_OK(parser.ParseBlobViewFields(&fields));
+    return fields;
 }
 
 std::vector<std::string> CoreOptions::GetBlobInlineFields() const {

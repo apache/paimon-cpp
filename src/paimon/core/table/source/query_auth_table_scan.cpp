@@ -154,8 +154,7 @@ Result<std::unique_ptr<TableScan>> QueryAuthTableScan::Create(
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateFieldNames(
             user_filter_fields, /*allowed_system_fields=*/{}));
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
-            *DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields()),
-            scan_filter->GetPredicate()));
+            *table_schema->LogicalArrowSchema(), scan_filter->GetPredicate()));
     }
     std::optional<std::vector<std::string>> authorization_columns;
     if (read_field_names) {

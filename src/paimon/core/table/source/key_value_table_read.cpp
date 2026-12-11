@@ -99,7 +99,7 @@ Result<std::vector<std::unique_ptr<KeyValueRecordReader>>> CreateMemoryReaders(
     const std::shared_ptr<InternalReadContext>& context,
     const std::shared_ptr<MemoryPool>& memory_pool) {
     std::shared_ptr<arrow::Schema> table_write_schema =
-        DataField::ConvertDataFieldsToArrowSchema(context->GetTableSchema()->Fields());
+        context->GetTableSchema()->LogicalArrowSchema();
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<RealtimeSchemaLayout> schema_layout,
         RealtimeSchemaLayout::Create(RealtimeStoreMode::PRIMARY_KEY, table_write_schema));

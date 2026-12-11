@@ -830,6 +830,34 @@ TEST(FormatTableTest, TestTheGenericEntryPointsValidateOptionsGivenAtTheCall) {
                         "metastore.partitioned-table");
 }
 
+TEST(FormatTableTest, TestScanRejectsQueryAuthEnabledOnlyInCatalog) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FormatTable> table,
+                         CreateTable(dir->GetFileSystem(), dir->Str(), {}));
+    auto catalog = std::make_shared<MockVersionManagedCatalog>();
+    catalog->SetFileSystem(dir->GetFileSystem());
+    catalog->SetTableLocation(dir->Str());
+    catalog->SetTableSchema(table->GetSchema());
+    auto scan = [&]() -> Result<std::unique_ptr<TableScan>> {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<ScanContext> context,
+            ScanContextBuilder(dir->Str()).WithCatalog(catalog, Identifier("db", "tbl")).Finish());
+        return TableScan::Create(std::move(context));
+    };
+    ASSERT_OK(scan());
+
+    // Leave the on-disk schema unchanged. Only the catalog now requires query auth.
+    auto options = table->GetSchema()->Options();
+    options[Options::QUERY_AUTH_ENABLED] = "true";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> schema,
+                         TableSchema::Create(0, MakeSchema(), {}, {}, options));
+    catalog->SetTableSchema(std::shared_ptr<TableSchema>(std::move(schema)));
+    Status status = scan().status();
+    ASSERT_TRUE(status.IsInvalid()) << status.ToString();
+    ASSERT_NOK_WITH_MSG(status, "query-auth.enabled is not supported on a format table");
+}
+
 TEST(FormatTableTest, TestQueryAuthInTheSchemaCannotBeDisabledAtTheCall) {
     std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);

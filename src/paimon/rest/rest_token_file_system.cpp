@@ -45,10 +45,10 @@ RestTokenFileSystem::RestTokenFileSystem(
 Result<std::shared_ptr<FileSystem>> RestTokenFileSystem::BuildFileSystem(
     const RestToken& token) const {
     PAIMON_ASSIGN_OR_RAISE(
-        CoreOptions core_options,
-        CoreOptions::FromMap(provider_->MergeOptionsWithCredentials(catalog_options_, token.token),
-                             /*specified_file_system=*/nullptr, fs_scheme_to_identifier_map_));
-    std::shared_ptr<FileSystem> fs = core_options.GetFileSystem();
+        std::shared_ptr<FileSystem> fs,
+        CoreOptions::ResolveFileSystem(
+            provider_->MergeOptionsWithCredentials(catalog_options_, token.token),
+            /*specified_file_system=*/nullptr, fs_scheme_to_identifier_map_));
     if (fs == nullptr) {
         return Status::Invalid("failed to build the file system from the data token credentials");
     }

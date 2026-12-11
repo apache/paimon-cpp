@@ -340,25 +340,18 @@ Reading through the catalog
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 To read a native table through its catalog, pass the catalog and table
 identifier to ``ReadContextBuilder::WithCatalog`` or
-``ScanContextBuilder::WithCatalog``. The catalog then supplies:
+``ScanContextBuilder::WithCatalog``. For a native data table, ``TableScan::Create``
+and ``TableRead::Create`` select one schema for both the fields and the
+``query-auth.enabled`` setting, in this order.
 
-* the table's file system, with the per-table temporary credentials the catalog
-  issues, unless ``WithFileSystem`` sets one;
-* whether the table enables ``query-auth.enabled``, read from the schema the
-  catalog holds for the branch read;
-* for a table that does, its row filters and column masks.
+1. On the main branch, use the schema supplied through ``SetTableSchema``.
+2. If a catalog is configured, load the branch schema from that catalog.
+3. Otherwise, load the latest schema under the branch's table path.
 
-Passing only the file system through ``WithFileSystem`` gives neither of the
-last two.
-
-The fields a scan plans with and a read reads with do not come from the catalog,
-but from the schema ``SetTableSchema`` hands in for the main branch or, otherwise,
-from the latest schema published under the table path of the branch read. That
-schema has to exist even when the catalog holds the current one: a table whose
-schema only the catalog holds cannot be scanned or read this way yet, and when
-the two differ, the fields are those of the schema under the table path. A
-query-auth scan also checks column identities and rule types against the
-catalog's schema on every plan:
+A failure to load the selected schema is returned to the caller. A loaded
+table reuses its bound schema for ``NewScan`` and ``NewRead``. When query auth
+is enabled, each plan still asks the catalog for row filters and column masks
+and checks column identities and rule types against the catalog's schema.
 
 .. code-block:: cpp
 
@@ -393,19 +386,13 @@ the table already carries the file system it was loaded through.
 Row filters and column masks
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 A table with ``query-auth.enabled = true`` lets the catalog restrict what a read
-returns with row filters and column masks, as in Java. The option is enabled when
-any of these sets it:
+returns with row filters and column masks, as in Java. The selected schema
+or the options of the scan or read can enable the setting.
 
-* the latest schema under the table path;
-* the options of the scan or read;
-* for a scan or read built ``WithCatalog``, the schema the catalog holds for the
-  branch read, which ``TableScan::Create`` and ``TableRead::Create`` load as Java
-  loads the table of that branch.
-
-A schema handed in with ``SetTableSchema`` for the main branch does not decide it
-alone: unless the catalog already enabled the option, the latest schema under the
-table path is checked too, so a cache taken before the option was turned on still
-applies the rules.
+If you supply a main-branch schema through ``SetTableSchema`` or reuse a loaded
+table, refresh the schema or reload the table after schema or permission
+changes. An outdated schema can omit newly enabled row filters and column
+masks. ``WithCatalog`` does not refresh a supplied or bound schema.
 
 What the rules may contain:
 
@@ -474,7 +461,7 @@ scan path must be the location ``Catalog::GetTableLocation`` returns for the
 table and branch the rules are asked for, so the rules of one table are never
 applied to the files of another; a different path fails with ``Invalid`` when
 the scan is created or, if the catalog has since bound the table elsewhere, when
-it plans. A scan or read whose catalog leaves ``query-auth.enabled`` off is held
+it plans. A scan or read that loads a catalog schema with query auth off is held
 to the same location, so that setting is never taken for another table, and a
 system table path such as ``tbl$branch_dev$files`` takes it from the branch it
 names. An identifier in the ``sys`` database can only be used with a global

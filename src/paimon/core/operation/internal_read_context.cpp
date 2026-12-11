@@ -390,11 +390,11 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
             PAIMON_ASSIGN_OR_RAISE(DataField field, table_schema->GetField(name));
             read_data_fields.push_back(field);
         }
-    } else {
-        // if field names not set, read all fields
-        read_data_fields = table_schema->Fields();
     }
-    auto read_schema = DataField::ConvertDataFieldsToArrowSchema(read_data_fields);
+    const bool read_all = !has_projected_read_schema && context->GetReadFieldIds().empty() &&
+                          context->GetReadFieldNames().empty();
+    auto read_schema = read_all ? table_schema->LogicalArrowSchema()
+                                : DataField::ConvertDataFieldsToArrowSchema(read_data_fields);
     // validate read schema to avoid redundant fields.
     // For projected read schema, nested sub-fields may be user-requested fields
     // that do not exist in table schema, so they may not have paimon field IDs.
@@ -553,19 +553,16 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateForFallb
     if (use_context_load) {
         // Preserve static-factory loading: metadata uses the caller's storage configuration;
         // data storage is resolved below after the fallback schema options are known.
-        PAIMON_ASSIGN_OR_RAISE(
-            CoreOptions metadata_options,
-            CoreOptions::FromMap(context->GetOptions(), context->GetSpecificFileSystem(),
-                                 fs_scheme_map));
-        fallback_fs = metadata_options.GetFileSystem();
+        PAIMON_ASSIGN_OR_RAISE(fallback_fs, CoreOptions::ResolveFileSystem(
+                                                context->GetOptions(),
+                                                context->GetSpecificFileSystem(), fs_scheme_map));
     }
     std::shared_ptr<TableSchema> schema;
     if (use_context_load && branch == BranchManager::DEFAULT_MAIN_BRANCH &&
         context->GetSpecificTableSchema()) {
         PAIMON_ASSIGN_OR_RAISE(
             schema, TableSchema::CreateFromJson(context->GetSpecificTableSchema().value()));
-    }
-    if (!schema) {
+    } else {
         SchemaManager manager(fallback_fs, root_path, branch);
         PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest,
                                manager.Latest());

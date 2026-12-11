@@ -41,6 +41,12 @@ class FormatTableLoader {
     FormatTableLoader() = delete;
     ~FormatTableLoader() = delete;
 
+    /// Dispatches an already resolved schema without loading it again.
+    static Result<std::shared_ptr<FormatTable>> TryCreate(
+        const std::shared_ptr<FileSystem>& file_system, const std::string& table_path,
+        const std::string& branch, const std::map<std::string, std::string>& options,
+        const std::shared_ptr<TableSchema>& table_schema);
+
     /// Loads `table_path` as a format table, or returns null when it is not one.
     ///
     /// Null is also the answer when there is no schema under the path at all: what to say about a

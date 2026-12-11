@@ -162,9 +162,10 @@ Result<std::unique_ptr<OrphanFilesCleaner>> OrphanFilesCleaner::Create(
     if (ctx->GetOlderThanMs() < 0) {
         return Status::Invalid("older than time needs to be greater than or equal to 0.");
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
-                           CoreOptions::FromMap(ctx->GetOptions(), ctx->GetSpecificFileSystem()));
-    SchemaManager schema_manager(tmp_options.GetFileSystem(), ctx->GetRootPath());
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FileSystem> metadata_fs,
+        CoreOptions::ResolveFileSystem(ctx->GetOptions(), ctx->GetSpecificFileSystem()));
+    SchemaManager schema_manager(metadata_fs, ctx->GetRootPath());
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> table_schema,
                            schema_manager.Latest());
     if (table_schema == std::nullopt) {

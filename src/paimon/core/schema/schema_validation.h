@@ -119,6 +119,9 @@ class SchemaValidation {
         const DataSchema& schema, const std::map<std::string, std::string>& effective_options,
         const std::shared_ptr<FileSystem>& file_system);
 
+    static Status ValidateFormatTableQueryAuth(const DataSchema& schema,
+                                               const std::map<std::string, std::string>& options);
+
     static bool IsPostponeBucketTable(const TableSchema& schema, int32_t bucket);
 
     /// Validates an Arrow schema against the Vortex data-file type whitelist.

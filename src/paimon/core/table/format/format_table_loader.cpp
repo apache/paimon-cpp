@@ -62,7 +62,13 @@ Result<std::shared_ptr<FormatTable>> FormatTableLoader::TryLoad(
         table_schema = *latest_schema;
     }
     *table_schema_out = table_schema;
+    return TryCreate(file_system, table_path, branch, options, table_schema);
+}
 
+Result<std::shared_ptr<FormatTable>> FormatTableLoader::TryCreate(
+    const std::shared_ptr<FileSystem>& file_system, const std::string& table_path,
+    const std::string& branch, const std::map<std::string, std::string>& options,
+    const std::shared_ptr<TableSchema>& table_schema) {
     // From the schema alone: see `FormatTable::Create()`.
     PAIMON_ASSIGN_OR_RAISE(bool is_format_table,
                            TableTypeDefine::IsFormatTable(table_schema->Options()));

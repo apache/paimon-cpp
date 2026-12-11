@@ -75,6 +75,10 @@ class TableSchema : public DataSchema, public Jsonizable<TableSchema> {
 
     Result<std::unique_ptr<::ArrowSchema>> GetArrowSchema() const override;
 
+    std::shared_ptr<arrow::Schema> LogicalArrowSchema() const {
+        return arrow_schema_ ? arrow_schema_ : DataField::ConvertDataFieldsToArrowSchema(fields_);
+    }
+
     Result<std::string> GetJsonSchema() const override {
         return ToJsonString();
     }
@@ -160,6 +164,7 @@ class TableSchema : public DataSchema, public Jsonizable<TableSchema> {
     int32_t version_ = -1;
     int64_t id_ = -1;
     std::vector<DataField> fields_;
+    std::shared_ptr<arrow::Schema> arrow_schema_;
     /// Not available from fields, as some fields may have been deleted.
     int32_t highest_field_id_ = -1;
     std::vector<std::string> partition_keys_;
