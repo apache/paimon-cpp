@@ -149,18 +149,28 @@ Result<std::unique_ptr<FileIndexFormat::Reader>> FileIndexFormat::CreateReader(
 Result<std::unique_ptr<FileIndexFormat::Writer>> FileIndexFormat::CreateWriter(
     const std::shared_ptr<OutputStream>& output_stream, int32_t version,
     const std::shared_ptr<MemoryPool>& pool) {
+    return CreateWriter(output_stream, version, std::nullopt, pool);
+}
+
+Result<std::unique_ptr<FileIndexFormat::Writer>> FileIndexFormat::CreateWriter(
+    const std::shared_ptr<OutputStream>& output_stream, int32_t version,
+    std::optional<int32_t> payload_alignment, const std::shared_ptr<MemoryPool>& pool) {
     if (!output_stream) {
         return Status::Invalid("File index output stream cannot be null");
     }
     if (!pool) {
         return Status::Invalid("File index memory pool cannot be null");
     }
+    int32_t alignment = payload_alignment.value_or(1);
+    if (alignment <= 0) {
+        return Status::Invalid("File index payload alignment must be positive");
+    }
     if (version == V_1) {
-        return std::make_unique<FileIndexFormatV1::Writer>(output_stream, pool);
+        return std::make_unique<FileIndexFormatV1::Writer>(output_stream, alignment, pool);
     }
     if (version == V_2) {
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<Writer> writer,
-                               FileIndexFormatV2::Writer::Create(output_stream));
+                               FileIndexFormatV2::Writer::Create(output_stream, alignment));
         return writer;
     }
     return Status::Invalid(fmt::format("Unsupported file index version {}", version));

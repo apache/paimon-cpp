@@ -33,6 +33,7 @@
 #include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "paimon/common/file_index/empty/empty_file_index_reader.h"
+#include "paimon/common/file_index/file_index_format_utils.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -297,6 +298,7 @@ TEST_P(VersionedDataFileIndexWriterTest, TestMultipleIndexesOnSameColumnEmbedded
                                        {"file-index.bsi.columns", "f0"},
                                        {"file-index.range-bitmap.columns", "f1"},
                                        {"file-index.range-bitmap.f1.chunk-size", "1KB"},
+                                       {Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "4096"},
                                        {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "1MB"}}));
     ASSERT_OK(writer->AddBatch(CreateBatch(R"([{"f0": 1, "f1": 10},
                                                 {"f0": 2, "f1": 20}])")));
@@ -313,6 +315,13 @@ TEST_P(VersionedDataFileIndexWriterTest, TestMultipleIndexesOnSameColumnEmbedded
     ASSERT_EQ(FileIndexFormat::MAGIC, magic);
     ASSERT_OK_AND_ASSIGN(int32_t version, data_input.ReadValue<int32_t>());
     ASSERT_EQ(FormatVersion(), version);
+    ASSERT_OK(input->Seek(0, FS_SEEK_SET));
+    ASSERT_OK_AND_ASSIGN(auto entries, FileIndexFormatUtils::ReadIndexEntries(input, pool_));
+    for (const auto& [column, indexes] : entries) {
+        for (const auto& [type, range] : indexes) {
+            ASSERT_EQ(0, range.first % 4096) << column << "." << type;
+        }
+    }
     ASSERT_OK_AND_ASSIGN(auto reader, CreateReader(result.embedded_index));
 
     ASSERT_OK_AND_ASSIGN(auto f0_readers, ReadColumn(reader.get(), "f0"));

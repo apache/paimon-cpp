@@ -237,6 +237,10 @@ class PAIMON_EXPORT CoreOptions {
     bool FileIndexWriteEnabled() const;
     int64_t FileIndexInManifestThreshold() const;
     int32_t FileIndexFormatVersion() const;
+    /// C++ writer only. Byte alignment of payload offsets within a file index container, unset
+    /// by default. Applies to both regular writes and attached indexes.
+    /// Java readers support the aligned layout through the stored offsets and lengths.
+    std::optional<int32_t> FileIndexPayloadAlignment() const;
 
     std::map<std::string, std::string> GetFieldsSequenceGroups() const;
     bool PartialUpdateRemoveRecordOnDelete() const;

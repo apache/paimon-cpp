@@ -34,15 +34,19 @@
 #include "arrow/c/bridge.h"
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
+#include "paimon/append/append_file_index_write.h"
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/factories/io_hook.h"
+#include "paimon/common/file_index/bitmap/bitmap_file_index.h"
 #include "paimon/common/file_index/bitmap/bitmap_file_index_factory.h"
 #include "paimon/common/file_index/bloomfilter/bloom_filter_file_index_factory.h"
 #include "paimon/common/file_index/bsi/bit_slice_index_bitmap_file_index_factory.h"
+#include "paimon/common/file_index/file_index_format_utils.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/core/deletionvectors/deletion_vector_index_file_writer.h"
@@ -55,8 +59,10 @@
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/factories/factory_creator.h"
+#include "paimon/file_index/file_index_writer.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/local/local_file_system.h"
+#include "paimon/io/byte_array_input_stream.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/metrics.h"
@@ -1319,6 +1325,140 @@ INSTANTIATE_TEST_SUITE_P(
         return std::get<0>(info.param) + (std::get<1>(info.param) ? "Prefetch" : "NoPrefetch") +
                source_name;
     });
+
+class FileIndexAlignmentInteTest : public ::testing::TestWithParam<int32_t> {
+ protected:
+    void CreateTable(std::map<std::string, std::string> options) {
+        dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir_);
+        options[Options::FILE_FORMAT] = "parquet";
+        options[Options::BUCKET] = "1";
+        options[Options::BUCKET_KEY] = "id";
+        options[Options::FILE_INDEX_IN_MANIFEST_THRESHOLD] = "0B";
+        options[Options::FILE_INDEX_FORMAT_VERSION] = std::to_string(GetParam());
+        ASSERT_OK_AND_ASSIGN(helper_, TestHelper::Create(dir_->Str(), arrow::schema(fields_), {},
+                                                         {}, options, /*is_streaming_mode=*/false));
+    }
+
+    Result<std::unique_ptr<RecordBatch>> MakeBatch() const {
+        return TestHelper::MakeRecordBatch(arrow::struct_(fields_), "[[1,10],[2,10],[1,20]]", {}, 0,
+                                           {});
+    }
+
+    Result<FileIndexFormatUtils::FileIndexEntries> ReadEntries(const std::string& path) const {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input,
+                               dir_->GetFileSystem()->Open(path));
+        ScopeGuard close([&input]() { [[maybe_unused]] Status ignored = input->Close(); });
+        return FileIndexFormatUtils::ReadIndexEntries(input, pool_);
+    }
+
+    void CheckQuery(const std::shared_ptr<Split>& split, int32_t field_index, int32_t value,
+                    const std::string& expected_rows) const {
+        ReadContextBuilder builder(helper_->TablePath());
+        // All three rows share a row group. Only the bitmap should select the matching rows.
+        builder
+            .SetPredicate(PredicateBuilder::Equal(field_index, fields_[field_index]->name(),
+                                                  FieldType::INT, Literal(value)))
+            .EnablePredicateFilter(false)
+            .EnablePreciseFileIndexEvaluate(false)
+            .EnableLateMaterializing(false);
+        ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(split));
+        ASSERT_OK_AND_ASSIGN(auto actual, ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(actual);
+        auto type =
+            arrow::struct_({SpecialFields::ValueKind().ArrowField(), fields_[0], fields_[1]});
+        std::shared_ptr<arrow::ChunkedArray> expected;
+        ASSERT_TRUE(
+            arrow::ipc::internal::json::ChunkedArrayFromJSON(type, {expected_rows}, &expected)
+                .ok());
+        ASSERT_TRUE(actual->Equals(*expected)) << actual->ToString();
+    }
+
+    void CheckCommittedIndexes() const {
+        ASSERT_OK_AND_ASSIGN(auto splits, helper_->NewScan(StartupMode::LatestFull(), std::nullopt,
+                                                           /*is_streaming=*/false));
+        ASSERT_EQ(1u, splits.size());
+        auto split = std::dynamic_pointer_cast<DataSplitImpl>(splits.front());
+        ASSERT_TRUE(split);
+        ASSERT_EQ(1u, split->DataFiles().size());
+        const auto& file = split->DataFiles().front();
+        ASSERT_FALSE(file->embedded_index);
+        ASSERT_EQ(1u, file->extra_files.size());
+        ASSERT_TRUE(file->extra_files.front());
+        ASSERT_OK_AND_ASSIGN(auto entries, ReadEntries(PathUtil::JoinPath(
+                                               split->BucketPath(), *file->extra_files.front())));
+        ASSERT_EQ(2u, entries.size());
+        for (const auto& field : fields_) {
+            SCOPED_TRACE(field->name());
+            ASSERT_EQ(1u, entries.count(field->name()));
+            const auto& indexes = entries.at(field->name());
+            ASSERT_EQ(1u, indexes.size());
+            ASSERT_EQ(1u, indexes.count("bitmap"));
+            const auto& [offset, length] = indexes.at("bitmap");
+            ASSERT_GT(offset, 0);
+            ASSERT_EQ(0, offset % 4096);
+            ASSERT_GT(length, 0);
+        }
+        ASSERT_NO_FATAL_FAILURE(CheckQuery(split, 0, 1, "[[0,1,10],[0,1,20]]"));
+        ASSERT_NO_FATAL_FAILURE(CheckQuery(split, 1, 10, "[[0,1,10],[0,2,10]]"));
+    }
+
+    arrow::FieldVector fields_ = {arrow::field("id", arrow::int32()),
+                                  arrow::field("value", arrow::int32())};
+    std::shared_ptr<MemoryPool> pool_ = GetDefaultPool();
+    std::unique_ptr<UniqueTestDirectory> dir_;
+    std::unique_ptr<TestHelper> helper_;
+};
+
+TEST_P(FileIndexAlignmentInteTest, WriteAndQueryAlignedIndexes) {
+    ASSERT_NO_FATAL_FAILURE(CreateTable({{"file-index.bitmap.columns", "id,value"},
+                                         {Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "4096"}}));
+    ASSERT_OK_AND_ASSIGN(auto batch, MakeBatch());
+    ASSERT_OK(helper_->WriteAndCommit(std::move(batch), 0, std::nullopt));
+    CheckCommittedIndexes();
+}
+
+TEST_P(FileIndexAlignmentInteTest, AttachAndQueryNewAndExistingAlignedIndexes) {
+    ASSERT_NO_FATAL_FAILURE(CreateTable({{"file-index.bitmap.columns", "id"}}));
+    ASSERT_OK_AND_ASSIGN(auto batch, MakeBatch());
+    ASSERT_OK(helper_->write_->Write(std::move(batch)));
+    ASSERT_OK_AND_ASSIGN(auto pending, helper_->write_->PrepareCommit(/*wait_compaction=*/true, 0));
+    ASSERT_EQ(1u, pending.size());
+    const std::string bucket = PathUtil::JoinPath(helper_->TablePath(), "bucket-0");
+    ASSERT_OK_AND_ASSIGN(auto files, pending.front()->GetAddedDataFiles(bucket));
+    ASSERT_EQ(1u, files.size());
+    ASSERT_OK_AND_ASSIGN(auto original, ReadEntries(files.front().file_path + ".index"));
+    ASSERT_EQ(1u, original.size());
+    ASSERT_EQ(1u, original.count("id"));
+    ASSERT_EQ(1u, original.at("id").count("bitmap"));
+    const auto& [old_offset, old_length] = original.at("id").at("bitmap");
+    ASSERT_GT(old_length, 0);
+    ASSERT_GT(old_offset, 0);
+    ASSERT_NE(0, old_offset % 4096);
+
+    BitmapFileIndex bitmap({});
+    ::ArrowSchema value_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*arrow::schema({fields_[1]}), &value_schema).ok());
+    ASSERT_OK_AND_ASSIGN(auto writer, bitmap.CreateWriter(&value_schema, pool_));
+    ASSERT_OK_AND_ASSIGN(auto values, TestHelper::MakeRecordBatch(arrow::struct_({fields_[1]}),
+                                                                  "[[10],[10],[20]]", {}, 0, {}));
+    ASSERT_OK(writer->AddBatch(values->GetData()));
+    ASSERT_OK_AND_ASSIGN(auto bytes, writer->SerializedBytes());
+    ASSERT_TRUE(bytes);
+    auto input = std::make_shared<ByteArrayInputStream>(bytes->data(), bytes->size());
+    ASSERT_OK_AND_ASSIGN(
+        auto updated,
+        AppendFileIndexWrite::AttachIndexes(
+            helper_->TablePath(), "main", {{Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "4096"}},
+            pending, {{files.front().file_name, {{"value", "bitmap", input}}}},
+            dir_->GetFileSystem(), pool_));
+    ASSERT_OK(helper_->commit_->Commit(updated, 0));
+    CheckCommittedIndexes();
+}
+
+INSTANTIATE_TEST_SUITE_P(ContainerVersions, FileIndexAlignmentInteTest, ::testing::Values(1, 2));
 
 TEST_P(WriteAndReadInteWithIndexTest, TestSimple) {
     std::vector<DataField> read_fields = {SpecialFields::ValueKind(),

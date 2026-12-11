@@ -128,6 +128,7 @@ const char Options::BRANCH[] = "branch";
 const char Options::FILE_INDEX_READ_ENABLED[] = "file-index.read.enabled";
 const char Options::FILE_INDEX_WRITE_ENABLED[] = "file-index.write.enabled";
 const char Options::FILE_INDEX_FORMAT_VERSION[] = "file-index.format.version";
+const char Options::FILE_INDEX_PAYLOAD_ALIGNMENT[] = "file-index.payload-alignment";
 const char Options::FILE_INDEX_IN_MANIFEST_THRESHOLD[] = "file-index.in-manifest-threshold";
 const char Options::DATA_FILE_EXTERNAL_PATHS[] = "data-file.external-paths";
 const char Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY[] = "data-file.external-paths.strategy";

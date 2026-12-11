@@ -31,6 +31,7 @@ namespace paimon {
 class DataInputStream;
 class InputStream;
 class MemoryPool;
+class OutputStream;
 
 class FileIndexFormatUtils {
  public:
@@ -41,6 +42,13 @@ class FileIndexFormatUtils {
 
     FileIndexFormatUtils() = delete;
     ~FileIndexFormatUtils() = delete;
+
+    static int32_t PayloadPadding(int64_t position, int32_t alignment) {
+        int32_t remainder = static_cast<int32_t>(position % alignment);
+        return remainder == 0 ? 0 : alignment - remainder;
+    }
+
+    static Status WritePadding(int32_t padding, OutputStream* output);
 
     /// Validates the container prefix and reads V1 or V2 entries. The stream must be positioned
     /// at the beginning of the container.

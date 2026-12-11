@@ -18,15 +18,31 @@
 
 #include "paimon/common/file_index/file_index_format_utils.h"
 
+#include <algorithm>
+
 #include "fmt/format.h"
 #include "paimon/common/file_index/file_index_format_v1.h"
 #include "paimon/common/file_index/file_index_format_v2.h"
 #include "paimon/common/io/offset_input_stream.h"
 #include "paimon/file_index/file_index_format.h"
+#include "paimon/fs/file_system.h"
 #include "paimon/io/buffered_input_stream.h"
 #include "paimon/io/data_input_stream.h"
 
 namespace paimon {
+Status FileIndexFormatUtils::WritePadding(int32_t padding, OutputStream* output) {
+    static constexpr char zeros[4096] = {};
+    while (padding > 0) {
+        int32_t size = std::min<int32_t>(padding, sizeof(zeros));
+        PAIMON_ASSIGN_OR_RAISE(int64_t written, output->Write(zeros, size));
+        if (written != size) {
+            return Status::IOError("Could not write file index padding");
+        }
+        padding -= size;
+    }
+    return Status::OK();
+}
+
 Result<FileIndexFormatUtils::FileIndexEntries> FileIndexFormatUtils::ReadIndexEntries(
     const std::shared_ptr<InputStream>& input, const std::shared_ptr<MemoryPool>& pool) {
     if (!input || !pool) {

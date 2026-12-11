@@ -20,6 +20,7 @@
 
 #include <cassert>
 #include <utility>
+#include <vector>
 
 #include "paimon/common/io/byte_array_output_stream.h"
 #include "paimon/common/io/data_output_stream.h"
@@ -39,9 +40,9 @@ Status AddChecked(T value, const char* name, int64_t* total) {
 }
 }  // namespace
 
-FileIndexFormatV1::Writer::Writer(const std::shared_ptr<OutputStream>& output,
+FileIndexFormatV1::Writer::Writer(const std::shared_ptr<OutputStream>& output, int32_t alignment,
                                   const std::shared_ptr<MemoryPool>& pool)
-    : output_stream_(output), pool_(pool) {
+    : output_stream_(output), pool_(pool), alignment_(alignment) {
     assert(output_stream_);
 }
 
@@ -81,23 +82,9 @@ Status FileIndexFormatV1::Writer::Finish() {
     failed_ = !status.ok();
     if (status.ok()) {
         buffered_indexes_.clear();
+        finished_ = true;
     }
     return status;
-}
-
-Status FileIndexFormatV1::Writer::WriteIndexes(const FileIndexFormat::ColumnIndexes& indexes) {
-    PAIMON_RETURN_NOT_OK(WriteHead(indexes));
-    // Write body.
-    DataOutputStream data_output(output_stream_);
-    for (const auto& [column_name, column_indexes] : indexes) {
-        for (const auto& [index_type, bytes] : column_indexes) {
-            if (bytes) {
-                PAIMON_RETURN_NOT_OK(data_output.WriteBytes(bytes));
-            }
-        }
-    }
-    finished_ = true;
-    return Status::OK();
 }
 
 Status FileIndexFormatV1::Writer::Close() {
@@ -140,7 +127,7 @@ Result<int32_t> FileIndexFormatV1::Writer::CalculateHeadLength(
     return static_cast<int32_t>(head_length);
 }
 
-Status FileIndexFormatV1::Writer::WriteHead(const FileIndexFormat::ColumnIndexes& indexes) {
+Status FileIndexFormatV1::Writer::WriteIndexes(const FileIndexFormat::ColumnIndexes& indexes) {
     PAIMON_ASSIGN_OR_RAISE(int32_t head_length, CalculateHeadLength(indexes));
     DataOutputStream data_output(output_stream_);
     // Write magic.
@@ -153,6 +140,7 @@ Status FileIndexFormatV1::Writer::WriteHead(const FileIndexFormat::ColumnIndexes
     PAIMON_RETURN_NOT_OK(data_output.WriteValue<int32_t>(static_cast<int32_t>(indexes.size())));
 
     int64_t body_offset = head_length;
+    std::vector<std::pair<int32_t, std::shared_ptr<Bytes>>> bodies;
     for (const auto& [column_name, column_indexes] : indexes) {
         // Write column name.
         PAIMON_RETURN_NOT_OK(data_output.WriteString(column_name));
@@ -164,6 +152,11 @@ Status FileIndexFormatV1::Writer::WriteHead(const FileIndexFormat::ColumnIndexes
             PAIMON_RETURN_NOT_OK(data_output.WriteString(index_type));
             // Write body offset and length.
             if (bytes) {
+                int32_t padding = FileIndexFormatUtils::PayloadPadding(body_offset, alignment_);
+                body_offset += padding;
+                PAIMON_RETURN_NOT_OK(
+                    ValidateValueInRange<int32_t>(body_offset + bytes->size(), "file index size"));
+                bodies.emplace_back(padding, bytes);
                 PAIMON_RETURN_NOT_OK(
                     data_output.WriteValue<int32_t>(static_cast<int32_t>(body_offset)));
                 PAIMON_RETURN_NOT_OK(
@@ -177,7 +170,12 @@ Status FileIndexFormatV1::Writer::WriteHead(const FileIndexFormat::ColumnIndexes
         }
     }
     // Write redundant length for future format extensions.
-    return data_output.WriteValue<int32_t>(kRedundantLength);
+    PAIMON_RETURN_NOT_OK(data_output.WriteValue<int32_t>(kRedundantLength));
+    for (const auto& [padding, bytes] : bodies) {
+        PAIMON_RETURN_NOT_OK(FileIndexFormatUtils::WritePadding(padding, output_stream_.get()));
+        PAIMON_RETURN_NOT_OK(data_output.WriteBytes(bytes));
+    }
+    return Status::OK();
 }
 
 Result<FileIndexFormatUtils::FileIndexEntries> FileIndexFormatV1::ReadIndexEntries(

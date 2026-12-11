@@ -91,16 +91,18 @@ class FileIndexFormatV2 {
 
 class FileIndexFormatV2::Writer : public FileIndexFormat::Writer {
  public:
-    static Result<std::unique_ptr<Writer>> Create(const std::shared_ptr<OutputStream>& output);
+    static Result<std::unique_ptr<Writer>> Create(const std::shared_ptr<OutputStream>& output,
+                                                  int32_t alignment);
     Status Close() override;
     Status WriteIndex(const std::string& column, const std::string& type,
                       const PayloadWriter& payload_writer) override;
     Status Finish() override;
 
  private:
-    explicit Writer(const std::shared_ptr<OutputStream>& output);
+    Writer(const std::shared_ptr<OutputStream>& output, int32_t alignment);
 
     std::shared_ptr<OutputStream> output_;
+    int32_t alignment_;
     FileIndexFormatUtils::FileIndexEntries entries_;
     bool failed_ = false;
     bool finished_ = false;
