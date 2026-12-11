@@ -322,6 +322,16 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
             return Status::NotImplemented(
                 "Precise real-time evaluation does not support primary-key tables");
         }
+        auto limit = core_options.GetPreciseFileIndexLimitPerFile();
+        auto window_size = core_options.GetPreciseFileIndexWindowSize();
+        if (context->GetRealtimeContext() && (limit || window_size)) {
+            return Status::NotImplemented(
+                "Precise file-index limit and window do not support real-time reads");
+        }
+        if (window_size && !limit) {
+            return Status::Invalid(
+                "precise-file-index.window-size requires precise-file-index.limit-per-file");
+        }
     }
     if (context->HasVectorOrFullTextSearch()) {
         const std::string& search_field = context->GetVectorSearch()

@@ -31,4 +31,6 @@ using ScoredFileIndexResult = ScoredIndexResult<RoaringBitmap32>;
 using Remain = RemainIndexResult<RoaringBitmap32>;
 using Skip = SkipIndexResult<RoaringBitmap32>;
 
+using FileIndexWindowResult = IndexWindowResult<RoaringBitmap32>;
+
 }  // namespace paimon

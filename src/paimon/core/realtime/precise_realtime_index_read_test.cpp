@@ -30,6 +30,7 @@
 #include "arrow/c/helpers.h"
 #include "arrow/ipc/json_simple.h"
 #include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/types/row_kind.h"
@@ -228,7 +229,6 @@ class PreciseRealtimeIndexReadTest : public testing::Test {
 };
 
 TEST_F(PreciseRealtimeIndexReadTest, FullTextMatchScoresAreOptional) {
-    using MatchResult = IndexReaderUtils::FullTextResult<RoaringBitmap64>;
     // Scores must follow offset order even when the index ranks matches differently.
     state_->ranked = {{30, 0.9f}, {10, 0.8f}, {20, 0.7f}};
     auto reader = std::make_shared<MockSearchReader>(
@@ -237,33 +237,48 @@ TEST_F(PreciseRealtimeIndexReadTest, FullTextMatchScoresAreOptional) {
     auto match =
         std::make_shared<FullTextMatch>("text", "all", RoaringBitmap64::From({10, 20, 30}));
     auto candidates = RoaringBitmap64::From({10, 30});
-    ASSERT_OK_AND_ASSIGN(MatchResult bitmap,
+    ASSERT_OK_AND_ASSIGN(auto bitmap_indexed,
                          IndexReaderUtils::VisitFullTextMatch(reader, match, candidates, false));
-    ASSERT_EQ(bitmap.rows, candidates);
-    ASSERT_EQ(bitmap.scores, nullptr);
-    ASSERT_OK_AND_ASSIGN(MatchResult scored,
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> bitmap_rows,
+                         IndexResultUtils::GetRows(bitmap_indexed));
+    ASSERT_TRUE(bitmap_rows);
+    ASSERT_EQ(*bitmap_rows, candidates);
+    ASSERT_EQ(std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap64>>(bitmap_indexed),
+              nullptr);
+    ASSERT_OK_AND_ASSIGN(auto scored_indexed,
                          IndexReaderUtils::VisitFullTextMatch(reader, match, candidates, true));
-    ASSERT_EQ(scored.rows, candidates);
-    ASSERT_NE(scored.scores, nullptr);
-    ASSERT_EQ(scored.scores->GetScores(), (std::vector<float>{0.8f, 0.9f}));
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> scored_rows,
+                         IndexResultUtils::GetRows(scored_indexed));
+    auto scored = std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap64>>(scored_indexed);
+    ASSERT_TRUE(scored_rows);
+    ASSERT_EQ(*scored_rows, candidates);
+    ASSERT_NE(scored, nullptr);
+    ASSERT_EQ(scored->GetScores(), (std::vector<float>{0.8f, 0.9f}));
     ASSERT_EQ(*match->include_row_ids, RoaringBitmap64::From({10, 20, 30}));
 }
 
 TEST_F(PreciseRealtimeIndexReadTest, EmptyFullTextMatchPreservesRequestedScoreType) {
-    using MatchResult = IndexReaderUtils::FullTextResult<RoaringBitmap64>;
     auto reader = std::make_shared<MockSearchReader>(
         IndexReaderCapabilities::SearchType::FULL_TEXT_SEARCH, OffsetRange(10, 41),
         RoaringBitmap64::From({10, 20, 30, 40}), state_);
     auto match = std::make_shared<FullTextMatch>("text", "all", std::nullopt);
-    ASSERT_OK_AND_ASSIGN(MatchResult bitmap, IndexReaderUtils::VisitFullTextMatch(
-                                                 reader, match, RoaringBitmap64(), false));
-    ASSERT_EQ(bitmap.rows.Cardinality(), 0);
-    ASSERT_EQ(bitmap.scores, nullptr);
-    ASSERT_OK_AND_ASSIGN(MatchResult scored, IndexReaderUtils::VisitFullTextMatch(
-                                                 reader, match, RoaringBitmap64(), true));
-    ASSERT_EQ(scored.rows.Cardinality(), 0);
-    ASSERT_NE(scored.scores, nullptr);
-    ASSERT_TRUE(scored.scores->GetScores().empty());
+    ASSERT_OK_AND_ASSIGN(auto bitmap_indexed, IndexReaderUtils::VisitFullTextMatch(
+                                                  reader, match, RoaringBitmap64(), false));
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> bitmap_rows,
+                         IndexResultUtils::GetRows(bitmap_indexed));
+    ASSERT_TRUE(bitmap_rows);
+    ASSERT_EQ(bitmap_rows->Cardinality(), 0);
+    ASSERT_EQ(std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap64>>(bitmap_indexed),
+              nullptr);
+    ASSERT_OK_AND_ASSIGN(auto scored_indexed, IndexReaderUtils::VisitFullTextMatch(
+                                                  reader, match, RoaringBitmap64(), true));
+    ASSERT_OK_AND_ASSIGN(std::optional<RoaringBitmap64> scored_rows,
+                         IndexResultUtils::GetRows(scored_indexed));
+    auto scored = std::dynamic_pointer_cast<ScoredIndexResult<RoaringBitmap64>>(scored_indexed);
+    ASSERT_TRUE(scored_rows);
+    ASSERT_EQ(scored_rows->Cardinality(), 0);
+    ASSERT_NE(scored, nullptr);
+    ASSERT_TRUE(scored->GetScores().empty());
 }
 
 TEST_F(PreciseRealtimeIndexReadTest, FullTextMatchRejectsMissingRequestedScores) {

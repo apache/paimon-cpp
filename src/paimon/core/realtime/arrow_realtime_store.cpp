@@ -31,7 +31,7 @@
 #include "arrow/compute/api_aggregate.h"
 #include "paimon/common/data/columnar/columnar_array.h"
 #include "paimon/common/data/columnar/columnar_row.h"
-#include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/reader/reader_utils.h"
@@ -589,7 +589,7 @@ class ArrowRealtimeStore::AppendQueryBatchReader : public BatchReader {
                                     std::min(segment_range.end, offset_range_.end)),
                         memory_pool_));
                 PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> rows,
-                                       IndexReaderUtils::GetScalarRows(indexed));
+                                       IndexResultUtils::GetUnscoredRows(indexed));
                 if (rows) {
                     if (candidates_) {
                         *candidates_ &= *rows;

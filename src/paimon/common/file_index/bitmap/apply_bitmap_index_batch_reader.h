@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "arrow/c/abi.h"
@@ -79,7 +80,12 @@ class ApplyBitmapIndexBatchReader : public FileBatchReader {
 
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
                          const std::optional<RoaringBitmap32>& selection_bitmap) override {
-        return Status::Invalid("ApplyBitmapIndexBatchReader does not support SetReadSchema");
+        if (!selection_bitmap) {
+            return Status::Invalid("ApplyBitmapIndexBatchReader requires a selection bitmap");
+        }
+        PAIMON_RETURN_NOT_OK(reader_->SetReadSchema(read_schema, predicate, selection_bitmap));
+        bitmap_ = selection_bitmap.value();
+        return Status::OK();
     }
 
     Result<uint64_t> GetPreviousBatchFileRowId(uint64_t batch_row_id) const override {

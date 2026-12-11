@@ -73,9 +73,15 @@ class FileIndexEvaluator {
 
     Result<std::vector<std::shared_ptr<FileIndexReader>>> GetReaders(const std::string& field_name);
 
-    Result<std::shared_ptr<FileIndexResult>> EvaluateLeaf(
+    Result<std::shared_ptr<FileIndexResult>> QueryLeaf(
         const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
         const RoaringBitmap32* candidates);
+
+    /// Query one window, falling back to the legacy index API when no native reader supports it.
+    Result<FileIndexWindowResult> QueryLeafWindow(const std::shared_ptr<LeafPredicate>& predicate,
+                                                  bool needs_scores,
+                                                  const RoaringBitmap32* candidates, uint64_t start,
+                                                  uint64_t end);
 
     Result<std::optional<double>> EstimateSelectivity(
         const std::shared_ptr<LeafPredicate>& predicate);

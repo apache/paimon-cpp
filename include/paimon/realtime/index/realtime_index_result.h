@@ -26,5 +26,6 @@ namespace paimon {
 
 using RealtimeIndexResult = IndexResult<RoaringBitmap64>;
 using ScoredRealtimeIndexResult = ScoredIndexResult<RoaringBitmap64>;
+using RealtimeIndexWindowResult = IndexWindowResult<RoaringBitmap64>;
 
 }  // namespace paimon

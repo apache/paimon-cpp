@@ -25,27 +25,23 @@
 #include <utility>
 #include <vector>
 
-#include "paimon/file_index/file_index_reader.h"
-#include "paimon/file_index/file_index_result.h"
+#include "paimon/common/index/index_result_utils.h"
+#include "paimon/index/index_reader_capabilities.h"
 #include "paimon/predicate/full_text_match.h"
+#include "paimon/predicate/full_text_search.h"
 #include "paimon/predicate/function.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate_utils.h"
-#include "paimon/realtime/index/realtime_index_reader.h"
+#include "paimon/predicate/vector_search.h"
+#include "paimon/utils/roaring_bitmap64.h"
 
 namespace paimon {
 
-/// Reader selection and conversion of backend results to row candidates and optional scores.
+/// Shared algorithms over supplied index readers and candidate-constrained search requests.
 class IndexReaderUtils {
  public:
     IndexReaderUtils() = delete;
     ~IndexReaderUtils() = delete;
-
-    template <typename Bitmap>
-    struct FullTextResult {
-        Bitmap rows;
-        std::shared_ptr<ScoredIndexResult<Bitmap>> scores;
-    };
 
     template <typename Reader>
     static Result<std::shared_ptr<Reader>> GetSearchReader(
@@ -68,18 +64,10 @@ class IndexReaderUtils {
         return selected;
     }
 
-    template <typename Reader, typename Indexes>
-    static Result<std::optional<double>> EstimateSelectivity(
-        const std::shared_ptr<LeafPredicate>& predicate, Indexes* indexes) {
-        if (predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<Reader> reader,
-                indexes->GetSearchReader(predicate->FieldName(),
-                                         IndexReaderCapabilities::SearchType::FULL_TEXT_MATCH));
-            return reader->EstimateSelectivity(predicate);
-        }
-        PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<Reader>> readers,
-                               indexes->GetReaders(predicate->FieldName()));
+    template <typename Reader>
+    static std::optional<double> EstimateSelectivity(
+        const std::shared_ptr<LeafPredicate>& predicate,
+        const std::vector<std::shared_ptr<Reader>>& readers) {
         std::optional<double> estimate;
         for (const auto& reader : readers) {
             auto value = reader->EstimateSelectivity(predicate);
@@ -89,59 +77,6 @@ class IndexReaderUtils {
             }
         }
         return estimate;
-    }
-
-    /// Extract scalar row selection at the reader boundary. Remain is unrestricted;
-    /// Skip is empty. Neither sentinel needs to own a bitmap.
-    template <typename Bitmap>
-    static Result<std::optional<Bitmap>> GetScalarRows(
-        const std::shared_ptr<IndexResult<Bitmap>>& result) {
-        if (!result) {
-            return Status::Invalid("Scalar index returned a null result");
-        }
-        if (auto bitmap = std::dynamic_pointer_cast<BitmapResult<Bitmap>>(result)) {
-            PAIMON_ASSIGN_OR_RAISE(const Bitmap* rows, bitmap->GetBitmap());
-            return std::optional<Bitmap>(*rows);
-        }
-        if (std::dynamic_pointer_cast<SkipIndexResult<Bitmap>>(result)) {
-            return std::optional<Bitmap>(Bitmap());
-        }
-        if (std::dynamic_pointer_cast<RemainIndexResult<Bitmap>>(result)) {
-            return std::optional<Bitmap>();
-        }
-        return Status::Invalid("Scalar evaluation requires a bitmap, Skip or Remain");
-    }
-
-    /// Restrict a scalar result without changing the predicate's exactness.
-    template <typename Bitmap>
-    static Result<std::shared_ptr<IndexResult<Bitmap>>> RestrictScalarResult(
-        const std::shared_ptr<IndexResult<Bitmap>>& result, const Bitmap* candidates) {
-        if (!result) {
-            return Status::Invalid("Scalar index returned a null result");
-        }
-        if (auto bitmap = std::dynamic_pointer_cast<BitmapResult<Bitmap>>(result)) {
-            if (!candidates) {
-                return result;
-            }
-            return std::make_shared<BitmapResult<Bitmap>>(
-                [bitmap, rows = *candidates]() -> Result<Bitmap> {
-                    PAIMON_ASSIGN_OR_RAISE(const Bitmap* matches, bitmap->GetBitmap());
-                    return Bitmap::And(rows, *matches);
-                },
-                bitmap->IsExact());
-        }
-        if (std::dynamic_pointer_cast<RemainIndexResult<Bitmap>>(result)) {
-            if (candidates) {
-                return std::make_shared<BitmapResult<Bitmap>>(
-                    [rows = *candidates]() -> Result<Bitmap> { return rows; },
-                    /*is_exact=*/false);
-            }
-            return result;
-        }
-        if (std::dynamic_pointer_cast<SkipIndexResult<Bitmap>>(result)) {
-            return result;
-        }
-        return Status::Invalid("Scalar evaluation requires a bitmap, Skip or Remain");
     }
 
     /// Each index evaluates the same input scope: inexact results cannot discard matches.
@@ -162,7 +97,8 @@ class IndexReaderUtils {
             if (result->IsExact()) {
                 return result;
             }
-            PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> child_rows, GetScalarRows(result));
+            PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> child_rows,
+                                   IndexResultUtils::GetUnscoredRows(result));
             if (!child_rows) {
                 continue;
             }
@@ -182,10 +118,9 @@ class IndexReaderUtils {
     }
 
     template <typename Reader, typename Bitmap>
-    static Result<FullTextResult<Bitmap>> VisitFullTextMatch(
+    static Result<std::shared_ptr<IndexResult<Bitmap>>> VisitFullTextMatch(
         const std::shared_ptr<Reader>& reader, const std::shared_ptr<FullTextMatch>& match,
         const Bitmap& candidates, bool needs_scores) {
-        using ScoredResult = ScoredIndexResult<Bitmap>;
         auto filtered = std::make_shared<FullTextMatch>(*match);
         RoaringBitmap64 eligible(candidates);
         if (filtered->include_row_ids) {
@@ -198,21 +133,43 @@ class IndexReaderUtils {
         if (!result) {
             return Status::Invalid("Full-text match returned a null result");
         }
-        std::shared_ptr<ScoredResult> scored;
-        if (needs_scores) {
-            scored = std::dynamic_pointer_cast<ScoredResult>(result);
-            if (!scored) {
-                return Status::Invalid("Full-text index did not return requested scores");
-            }
+        auto scored = std::dynamic_pointer_cast<ScoredIndexResult<Bitmap>>(result);
+        if (needs_scores && !scored) {
+            return Status::Invalid("Full-text index did not return requested scores");
         }
-        if (auto scored_result = std::dynamic_pointer_cast<ScoredResult>(result)) {
-            return FullTextResult<Bitmap>{scored_result->GetRowPositions(), std::move(scored)};
-        }
-        PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> rows, GetScalarRows(result));
-        if (!rows) {
+        if (!scored && !std::dynamic_pointer_cast<BitmapResult<Bitmap>>(result) &&
+            !std::dynamic_pointer_cast<SkipIndexResult<Bitmap>>(result)) {
             return Status::Invalid("Full-text index did not return row positions");
         }
-        return FullTextResult<Bitmap>{std::move(*rows), nullptr};
+        // Unrequested match scores must not be mistaken for root search scores.
+        if (!needs_scores && scored) {
+            PAIMON_ASSIGN_OR_RAISE(
+                result, BitmapResult<Bitmap>::Create(scored->GetRowPositions(), scored->IsExact()));
+        }
+        return result;
+    }
+
+    template <typename Bitmap>
+    static std::shared_ptr<VectorSearch> RewriteVectorSearch(
+        const std::shared_ptr<VectorSearch>& search, const Bitmap& rows) {
+        auto eligible = std::make_shared<Bitmap>(rows);
+        auto user_filter = search->pre_filter;
+        return search->ReplacePreFilter([eligible, user_filter](int64_t row) {
+            return row >= 0 && row < Bitmap::MAX_VALUE && eligible->Contains(row) &&
+                   (!user_filter || user_filter(row));
+        });
+    }
+
+    template <typename Bitmap>
+    static std::shared_ptr<FullTextSearch> RewriteFullTextSearch(
+        const std::shared_ptr<FullTextSearch>& search, const Bitmap& rows) {
+        RoaringBitmap64 eligible(rows);
+        if (search->include_row_ids) {
+            eligible &= *search->include_row_ids;
+        }
+        auto filtered = std::make_shared<FullTextSearch>(*search);
+        filtered->include_row_ids = std::move(eligible);
+        return filtered;
     }
 };
 

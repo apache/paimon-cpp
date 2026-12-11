@@ -56,6 +56,9 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenstruct:: paimon::IndexWindowResult
+   :members:
+
 .. doxygentypedef:: paimon::FileIndexResult
 
 .. doxygenclass:: paimon::IndexResult
