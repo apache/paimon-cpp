@@ -49,6 +49,7 @@
 #include "paimon/reader/prefetch_file_batch_reader.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
+#include "paimon/utils/range.h"
 #include "parquet/arrow/reader.h"
 #include "parquet/properties.h"
 
@@ -70,7 +71,7 @@ class RoaringBitmap32;
 
 namespace paimon::parquet {
 
-class ParquetFileBatchReader : public PrefetchFileBatchReader {
+class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFilter {
  public:
     static Result<std::unique_ptr<ParquetFileBatchReader>> Create(
         std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
@@ -89,6 +90,12 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader {
 
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
                          const std::optional<RoaringBitmap32>& selection_bitmap) override;
+
+    Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
+        int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const override;
+
+    std::shared_ptr<Metrics> GetSkippedReaderMetrics(
+        bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const override;
 
     Status SeekToRow(uint64_t row_number) override {
         assert(reader_);
@@ -224,8 +231,8 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader {
     // precondition: predicate supposed not be empty
     Result<TargetRowGroups> FilterRowGroupsByPredicate(
         const std::shared_ptr<Predicate>& predicate,
-        const std::shared_ptr<arrow::Schema> file_schema,
-        const TargetRowGroups& src_row_groups) const;
+        const std::shared_ptr<arrow::Schema> file_schema, const TargetRowGroups& src_row_groups,
+        bool use_decoded_statistics) const;
 
     Result<TargetRowGroups> FilterRowGroupsByBitmap(const RoaringBitmap32& bitmap,
                                                     const TargetRowGroups& src_row_groups) const;

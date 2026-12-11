@@ -30,7 +30,7 @@
 
 namespace paimon {
 
-class DelegatingPrefetchReader : public FileBatchReader {
+class DelegatingPrefetchReader : public FileBatchReader, public RowGroupFilter {
  public:
     explicit DelegatingPrefetchReader(std::unique_ptr<PrefetchFileBatchReaderImpl> prefetch_reader)
         : prefetch_reader_(std::move(prefetch_reader)) {}
@@ -50,6 +50,20 @@ class DelegatingPrefetchReader : public FileBatchReader {
 
     Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const override {
         return GetReader()->GetFileSchema();
+    }
+
+    Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
+        int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const override {
+        if (const auto* filter =
+                dynamic_cast<const RowGroupFilter*>(prefetch_reader_->GetFirstReader())) {
+            return filter->GetRowGroupCandidateRanges(expected_row_count, predicate);
+        }
+        return std::optional<std::vector<Range>>();
+    }
+
+    std::shared_ptr<Metrics> GetSkippedReaderMetrics(
+        bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const override {
+        return prefetch_reader_->GetSkippedReaderMetrics(count_row_groups, storage_read_bytes);
     }
 
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,

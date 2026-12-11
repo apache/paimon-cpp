@@ -61,4 +61,8 @@ class PAIMON_EXPORT ReaderBuilder {
         const std::shared_ptr<InputStream>& path) const = 0;
 };
 
+/// A format can opt in to metadata pruning before its input stream is opened. Its Build()
+/// implementation returns a reader that implements RowGroupFilter.
+class PAIMON_EXPORT RowGroupFilterReaderBuilder : public ReaderBuilder {};
+
 }  // namespace paimon

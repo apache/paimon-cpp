@@ -181,6 +181,11 @@ bool RoaringBitmap32::ContainsAny(int32_t min, int32_t max) const {
     return false;
 }
 
+bool RoaringBitmap32::ContainsRange(uint64_t min, uint64_t max) const {
+    return min >= max || (max <= (uint64_t{1} << 32) &&
+                          GetRoaringBitmap(roaring_bitmap_).containsRange(min, max));
+}
+
 bool RoaringBitmap32::CheckedAdd(int32_t x) {
     if (Contains(x)) {
         return false;

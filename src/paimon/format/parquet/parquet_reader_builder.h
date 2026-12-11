@@ -47,7 +47,7 @@
 
 namespace paimon::parquet {
 
-class ParquetReaderBuilder : public ReaderBuilder {
+class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
  public:
     ParquetReaderBuilder(const std::map<std::string, std::string>& options, int32_t batch_size)
         : batch_size_(batch_size),
