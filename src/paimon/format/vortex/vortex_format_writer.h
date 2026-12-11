@@ -69,10 +69,7 @@ class VortexFormatWriter : public FormatWriter {
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     VxSessionPtr session_;
     std::shared_ptr<VortexOutputContext> output_context_;
-    // Raw pointer on purpose: close (in Finish) and abort (in the destructor) are mutually
-    // exclusive terminations that each consume the sink even on error, which a single-deleter
-    // RAII alias cannot express. Nulled right after either, so it is never used or freed twice.
-    vx_callback_sink* sink_ = nullptr;
+    VxUniquePtr<vx_callback_sink, vx_callback_sink_abort> sink_;
     std::shared_ptr<Metrics> metrics_;
     int64_t ffi_bytes_ = 0;
     bool finished_ = false;

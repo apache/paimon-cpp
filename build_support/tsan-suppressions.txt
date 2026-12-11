@@ -19,6 +19,8 @@
 race:liblumina.so
 race:libjindosdk_c.so.6
 
+# TODO: CI builds are already slow. Once the pipeline is faster, enable TSan instrumentation
+# for Vortex's Rust code in CI and remove the Vortex suppressions below.
 # Vortex links an un-instrumented Rust staticlib. The handoff between its blocking-pool threads
 # (which invoke the paimon read/write callbacks) and the calling thread happens inside Rust, so
 # TSAN cannot see the happens-before edge and reports false data races on the shared buffers.
@@ -42,3 +44,28 @@ race:vortex_session
 race:arrow_buffer
 race:bytes::bytes::Bytes
 race:alloc::string::String
+
+# Vortex 0.96 schedules timers and tasks on shared Rust workers. Match both mangled and
+# demangled Rust symbols for the timer queue and executor wakeups.
+race:async_io*Reactor*process_timer
+race:async_executor*Ticker*wake
+race:concurrent_queue*ConcurrentQueue*Runnable
+
+# Compression workers read Arrow buffers and release compression and predicate state
+# handed to them through the Rust executor.
+race:vortex_compressor*stats*scan_into
+race:vortex_compressor*stats*chunks*padded
+race:vortex_compressor*CascadingCompressor
+race:vortex_fsst*FSSTSymbolTable
+race:vortex_fsst*FSSTData
+race:fsst*Compressor*compress_into
+race:vortex_functions*list_contains*SharedSet
+race:vortex_functions*list_contains*BytesSet
+race:vortex_functions*FieldSelection*normalize_to_included_fields
+race:vortex_expr*RewriteCache
+race:sketches_ddsketch*shift_bins
+
+# The scan worker builds Arrow arrays and transfers each record batch to the FFI stream.
+race:vortex_arrow*executor
+race:arrow_array*record_batch*RecordBatch
+race:arrow_array*ffi_stream*get_next

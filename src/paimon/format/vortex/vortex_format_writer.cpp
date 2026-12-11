@@ -183,9 +183,9 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     auto writer = std::unique_ptr<VortexFormatWriter>(
         new VortexFormatWriter(output, write_schema, std::move(session),
                                std::make_shared<VortexOutputContext>(output), arrow_pool));
-    writer->sink_ = vx_callback_sink_open(
+    writer->sink_.reset(vx_callback_sink_open(
         writer->session_.get(), VortexOutputContext::MakeCallbacks(writer->output_context_),
-        dtype.get(), worker_threads, &error);
+        dtype.get(), worker_threads, &error));
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
                                              writer->output_context_->GetCallbackStatus()));
     return writer;
@@ -196,8 +196,7 @@ VortexFormatWriter::~VortexFormatWriter() {
         // Not finished: abort so Vortex drops the sink without a footer; the caller discards the
         // partial output.
         output_context_->MarkAborted();
-        vx_callback_sink_abort(sink_);
-        sink_ = nullptr;
+        sink_.reset();
         output_context_->WaitForIdleCallbacks();
     }
 }
@@ -234,7 +233,7 @@ Status VortexFormatWriter::AddBatch(::ArrowArray* batch) {
     VxArrayPtr array(vx_array_from_arrow(session_.get(), &rebased_batch, &ffi_schema,
                                          /*nullable=*/false, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("convert Arrow batch to Vortex array", error));
-    vx_callback_sink_push(sink_, array.get(), &error);
+    vx_callback_sink_push(sink_.get(), array.get(), &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("push batch to Vortex sink", error,
                                              output_context_->GetCallbackStatus()));
     ffi_bytes_ += batch_bytes;
@@ -254,9 +253,7 @@ Status VortexFormatWriter::Finish() {
         return Status::Invalid("Vortex writer sink is not open");
     }
     vx_error* error = nullptr;
-    vx_callback_sink_close(sink_, &error);
-    // close consumes the sink even when it reports an error
-    sink_ = nullptr;
+    vx_callback_sink_close(sink_.release(), &error);
     PAIMON_RETURN_NOT_OK(
         VortexCallbackError("close Vortex writer", error, output_context_->GetCallbackStatus()));
     finished_ = true;
