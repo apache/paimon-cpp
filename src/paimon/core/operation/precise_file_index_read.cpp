@@ -138,6 +138,11 @@ Status PrepareSearch(const std::shared_ptr<InternalReadContext>& context,
 
 }  // namespace
 
+struct PreciseFileIndexRead::ScalarReader {
+    FileBatchReader* file_reader;
+    std::unique_ptr<PredicateBatchReader> filtered_reader;
+};
+
 Result<std::unique_ptr<PreciseFileIndexRead>> PreciseFileIndexRead::Create(
     const RawFileSplitRead& split_read, const BinaryRow& partition,
     const std::shared_ptr<DataFileMeta>& file, const std::shared_ptr<arrow::Schema>& read_schema,
@@ -270,24 +275,35 @@ Result<FileIndexWindowResult> PreciseFileIndexRead::QueryIndex(
 }
 
 Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
-    const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32& input) const {
-    auto field = read_schema_->GetFieldByName(predicate->FieldName());
-    if (!field) {
-        return Status::Invalid(fmt::format(
-            "Scalar predicate field '{}' is missing from the read schema", predicate->FieldName()));
+    const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32& input,
+    ScalarReaders* scalar_readers) const {
+    auto iter = scalar_readers->find(predicate);
+    if (iter == scalar_readers->end()) {
+        auto field = read_schema_->GetFieldByName(predicate->FieldName());
+        if (!field) {
+            return Status::Invalid(
+                fmt::format("Scalar predicate field '{}' is missing from the read schema",
+                            predicate->FieldName()));
+        }
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+            FieldMappingBuilder::Create(arrow::schema({field}),
+                                        split_read_.context_->GetPartitionKeys(), predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
+                               CreateSelectedFileReader(input, field_mapping_builder.get()));
+        auto* file_reader = reader.get();
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<PredicateBatchReader> filtered_reader,
+            PredicateBatchReader::Create(std::move(reader), predicate,
+                                         split_read_.context_->GetArrowMemoryPool()));
+        iter = scalar_readers
+                   ->emplace(predicate, ScalarReader{file_reader, std::move(filtered_reader)})
+                   .first;
+    } else {
+        PAIMON_RETURN_NOT_OK(iter->second.file_reader->SetReadSchema(
+            /*read_schema=*/nullptr, /*predicate=*/nullptr, input));
     }
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(arrow::schema({field}),
-                                    split_read_.context_->GetPartitionKeys(), predicate));
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
-                           CreateSelectedFileReader(input, field_mapping_builder.get()));
-    FileBatchReader& file_reader = *reader;
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<PredicateBatchReader> filtered_reader,
-        PredicateBatchReader::Create(std::move(reader), predicate,
-                                     split_read_.context_->GetArrowMemoryPool()));
-    ScopeGuard close([&]() { filtered_reader->Close(); });
+    const auto& [file_reader, filtered_reader] = iter->second;
     RoaringBitmap32 matches;
     while (true) {
         PAIMON_ASSIGN_OR_RAISE(BatchReader::ReadBatchWithBitmap batch,
@@ -302,7 +318,7 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
             if (batch_row < 0 || batch_row >= batch.first.first->length) {
                 return Status::Invalid("Scalar scan returned an invalid batch row position");
             }
-            PAIMON_ASSIGN_OR_RAISE(uint64_t row, file_reader.GetPreviousBatchFileRowId(batch_row));
+            PAIMON_ASSIGN_OR_RAISE(uint64_t row, file_reader->GetPreviousBatchFileRowId(batch_row));
             if (row >= static_cast<uint64_t>(file_->row_count)) {
                 return Status::Invalid("Scalar scan returned an invalid file row position");
             }
@@ -430,12 +446,19 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
         return std::unique_ptr<FileBatchReader>();
     }
     PAIMON_ASSIGN_OR_RAISE(RoaringBitmap32 candidates, CreateCandidates(dv_factory, row_ranges));
+    ScalarReaders scalar_readers;
+    ScopeGuard close_scalar_readers([&]() {
+        for (const auto& [leaf, reader] : scalar_readers) {
+            reader.filtered_reader->Close();
+        }
+    });
     Evaluator evaluator(
         [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows,
                std::optional<uint64_t> start,
                std::optional<uint64_t> end) { return QueryIndex(leaf, rows, start, end); },
-        [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows) {
-            return ScanScalar(leaf, rows);
+        [this, &scalar_readers](const std::shared_ptr<LeafPredicate>& leaf,
+                                const RoaringBitmap32& rows) {
+            return ScanScalar(leaf, rows, &scalar_readers);
         },
         [this](const std::shared_ptr<LeafPredicate>& leaf) {
             return EstimateLeafSelectivity(leaf);
