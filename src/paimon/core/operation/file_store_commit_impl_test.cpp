@@ -1226,10 +1226,9 @@ TEST_F(FileStoreCommitImplTest, TestCatalogCommitRetriesWhenRefused) {
 
         Status failed = commit->Commit(CommitMessagesOfRound(1));
         ASSERT_NOK_WITH_MSG(failed, "commit conflicts");
-        ASSERT_NE(failed.ToString().find(table_path_), std::string::npos) << failed.ToString();
-        ASSERT_NE(failed.ToString().find("through catalog"), std::string::npos)
-            << failed.ToString();
-        ASSERT_NE(failed.ToString().find("object='tbl'"), std::string::npos) << failed.ToString();
+        ASSERT_NOK_WITH_MSG(failed, table_path_);
+        ASSERT_NOK_WITH_MSG(failed, "through catalog");
+        ASSERT_NOK_WITH_MSG(failed, "object='tbl'");
         ASSERT_NOK_WITH_MSG(failed, fmt::format("{} retries", max_retries));
 
         ASSERT_EQ(catalog->CommitCalls().size(), static_cast<size_t>(max_retries + 1));
@@ -1379,10 +1378,10 @@ TEST_F(FileStoreCommitImplTest, TestUnknownCatalogOutcomeKeepsTheManifests) {
     std::vector<std::shared_ptr<CommitMessage>> msgs = CommitMessagesOfRound(1);
     Status failed = commit->Commit(msgs);
     ASSERT_NOK_WITH_MSG(failed, "catalog unreachable");
-    ASSERT_NE(failed.ToString().find(table_path_), std::string::npos) << failed.ToString();
-    ASSERT_NE(failed.ToString().find("through catalog"), std::string::npos) << failed.ToString();
-    ASSERT_NE(failed.ToString().find("object='tbl'"), std::string::npos) << failed.ToString();
-    ASSERT_NE(failed.ToString().find("snapshot uuid none"), std::string::npos) << failed.ToString();
+    ASSERT_NOK_WITH_MSG(failed, table_path_);
+    ASSERT_NOK_WITH_MSG(failed, "through catalog");
+    ASSERT_NOK_WITH_MSG(failed, "object='tbl'");
+    ASSERT_NOK_WITH_MSG(failed, "snapshot uuid none");
 
     ASSERT_EQ(catalog->CommitCalls().size(), 1u);
 

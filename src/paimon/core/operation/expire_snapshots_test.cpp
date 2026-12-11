@@ -409,9 +409,9 @@ TEST_F(ExpireSnapshotsTest, TestTimeRetentionStopsAtRecentSnapshot) {
                                                {Options::SNAPSHOT_TIME_RETAINED, "1h"}}));
     ExpireSnapshots expire(manager, path_factory_, manifest_list_, manifest_file_,
                            index_manifest_file_, fs_, options.GetExpireConfig(), false, executor_);
-    ASSERT_OK(WriteSnapshot(1).status());
-    ASSERT_OK(WriteSnapshot(2, {}, {}, std::numeric_limits<int64_t>::max() / 2).status());
-    ASSERT_OK(WriteSnapshot(3, {}, {}, std::numeric_limits<int64_t>::max() / 2).status());
+    ASSERT_OK(WriteSnapshot(1));
+    ASSERT_OK(WriteSnapshot(2, {}, {}, std::numeric_limits<int64_t>::max() / 2));
+    ASSERT_OK(WriteSnapshot(3, {}, {}, std::numeric_limits<int64_t>::max() / 2));
     ASSERT_OK_AND_ASSIGN(int32_t count, expire.Expire());
     ASSERT_EQ(1, count);
     ASSERT_OK_AND_ASSIGN(bool exists, manager->SnapshotExists(1));
@@ -426,7 +426,7 @@ TEST_F(ExpireSnapshotsTest, TestTimeRetentionStopsAtRecentSnapshot) {
 
 TEST_F(ExpireSnapshotsTest, TestSnapshotsDisappearBeforeEarliestLookup) {
     SnapshotManager paths(fs_, test_data_path_);
-    ASSERT_OK(WriteSnapshot(1).status());
+    ASSERT_OK(WriteSnapshot(1));
     auto disappearing_fs = std::make_shared<DisappearingFileSystem>(paths.SnapshotDirectory(), 1);
     auto manager = std::make_shared<SnapshotManager>(disappearing_fs, test_data_path_);
     ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap({}));
@@ -442,7 +442,7 @@ TEST_F(ExpireSnapshotsTest, TestSnapshotsDisappearBeforeEarliestLookup) {
 TEST_F(ExpireSnapshotsTest, TestConcurrentExpirationSkipsDisappearingSnapshot) {
     SnapshotManager paths(fs_, test_data_path_);
     for (int64_t id : {1, 2, 3}) {
-        ASSERT_OK(WriteSnapshot(id).status());
+        ASSERT_OK(WriteSnapshot(id));
     }
     auto disappearing_fs = std::make_shared<DisappearingFileSystem>(paths.SnapshotPath(2), 2);
     auto manager = std::make_shared<SnapshotManager>(disappearing_fs, test_data_path_);
@@ -513,7 +513,7 @@ TEST_F(ExpireSnapshotsTest, TestUnreadableTaggedManifestKeepsDataWhileExpiringMe
     ManifestEntry deleted = CreateManifestEntry("protected.data", 0, FileKind::Delete());
     ASSERT_OK_AND_ASSIGN(Snapshot tagged, WriteSnapshot(1, {added}));
     ASSERT_OK(WriteTag(tagged, "protected"));
-    ASSERT_OK(WriteSnapshot(2, {}, {deleted}).status());
+    ASSERT_OK(WriteSnapshot(2, {}, {deleted}));
     ASSERT_OK_AND_ASSIGN(std::string bucket, path_factory_->BucketPath(added.Partition(), 0));
     std::string data_path = PathUtil::JoinPath(bucket, added.FileName());
     ASSERT_OK(fs_->Mkdirs(bucket));

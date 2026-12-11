@@ -559,7 +559,7 @@ TEST_F(AppendOnlyWriterTest, TestPrepareCommitWaitCompactionUsesBlockingGetResul
                          /*max_sequence_number=*/-1, path_factory, compact_manager, memory_pool_));
 
     ASSERT_OK(writer->Write(CreateSingleStringBatch({"a", "b"})));
-    ASSERT_OK(writer->PrepareCommit(/*wait_compaction=*/true).status());
+    ASSERT_OK(writer->PrepareCommit(/*wait_compaction=*/true));
 
     ASSERT_EQ(compact_manager->get_result_blocking_calls.size(), 2);
     ASSERT_FALSE(compact_manager->get_result_blocking_calls[0]);
@@ -582,7 +582,7 @@ TEST_F(AppendOnlyWriterTest, TestPrepareCommitForceCompactUsesBlockingGetResult)
                          /*max_sequence_number=*/-1, path_factory, compact_manager, memory_pool_));
 
     ASSERT_OK(writer->Write(CreateSingleStringBatch({"a"})));
-    ASSERT_OK(writer->PrepareCommit(/*wait_compaction=*/false).status());
+    ASSERT_OK(writer->PrepareCommit(/*wait_compaction=*/false));
 
     ASSERT_EQ(compact_manager->get_result_blocking_calls.size(), 2);
     ASSERT_FALSE(compact_manager->get_result_blocking_calls[0]);

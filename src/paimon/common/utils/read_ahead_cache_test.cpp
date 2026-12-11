@@ -391,7 +391,7 @@ TEST(TestReadAheadCache, TestInFlightEntryServesRacingReader) {
     auto gated = std::make_shared<GatedAsyncInputStream>(OpenTestFile(&dir, "data_file", content));
 
     ReadAheadCache cache(gated, config, /*file_size=*/0, TestPool());
-    ASSERT_OK(cache.AddRanges({{0, 5}}).status());
+    ASSERT_OK(cache.AddRanges({{0, 5}}));
     cache.Warmup();
 
     // The prefetch entry is published, but its fetch is still held.
@@ -441,7 +441,7 @@ TEST(TestReadAheadCache, TestPrefetchBufferKeepsPoolAliveAfterCacheIsGone) {
         // Declared after the pool, so the cache is destroyed before the last
         // reference of this test to the pool is dropped.
         ReadAheadCache cache(gated, config, /*file_size=*/0, pool);
-        ASSERT_OK(cache.AddRanges({{0, 5}}).status());
+        ASSERT_OK(cache.AddRanges({{0, 5}}));
         cache.Warmup();
         ASSERT_EQ(gated->AsyncReadCount(), 1);
         // The fetch is completed, but the stream keeps its callback - and with it
@@ -497,7 +497,7 @@ TEST(TestReadAheadCache, TestReinitAfterReset) {
     AssertReadEquals({0, 5}, "abcde", &cache);
 
     cache.Reset();
-    ASSERT_OK(cache.AddRanges({{3, 4}}).status());
+    ASSERT_OK(cache.AddRanges({{3, 4}}));
     AssertReadEquals({3, 4}, "defg", &cache);
 
     // The old ranges are gone.
@@ -542,7 +542,7 @@ TEST(TestReadAheadCache, TestAddRangesAcceptsFileEndBoundary) {
     AssertReadEquals({4, 4}, "efgh", cache.get());
     ASSERT_OK_AND_ASSIGN(std::optional<uint64_t> first_added, cache->AddRanges({{8, 0}}));
     ASSERT_FALSE(first_added.has_value());
-    ASSERT_OK(cache->AddRanges({{0, 8}}).status());
+    ASSERT_OK(cache->AddRanges({{0, 8}}));
     AssertReadEquals({0, 8}, "abcdefgh", cache.get());
 }
 
@@ -552,7 +552,7 @@ TEST(TestReadAheadCache, TestAddRangesPreservesUnknownFileSize) {
     auto cache = CreateTestFileAndCache("data_file", std::string(1024, 'x'), config, {},
                                         /*file_size=*/0);
     // Zero retains its existing unknown-size meaning. Registration performs no I/O.
-    ASSERT_OK(cache->AddRanges({{512, 32 * 1024 * 1024}}).status());
+    ASSERT_OK(cache->AddRanges({{512, 32 * 1024 * 1024}}));
 }
 
 // Test that AddRanges() registers ranges that only become known after the cache was

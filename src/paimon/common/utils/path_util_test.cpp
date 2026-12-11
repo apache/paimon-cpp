@@ -200,14 +200,12 @@ TEST(PathUtilsTest, TestCheckSinglePathComponentEscapesRejectedName) {
     // The rejected name is escaped, so that it can neither add a line to the log the error is
     // written to nor truncate the C string it is copied into.
     Status newline = PathUtil::CheckSinglePathComponent("database", "line\nfeed\r\t");
-    ASSERT_FALSE(newline.ok());
+    ASSERT_NOK_WITH_MSG(newline, "line\\nfeed\\r\\t");
     ASSERT_EQ(newline.ToString().find('\n'), std::string::npos);
-    ASSERT_NE(newline.ToString().find("line\\nfeed\\r\\t"), std::string::npos);
 
     Status nul = PathUtil::CheckSinglePathComponent("database", std::string("nul\0byte", 8));
-    ASSERT_FALSE(nul.ok());
+    ASSERT_NOK_WITH_MSG(nul, "nul\\x{00}byte");
     ASSERT_EQ(nul.ToString().find('\0'), std::string::npos);
-    ASSERT_NE(nul.ToString().find("nul\\x{00}byte"), std::string::npos);
 }
 
 }  // namespace paimon::test

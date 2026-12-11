@@ -297,7 +297,7 @@ TEST(StatusTest, TestResultWithDerivedClass) {
     {
         Result<std::shared_ptr<B>> r0 = std::make_shared<B>();
         r0 = Result<std::shared_ptr<D>>(Status::Invalid("invalid D"));
-        ASSERT_TRUE(r0.status().ToString().find("invalid D") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(r0, "invalid D");
     }
     {
         Result<std::shared_ptr<B>> r0 = Status::Invalid("invalid B");
@@ -390,23 +390,23 @@ TEST(StatusTest, TestResultMoveAndAssign) {
         Result<std::shared_ptr<int32_t>> r0 = Status::Invalid("invalid 10");
         Result<std::shared_ptr<int32_t>> r1 = Status::Invalid("invalid 20");
         r0 = r1;
-        ASSERT_TRUE(r0.status().ToString().find("invalid 20") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(r0, "invalid 20");
     }
     {
         Result<std::shared_ptr<int32_t>> r0 = Status::Invalid("invalid 10");
         r0 = Result<std::shared_ptr<int32_t>>(Status::Invalid("invalid 20"));
-        ASSERT_TRUE(r0.status().ToString().find("invalid 20") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(r0, "invalid 20");
     }
     {
         Result<std::shared_ptr<int32_t>> r0 = std::make_shared<int32_t>(10);
         Result<std::shared_ptr<int32_t>> r1 = Status::Invalid("invalid 20");
         r0 = r1;
-        ASSERT_TRUE(r0.status().ToString().find("invalid 20") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(r0, "invalid 20");
     }
     {
         Result<std::shared_ptr<int32_t>> r0 = std::make_shared<int32_t>(10);
         r0 = Result<std::shared_ptr<int32_t>>(Status::Invalid("invalid 20"));
-        ASSERT_TRUE(r0.status().ToString().find("invalid 20") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(r0, "invalid 20");
     }
     {
         Result<std::shared_ptr<int32_t>> r0 = Status::Invalid("invalid 10");

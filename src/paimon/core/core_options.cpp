@@ -427,6 +427,8 @@ struct CoreOptions::Impl {
     int32_t write_max_writers_to_spill = 10;
     int32_t commit_max_retries = 10;
     int32_t compaction_min_file_num = 5;
+    int32_t compaction_prefetch_batch_count = 3;
+    int32_t compaction_prefetch_max_parallel_num = 1;
     int32_t compaction_max_size_amplification_percent = 200;
     int32_t compaction_size_ratio = 1;
     int32_t num_sorted_runs_compaction_trigger = 5;
@@ -978,6 +980,19 @@ struct CoreOptions::Impl {
         // Parse compaction.min.file-num - minimum file number to trigger compaction, default 5
         PAIMON_RETURN_NOT_OK(
             parser.Parse(Options::COMPACTION_MIN_FILE_NUM, &compaction_min_file_num));
+        PAIMON_RETURN_NOT_OK(parser.Parse(Options::COMPACTION_PREFETCH_BATCH_COUNT,
+                                          &compaction_prefetch_batch_count));
+        PAIMON_RETURN_NOT_OK(parser.Parse(Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM,
+                                          &compaction_prefetch_max_parallel_num));
+        if (compaction_prefetch_max_parallel_num <= 0) {
+            return Status::Invalid(
+                fmt::format("{} must be positive", Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM));
+        }
+        if (compaction_prefetch_batch_count < compaction_prefetch_max_parallel_num) {
+            return Status::Invalid(fmt::format("{} must be greater than or equal to {}",
+                                               Options::COMPACTION_PREFETCH_BATCH_COUNT,
+                                               Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM));
+        }
         // Parse compaction.max-size-amplification-percent - size amplification percent, default 200
         PAIMON_RETURN_NOT_OK(
             parser.Parse<int32_t>(Options::COMPACTION_MAX_SIZE_AMPLIFICATION_PERCENT,
@@ -1439,6 +1454,14 @@ bool CoreOptions::OverwriteUpgrade() const {
 
 int32_t CoreOptions::GetCompactionMinFileNum() const {
     return impl_->compaction_min_file_num;
+}
+
+int32_t CoreOptions::GetCompactionPrefetchBatchCount() const {
+    return impl_->compaction_prefetch_batch_count;
+}
+
+int32_t CoreOptions::GetCompactionPrefetchMaxParallelNum() const {
+    return impl_->compaction_prefetch_max_parallel_num;
 }
 
 int32_t CoreOptions::GetCompactionMaxSizeAmplificationPercent() const {

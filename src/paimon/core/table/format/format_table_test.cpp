@@ -733,9 +733,8 @@ TEST(FormatTableTest, TestATableTypeThisLibraryCannotOpenIsRejectedAtCreation) {
     Result<std::unique_ptr<TableSchema>> object_table =
         schema_manager.CreateTable(MakeSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
                                    {{Options::TYPE, "object-table"}});
-    ASSERT_FALSE(object_table.ok());
+    ASSERT_NOK_WITH_MSG(object_table, "object-table");
     ASSERT_TRUE(object_table.status().IsNotImplemented()) << object_table.status().ToString();
-    ASSERT_NE(std::string::npos, object_table.status().ToString().find("object-table"));
 }
 
 TEST(FormatTableTest, TestAPartitionColumnOfAnUnsupportedTypeIsRefusedUpFront) {
@@ -3598,7 +3597,7 @@ TEST(FormatTableTest, TestAFinishedWriteSaysWhichWayItFinished) {
     // which one happened.
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FormatTableWrite> prepared,
                          FormatTableWrite::Create(table, /*pool=*/nullptr));
-    ASSERT_OK(prepared->PrepareCommit().status());
+    ASSERT_OK(prepared->PrepareCommit());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RecordBatch> batch,
                          MakeBatch({1}, {"alice"}, "20240101", {}));
     ASSERT_NOK_WITH_MSG(prepared->Write(std::move(batch)), "already prepared its commit");
@@ -4138,9 +4137,8 @@ TEST(FormatTableTest, TestASplitIsNotSerializable) {
         std::vector<FormatDataSplit::FileMeta>{{"/tbl/dt=20240101/data-a-0.parquet", 128}},
         std::map<std::string, std::string>{{"dt", "20240101"}});
     Result<std::string> serialized = Split::Serialize(split, GetDefaultPool());
-    ASSERT_FALSE(serialized.ok());
+    ASSERT_NOK_WITH_MSG(serialized, "in-memory only");
     ASSERT_TRUE(serialized.status().IsNotImplemented());
-    ASSERT_NE(serialized.status().message().find("in-memory only"), std::string::npos);
 }
 
 TEST(FormatTableTest, TestACommitMessageDescribesItself) {
@@ -4164,9 +4162,8 @@ TEST(FormatTableTest, TestACommitMessageIsNotSerializable) {
         std::map<std::string, std::string>{{"dt", "20240101"}}, /*record_count=*/1,
         /*file_size=*/128);
     Result<std::string> serialized = CommitMessage::Serialize(message, GetDefaultPool());
-    ASSERT_FALSE(serialized.ok());
+    ASSERT_NOK_WITH_MSG(serialized, "belong to one process");
     ASSERT_TRUE(serialized.status().IsNotImplemented());
-    ASSERT_NE(serialized.status().message().find("belong to one process"), std::string::npos);
 
     // And through the list form, which is what a sink hands a batch of messages to.
     Result<std::string> serialized_list = CommitMessage::SerializeList(

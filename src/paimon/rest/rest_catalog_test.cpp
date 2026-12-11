@@ -227,7 +227,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
         return MockError(state->force_error_code.value(), "", "", "injected failure");
     }
     const std::string base = std::string("/v1/") + kPrefix;
-    if (request.path.rfind(base, 0) != 0) {
+    if (!StringUtils::StartsWith(request.path, base)) {
         return MockError(404, "", "", "unknown path " + request.path);
     }
     std::string rest = request.path.substr(base.size());
@@ -280,7 +280,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
     }
 
     const std::string databases_prefix = "/databases/";
-    if (rest.rfind(databases_prefix, 0) != 0) {
+    if (!StringUtils::StartsWith(rest, databases_prefix)) {
         return MockError(404, "", "", "unknown path " + request.path);
     }
     std::string remainder = rest.substr(databases_prefix.size());
@@ -740,10 +740,10 @@ TEST_F(RestCatalogTest, TableFileSystemWithDataToken) {
     // credentials of that table
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> system_table_fs,
                          catalog->GetTableFileSystem(Identifier("db1", "t1$snapshots")));
-    ASSERT_OK(system_table_fs->Exists("/no-such-file").status());
+    ASSERT_OK(system_table_fs->Exists("/no-such-file"));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> other_table_fs,
                          catalog->GetTableFileSystem(Identifier("db1", "t2")));
-    ASSERT_OK(other_table_fs->Exists("/no-such-file").status());
+    ASSERT_OK(other_table_fs->Exists("/no-such-file"));
     ASSERT_EQ(std::vector<std::string>(
                   {TokenPath("db1", "t1"), TokenPath("db1", "t1"), TokenPath("db1", "t2")}),
               TokenRequests());
@@ -780,10 +780,10 @@ TEST_F(RestCatalogTest, TableFileSystemIsBoundToTheTableItWasAskedFor) {
     // same must not be served the credentials of one another
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> dotted_database,
                          catalog->GetTableFileSystem(Identifier("db1.a", "t1")));
-    ASSERT_OK(dotted_database->Exists("/no-such-file").status());
+    ASSERT_OK(dotted_database->Exists("/no-such-file"));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> dotted_table,
                          catalog->GetTableFileSystem(Identifier("db1", "a.t1")));
-    ASSERT_OK(dotted_table->Exists("/no-such-file").status());
+    ASSERT_OK(dotted_table->Exists("/no-such-file"));
     ASSERT_EQ(std::vector<std::string>({TokenPath("db1.a", "t1"), TokenPath("db1", "a.t1")}),
               TokenRequests());
 }
@@ -795,16 +795,16 @@ TEST_F(RestCatalogTest, TableFileSystemNormalizesTheBranch) {
     // the main branch is the table itself, so it shares the credentials
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> main_branch_fs,
                          catalog->GetTableFileSystem(Identifier("db1", "t1$branch_main")));
-    ASSERT_OK(main_branch_fs->Exists("/no-such-file").status());
+    ASSERT_OK(main_branch_fs->Exists("/no-such-file"));
 
     // another branch is addressed as its own object on the server, so it gets its own
     // credentials
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> branch_fs,
                          catalog->GetTableFileSystem(Identifier("db1", "t1$branch_b1")));
-    ASSERT_OK(branch_fs->Exists("/no-such-file").status());
+    ASSERT_OK(branch_fs->Exists("/no-such-file"));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> branch_system_fs,
                          catalog->GetTableFileSystem(Identifier("db1", "t1$branch_b1$snapshots")));
-    ASSERT_OK(branch_system_fs->Exists("/no-such-file").status());
+    ASSERT_OK(branch_system_fs->Exists("/no-such-file"));
     ASSERT_EQ(std::vector<std::string>({TokenPath("db1", "t1"), TokenPath("db1", "t1$branch_b1"),
                                         TokenPath("db1", "t1$branch_b1")}),
               TokenRequests());
@@ -823,8 +823,8 @@ TEST_F(RestCatalogTest, TableFileSystemIsNotRetainedPerTable) {
                          catalog->GetTableFileSystem(Identifier("db1", "t1")));
     ASSERT_NE(first, second);
 
-    ASSERT_OK(first->Exists("/no-such-file").status());
-    ASSERT_OK(second->Exists("/no-such-file").status());
+    ASSERT_OK(first->Exists("/no-such-file"));
+    ASSERT_OK(second->Exists("/no-such-file"));
     ASSERT_EQ(std::vector<std::string>({TokenPath("db1", "t1"), TokenPath("db1", "t1")}),
               TokenRequests());
 }
@@ -1842,8 +1842,7 @@ TEST_F(RestCatalogTest, ReadThroughTheCatalogAppliesItsQueryAuth) {
     auto schema = arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
                                  arrow::field("f1", arrow::utf8())});
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), dir->Str())
-                  .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{}, table_options)
-                  .status());
+                  .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{}, table_options));
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<TestHelper> helper,
         TestHelper::Create(dir->Str(), table_options, /*is_streaming_mode=*/false));
@@ -1852,8 +1851,7 @@ TEST_F(RestCatalogTest, ReadThroughTheCatalogAppliesItsQueryAuth) {
         TestHelper::MakeRecordBatch(arrow::struct_(schema->fields()), R"([[1, "a"], [2, "b"]])",
                                     /*partition_map=*/{}, /*bucket=*/0,
                                     /*row_kinds=*/{}));
-    ASSERT_OK(
-        helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt).status());
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt));
 
     MockCatalogState::TableData table_data;
     table_data.schema_json =
@@ -1882,7 +1880,7 @@ TEST_F(RestCatalogTest, ReadThroughTheCatalogAppliesItsQueryAuth) {
     const QueryAuthCatalog* auth_catalog = AsQueryAuthCatalog(catalog);
     ASSERT_NE(nullptr, auth_catalog);
     std::string location;
-    ASSERT_OK(auth_catalog->LoadTableSchemaAndLocation(identifier, &location).status());
+    ASSERT_OK(auth_catalog->LoadTableSchemaAndLocation(identifier, &location));
     ASSERT_EQ(dir->Str(), location);
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
@@ -1947,7 +1945,7 @@ TEST_F(RestCatalogTest, ReadThroughTheCatalogAppliesItsQueryAuth) {
                          ScanContextBuilder(dir->Str() + "$options")
                              .WithCatalog(catalog, Identifier("db1", "t1$options"))
                              .Finish());
-    ASSERT_OK(TableScan::Create(std::move(options_scan_context)).status());
+    ASSERT_OK(TableScan::Create(std::move(options_scan_context)));
 
     // A global system table identifier must not skip the catalog policy of a data table,
     // including a table whose published schema does not enable query auth.
@@ -1975,13 +1973,13 @@ TEST_F(RestCatalogTest, ReadThroughTheCatalogAppliesItsQueryAuth) {
                              .WithCatalog(catalog, global_identifier)
                              .AddOption(CatalogOptionsSystemTable::kEnabledOption, "true")
                              .Finish());
-    ASSERT_OK(TableScan::Create(std::move(global_scan_context)).status());
+    ASSERT_OK(TableScan::Create(std::move(global_scan_context)));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> global_read_context,
                          ReadContextBuilder(global_path)
                              .WithCatalog(catalog, global_identifier)
                              .AddOption(CatalogOptionsSystemTable::kEnabledOption, "true")
                              .Finish());
-    ASSERT_OK(TableRead::Create(std::move(global_read_context)).status());
+    ASSERT_OK(TableRead::Create(std::move(global_read_context)));
 }
 
 TEST_F(RestCatalogTest, GlobalPartitionsProtectsQueryAuthPartitionValues) {
@@ -2003,8 +2001,7 @@ TEST_F(RestCatalogTest, GlobalPartitionsProtectsQueryAuthPartitionValues) {
         TestHelper::MakeRecordBatch(arrow::struct_(schema->fields()), R"([["secret", 1]])",
                                     /*partition_map=*/{{"tenant", "secret"}}, /*bucket=*/0,
                                     /*row_kinds=*/{}));
-    ASSERT_OK(
-        helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt).status());
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt));
 
     MockCatalogState::TableData table_data;
     ASSERT_OK_AND_ASSIGN(table_data.schema_json, initial_schema->ToJsonString());
@@ -2063,8 +2060,7 @@ TEST_F(RestCatalogTest, QueryAuthRejectsColumnsReplacedOnlyInTheCatalog) {
     auto schema =
         arrow::schema({arrow::field("f0", arrow::int32()), arrow::field("f1", arrow::utf8())});
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), dir->Str())
-                  .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{}, /*options=*/{})
-                  .status());
+                  .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{}, /*options=*/{}));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
     ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, false));
     {
@@ -2087,7 +2083,7 @@ TEST_F(RestCatalogTest, QueryAuthRejectsColumnsReplacedOnlyInTheCatalog) {
         return TableScan::Create(std::move(context));
     };
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan, new_scan({"f1"}));
-    ASSERT_OK(scan->CreatePlan().status());
+    ASSERT_OK(scan->CreatePlan());
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->databases["db1"]["t1"].schema_json =
@@ -2122,8 +2118,7 @@ TEST_F(RestCatalogTest, ScanOfABranchFollowsTheQueryAuthOfThatBranch) {
     for (const std::string& branch : {std::string("main"), std::string("dev")}) {
         ASSERT_OK(
             SchemaManager(dir->GetFileSystem(), dir->Str(), branch)
-                .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{}, table_options)
-                .status());
+                .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{}, table_options));
     }
     for (const auto& [branch, rows] : std::vector<std::pair<std::string, std::string>>{
              {"main", R"([[1, "main-a"], [2, "main-b"]])"},
@@ -2138,8 +2133,7 @@ TEST_F(RestCatalogTest, ScanOfABranchFollowsTheQueryAuthOfThatBranch) {
                              TestHelper::MakeRecordBatch(arrow::struct_(schema->fields()), rows,
                                                          /*partition_map=*/{}, /*bucket=*/0,
                                                          /*row_kinds=*/{}));
-        ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt)
-                      .status());
+        ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt));
     }
 
     MockCatalogState::TableData dev_data;
@@ -2209,8 +2203,7 @@ TEST_F(RestCatalogTest, ReadRejectsAFallbackBranchProtectedOnlyByTheCatalog) {
                       .CreateTable(schema, /*partition_keys=*/{}, /*primary_keys=*/{},
                                    {{Options::FILE_FORMAT, "orc"},
                                     {Options::BUCKET, "1"},
-                                    {Options::BUCKET_KEY, "f0"}})
-                      .status());
+                                    {Options::BUCKET_KEY, "f0"}}));
     }
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
     ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, false));
@@ -2942,8 +2935,7 @@ TEST(RestApiErrorTest, ErrorToStatus) {
     response.headers["x-request-id"] = "req-123";
     Status status = RestApi::ErrorToStatus(response);
     ASSERT_TRUE(status.IsNotExist());
-    ASSERT_TRUE(status.ToString().find("requestId:req-123") != std::string::npos)
-        << status.ToString();
+    ASSERT_NOK_WITH_MSG(status, "requestId:req-123");
     ASSERT_NE(status.detail(), nullptr);
     ASSERT_STREQ(status.detail()->type_id(), RestErrorDetail::kTypeId);
     ASSERT_EQ(static_cast<const RestErrorDetail*>(status.detail().get())->GetResourceType(),
@@ -2992,8 +2984,7 @@ TEST(RestApiErrorTest, ErrorToStatus) {
     response.body = R"({"resourceType": "TABLE", "resourceName": "t1"})";
     Status empty_message = RestApi::ErrorToStatus(response);
     ASSERT_NOK_WITH_MSG(empty_message, "empty error message (http status 404)");
-    ASSERT_TRUE(empty_message.ToString().find("resource name: t1") != std::string::npos)
-        << empty_message.ToString();
+    ASSERT_NOK_WITH_MSG(empty_message, "resource name: t1");
 
     // server messages that may embed secrets are redacted as a whole
     response.code = 400;
@@ -3001,7 +2992,7 @@ TEST(RestApiErrorTest, ErrorToStatus) {
     Status redacted = RestApi::ErrorToStatus(response);
     ASSERT_TRUE(redacted.IsInvalid()) << redacted.ToString();
     ASSERT_TRUE(redacted.ToString().find("abc123") == std::string::npos) << redacted.ToString();
-    ASSERT_TRUE(redacted.ToString().find("******") != std::string::npos) << redacted.ToString();
+    ASSERT_NOK_WITH_MSG(redacted, "******");
 
     // any header carrying a request id is used when x-request-id is absent
     response.code = 404;
@@ -3009,8 +3000,7 @@ TEST(RestApiErrorTest, ErrorToStatus) {
     response.headers.clear();
     response.headers["x-amz-request-id"] = "amz-1";
     Status fallback = RestApi::ErrorToStatus(response);
-    ASSERT_TRUE(fallback.ToString().find("requestId:amz-1") != std::string::npos)
-        << fallback.ToString();
+    ASSERT_NOK_WITH_MSG(fallback, "requestId:amz-1");
 
     // the "unknown" placeholder is not a real request id
     response.headers.clear();

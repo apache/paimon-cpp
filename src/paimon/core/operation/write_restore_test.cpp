@@ -25,6 +25,7 @@
 
 #include "gtest/gtest.h"
 #include "paimon/core/manifest/file_kind.h"
+#include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {
 
@@ -88,8 +89,7 @@ TEST(WriteRestoreTest, ExtractDataFilesInconsistentTotalBuckets) {
 
     auto result = WriteRestore::ExtractDataFiles(entries, &data_files);
 
-    ASSERT_FALSE(result.ok());
-    ASSERT_NE(result.status().ToString().find("different total bucket number"), std::string::npos);
+    ASSERT_NOK_WITH_MSG(result, "different total bucket number");
     ASSERT_EQ(data_files.size(), 1);
     ASSERT_EQ(data_files[0]->file_name, "file-1.parquet");
 }

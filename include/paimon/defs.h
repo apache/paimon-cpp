@@ -750,6 +750,14 @@ struct PAIMON_EXPORT Options {
     /// "compaction.min.file-num" - For file set [f_0,...,f_N], the minimum file number to trigger a
     /// compaction for append-only table. Default value is 5.
     static const char COMPACTION_MIN_FILE_NUM[];
+    /// "compaction.prefetch.batch-count" - Number of batches to buffer per file during
+    /// compaction. Defaults to 3 and must be at least "compaction.prefetch.max-parallel-num".
+    /// C++ only. Java Paimon does not support this option.
+    static const char COMPACTION_PREFETCH_BATCH_COUNT[];
+    /// "compaction.prefetch.max-parallel-num" - Maximum number of parallel prefetch threads per
+    /// compaction read context. Must be positive and defaults to 1.
+    /// C++ only. Java Paimon does not support this option.
+    static const char COMPACTION_PREFETCH_MAX_PARALLEL_NUM[];
     /// "compaction.force-rewrite-all-files" - Whether to force pick all files for a full
     /// compaction. Usually seen in a compaction task to external paths. Default value is "false".
     static const char COMPACTION_FORCE_REWRITE_ALL_FILES[];
