@@ -612,6 +612,9 @@ TEST(FormatTableTest, TestParseFormat) {
     ASSERT_OK_AND_ASSIGN(FormatTable::Format orc, FormatTable::ParseFormat("orc"));
     ASSERT_EQ(orc, FormatTable::Format::ORC);
     ASSERT_EQ(FormatTable::FormatToString(FormatTable::Format::ORC), "orc");
+    ASSERT_OK_AND_ASSIGN(FormatTable::Format nimble, FormatTable::ParseFormat("Nimble"));
+    ASSERT_EQ(nimble, FormatTable::Format::NIMBLE);
+    ASSERT_EQ(FormatTable::FormatToString(FormatTable::Format::NIMBLE), "nimble");
 
     // Format table formats with no reader here yet answer `NotImplemented`, which is a different
     // answer from a name that is no format at all.
@@ -1792,10 +1795,15 @@ TEST(FormatTableTest, TestAFileIsReadByTheColumnsItHolds) {
     // A format table's files need not have been written by this table. An engine that stored the
     // columns in another order, and a file written before a column was added, are both ordinary
     // content of such a directory: the columns are matched by name, read in the order the file
-    // holds them, and a column the file does not hold reads back as null. Both formats care -
-    // parquet refuses a column it cannot find, and orc reads its columns by their position in the
-    // file - so both are walked.
-    for (const char* file_format : {"parquet", "orc"}) {
+    // holds them, and a column the file does not hold reads back as null. Every format cares -
+    // parquet refuses a column it cannot find, orc reads its columns by their position in the
+    // file, and nimble files carry the writing table's field ids, which here belong to other
+    // columns - so each is walked.
+    std::vector<std::string> file_formats = {"parquet", "orc"};
+#ifdef PAIMON_ENABLE_NIMBLE
+    file_formats.push_back("nimble");
+#endif
+    for (const std::string& file_format : file_formats) {
         SCOPED_TRACE(file_format);
         std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
         ASSERT_TRUE(dir);

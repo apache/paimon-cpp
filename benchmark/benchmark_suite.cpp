@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -37,6 +38,7 @@
 #include "benchmark/cli_option_parsing.h"
 #include "paimon/api.h"
 #include "paimon/catalog/catalog.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/testing/utils/testharness.h"
 
 #if __has_include("parquet/arrow/reader.h")
@@ -188,8 +190,21 @@ Status AddContext(const paimon::Status& status, const std::string& context) {
     return Status::OK();
 }
 
+std::atomic<int64_t>& FailedBenchmarkRuns() {
+    static std::atomic<int64_t> failed_runs{0};
+    return failed_runs;
+}
+
+/// Skips a benchmark the options or the build do not support, such as one whose required option
+/// is not set. Skipping does not fail the program.
 void SkipWithMessage(::benchmark::State& state, const std::string& message) {
+    state.SkipWithMessage(message);
+}
+
+/// Fails a benchmark on an error of the case itself, so the program exits with an error.
+void FailWithError(::benchmark::State& state, const std::string& message) {
     state.SkipWithError(message);
+    FailedBenchmarkRuns().fetch_add(1);
 }
 
 std::string GetConfiguredFileFormat() {
@@ -208,6 +223,13 @@ bool IsFileFormatSupported(const std::string& format) {
     }
     if (format == "orc") {
 #ifdef PAIMON_ENABLE_ORC
+        return true;
+#else
+        return false;
+#endif
+    }
+    if (format == "nimble") {
+#ifdef PAIMON_ENABLE_NIMBLE
         return true;
 #else
         return false;
@@ -355,13 +377,40 @@ std::shared_ptr<arrow::StructArray> BuildStructArrayFromRecordBatch(
 }
 
 Result<std::unique_ptr<paimon::RecordBatch>> MakeRecordBatch(
-    const std::shared_ptr<arrow::StructArray>& arr) {
+    const std::shared_ptr<arrow::StructArray>& arr, const std::optional<int32_t>& bucket) {
     ArrowArray c_array;
     if (!arrow::ExportArray(*arr, &c_array).ok()) {
         return Status::Invalid("failed to export arrow array");
     }
     paimon::RecordBatchBuilder builder(&c_array);
+    if (bucket) {
+        builder.SetBucket(*bucket);
+    }
     return AddContext(builder.Finish(), "build paimon record batch");
+}
+
+/// The bucket to write every source batch to: bucket 0 of a table with one fixed bucket, such as
+/// the primary-key tables BuildPkOptions() configures, and none for the bucket modes that assign
+/// it themselves, such as unaware (-1) and postpone (-2). Fixed-bucket tables with more buckets
+/// would need each row hashed to its bucket, which the benchmark does not do.
+Result<std::optional<int32_t>> GetSourceBatchBucket(
+    const std::map<std::string, std::string>& options) {
+    auto it = options.find(paimon::Options::BUCKET);
+    if (it == options.end()) {
+        return std::optional<int32_t>();
+    }
+    std::optional<int32_t> bucket_count = StringUtils::StringToValue<int32_t>(it->second);
+    if (!bucket_count) {
+        return Status::Invalid("invalid ", paimon::Options::BUCKET, ": ", it->second);
+    }
+    if (*bucket_count <= 0) {
+        return std::optional<int32_t>();
+    }
+    if (*bucket_count > 1) {
+        return Status::Invalid("the benchmark writes every source batch to one bucket, so ",
+                               paimon::Options::BUCKET, " must not exceed 1, got ", it->second);
+    }
+    return std::optional<int32_t>(0);
 }
 
 Status EnsureTable(const std::string& root_path, const std::string& db_name,
@@ -386,7 +435,8 @@ Status EnsureTable(const std::string& root_path, const std::string& db_name,
     return Status::OK();
 }
 
-Status WriteSourceDataToWriter(paimon::FileStoreWrite* writer, const SourceDataSpec& source_spec) {
+Status WriteSourceDataToWriter(paimon::FileStoreWrite* writer, const SourceDataSpec& source_spec,
+                               const std::optional<int32_t>& bucket) {
     if (source_spec.format != "parquet") {
         return Status::Invalid("unknown source format: ", source_spec.format);
     }
@@ -420,7 +470,7 @@ Status WriteSourceDataToWriter(paimon::FileStoreWrite* writer, const SourceDataS
 
         auto struct_array = BuildStructArrayFromRecordBatch(record_batch);
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::RecordBatch> batch,
-                               MakeRecordBatch(struct_array));
+                               MakeRecordBatch(struct_array, bucket));
         PAIMON_RETURN_NOT_OK(AddContext(writer->Write(std::move(batch)), "write batch"));
         written_rows += record_batch->num_rows();
     }
@@ -435,6 +485,7 @@ Status WriteSourceDataToWriter(paimon::FileStoreWrite* writer, const SourceDataS
 Status WriteAndCommit(const std::string& table_path,
                       const std::map<std::string, std::string>& options,
                       const SourceDataSpec& source_spec) {
+    PAIMON_ASSIGN_OR_RAISE(std::optional<int32_t> bucket, GetSourceBatchBucket(options));
     paimon::WriteContextBuilder write_builder(table_path, "benchmark-writer");
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<paimon::WriteContext> write_ctx,
@@ -443,7 +494,7 @@ Status WriteAndCommit(const std::string& table_path,
                            AddContext(paimon::FileStoreWrite::Create(std::move(write_ctx)),
                                       "create file store writer"));
 
-    PAIMON_RETURN_NOT_OK(WriteSourceDataToWriter(writer.get(), source_spec));
+    PAIMON_RETURN_NOT_OK(WriteSourceDataToWriter(writer.get(), source_spec, bucket));
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<paimon::CommitMessage>> messages,
                            AddContext(writer->PrepareCommit(), "prepare commit"));
 
@@ -622,7 +673,7 @@ bool TryPrepareSourceData(::benchmark::State& state, const SourceDataSpec& sourc
                           PreparedSourceData* prepared) {
     auto source_metadata = LoadSourceDataMetadata(source_spec);
     if (!source_metadata.ok()) {
-        SkipWithMessage(state, source_metadata.status().ToString());
+        FailWithError(state, source_metadata.status().ToString());
         return false;
     }
     prepared->schema = source_metadata.value().schema;
@@ -647,10 +698,19 @@ void PrintPaimonBenchmarkCliHelp() {
     PrintPaimonBenchmarkCliHelpImpl();
 }
 
+int64_t FailedBenchmarkRunCount() {
+    return FailedBenchmarkRuns().load();
+}
+
 void RunBMWrite(::benchmark::State& state) {
     const std::string file_format = GetConfiguredFileFormat();
     SourceDataSpec source_spec;
     if (!TryGetSourceSpec(state, &source_spec)) {
+        return;
+    }
+    // Checked before the source, so a format this build lacks fails even without one.
+    if (!BenchmarkHelpers::ValidateFileFormatOrFail(
+            state, file_format, IsFileFormatSupported(file_format), &FailWithError)) {
         return;
     }
     if (!BenchmarkHelpers::ValidateSourcePresenceOrSkip(
@@ -662,10 +722,6 @@ void RunBMWrite(::benchmark::State& state) {
                                                        &SkipWithMessage)) {
         return;
     }
-    if (!BenchmarkHelpers::ValidateFileFormatOrSkip(
-            state, file_format, IsFileFormatSupported(file_format), &SkipWithMessage)) {
-        return;
-    }
 
     auto options = BuildOptions(file_format);
     PreparedSourceData prepared;
@@ -674,7 +730,7 @@ void RunBMWrite(::benchmark::State& state) {
     }
     auto workspace = CreateBenchmarkWorkspace();
     if (!workspace.ok()) {
-        SkipWithMessage(state, workspace.status().ToString());
+        FailWithError(state, workspace.status().ToString());
         return;
     }
 
@@ -684,14 +740,14 @@ void RunBMWrite(::benchmark::State& state) {
         const Status ensure_status =
             EnsureTable(workspace.value()->Str(), db_name, table_name, options, prepared.schema);
         if (!ensure_status.ok()) {
-            SkipWithMessage(state, ensure_status.ToString());
+            FailWithError(state, ensure_status.ToString());
             return;
         }
         const std::string table_path = RequirePath(workspace.value()->Str(), db_name, table_name);
         std::cout << "[benchmark][write] output_table_path=" << table_path << std::endl;
         const Status write_status = WriteAndCommit(table_path, options, source_spec);
         if (!write_status.ok()) {
-            SkipWithMessage(state, write_status.ToString());
+            FailWithError(state, write_status.ToString());
             return;
         }
     }
@@ -707,8 +763,8 @@ void RunBMRead(::benchmark::State& state) {
     if (!TryGetSourceSpec(state, &source_spec)) {
         return;
     }
-    if (!BenchmarkHelpers::ValidateFileFormatOrSkip(
-            state, file_format, IsFileFormatSupported(file_format), &SkipWithMessage)) {
+    if (!BenchmarkHelpers::ValidateFileFormatOrFail(
+            state, file_format, IsFileFormatSupported(file_format), &FailWithError)) {
         return;
     }
 
@@ -723,7 +779,7 @@ void RunBMRead(::benchmark::State& state) {
         state, "read", source_table_path,
         [&]() { return ReadRows(source_table_path, options, prefetch_parallel_num); });
     if (!source_table_read_result.ok()) {
-        SkipWithMessage(state, source_table_read_result.status().ToString());
+        FailWithError(state, source_table_read_result.status().ToString());
         return;
     }
     if (source_table_read_result.value()) {
@@ -744,7 +800,7 @@ void RunBMRead(::benchmark::State& state) {
 
     auto shared_table = GetOrCreateSharedReadTable(file_format, source_spec);
     if (!shared_table.ok()) {
-        SkipWithMessage(state, shared_table.status().ToString());
+        FailWithError(state, shared_table.status().ToString());
         return;
     }
 
@@ -752,7 +808,7 @@ void RunBMRead(::benchmark::State& state) {
         return ReadRows(shared_table.value()->table_path, options, prefetch_parallel_num);
     });
     if (!rows_read.ok()) {
-        SkipWithMessage(state, rows_read.status().ToString());
+        FailWithError(state, rows_read.status().ToString());
         return;
     }
 
@@ -765,6 +821,11 @@ void RunBMPkWrite(::benchmark::State& state) {
     if (!TryGetSourceSpec(state, &source_spec)) {
         return;
     }
+    // Checked before the source, so a format this build lacks fails even without one.
+    if (!BenchmarkHelpers::ValidateFileFormatOrFail(
+            state, file_format, IsFileFormatSupported(file_format), &FailWithError)) {
+        return;
+    }
     if (!BenchmarkHelpers::ValidateSourcePresenceOrSkip(
             state, source_spec.path, "--paimon_source_data_file is required", &SkipWithMessage)) {
         return;
@@ -772,10 +833,6 @@ void RunBMPkWrite(::benchmark::State& state) {
     if (!BenchmarkHelpers::ValidateSourceSupportOrSkip(state, source_spec.format,
                                                        SupportsSourceDataMode(source_spec.format),
                                                        &SkipWithMessage)) {
-        return;
-    }
-    if (!BenchmarkHelpers::ValidateFileFormatOrSkip(
-            state, file_format, IsFileFormatSupported(file_format), &SkipWithMessage)) {
         return;
     }
     const std::vector<std::string>& pk_columns = GetPkColumns();
@@ -791,7 +848,7 @@ void RunBMPkWrite(::benchmark::State& state) {
     }
     auto workspace = CreateBenchmarkWorkspace();
     if (!workspace.ok()) {
-        SkipWithMessage(state, workspace.status().ToString());
+        FailWithError(state, workspace.status().ToString());
         return;
     }
 
@@ -802,14 +859,14 @@ void RunBMPkWrite(::benchmark::State& state) {
             EnsureTable(workspace.value()->Str(), db_name, table_name, options, prepared.schema,
                         /*primary_keys=*/pk_columns);
         if (!ensure_status.ok()) {
-            SkipWithMessage(state, ensure_status.ToString());
+            FailWithError(state, ensure_status.ToString());
             return;
         }
         const std::string table_path = RequirePath(workspace.value()->Str(), db_name, table_name);
         std::cout << "[benchmark][pk-write] output_table_path=" << table_path << std::endl;
         const Status write_status = WriteAndCommit(table_path, options, source_spec);
         if (!write_status.ok()) {
-            SkipWithMessage(state, write_status.ToString());
+            FailWithError(state, write_status.ToString());
             return;
         }
     }
@@ -825,8 +882,8 @@ void RunBMMorRead(::benchmark::State& state) {
     if (!TryGetSourceSpec(state, &source_spec)) {
         return;
     }
-    if (!BenchmarkHelpers::ValidateFileFormatOrSkip(
-            state, file_format, IsFileFormatSupported(file_format), &SkipWithMessage)) {
+    if (!BenchmarkHelpers::ValidateFileFormatOrFail(
+            state, file_format, IsFileFormatSupported(file_format), &FailWithError)) {
         return;
     }
     if (!BenchmarkHelpers::ValidatePrefetchParallelOrSkip(state, prefetch_parallel_num,
@@ -840,7 +897,7 @@ void RunBMMorRead(::benchmark::State& state) {
             return ReadRows(source_table_path, source_table_read_options, prefetch_parallel_num);
         });
     if (!source_table_read_result.ok()) {
-        SkipWithMessage(state, source_table_read_result.status().ToString());
+        FailWithError(state, source_table_read_result.status().ToString());
         return;
     }
     if (source_table_read_result.value()) {
@@ -866,7 +923,7 @@ void RunBMMorRead(::benchmark::State& state) {
     auto options = BuildPkOptions(file_format);
     auto shared_table = GetOrCreateSharedMorReadTable(file_format, source_spec);
     if (!shared_table.ok()) {
-        SkipWithMessage(state, shared_table.status().ToString());
+        FailWithError(state, shared_table.status().ToString());
         return;
     }
 
@@ -874,7 +931,7 @@ void RunBMMorRead(::benchmark::State& state) {
         return ReadRows(shared_table.value()->table_path, options, prefetch_parallel_num);
     });
     if (!rows_read.ok()) {
-        SkipWithMessage(state, rows_read.status().ToString());
+        FailWithError(state, rows_read.status().ToString());
         return;
     }
     state.SetItemsProcessed(state.iterations() * rows_read.value());

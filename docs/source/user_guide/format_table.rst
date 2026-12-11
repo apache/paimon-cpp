@@ -27,7 +27,7 @@ A format table is a directory that holds multiple files of the same format. It c
 snapshots and no manifests: the files in the directory are the table, so reading it lists
 directories and writing to it adds files. A table is a format table when its ``type`` option is
 ``format-table``; ``file.format`` then names the format of every file in it, which here is
-``parquet`` or ``orc``.
+``parquet``, ``orc`` or, when built with ``-DPAIMON_ENABLE_NIMBLE=ON``, ``nimble``.
 
 A partitioned format table uses the standard Hive directory layout, and its partitions are
 discovered from that layout rather than from metadata. By default a partition directory is named
@@ -159,9 +159,9 @@ Some settings are not refused because they describe machinery the format path ne
 refusing them would refuse the defaults: ``EnableMultiThreadRowToBatch()`` on a read, a write's
 temporary directory and spill configuration, and ``WithIgnoreNumBucketCheck()`` and
 ``WithIgnorePreviousFiles()`` on a write. They have no effect here: a format read hands out the
-batches parquet or orc already produced rather than assembling them from rows, a format write
-buffers in memory and never spills, and a table with no buckets has no bucket count to check and
-no previous files to read back.
+batches parquet, orc or nimble already produced rather than assembling them from rows, a format
+write buffers in memory and never spills, and a table with no buckets has no bucket count to check
+and no previous files to read back.
 
 A write is two-phase, since a directory has no metadata to switch atomically: a file is written
 into a ``_temporary`` directory beside where it will end up, under a hidden name of its own, and
@@ -191,8 +191,8 @@ same directory race, since an overwrite clears what is committed there before pu
 A ``FormatTableScan`` may be shared, since planning leaves it as it was.
 
 ``TableRead::CreateCountReader()`` is not implemented for a format table, so counting its rows
-means reading them. That is a gap here rather than something the layout forces: ``parquet`` and
-``orc`` both record a row count in their own footer.
+means reading them. That is a gap here rather than something the layout forces: ``parquet``,
+``orc`` and ``nimble`` all record a row count in their own footer.
 
 A writer starts a new file once the one it is filling reaches ``target-file-row-num`` rows or
 ``target-file-size`` bytes. Both are checked between batches rather than between rows, because a
@@ -296,17 +296,17 @@ follow Java Paimon's. What this implementation covers is nonetheless a subset of
 format table does; it does not yet support:
 
 * the ``csv``, ``json``, ``text``, ``lance``, ``mosaic`` and ``vortex`` file formats, leaving
-  ``parquet`` and ``orc``. The first three are line-delimited text in Java, which shares one
-  line-reading layer between them; this library has no text file format at all, so the first of
-  them to be added has to bring that layer with it. ``lance``, ``mosaic`` and ``vortex`` are
-  neither: each has a reader and a writer of its own, which this library builds under
+  ``parquet``, ``orc`` and ``nimble``. The first three are line-delimited text in Java, which
+  shares one line-reading layer between them; this library has no text file format at all, so
+  the first of them to be added has to bring that layer with it. ``lance``, ``mosaic`` and
+  ``vortex`` are neither: each has a reader and a writer of its own, which this library builds under
   ``PAIMON_ENABLE_LANCE``, ``PAIMON_ENABLE_MOSAIC`` and ``PAIMON_ENABLE_VORTEX`` respectively, but
   a format table does not reach them yet;
 * cutting one large data file into byte ranges so that several readers share it. Java does this
   for an uncompressed ``csv`` or ``json`` file written with the default line delimiter, and for no
-  other format - not for ``text`` or ``mosaic`` either; ``parquet`` and ``orc`` each record where
-  their own row groups and stripes begin, and a reader handed a byte range of one would have to
-  find that out for itself;
+  other format - not for ``text`` or ``mosaic`` either; ``parquet``, ``orc`` and ``nimble`` each
+  record where their own row groups and stripes begin, and a reader handed a byte range of one
+  would have to find that out for itself;
 * ``metastore.partitioned-table``, which moves partition visibility into the catalog, and the
   Hive partition sync that goes with it;
 * partition filters beyond equality on partition values, where Java accepts a full predicate. The
@@ -324,9 +324,11 @@ format table does; it does not yet support:
   ``TIMESTAMP`` of another unit is the one difference the read carries, and how far depends on
   the format: an orc file records no unit at all - a value is a seconds-plus-nanoseconds pair,
   built at whatever precision the read asks for - so any unit is read as the table declares it,
-  while a parquet file records the unit its values are in and only ``MILLI`` under a ``SECOND``
-  column is rescaled, the pair parquet's own round trip needs, every other being refused rather
-  than relabelled;
+  and so is a nimble file, whose values are microseconds plus nanoseconds that the reader decodes
+  in the table's unit, flooring a coarser one (a file written without an Arrow schema reports
+  ``NANO``), while a parquet file records the unit its values are in and only ``MILLI`` under a
+  ``SECOND`` column is rescaled, the pair parquet's own round trip needs, every other being
+  refused rather than relabelled;
 * ``FileStoreCommit::TruncateTable()``, which Java implements for a format table by deleting its
   data files while leaving the partition directories in place, and
   ``FileStoreCommit::DropPartition()``, which would remove a partition directory outright. An
