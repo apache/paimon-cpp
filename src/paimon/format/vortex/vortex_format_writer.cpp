@@ -148,14 +148,12 @@ Result<std::shared_ptr<arrow::ArrayData>> NormalizeVectorNullElements(
 VortexFormatWriter::VortexFormatWriter(std::shared_ptr<OutputStream> output,
                                        std::shared_ptr<arrow::Schema> schema, VxSessionPtr session,
                                        std::shared_ptr<VortexOutputContext> output_context,
-                                       vx_callback_sink* sink,
                                        std::shared_ptr<arrow::MemoryPool> arrow_pool)
     : output_(std::move(output)),
       schema_(std::move(schema)),
       arrow_pool_(std::move(arrow_pool)),
       session_(std::move(session)),
       output_context_(std::move(output_context)),
-      sink_(sink),
       metrics_(std::make_shared<MetricsImpl>()) {}
 
 Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
@@ -182,14 +180,15 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     // vx_dtype_from_arrow_schema consumes ffi_schema on both success and failure.
     VxDtypePtr dtype(vx_dtype_from_arrow_schema(session.get(), &ffi_schema, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("convert Arrow schema to Vortex dtype", error));
-    auto output_context = std::make_shared<VortexOutputContext>(output);
-    vx_callback_sink* sink =
-        vx_callback_sink_open(session.get(), VortexOutputContext::MakeCallbacks(output_context),
-                              dtype.get(), worker_threads, &error);
+    auto writer = std::unique_ptr<VortexFormatWriter>(
+        new VortexFormatWriter(output, write_schema, std::move(session),
+                               std::make_shared<VortexOutputContext>(output), arrow_pool));
+    writer->sink_ = vx_callback_sink_open(
+        writer->session_.get(), VortexOutputContext::MakeCallbacks(writer->output_context_),
+        dtype.get(), worker_threads, &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
-                                             output_context->GetCallbackStatus()));
-    return std::unique_ptr<VortexFormatWriter>(new VortexFormatWriter(
-        output, write_schema, std::move(session), std::move(output_context), sink, arrow_pool));
+                                             writer->output_context_->GetCallbackStatus()));
+    return writer;
 }
 
 VortexFormatWriter::~VortexFormatWriter() {
