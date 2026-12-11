@@ -44,7 +44,7 @@ class FileIndexFormatUtils {
     ~FileIndexFormatUtils() = delete;
 
     static int32_t PayloadPadding(int64_t position, int32_t alignment) {
-        int32_t remainder = static_cast<int32_t>(position % alignment);
+        auto remainder = static_cast<int32_t>(position % alignment);
         return remainder == 0 ? 0 : alignment - remainder;
     }
 
