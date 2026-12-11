@@ -323,12 +323,10 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
                 "Precise real-time evaluation does not support primary-key tables");
         }
     }
-    if (context->HasVectorOrFullTextSearch()) {
-        const std::string& search_field = context->GetVectorSearch()
-                                              ? context->GetVectorSearch()->field_name
-                                              : context->GetFullTextSearch()->field_name;
-        PAIMON_ASSIGN_OR_RAISE([[maybe_unused]] DataField field,
-                               table_schema->GetField(search_field));
+    if (const auto& vector_search = context->GetVectorSearch()) {
+        PAIMON_RETURN_NOT_OK(table_schema->GetField(vector_search->field_name));
+    } else if (const auto& full_text_search = context->GetFullTextSearch()) {
+        PAIMON_RETURN_NOT_OK(table_schema->GetField(full_text_search->field_name));
     }
     // prepare read schema
     // Priority: projected_arrow_schema > read_field_ids > read_field_names
