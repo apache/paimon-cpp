@@ -158,9 +158,87 @@ TEST(S3ObjectStoreClientTest, TestCustomEndpointAddressing) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> https_client,
                          MakeS3ObjectStoreClient(https_options, http));
     ASSERT_OK(https_client->HeadObject({"bucket", "file"}));
-    ASSERT_EQ(http->request_.url, "https://s3.example.com/bucket/file");
+    ASSERT_EQ(http->request_.url, "https://bucket.s3.example.com/file");
+    ASSERT_EQ(http->request_.headers["host"], "bucket.s3.example.com");
+    const std::string* authorization = FindHeader(http->request_.headers, "authorization");
+    ASSERT_NE(authorization, nullptr);
+    ASSERT_NE(authorization->find("SignedHeaders=host;"), std::string::npos);
     ASSERT_OK(https_client->HeadObject({"paimon.prod.data", "file"}));
     ASSERT_EQ(http->request_.url, "https://s3.example.com/paimon.prod.data/file");
+    ASSERT_EQ(http->request_.headers["host"], "s3.example.com");
+
+    auto default_https_options = StaticOptions();
+    default_https_options[kS3EndpointOption] = "s3.example.com:8443";
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> default_https_client,
+                         MakeS3ObjectStoreClient(default_https_options, http));
+    ASSERT_OK(default_https_client->HeadObject({"bucket", "file"}));
+    ASSERT_EQ(http->request_.url, "https://bucket.s3.example.com:8443/file");
+    ASSERT_EQ(http->request_.headers["host"], "bucket.s3.example.com:8443");
+
+    std::map<std::string, std::string> alias_options{{"fs.s3a.access.key", "access"},
+                                                     {"fs.s3a.secret.key", "secret"},
+                                                     {"fs.s3a.region", "ap-northeast-2"},
+                                                     {"fs.s3a.endpoint", "https://s3.example.com"},
+                                                     {"fs.s3a.path.style.access", "false"}};
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> alias_client,
+                         MakeS3ObjectStoreClient(alias_options, http));
+    ASSERT_OK(alias_client->HeadObject({"bucket", "file"}));
+    ASSERT_EQ(http->request_.url, "https://bucket.s3.example.com/file");
+    ASSERT_EQ(http->request_.headers["host"], "bucket.s3.example.com");
+
+    auto https_path_style_options = StaticOptions();
+    https_path_style_options[kS3EndpointOption] = "https://s3.example.com";
+    https_path_style_options[kS3PathStyleAccessOption] = "true";
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> https_path_style_client,
+                         MakeS3ObjectStoreClient(https_path_style_options, http));
+    ASSERT_OK(https_path_style_client->HeadObject({"bucket", "file"}));
+    ASSERT_EQ(http->request_.url, "https://s3.example.com/bucket/file");
+    ASSERT_EQ(http->request_.headers["host"], "s3.example.com");
+
+    auto https_ip_options = StaticOptions();
+    https_ip_options[kS3EndpointOption] = "https://127.0.0.1:9000";
+    https_ip_options[kS3PathStyleAccessOption] = "false";
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> https_ip_client,
+                         MakeS3ObjectStoreClient(https_ip_options, http));
+    ASSERT_OK(https_ip_client->HeadObject({"bucket", "file"}));
+    ASSERT_EQ(http->request_.url, "https://127.0.0.1:9000/bucket/file");
+    ASSERT_EQ(http->request_.headers["host"], "127.0.0.1:9000");
+
+    auto https_ipv6_options = StaticOptions();
+    https_ipv6_options[kS3EndpointOption] = "https://[::1]:9000";
+    https_ipv6_options[kS3PathStyleAccessOption] = "false";
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> https_ipv6_client,
+                         MakeS3ObjectStoreClient(https_ipv6_options, http));
+    ASSERT_OK(https_ipv6_client->HeadObject({"bucket", "file"}));
+    ASSERT_EQ(http->request_.url, "https://[::1]:9000/bucket/file");
+    ASSERT_EQ(http->request_.headers["host"], "[::1]:9000");
+
+    auto cos_options = StaticOptions();
+    cos_options.erase(kS3SessionTokenOption);
+    cos_options[kS3RegionOption] = "ap-beijing";
+    cos_options[kS3EndpointOption] = "https://cos.ap-beijing.myqcloud.com";
+    cos_options[kS3PathStyleAccessOption] = "false";
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ObjectStoreClient> cos_client,
+                         MakeS3ObjectStoreClient(cos_options, http));
+    ASSERT_OK(cos_client->HeadObject({"examplebucket-1250000000", "data/file.parquet"}));
+    ASSERT_EQ(http->request_.url,
+              "https://examplebucket-1250000000.cos.ap-beijing.myqcloud.com/data/file.parquet");
+    ASSERT_EQ(http->request_.headers["host"],
+              "examplebucket-1250000000.cos.ap-beijing.myqcloud.com");
+    authorization = FindHeader(http->request_.headers, "authorization");
+    ASSERT_NE(authorization, nullptr);
+    ASSERT_NE(authorization->find("/ap-beijing/s3/aws4_request"), std::string::npos);
+    ASSERT_NE(authorization->find("SignedHeaders=host;"), std::string::npos);
+    ASSERT_EQ(FindHeader(http->request_.headers, "x-amz-security-token"), nullptr);
+
+    http->body_ = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+    ASSERT_OK(cos_client->ListObjects({"examplebucket-1250000000", "data/"}, "", 0));
+    http->body_.clear();
+    ASSERT_TRUE(StringUtils::StartsWith(
+        http->request_.url,
+        "https://examplebucket-1250000000.cos.ap-beijing.myqcloud.com/?list-type=2"));
+    ASSERT_EQ(http->request_.headers["host"],
+              "examplebucket-1250000000.cos.ap-beijing.myqcloud.com");
 
     auto http_options = StaticOptions();
     http_options[kS3EndpointOption] = "http://s3.example.com";
