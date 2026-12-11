@@ -500,7 +500,7 @@ Result<Endpoint> ParseEndpoint(std::string endpoint) {
     }
     ScopeGuard free_path([path] { curl_free(path); });
     std::string authority = *host;
-    if (authority.find(':') != std::string::npos) {
+    if (authority.find(':') != std::string::npos && authority.front() != '[') {
         authority = "[" + authority + "]";
     }
     if (port) {
@@ -805,12 +805,14 @@ class S3ObjectStoreClient : public ObjectStoreClient,
         if (request_path.empty() || request_path.back() != '/') {
             request_path += '/';
         }
+        // Dotted bucket names stay on path-style over HTTPS because a `*.<host>` wildcard TLS
+        // certificate does not cover multi-label bucket subdomains.
         bool use_path_style =
             path_style_ ||
             (use_default_endpoint_
                  ? !IsVirtualHostableS3Bucket(object.bucket, false)
-                 : endpoint_.scheme != "http" || IsIpAddressAuthority(endpoint_.authority) ||
-                       !IsVirtualHostableS3Bucket(object.bucket, true));
+                 : IsIpAddressAuthority(endpoint_.authority) ||
+                       !IsVirtualHostableS3Bucket(object.bucket, endpoint_.scheme == "http"));
         if (use_path_style) {
             request_path += UrlUtils::PercentEncode(object.bucket) + "/";
         } else {
