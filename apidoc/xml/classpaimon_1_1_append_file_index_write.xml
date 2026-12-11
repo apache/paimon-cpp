@@ -1,0 +1,130 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_append_file_index_write" kind="class" language="C++" prot="public">
+    <compoundname>paimon::AppendFileIndexWrite</compoundname>
+    <includes refid="append__file__index__write_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_append_file_index_write_1a74ae8286463499878c3851c4c0c2f0e2" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::AppendFileIndexWrite::AppendFileIndexWrite</definition>
+        <argsstring>()=delete</argsstring>
+        <name>AppendFileIndexWrite</name>
+        <qualifiedname>paimon::AppendFileIndexWrite::AppendFileIndexWrite</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="56" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_append_file_index_write_1a558b556b2642d9368d78e719662995d0" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::AppendFileIndexWrite::~AppendFileIndexWrite</definition>
+        <argsstring>()=delete</argsstring>
+        <name>~AppendFileIndexWrite</name>
+        <qualifiedname>paimon::AppendFileIndexWrite::~AppendFileIndexWrite</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="57" column="5"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_append_file_index_write_1a9044bdaa90343291aae329904a4d3020" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::vector&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_commit_message" kindref="compound">CommitMessage</ref> &gt; &gt; &gt;</type>
+        <definition>static Result&lt; std::vector&lt; std::shared_ptr&lt; CommitMessage &gt; &gt; &gt; paimon::AppendFileIndexWrite::AttachIndexes</definition>
+        <argsstring>(const std::string &amp;table_path, const std::string &amp;branch, const std::map&lt; std::string, std::string &gt; &amp;options, const std::vector&lt; std::shared_ptr&lt; CommitMessage &gt; &gt; &amp;messages, const std::vector&lt; DataFileIndexInput &gt; &amp;files, const std::shared_ptr&lt; FileSystem &gt; &amp;file_system, const std::shared_ptr&lt; MemoryPool &gt; &amp;pool)</argsstring>
+        <name>AttachIndexes</name>
+        <qualifiedname>paimon::AppendFileIndexWrite::AttachIndexes</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>table_path</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>branch</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_commit_message" kindref="compound">CommitMessage</ref> &gt; &gt; &amp;</type>
+          <declname>messages</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="structpaimon_1_1_data_file_index_input" kindref="compound">DataFileIndexInput</ref> &gt; &amp;</type>
+          <declname>files</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_file_system" kindref="compound">FileSystem</ref> &gt; &amp;</type>
+          <declname>file_system</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_memory_pool" kindref="compound">MemoryPool</ref> &gt; &amp;</type>
+          <declname>pool</declname>
+        </param>
+        <briefdescription>
+<para>Writes one external container per file, preserving indexes except supplied field/type pairs. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Ignores the embedding threshold; preserves other extra files and historical index files. Reuses existing targets without reading or writing index payloads; still prepares messages. Otherwise publishes UUID temporary files via Rename. If the target appears meanwhile, reuses it and cleans up the temporary file best-effort. Existing contents are not validated. Concurrent publication requires atomic rename without overwrite from the file system. Payloads must use physical row positions, including DV-deleted rows. Do not use input streams concurrently. Null file system or pool uses the corresponding default.</para>
+<para><parameterlist kind="param"><parameteritem>
+<parameternamelist>
+<parametername>branch</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Target branch; empty selects main. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>options</parametername>
+</parameternamelist>
+<parameterdescription>
+<para><ref refid="classpaimon_1_1_table" kindref="compound">Table</ref> option overrides; bucket count cannot change. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>messages</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Pending messages from the same table and branch; no snapshot is required. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>files</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Unique names of NewFiles or CompactAfter files and field/type pairs. Empty index lists leave the corresponding files unchanged. </para>
+</parameterdescription>
+</parameteritem>
+</parameterlist>
+<simplesect kind="return"><para>Messages in input order with updated file metadata; inputs are not modified. Commit the returned messages instead of the originals. Other increments are preserved. New index files are cleaned up best-effort on failure; callers handle commit recovery. </para>
+</simplesect>
+</para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="76" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Attaches file indexes to pending commits for fixed-bucket append tables. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="54" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="54" bodyend="82"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_append_file_index_write_1a74ae8286463499878c3851c4c0c2f0e2" prot="public" virt="non-virtual"><scope>paimon::AppendFileIndexWrite</scope><name>AppendFileIndexWrite</name></member>
+      <member refid="classpaimon_1_1_append_file_index_write_1a9044bdaa90343291aae329904a4d3020" prot="public" virt="non-virtual"><scope>paimon::AppendFileIndexWrite</scope><name>AttachIndexes</name></member>
+      <member refid="classpaimon_1_1_append_file_index_write_1a558b556b2642d9368d78e719662995d0" prot="public" virt="non-virtual"><scope>paimon::AppendFileIndexWrite</scope><name>~AppendFileIndexWrite</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

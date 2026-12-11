@@ -1,0 +1,15 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="dir_2a4806b04b6cf0f18bfcb652b8685af3" kind="dir">
+    <compoundname>/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index</compoundname>
+    <innerfile refid="bitmap__result_8h">bitmap_result.h</innerfile>
+    <innerfile refid="index__reader__capabilities_8h">index_reader_capabilities.h</innerfile>
+    <innerfile refid="index__result_8h">index_result.h</innerfile>
+    <innerfile refid="scored__index__result_8h">scored_index_result.h</innerfile>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/"/>
+  </compounddef>
+</doxygen>

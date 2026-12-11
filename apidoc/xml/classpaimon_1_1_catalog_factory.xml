@@ -1,0 +1,172 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_catalog_factory" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::CatalogFactory</compoundname>
+    <basecompoundref refid="classpaimon_1_1_factory" prot="public" virt="non-virtual">paimon::Factory</basecompoundref>
+    <includes refid="catalog__factory_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/catalog/catalog_factory.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_catalog_factory_1a594f900ddc5996200107f83b7fd13dd6" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::CatalogFactory::~CatalogFactory</definition>
+        <argsstring>() override=default</argsstring>
+        <name>~CatalogFactory</name>
+        <qualifiedname>paimon::CatalogFactory::~CatalogFactory</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/catalog/catalog_factory.h" line="46" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_catalog_factory_1ad1d71912e5aa011c8c95b314406c09c9" prot="public" static="no" const="yes" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_catalog" kindref="compound">Catalog</ref> &gt; &gt;</type>
+        <definition>virtual Result&lt; std::unique_ptr&lt; Catalog &gt; &gt; paimon::CatalogFactory::Create</definition>
+        <argsstring>(const std::string &amp;root_path, const std::map&lt; std::string, std::string &gt; &amp;options, const std::shared_ptr&lt; FileSystem &gt; &amp;file_system, const std::map&lt; std::string, std::string &gt; &amp;fs_scheme_to_identifier_map) const =0</argsstring>
+        <name>Create</name>
+        <qualifiedname>paimon::CatalogFactory::Create</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>root_path</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_file_system" kindref="compound">FileSystem</ref> &gt; &amp;</type>
+          <declname>file_system</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>fs_scheme_to_identifier_map</declname>
+        </param>
+        <briefdescription>
+<para>Creates a <computeroutput><ref refid="classpaimon_1_1_catalog" kindref="compound">Catalog</ref></computeroutput> instance from the configuration options and optional file system. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><parameterlist kind="param"><parameteritem>
+<parameternamelist>
+<parametername>root_path</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Path to the root directory where the catalog is located, or catalog warehouse/instance identifier. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>options</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Configuration options for catalog initialization. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>file_system</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Optional caller-supplied file system for file operations. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>fs_scheme_to_identifier_map</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Maps a URI scheme (like &quot;oss&quot;) to the registered file system identifier that serves it when <computeroutput>file_system</computeroutput> is nullptr. </para>
+</parameterdescription>
+</parameteritem>
+</parameterlist>
+<simplesect kind="return"><para>A result containing a unique pointer to a <computeroutput><ref refid="classpaimon_1_1_catalog" kindref="compound">Catalog</ref></computeroutput> instance, or an error status. </para>
+</simplesect>
+</para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/catalog/catalog_factory.h" line="57" column="20"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_catalog_factory_1a4a05a126fdc44359e545288880ba730f" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_catalog" kindref="compound">Catalog</ref> &gt; &gt;</type>
+        <definition>static Result&lt; std::unique_ptr&lt; Catalog &gt; &gt; paimon::CatalogFactory::Get</definition>
+        <argsstring>(const std::string &amp;identifier, const std::string &amp;root_path, const std::map&lt; std::string, std::string &gt; &amp;options, const std::shared_ptr&lt; FileSystem &gt; &amp;file_system, const std::map&lt; std::string, std::string &gt; &amp;fs_scheme_to_identifier_map)</argsstring>
+        <name>Get</name>
+        <qualifiedname>paimon::CatalogFactory::Get</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>identifier</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>root_path</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_file_system" kindref="compound">FileSystem</ref> &gt; &amp;</type>
+          <declname>file_system</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>fs_scheme_to_identifier_map</declname>
+        </param>
+        <briefdescription>
+<para>Gets a <computeroutput><ref refid="classpaimon_1_1_catalog" kindref="compound">Catalog</ref></computeroutput> instance using the factory registered under <computeroutput>identifier</computeroutput>. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><simplesect kind="pre"><para><ref refid="classpaimon_1_1_factory" kindref="compound">Factory</ref> is already registered. </para>
+</simplesect>
+</para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/catalog/catalog_factory.h" line="64" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>A factory for creating <computeroutput><ref refid="classpaimon_1_1_catalog" kindref="compound">Catalog</ref></computeroutput> instances. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>Register an implementation with <computeroutput>REGISTER_PAIMON_FACTORY</computeroutput> so <computeroutput><ref refid="classpaimon_1_1_catalog_1a8989b884c2c94c2d9a3f8a784102208a" kindref="member">Catalog::Create</ref></computeroutput> can resolve a custom <computeroutput><ref refid="structpaimon_1_1_catalog_options_1a2c48c106d87c6d1262c1d3e3cd6827b6" kindref="member">CatalogOptions::METASTORE</ref></computeroutput> identifier through <computeroutput><ref refid="classpaimon_1_1_factory_creator" kindref="compound">FactoryCreator</ref></computeroutput>. <computeroutput><ref refid="classpaimon_1_1_catalog_1a8989b884c2c94c2d9a3f8a784102208a" kindref="member">Catalog::Create</ref></computeroutput> lowercases <computeroutput><ref refid="structpaimon_1_1_catalog_options_1a2c48c106d87c6d1262c1d3e3cd6827b6" kindref="member">CatalogOptions::METASTORE</ref></computeroutput> before lookup, so custom factories should register lowercase identifiers.</para>
+<para><simplesect kind="note"><para>All factories share one identifier space, so avoid colliding with built-in catalog, file system, format, or index identifiers such as <computeroutput>&quot;filesystem&quot;</computeroutput>, <computeroutput>&quot;rest&quot;</computeroutput>, <computeroutput>&quot;local&quot;</computeroutput>, <computeroutput>&quot;oss&quot;</computeroutput>, <computeroutput>&quot;s3&quot;</computeroutput>, or <computeroutput>&quot;parquet&quot;</computeroutput>. </para>
+</simplesect>
+</para>
+    </detaileddescription>
+    <inheritancegraph>
+      <node id="1">
+        <label>paimon::CatalogFactory</label>
+        <link refid="classpaimon_1_1_catalog_factory"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::Factory</label>
+        <link refid="classpaimon_1_1_factory"/>
+      </node>
+    </inheritancegraph>
+    <collaborationgraph>
+      <node id="1">
+        <label>paimon::CatalogFactory</label>
+        <link refid="classpaimon_1_1_catalog_factory"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::Factory</label>
+        <link refid="classpaimon_1_1_factory"/>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/catalog/catalog_factory.h" line="44" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/catalog/catalog_factory.h" bodystart="44" bodyend="69"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_catalog_factory_1ad1d71912e5aa011c8c95b314406c09c9" prot="public" virt="pure-virtual"><scope>paimon::CatalogFactory</scope><name>Create</name></member>
+      <member refid="classpaimon_1_1_catalog_factory_1a4a05a126fdc44359e545288880ba730f" prot="public" virt="non-virtual"><scope>paimon::CatalogFactory</scope><name>Get</name></member>
+      <member refid="classpaimon_1_1_factory_1ac808cd0782a47c534bc16b3b5e3b0edd" prot="public" virt="pure-virtual"><scope>paimon::CatalogFactory</scope><name>Identifier</name></member>
+      <member refid="classpaimon_1_1_catalog_factory_1a594f900ddc5996200107f83b7fd13dd6" prot="public" virt="non-virtual"><scope>paimon::CatalogFactory</scope><name>~CatalogFactory</name></member>
+      <member refid="classpaimon_1_1_factory_1a9dd9931db9fb33c829b1401d2b2b80ad" prot="public" virt="virtual"><scope>paimon::CatalogFactory</scope><name>~Factory</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

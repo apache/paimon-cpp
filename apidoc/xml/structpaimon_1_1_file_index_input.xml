@@ -1,0 +1,67 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_file_index_input" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::FileIndexInput</compoundname>
+    <includes refid="append__file__index__write_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_file_index_input_1a06cda6bffa39fb7ea68cb38ebe08e557" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::FileIndexInput::field_name</definition>
+        <argsstring></argsstring>
+        <name>field_name</name>
+        <qualifiedname>paimon::FileIndexInput::field_name</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="39" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="39" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_file_index_input_1a6e53d04c8d59f7cb62cc1b40cf24c408" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::FileIndexInput::index_type</definition>
+        <argsstring></argsstring>
+        <name>index_type</name>
+        <qualifiedname>paimon::FileIndexInput::index_type</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="40" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="40" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_file_index_input_1ab987d068a9da54bc00f3027860286bc8" prot="public" static="no" mutable="no">
+        <type>std::shared_ptr&lt; <ref refid="classpaimon_1_1_input_stream" kindref="compound">InputStream</ref> &gt;</type>
+        <definition>std::shared_ptr&lt;InputStream&gt; paimon::FileIndexInput::input</definition>
+        <argsstring></argsstring>
+        <name>input</name>
+        <qualifiedname>paimon::FileIndexInput::input</qualifiedname>
+        <briefdescription>
+<para>Raw payload read from [0, Length()); nullptr denotes an empty index. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Non-null inputs must be nonempty. Borrowed synchronously, never closed or retained. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="43" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="43" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Serialized index payload using the data file&apos;s original field name. </para>
+    </briefdescription>
+    <detaileddescription>
+<para><simplesect kind="note"><para>IMPORTANT: Callers must ensure fields and payloads match the file&apos;s original schema. This is not validated. </para>
+</simplesect>
+</para>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" line="38" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/append/append_file_index_write.h" bodystart="38" bodyend="44"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_file_index_input_1a06cda6bffa39fb7ea68cb38ebe08e557" prot="public" virt="non-virtual"><scope>paimon::FileIndexInput</scope><name>field_name</name></member>
+      <member refid="structpaimon_1_1_file_index_input_1a6e53d04c8d59f7cb62cc1b40cf24c408" prot="public" virt="non-virtual"><scope>paimon::FileIndexInput</scope><name>index_type</name></member>
+      <member refid="structpaimon_1_1_file_index_input_1ab987d068a9da54bc00f3027860286bc8" prot="public" virt="non-virtual"><scope>paimon::FileIndexInput</scope><name>input</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

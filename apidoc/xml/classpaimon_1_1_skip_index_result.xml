@@ -1,0 +1,151 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_skip_index_result" kind="class" language="C++" prot="public">
+    <compoundname>paimon::SkipIndexResult</compoundname>
+    <basecompoundref refid="classpaimon_1_1_index_result" prot="public" virt="non-virtual">paimon::IndexResult&lt; Bitmap &gt;</basecompoundref>
+    <includes refid="index__result_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h</includes>
+    <templateparamlist>
+      <param>
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">typename</ref> <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref></type>
+      </param>
+    </templateparamlist>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_skip_index_result_1af0d6d2fb963b0039e8a1b35c0a659807" prot="public" static="no" const="no" explicit="no" inline="yes" virt="non-virtual">
+        <type></type>
+        <definition>paimon::SkipIndexResult&lt; Bitmap &gt;::SkipIndexResult</definition>
+        <argsstring>()</argsstring>
+        <name>SkipIndexResult</name>
+        <qualifiedname>paimon::SkipIndexResult::SkipIndexResult</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" line="80" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" bodystart="80" bodyend="80"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_skip_index_result_1acaace78524317e6b2c4a2ba8570a8fe8" prot="public" static="no" const="yes" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref> &gt;</type>
+        <definition>Result&lt; bool &gt; paimon::SkipIndexResult&lt; Bitmap &gt;::IsRemain</definition>
+        <argsstring>() const override</argsstring>
+        <name>IsRemain</name>
+        <qualifiedname>paimon::SkipIndexResult::IsRemain</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1a070225e70bdc7e47661aeb7ab9bf51c9">IsRemain</reimplements>
+        <briefdescription>
+<para>Whether the result retains candidates. This alone does not establish exactness. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" line="82" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_skip_index_result_1ac0a109e8bdb2d7a55845b6ef1c18f859" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &gt;</type>
+        <definition>Result&lt; std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &gt; paimon::SkipIndexResult&lt; Bitmap &gt;::And</definition>
+        <argsstring>(const std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &amp;other) override</argsstring>
+        <name>And</name>
+        <qualifiedname>paimon::SkipIndexResult::And</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1acf327d6953de03740f22822fbe5907aa">And</reimplements>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &amp;</type>
+          <declname>other</declname>
+        </param>
+        <briefdescription>
+<para>Combine different predicates over the same source, view and candidate scope. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" line="83" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_skip_index_result_1ae24639e33d8df4be5e844d3fb2eba2b8" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &gt;</type>
+        <definition>Result&lt; std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &gt; paimon::SkipIndexResult&lt; Bitmap &gt;::Or</definition>
+        <argsstring>(const std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &amp;other) override</argsstring>
+        <name>Or</name>
+        <qualifiedname>paimon::SkipIndexResult::Or</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1ad70a5df003f79d729281e9f119be7653">Or</reimplements>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &amp;</type>
+          <declname>other</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" line="85" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_skip_index_result_1aba4b521a82fe23b9ef234dc5c8ef6fe5" prot="public" static="no" const="yes" explicit="no" inline="no" virt="virtual">
+        <type>std::string</type>
+        <definition>std::string paimon::SkipIndexResult&lt; Bitmap &gt;::ToString</definition>
+        <argsstring>() const override</argsstring>
+        <name>ToString</name>
+        <qualifiedname>paimon::SkipIndexResult::ToString</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1a8aaffb583f6ed5d6f56b4c2d3e18c99d">ToString</reimplements>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" line="87" column="17"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <inheritancegraph>
+      <node id="2">
+        <label>paimon::IndexResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_index_result"/>
+        <childnode refid="3" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="1">
+        <label>paimon::SkipIndexResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_skip_index_result"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="3">
+        <label>std::enable_shared_from_this&lt; IndexResult&lt; Bitmap &gt; &gt;</label>
+      </node>
+    </inheritancegraph>
+    <collaborationgraph>
+      <node id="2">
+        <label>paimon::IndexResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_index_result"/>
+        <childnode refid="3" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="1">
+        <label>paimon::SkipIndexResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_skip_index_result"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="3">
+        <label>std::enable_shared_from_this&lt; IndexResult&lt; Bitmap &gt; &gt;</label>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" line="78" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/index_result.h" bodystart="78" bodyend="88"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_skip_index_result_1ac0a109e8bdb2d7a55845b6ef1c18f859" prot="public" virt="virtual"><scope>paimon::SkipIndexResult</scope><name>And</name></member>
+      <member refid="classpaimon_1_1_index_result_1a0733acd85fe797230128924a47bc9661" prot="protected" virt="non-virtual"><scope>paimon::SkipIndexResult</scope><name>IndexResult</name></member>
+      <member refid="classpaimon_1_1_index_result_1a3c3ca591662b5209c8e37ce75c09f2a4" prot="private" virt="non-virtual"><scope>paimon::SkipIndexResult</scope><name>is_exact_</name></member>
+      <member refid="classpaimon_1_1_index_result_1aeda21df5481cc6415f69745f3e2398d8" prot="public" virt="non-virtual"><scope>paimon::SkipIndexResult</scope><name>IsExact</name></member>
+      <member refid="classpaimon_1_1_skip_index_result_1acaace78524317e6b2c4a2ba8570a8fe8" prot="public" virt="virtual"><scope>paimon::SkipIndexResult</scope><name>IsRemain</name></member>
+      <member refid="classpaimon_1_1_skip_index_result_1ae24639e33d8df4be5e844d3fb2eba2b8" prot="public" virt="virtual"><scope>paimon::SkipIndexResult</scope><name>Or</name></member>
+      <member refid="classpaimon_1_1_index_result_1ad2704b01e98c119fdaaec8a65ad3b427" prot="public" virt="non-virtual"><scope>paimon::SkipIndexResult</scope><name>Remain</name></member>
+      <member refid="classpaimon_1_1_index_result_1af27ffc4e2c58b2b7013b3f8040226eff" prot="public" virt="non-virtual"><scope>paimon::SkipIndexResult</scope><name>Skip</name></member>
+      <member refid="classpaimon_1_1_skip_index_result_1af0d6d2fb963b0039e8a1b35c0a659807" prot="public" virt="non-virtual"><scope>paimon::SkipIndexResult</scope><name>SkipIndexResult</name></member>
+      <member refid="classpaimon_1_1_skip_index_result_1aba4b521a82fe23b9ef234dc5c8ef6fe5" prot="public" virt="virtual"><scope>paimon::SkipIndexResult</scope><name>ToString</name></member>
+      <member refid="classpaimon_1_1_index_result_1ab7ac0765a0c424d6cc879ebddaae2d7b" prot="public" virt="virtual"><scope>paimon::SkipIndexResult</scope><name>~IndexResult</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>
