@@ -2084,6 +2084,7 @@ TEST_F(RestCatalogTest, QueryAuthRejectsColumnsReplacedOnlyInTheCatalog) {
     };
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan, new_scan({"f1"}));
     ASSERT_OK(scan->CreatePlan());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan_f0, new_scan({"f0"}));
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->databases["db1"]["t1"].schema_json =
@@ -2091,12 +2092,13 @@ TEST_F(RestCatalogTest, QueryAuthRejectsColumnsReplacedOnlyInTheCatalog) {
             R"({"id": 9, "name": "f1", "type": "STRING"}], "partitionKeys": [],)"
             R"("primaryKeys": [], "options": {"query-auth.enabled": "true"}})";
     }
-    const std::string replaced =
-        "Column 'f1' is field 1 in schema 0 the scan plans with, but "
-        "field 9 in catalog schema 0";
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> stale_scan, new_scan({"f1"}));
-    ASSERT_NOK_WITH_MSG(stale_scan->CreatePlan(), replaced);
-    ASSERT_NOK_WITH_MSG(scan->CreatePlan(), replaced);
+    ASSERT_NOK_WITH_MSG(scan->CreatePlan(),
+                        "Column 'f1' is field 1 in schema 0 the scan plans with, but "
+                        "field 9 in catalog schema 0");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> fresh_scan, new_scan({"f1"}));
+    ASSERT_NOK_WITH_MSG(fresh_scan->CreatePlan(),
+                        "Column 'f1' is field 9 in schema 0 the scan plans with, but "
+                        "field 1 in the latest schema 0");
 
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
@@ -2104,8 +2106,7 @@ TEST_F(RestCatalogTest, QueryAuthRejectsColumnsReplacedOnlyInTheCatalog) {
             R"({"kind": "LEAF", "transform": {"name": "FIELD_REF", "fieldRef": {"index": 1,)"
             R"("name": "f1", "type": "STRING"}}, "function": "IS_NOT_NULL", "literals": []})"};
     }
-    ASSERT_OK_AND_ASSIGN(scan, new_scan({"f0"}));
-    ASSERT_NOK_WITH_MSG(scan->CreatePlan(), "rules were bound to field 9");
+    ASSERT_NOK_WITH_MSG(scan_f0->CreatePlan(), "rules were bound to field 9");
 }
 
 TEST_F(RestCatalogTest, ScanOfABranchFollowsTheQueryAuthOfThatBranch) {
