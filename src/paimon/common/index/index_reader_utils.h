@@ -141,6 +141,11 @@ class IndexReaderUtils {
             !std::dynamic_pointer_cast<SkipIndexResult<Bitmap>>(result)) {
             return Status::Invalid("Full-text index did not return row positions");
         }
+        // Unrequested match scores must not be mistaken for root search scores.
+        if (!needs_scores && scored) {
+            PAIMON_ASSIGN_OR_RAISE(
+                result, BitmapResult<Bitmap>::Create(scored->GetRowPositions(), scored->IsExact()));
+        }
         return result;
     }
 

@@ -71,6 +71,8 @@ class PreciseFileIndexRead {
     using Evaluator = PreciseIndexEvaluator<RoaringBitmap32>;
     using Evaluation = Evaluator::Evaluation;
     using WindowEvaluation = Evaluator::WindowEvaluation;
+    struct ScalarReader;
+    using ScalarReaders = std::map<std::shared_ptr<LeafPredicate>, ScalarReader>;
 
     PreciseFileIndexRead(const RawFileSplitRead& split_read, const BinaryRow& partition,
                          const std::shared_ptr<DataFileMeta>& file,
@@ -103,7 +105,8 @@ class PreciseFileIndexRead {
     Result<std::unique_ptr<FileBatchReader>> CreateSelectedFileReader(
         const RoaringBitmap32& selection, const FieldMappingBuilder* field_mapping_builder) const;
     Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<LeafPredicate>& predicate,
-                                       const RoaringBitmap32& candidates) const;
+                                       const RoaringBitmap32& candidates,
+                                       ScalarReaders* scalar_readers) const;
     Status ApplyRootSearch(Evaluation* evaluated) const;
     static void ApplyLimit(uint64_t limit, Evaluation* evaluated);
 

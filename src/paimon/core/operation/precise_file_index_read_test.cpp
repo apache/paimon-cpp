@@ -1271,9 +1271,11 @@ TEST_F(PreciseFileIndexReadTest, TestFullTextSearchDoNotTruncate) {
                              .Finish());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
                          ReadWithFileIndex(context, index));
+    // The internal reader retains root search scores for the downstream TopK reader.
     CheckSearchResult(result,
-                      {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64())},
-                      R"([["Emily",13.1]])");
+                      {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64()),
+                       arrow::field("_f0_INDEX_SCORE", arrow::float32())},
+                      R"([["Emily",13.1,0.7]])");
     ASSERT_EQ(statistics_->executions.size(), 2u);
     for (const auto& execution : statistics_->executions) {
         ASSERT_FALSE(execution.window);
