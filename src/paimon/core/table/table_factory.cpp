@@ -77,20 +77,6 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
     }
 
     PAIMON_RETURN_NOT_OK(CheckVersionManagementImplemented(ctx->GetCatalog()));
-    std::shared_ptr<FileSystem> specific_fs = ctx->GetSpecificFileSystem();
-    if (specific_fs == nullptr && ctx->GetFileSystemSchemeToIdentifierMap().empty() &&
-        ctx->GetCatalog() != nullptr) {
-        if (!ctx->GetIdentifier()) {
-            return Status::Invalid("a catalog write requires a table identifier");
-        }
-        // A catalog issuing per-table temporary credentials only hands them out through
-        // GetTableFileSystem, so the write uses the credentials of this table.
-        PAIMON_ASSIGN_OR_RAISE(specific_fs,
-                               ctx->GetCatalog()->GetTableFileSystem(ctx->GetIdentifier().value()));
-    }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
-                           CoreOptions::FromMap(ctx->GetOptions(), specific_fs,
-                                                ctx->GetFileSystemSchemeToIdentifierMap()));
     std::string branch = ctx->GetBranch();
     if (ctx->GetRealtimeContext()) {
         PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(branch));
@@ -102,20 +88,47 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
             CatalogUtils::BranchIdentifier(ctx->GetIdentifier().value(), branch));
         catalog_identifier.emplace(std::move(branch_identifier));
     }
-    // Only the main branch may have a current schema the catalog alone holds. A branch publishes
-    // its own under `branch/branch-<name>`, which is where the load below and a read of the branch
-    // both read it, so a catalog answering for no branch schema does not fail a write to one.
+    if (ctx->GetCatalog() != nullptr && !catalog_identifier) {
+        return Status::Invalid("a catalog write requires a table identifier");
+    }
+    std::shared_ptr<FileSystem> specific_fs = ctx->GetSpecificFileSystem();
+    const bool need_catalog_fs = specific_fs == nullptr &&
+                                 ctx->GetFileSystemSchemeToIdentifierMap().empty() &&
+                                 ctx->GetCatalog() != nullptr;
+    std::optional<TableSnapshotMetadata> snapshot_metadata;
     std::optional<std::string> catalog_table_schema;
-    if (ctx->GetCatalog() != nullptr) {
-        if (!catalog_identifier) {
-            return Status::Invalid("a catalog write requires a table identifier");
+    if (ctx->GetCatalog() != nullptr && BranchManager::IsMainBranch(branch)) {
+        if (VersionManagedCatalog* versioned = AsVersionManaged(ctx->GetCatalog())) {
+            PAIMON_ASSIGN_OR_RAISE(
+                snapshot_metadata,
+                versioned->LoadTableSnapshotMetadata(catalog_identifier.value(), need_catalog_fs));
         }
-        if (BranchManager::IsMainBranch(branch)) {
+    }
+    if (snapshot_metadata) {
+        if (need_catalog_fs) {
+            specific_fs = snapshot_metadata->file_system;
+        }
+        PAIMON_ASSIGN_OR_RAISE(catalog_table_schema, snapshot_metadata->schema->GetJsonSchema());
+    } else {
+        if (need_catalog_fs) {
+            // A catalog issuing per-table temporary credentials only hands them out through
+            // GetTableFileSystem, so the write uses the credentials of this table.
+            PAIMON_ASSIGN_OR_RAISE(
+                specific_fs, ctx->GetCatalog()->GetTableFileSystem(ctx->GetIdentifier().value()));
+        }
+        // Only the main branch may have a current schema the catalog alone holds. A branch
+        // publishes its own under `branch/branch-<name>`, which is where the load below and a read
+        // of the branch both read it, so a catalog answering for no branch schema does not fail a
+        // write to one.
+        if (ctx->GetCatalog() != nullptr && BranchManager::IsMainBranch(branch)) {
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Schema> schema,
                                    ctx->GetCatalog()->LoadTableSchema(catalog_identifier.value()));
             PAIMON_ASSIGN_OR_RAISE(catalog_table_schema, schema->GetJsonSchema());
         }
     }
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
+                           CoreOptions::FromMap(ctx->GetOptions(), specific_fs,
+                                                ctx->GetFileSystemSchemeToIdentifierMap()));
     // A format table writes plain data files into a directory, so it never reaches the manifest
     // path below.
     auto schema_manager =
@@ -145,9 +158,17 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
     PAIMON_ASSIGN_OR_RAISE(
         CoreOptions options,
         CoreOptions::FromMap(opts, specific_fs, ctx->GetFileSystemSchemeToIdentifierMap()));
-    return ManagedTable(ctx->GetRootPath(), branch, schema, std::move(options),
-                        ctx->GetIdentifier(), std::nullopt,
-                        ctx->GetFileSystemSchemeToIdentifierMap(), schema_manager);
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<Table> table,
+        ManagedTable(ctx->GetRootPath(), branch, schema, std::move(options), ctx->GetIdentifier(),
+                     std::nullopt, ctx->GetFileSystemSchemeToIdentifierMap(), schema_manager));
+    if (snapshot_metadata) {
+        checked_pointer_cast<FileStoreTable>(table)->prefetched_snapshot_metadata_.emplace(
+            FileStoreTable::PrefetchedSnapshotMetadata{
+                ctx->GetCatalog().get(), catalog_identifier.value(), snapshot_metadata->location,
+                snapshot_metadata->uuid, snapshot_metadata->manages_snapshots});
+    }
+    return table;
 }
 
 Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
@@ -161,19 +182,6 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
     }
 
     PAIMON_RETURN_NOT_OK(CheckVersionManagementImplemented(ctx->GetCatalog()));
-    // Use catalog credentials unless the caller supplied a file system.
-    std::shared_ptr<FileSystem> specific_fs = ctx->GetSpecificFileSystem();
-    if (specific_fs == nullptr && ctx->GetCatalog() != nullptr) {
-        if (!ctx->GetIdentifier()) {
-            return Status::Invalid("a catalog commit requires a table identifier");
-        }
-        // Use the credentials of this table, which a catalog issuing per-table temporary
-        // ones only hands out through GetTableFileSystem.
-        PAIMON_ASSIGN_OR_RAISE(specific_fs,
-                               ctx->GetCatalog()->GetTableFileSystem(ctx->GetIdentifier().value()));
-    }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
-                           CoreOptions::FromMap(ctx->GetOptions(), specific_fs));
     const std::string& root_path = ctx->GetRootPath();
     // The branch the context was built for, already validated by `CommitContextBuilder`.
     PAIMON_ASSIGN_OR_RAISE(std::string branch, BranchManager::ResolveBranch(
@@ -186,22 +194,46 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
             CatalogUtils::BranchIdentifier(ctx->GetIdentifier().value(), branch));
         catalog_identifier.emplace(std::move(branch_identifier));
     }
-    // Catalog-managed schemas may be absent from the table directory, but only on the main branch:
-    // a branch publishes its own under `branch/branch-<name>`, which is where the load below and a
-    // read of the branch both read it, so a catalog answering for no branch schema does not fail
-    // a commit to one.
+    if (ctx->GetCatalog() != nullptr && !catalog_identifier) {
+        return Status::Invalid("a catalog commit requires a table identifier");
+    }
+    // Use catalog credentials unless the caller supplied a file system.
+    std::shared_ptr<FileSystem> specific_fs = ctx->GetSpecificFileSystem();
+    const bool need_catalog_fs = specific_fs == nullptr && ctx->GetCatalog() != nullptr;
+    std::optional<TableSnapshotMetadata> snapshot_metadata;
     std::optional<std::string> catalog_table_schema;
-    if (ctx->GetCatalog() != nullptr) {
-        if (!catalog_identifier) {
-            return Status::Invalid("a catalog commit requires a table identifier");
+    if (ctx->GetCatalog() != nullptr && BranchManager::IsMainBranch(branch)) {
+        if (VersionManagedCatalog* versioned = AsVersionManaged(ctx->GetCatalog())) {
+            PAIMON_ASSIGN_OR_RAISE(
+                snapshot_metadata,
+                versioned->LoadTableSnapshotMetadata(catalog_identifier.value(), need_catalog_fs));
         }
-        if (BranchManager::IsMainBranch(branch)) {
+    }
+    if (snapshot_metadata) {
+        if (need_catalog_fs) {
+            specific_fs = snapshot_metadata->file_system;
+        }
+        PAIMON_ASSIGN_OR_RAISE(catalog_table_schema, snapshot_metadata->schema->GetJsonSchema());
+    } else {
+        if (need_catalog_fs) {
+            // Use the credentials of this table, which a catalog issuing per-table temporary
+            // ones only hands out through GetTableFileSystem.
+            PAIMON_ASSIGN_OR_RAISE(
+                specific_fs, ctx->GetCatalog()->GetTableFileSystem(ctx->GetIdentifier().value()));
+        }
+        // Catalog-managed schemas may be absent from the table directory, but only on the main
+        // branch: a branch publishes its own under `branch/branch-<name>`, which is where the load
+        // below and a read of the branch both read it, so a catalog answering for no branch schema
+        // does not fail a commit to one.
+        if (ctx->GetCatalog() != nullptr && BranchManager::IsMainBranch(branch)) {
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Schema> loaded_schema,
                                    ctx->GetCatalog()->LoadTableSchema(catalog_identifier.value()));
             PAIMON_ASSIGN_OR_RAISE(std::string schema_json, loaded_schema->GetJsonSchema());
             catalog_table_schema = std::move(schema_json);
         }
     }
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
+                           CoreOptions::FromMap(ctx->GetOptions(), specific_fs));
 
     // A format table commits by renaming files into place, so it never reaches the snapshot path
     // below. The managed path here reads the commit's branch, so this reads the same one: the two
@@ -228,8 +260,17 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
     // whose cache keys are scoped by it, has to read the same one.
     opts[Options::BRANCH] = branch;
     PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(opts, specific_fs));
-    return ManagedTable(ctx->GetRootPath(), branch, schema, std::move(options),
-                        ctx->GetIdentifier(), ctx->GetTableId(), {}, schema_manager);
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<Table> table,
+        ManagedTable(ctx->GetRootPath(), branch, schema, std::move(options), ctx->GetIdentifier(),
+                     ctx->GetTableId(), {}, schema_manager));
+    if (snapshot_metadata) {
+        checked_pointer_cast<FileStoreTable>(table)->prefetched_snapshot_metadata_.emplace(
+            FileStoreTable::PrefetchedSnapshotMetadata{
+                ctx->GetCatalog().get(), catalog_identifier.value(), snapshot_metadata->location,
+                snapshot_metadata->uuid, snapshot_metadata->manages_snapshots});
+    }
+    return table;
 }
 
 Result<std::shared_ptr<Table>> TableFactory::Create(const ScanContext* context) {

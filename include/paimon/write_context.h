@@ -259,9 +259,11 @@ class PAIMON_EXPORT WriteContextBuilder {
     /// @note If not set, use default file system (configured in `Options::FILE_SYSTEM`)
     WriteContextBuilder& WithFileSystem(const std::shared_ptr<FileSystem>& file_system);
 
-    /// Loads a native table's schema and, for catalogs with version management, its latest
-    /// snapshot. Use the same catalog and identifier as `CommitContextBuilder` to restore and
-    /// refresh real-time progress.
+    /// Loads a native table's schema and, for catalog-managed tables in a version-managed catalog,
+    /// its latest snapshot. External tables registered in a REST catalog recover their snapshots
+    /// from the file system and verify the root path against the catalog's current registration
+    /// when the writer is created. Use the same catalog, identifier, and registered root path as
+    /// `CommitContextBuilder` to restore and refresh real-time progress.
     ///
     /// A branch is addressed by the identifier, as `tbl$branch_dev`, so that the catalog answers
     /// for that branch. Its schema is read from the branch directory rather than from the catalog,

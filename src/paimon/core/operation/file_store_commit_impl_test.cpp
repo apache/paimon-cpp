@@ -4541,6 +4541,55 @@ TEST_F(FileStoreCommitImplTest, TestObjectStoreAllowedWithRESTCatalogCommit) {
     ASSERT_OK_AND_ASSIGN(auto plain_ctx, plain_builder.WithFileSystem(file_system_).Finish());
     ASSERT_NOK_WITH_MSG(FileStoreCommit::Create(std::move(plain_ctx)),
                         "invalid scheme oss for local file system");
+
+    auto external_catalog = CreateCatalog();
+    external_catalog->SetFileSystem(file_system_);
+    external_catalog->SetManagesTableSnapshots(false);
+    CommitContextBuilder ext_object_store_builder(object_store_path, "commit_user_1");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> ext_object_store_ctx,
+        ext_object_store_builder.WithCatalog(external_catalog, Identifier("db", "tbl")).Finish());
+    Status ext_object_store_status =
+        FileStoreCommit::Create(std::move(ext_object_store_ctx)).status();
+    ASSERT_TRUE(ext_object_store_status.IsNotImplemented()) << ext_object_store_status.ToString();
+    ASSERT_NOK_WITH_MSG(ext_object_store_status,
+                        "commit operation does not support object store file system for now");
+
+    CommitContextBuilder ext_local_builder(table_path_, "commit_user_1");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> ext_local_ctx,
+        ext_local_builder.WithCatalog(external_catalog, Identifier("db", "tbl")).Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> ext_local_commit,
+                         FileStoreCommit::Create(std::move(ext_local_ctx)));
+    ASSERT_OK(ext_local_commit->Commit(msgs, /*commit_identifier=*/2));
+    ASSERT_TRUE(external_catalog->LoadSnapshotIdentifiers().empty());
+    ASSERT_TRUE(external_catalog->CommitCalls().empty());
+    SnapshotManager local_snapshot_manager(file_system_, table_path_);
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> latest_local,
+                         local_snapshot_manager.LatestSnapshot());
+    ASSERT_TRUE(latest_local.has_value());
+    ASSERT_EQ(1, latest_local.value().Id());
+
+    external_catalog->CheckTableUuid();
+    CommitContextBuilder ext_stale_uuid_builder(table_path_, "commit_user_1");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> ext_stale_uuid_ctx,
+        ext_stale_uuid_builder.WithCatalog(external_catalog, Identifier("db", "tbl"))
+            .WithTableId("stale-uuid")
+            .Finish());
+    Status ext_stale_uuid_status = FileStoreCommit::Create(std::move(ext_stale_uuid_ctx)).status();
+    ASSERT_TRUE(ext_stale_uuid_status.IsInvalid()) << ext_stale_uuid_status.ToString();
+    ASSERT_NOK_WITH_MSG(ext_stale_uuid_status, "stale-uuid");
+    ASSERT_NOK_WITH_MSG(ext_stale_uuid_status, "db.tbl");
+
+    external_catalog->SetManagesTableSnapshots(Status::IOError("catalog unreachable"));
+    CommitContextBuilder ext_error_builder(table_path_, "commit_user_1");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> ext_error_ctx,
+        ext_error_builder.WithCatalog(external_catalog, Identifier("db", "tbl")).Finish());
+    Status ext_error_status = FileStoreCommit::Create(std::move(ext_error_ctx)).status();
+    ASSERT_TRUE(ext_error_status.IsIOError()) << ext_error_status.ToString();
+    ASSERT_NOK_WITH_MSG(ext_error_status, "catalog unreachable");
 }
 
 TEST_F(FileStoreCommitImplTest, TestFixedBucketPKTableCommitAllowed) {

@@ -154,21 +154,18 @@ Status ValidateRealtimeScan(const TableSchema& table_schema, const CoreOptions& 
     return Status::OK();
 }
 
-bool IsCatalogCommit(const CommitContext& ctx) {
-    return AsVersionManaged(ctx.GetCatalog()) != nullptr;
-}
-
 Result<std::shared_ptr<SnapshotCommit>> NewSnapshotCommit(
-    const CommitContext& ctx, const std::optional<Identifier>& catalog_identifier,
-    const CoreOptions& options, const std::shared_ptr<SnapshotManager>& snapshot_manager) {
-    if (IsCatalogCommit(ctx)) {
+    const CommitContext& ctx, VersionManagedCatalog* snapshot_catalog,
+    const std::optional<Identifier>& catalog_identifier, const CoreOptions& options,
+    const std::shared_ptr<SnapshotManager>& snapshot_manager) {
+    if (snapshot_catalog != nullptr) {
         if (!catalog_identifier) {
             return Status::Invalid("a catalog commit requires a table identifier");
         }
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<CommitLock> lock,
-                               AsVersionManaged(ctx.GetCatalog())
-                                   ->CreateCommitLock(catalog_identifier.value(), ctx.GetTableId(),
-                                                      ctx.GetCommitUser(), options));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<CommitLock> lock,
+            snapshot_catalog->CreateCommitLock(catalog_identifier.value(), ctx.GetTableId(),
+                                               ctx.GetCommitUser(), options));
         // Reuse the caller's UUID so table recreation cannot redirect this commit.
         return std::shared_ptr<SnapshotCommit>(std::make_shared<CatalogSnapshotCommit>(
             ctx.GetCatalog(), catalog_identifier.value(), ctx.GetTableId(), std::move(lock)));
@@ -183,7 +180,10 @@ Result<std::shared_ptr<SnapshotCommit>> NewSnapshotCommit(
         return std::shared_ptr<SnapshotCommit>(
             std::make_shared<CatalogSnapshotCommit>(ctx.GetTableId()));
     }
-    // Catalogs without version management may still supply a table ID.
+    // File-system commits do not send a catalog commit request. For a REST external table, any
+    // WithTableId() (and the root path) is checked against the catalog's current registration
+    // when creating the commit rather than enforced server-side during atomic publication;
+    // non-version-managed catalogs may also accept a table ID without catalog-side enforcement.
     if (ctx.GetTableId() && ctx.GetCatalog() == nullptr) {
         return Status::Invalid(
             "a commit which publishes the snapshot by writing it to the table directory sends no "
@@ -377,6 +377,32 @@ Status FileStoreTable::CheckContextNamesThisTable(
     return Status::OK();
 }
 
+Result<VersionManagedCatalog*> FileStoreTable::ResolveSnapshotCatalog(
+    const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& catalog_identifier,
+    const std::optional<std::string>& table_uuid,
+    const std::optional<std::string>& root_path) const {
+    std::optional<PrefetchedSnapshotMetadata> prefetched(std::move(prefetched_snapshot_metadata_));
+    prefetched_snapshot_metadata_.reset();
+    VersionManagedCatalog* versioned = AsVersionManaged(catalog);
+    if (versioned == nullptr) {
+        return static_cast<VersionManagedCatalog*>(nullptr);
+    }
+    if (!catalog_identifier) {
+        return Status::Invalid("a version-managed catalog requires a table identifier");
+    }
+    if (prefetched && prefetched->catalog == catalog.get() &&
+        prefetched->identifier == catalog_identifier.value()) {
+        if (!prefetched->manages_snapshots) {
+            PAIMON_RETURN_NOT_OK(
+                CheckExternalTableRegistration(catalog_identifier.value(), prefetched->uuid,
+                                               prefetched->location, table_uuid, root_path));
+            return static_cast<VersionManagedCatalog*>(nullptr);
+        }
+        return versioned;
+    }
+    return ResolveTableSnapshotCatalog(catalog, catalog_identifier, table_uuid, root_path);
+}
+
 std::unique_ptr<FileStoreScan> FileStoreTable::WithTablePath(std::unique_ptr<FileStoreScan>&& scan,
                                                              const std::string& root_path) {
     scan->WithTablePath(root_path);
@@ -425,8 +451,12 @@ Result<std::unique_ptr<FileStoreWrite>> FileStoreTable::NewWrite(
         file_store.NewPathFactory(arrow_schema, schema->PartitionKeys(),
                                   options.GetWriteFileFormat(/*level=*/0)->Identifier(),
                                   ctx->GetMemoryPool()));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<SnapshotManager> snapshot_manager,
-                           file_store.NewSnapshotManager(ctx->GetCatalog(), catalog_identifier));
+    PAIMON_ASSIGN_OR_RAISE(VersionManagedCatalog * snapshot_catalog,
+                           ResolveSnapshotCatalog(ctx->GetCatalog(), catalog_identifier,
+                                                  /*table_uuid=*/std::nullopt, root_path_));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<SnapshotManager> snapshot_manager,
+        file_store.NewSnapshotManager(ctx->GetCatalog(), snapshot_catalog, catalog_identifier));
     std::shared_ptr<IOManager> io_manager;
     const auto& io_temp_dir = ctx->GetTempDirectory();
     if (!io_temp_dir.empty()) {
@@ -714,24 +744,8 @@ Result<std::unique_ptr<FileStoreCommit>> FileStoreTable::NewCommit(
                                                           *ctx->GetIdentifier(), CurrentBranch()));
         catalog_identifier.emplace(std::move(identifier));
     }
-    FileStoreCommitImpl::SchemaIdLoader schema_id_loader;
-    if (ctx->GetCatalog() != nullptr) {
-        if (!catalog_identifier) {
-            return Status::Invalid("a catalog commit requires a table identifier");
-        }
-        std::shared_ptr<Catalog> catalog = ctx->GetCatalog();
-        Identifier identifier = catalog_identifier.value();
-        schema_id_loader = [catalog, identifier]() -> Result<int64_t> {
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Schema> schema,
-                                   catalog->LoadTableSchema(identifier));
-            std::shared_ptr<DataSchema> data_schema = std::dynamic_pointer_cast<DataSchema>(schema);
-            if (data_schema == nullptr) {
-                return Status::Invalid(
-                    "the catalog did not hand back a data table schema, which has the id a "
-                    "snapshot records");
-            }
-            return data_schema->Id();
-        };
+    if (ctx->GetCatalog() != nullptr && !catalog_identifier) {
+        return Status::Invalid("a catalog commit requires a table identifier");
     }
     std::shared_ptr<TableSchema> schema = checked_pointer_cast<TableSchema>(schema_);
     std::shared_ptr<arrow::Schema> arrow_schema =
@@ -742,9 +756,32 @@ Result<std::unique_ptr<FileStoreCommit>> FileStoreTable::NewCommit(
     assert(options.GetFileSystem());
     assert(options.GetFileFormat());
     PAIMON_RETURN_NOT_OK(FileStoreCommitImpl::ValidateCommitOptions(options));
+    PAIMON_ASSIGN_OR_RAISE(VersionManagedCatalog * snapshot_catalog,
+                           ResolveSnapshotCatalog(ctx->GetCatalog(), catalog_identifier,
+                                                  ctx->GetTableId(), root_path_));
+    FileStoreCommitImpl::SchemaIdLoader schema_id_loader;
+    // External tables registered in a version-managed catalog publish snapshots to the table
+    // directory and must record the table directory's latest schema id rather than a stale
+    // catalog schema id.
+    if (ctx->GetCatalog() != nullptr &&
+        (AsVersionManaged(ctx->GetCatalog()) == nullptr || snapshot_catalog != nullptr)) {
+        std::shared_ptr<Catalog> catalog = ctx->GetCatalog();
+        Identifier identifier = catalog_identifier.value();
+        schema_id_loader = [catalog, identifier]() -> Result<int64_t> {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Schema> loaded_schema,
+                                   catalog->LoadTableSchema(identifier));
+            std::shared_ptr<DataSchema> data_schema =
+                std::dynamic_pointer_cast<DataSchema>(loaded_schema);
+            if (data_schema == nullptr) {
+                return Status::Invalid(
+                    "the catalog did not hand back a data table schema, which has the id a "
+                    "snapshot records");
+            }
+            return data_schema->Id();
+        };
+    }
     PAIMON_ASSIGN_OR_RAISE(bool is_object_store, FileSystem::IsObjectStore(root_path_));
-    if (is_object_store && !ctx->UseRESTCatalogCommit() &&
-        AsVersionManaged(ctx->GetCatalog()) == nullptr &&
+    if (is_object_store && !ctx->UseRESTCatalogCommit() && snapshot_catalog == nullptr &&
         options.ToMap().count(kObjectStoreCommitInteTestOption) == 0) {
         return Status::NotImplemented(
             "commit operation does not support object store file system for now");
@@ -757,8 +794,9 @@ Result<std::unique_ptr<FileStoreCommit>> FileStoreTable::NewCommit(
         file_store.NewPathFactory(arrow_schema, schema->PartitionKeys(),
                                   options.GetFileFormat()->Identifier(), ctx->GetMemoryPool()));
 
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<SnapshotManager> snapshot_manager,
-                           file_store.NewSnapshotManager(ctx->GetCatalog(), catalog_identifier));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<SnapshotManager> snapshot_manager,
+        file_store.NewSnapshotManager(ctx->GetCatalog(), snapshot_catalog, catalog_identifier));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ManifestList> manifest_list,
                            file_store.NewManifestList(path_factory, ctx->GetMemoryPool()));
 
@@ -781,8 +819,9 @@ Result<std::unique_ptr<FileStoreCommit>> FileStoreTable::NewCommit(
         NewCommitScanSupplier(snapshot_manager, manifest_list, manifest_file, arrow_schema, options,
                               ctx->GetExecutor(), ctx->GetMemoryPool());
 
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<SnapshotCommit> snapshot_commit,
-                           NewSnapshotCommit(*ctx, catalog_identifier, options, snapshot_manager));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<SnapshotCommit> snapshot_commit,
+        NewSnapshotCommit(*ctx, snapshot_catalog, catalog_identifier, options, snapshot_manager));
 
     return std::make_unique<FileStoreCommitImpl>(
         ctx->GetMemoryPool(), ctx->GetExecutor(), arrow_schema, root_path_, ctx->GetCommitUser(),

@@ -60,6 +60,7 @@
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/defs.h"
 #include "paimon/file_store_commit.h"
+#include "paimon/file_store_write.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/literal.h"
@@ -79,6 +80,7 @@
 #include "paimon/testing/utils/snapshot_test_helper.h"
 #include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/write_context.h"
 
 namespace paimon::test {
 
@@ -110,6 +112,7 @@ struct MockCatalogState {
     std::vector<std::string> token_requests;
     // when set, every request except "/v1/config" fails with this http code
     std::optional<int32_t> force_error_code;
+    std::map<std::string, int32_t> table_error_codes;
     // how many times a single table has been fetched, so a caller that needs the path and the
     // schema together can be held to one round trip
     int32_t get_table_requests = 0;
@@ -133,9 +136,13 @@ struct MockCatalogState {
     bool accept_commit_then_report_unavailable = false;
     int32_t accepted_commit_response_code = 503;
     int32_t commit_requests = 0;
+    std::vector<std::string> commit_tables;
     std::optional<std::string> current_snapshot;
+    std::map<std::string, std::string> snapshots_by_table;
+    bool update_snapshot_on_commit = false;
     bool null_snapshot_response = false;
     std::string last_snapshot_table;
+    std::vector<std::string> snapshot_requests;
     std::vector<std::string> auth_filter;
     std::map<std::string, std::string> auth_column_masking;
     std::map<std::string, std::pair<std::vector<std::string>, std::map<std::string, std::string>>>
@@ -446,6 +453,11 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
         table_name = table_name.substr(0, table_name.size() - snapshot_suffix.size());
         load_snapshot = true;
     }
+    if (auto err_iter = state->table_error_codes.find(table_name);
+        err_iter != state->table_error_codes.end()) {
+        return MockError(err_iter->second, ErrorResponse::kResourceTypeTable, table_name,
+                         "forced table error");
+    }
     auto table_iter = tables.find(table_name);
     if (table_iter == tables.end()) {
         return MockError(404, ErrorResponse::kResourceTypeTable, table_name, "table not found");
@@ -482,6 +494,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
         }
         state->last_commit_body = request.body;
         state->last_commit_table = table_name;
+        state->commit_tables.push_back(table_name);
         state->table_events.push_back("commit");
         ++state->commit_requests;
         if (state->accept_commit_then_report_unavailable) {
@@ -531,6 +544,15 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
             refuse = true;
         }
         CommitTableResponse response(!refuse);
+        if (!refuse && state->update_snapshot_on_commit) {
+            Result<CommitTableRequest> committed = CommitTableRequest::FromJsonString(request.body);
+            if (committed.ok()) {
+                Result<std::string> json = committed.value().GetSnapshot().ToJsonString();
+                if (json.ok()) {
+                    state->snapshots_by_table[table_name] = json.value();
+                }
+            }
+        }
         return JsonResponse(200, response.ToJsonString().value());
     }
     if (load_snapshot) {
@@ -538,6 +560,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
             return MockError(400, "", "", "unsupported method");
         }
         state->last_snapshot_table = table_name;
+        state->snapshot_requests.push_back(table_name);
         state->table_events.push_back("snapshot");
         if (state->snapshot_delay_millis > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(state->snapshot_delay_millis));
@@ -545,14 +568,21 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
         if (state->null_snapshot_response) {
             return JsonResponse(200, R"({"snapshot": null})");
         }
-        if (!state->current_snapshot) {
+        std::optional<std::string> snapshot_json;
+        auto by_table = state->snapshots_by_table.find(table_name);
+        if (by_table != state->snapshots_by_table.end()) {
+            snapshot_json = by_table->second;
+        } else {
+            snapshot_json = state->current_snapshot;
+        }
+        if (!snapshot_json) {
             return MockError(404, ErrorResponse::kResourceTypeSnapshot, table_name,
                              "snapshot not found");
         }
         return JsonResponse(200, fmt::format(R"({{"snapshot":{{"snapshot":{},"recordCount":1,)"
                                              R"("fileSizeInBytes":2,"fileCount":3,)"
                                              R"("lastFileCreationTime":4}}}})",
-                                             state->current_snapshot.value()));
+                                             snapshot_json.value()));
     }
     if (list_snapshots) {
         // two pages, out of order to exercise pagination and sorting
@@ -675,6 +705,87 @@ class RestCatalogTest : public ::testing::Test {
         std::lock_guard<std::mutex> lock(state_->mutex);
         return state_->token_requests;
     }
+
+    void SeedMinimalTable(const std::string& database, const std::string& table,
+                          bool is_external = false) {
+        MockCatalogState::TableData table_data;
+        table_data.schema_json = R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"}],)"
+                                 R"( "partitionKeys": [], "primaryKeys": [], "options": {}})";
+        table_data.path = fmt::format("{}/{}.db/{}", kWarehouse, database, table);
+        table_data.is_external = is_external;
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases[database][table] = table_data;
+    }
+
+    static void SeedLocalTable(const std::unique_ptr<UniqueTestDirectory>& dir,
+                               const std::shared_ptr<arrow::Schema>& arrow_schema,
+                               const std::vector<std::string>& primary_keys,
+                               const std::map<std::string, std::string>& table_options,
+                               const std::string& initial_rows) {
+        ASSERT_OK(SchemaManager(dir->GetFileSystem(), dir->Str())
+                      .CreateTable(arrow_schema, /*partition_keys=*/{}, primary_keys, table_options)
+                      .status());
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<TestHelper> helper,
+            TestHelper::Create(dir->Str(), table_options, /*is_streaming_mode=*/false));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<RecordBatch> batch,
+            TestHelper::MakeRecordBatch(arrow::struct_(arrow_schema->fields()), initial_rows,
+                                        /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+        ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt)
+                      .status());
+    }
+
+    static void WriteAndCommitViaCatalog(const std::shared_ptr<Catalog>& catalog,
+                                         const std::string& path, const Identifier& id,
+                                         const std::shared_ptr<arrow::Schema>& arrow_schema,
+                                         const std::optional<std::string>& table_id,
+                                         const std::string& json_rows, int64_t commit_id) {
+        WriteContextBuilder write_builder(path, "commit-user");
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_ctx,
+                             write_builder.WithCatalog(catalog, id).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> writer,
+                             FileStoreWrite::Create(std::move(write_ctx)));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<RecordBatch> batch,
+            TestHelper::MakeRecordBatch(arrow::struct_(arrow_schema->fields()), json_rows,
+                                        /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+        ASSERT_OK(writer->Write(std::move(batch)));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> msgs,
+                             writer->PrepareCommit(/*wait_compaction=*/false, commit_id));
+        ASSERT_OK(writer->Close());
+
+        CommitContextBuilder commit_builder(path, "commit-user");
+        commit_builder.WithCatalog(catalog, id);
+        if (table_id) {
+            commit_builder.WithTableId(table_id.value());
+        }
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> commit_ctx, commit_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> committer,
+                             FileStoreCommit::Create(std::move(commit_ctx)));
+        ASSERT_OK(committer->Commit(msgs, commit_id));
+    }
+
+    static void ReadAllRowsViaCatalog(const std::shared_ptr<Catalog>& catalog,
+                                      const std::string& path, const Identifier& id,
+                                      std::shared_ptr<arrow::StructArray>* out_rows) {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_ctx,
+                             ScanContextBuilder(path).WithCatalog(catalog, id).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
+                             TableScan::Create(std::move(scan_ctx)));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_ctx,
+                             ReadContextBuilder(path).WithCatalog(catalog, id).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
+                             TableRead::Create(std::move(read_ctx)));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader,
+                             read->CreateReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> chunks,
+                             ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_GT(chunks->length(), 0);
+        *out_rows = checked_pointer_cast<arrow::StructArray>(
+            arrow::Concatenate(chunks->chunks(), arrow::default_memory_pool()).ValueOrDie());
+    }
 };
 
 TEST_F(RestCatalogTest, CreateMergesServerConfig) {
@@ -696,6 +807,7 @@ TEST_F(RestCatalogTest, TableFileSystemWithoutDataToken) {
 
 TEST_F(RestCatalogTest, TableFileSystemKeepsAnExplicitlySuppliedFileSystem) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1", "t1");
     std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
     ASSERT_NE(nullptr, dir);
     std::shared_ptr<FileSystem> custom_fs = dir->GetFileSystem();
@@ -723,14 +835,16 @@ TEST_F(RestCatalogTest, TableFileSystemKeepsAnExplicitlySuppliedFileSystem) {
 
 TEST_F(RestCatalogTest, TableFileSystemWithDataToken) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1", "t1");
+    SeedMinimalTable("db1", "t2");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> catalog, CreateRestCatalog());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> fs,
                          catalog->GetTableFileSystem(Identifier("db1", "t1")));
     ASSERT_NE(nullptr, fs);
     ASSERT_NE(catalog->GetFileSystem(), fs);
 
-    // building it asks the server for nothing: the credentials of the table it is bound to
-    // are loaded when it is first used
+    // building it asks the server for no data token: the credentials of the table it is bound
+    // to are loaded when it is first used
     ASSERT_TRUE(TokenRequests().empty());
     ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists("/no-such-file"));
     ASSERT_FALSE(exists);
@@ -749,8 +863,93 @@ TEST_F(RestCatalogTest, TableFileSystemWithDataToken) {
               TokenRequests());
 }
 
+TEST_F(RestCatalogTest, ExternalTableUsesConfiguredFileSystemWhenDataTokensEnabled) {
+    options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1", "ext", /*is_external=*/true);
+    SeedMinimalTable("db1", "ext$branch_b1", /*is_external=*/true);
+    SeedMinimalTable("db1", "internal", /*is_external=*/false);
+    MockCatalogState::TableData external_format;
+    external_format.schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"}],)"
+        R"( "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"type": "format-table", "file.format": "parquet"}})";
+    external_format.path = "wh1/db1.db/ext_fmt";
+    external_format.is_external = true;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_fmt"] = external_format;
+    }
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> catalog, CreateRestCatalog());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> ext_fs,
+                         catalog->GetTableFileSystem(Identifier("db1", "ext")));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_fs);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> ext_branch_fs,
+                         catalog->GetTableFileSystem(Identifier("db1", "ext$branch_b1")));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_branch_fs);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> ext_sys_fs,
+                         catalog->GetTableFileSystem(Identifier("db1", "ext$snapshots")));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_sys_fs);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> global_sys_fs,
+                         catalog->GetTableFileSystem(Identifier("sys", "tables")));
+    ASSERT_EQ(catalog->GetFileSystem(), global_sys_fs);
+    ASSERT_TRUE(catalog->GetTableFileSystem(Identifier("db1", "missing")).status().IsNotExist());
+
+    ASSERT_OK_AND_ASSIGN(bool ext_managed,
+                         catalog->ManagesTableSnapshots(Identifier("db1", "ext")));
+    ASSERT_FALSE(ext_managed);
+    ASSERT_OK_AND_ASSIGN(bool ext_main_managed,
+                         catalog->ManagesTableSnapshots(Identifier("db1", "ext$branch_main")));
+    ASSERT_FALSE(ext_main_managed);
+    ASSERT_OK_AND_ASSIGN(bool ext_branch_managed,
+                         catalog->ManagesTableSnapshots(Identifier("db1", "ext$branch_b1")));
+    ASSERT_FALSE(ext_branch_managed);
+    ASSERT_OK_AND_ASSIGN(bool internal_managed,
+                         catalog->ManagesTableSnapshots(Identifier("db1", "internal")));
+    ASSERT_TRUE(internal_managed);
+    ASSERT_NOK_WITH_MSG(catalog->ManagesTableSnapshots(Identifier("db1", "ext$snapshots")),
+                        "Cannot 'managesTableSnapshots' for system table");
+    ASSERT_TRUE(catalog->ManagesTableSnapshots(Identifier("db1", "missing")).status().IsNotExist());
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->force_error_code = 500;
+    }
+    ASSERT_TRUE(catalog->ManagesTableSnapshots(Identifier("db1", "ext")).status().IsIOError());
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->force_error_code.reset();
+    }
+
+    int32_t get_table_before = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        get_table_before = state_->get_table_requests;
+    }
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> ext_table,
+                         catalog->GetTable(Identifier("db1", "ext")));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_table->GetFileSystem());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> ext_sys_table,
+                         catalog->GetTable(Identifier("db1", "ext$options")));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_sys_table->GetFileSystem());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> ext_fmt_table,
+                         catalog->GetTable(Identifier("db1", "ext_fmt")));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_fmt_table->GetFileSystem());
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_EQ(get_table_before + 3, state_->get_table_requests);
+    }
+    ASSERT_TRUE(TokenRequests().empty());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> internal_fs,
+                         catalog->GetTableFileSystem(Identifier("db1", "internal")));
+    ASSERT_NE(catalog->GetFileSystem(), internal_fs);
+    ASSERT_OK(internal_fs->Exists("/no-such-file").status());
+    ASSERT_EQ(std::vector<std::string>({TokenPath("db1", "internal")}), TokenRequests());
+}
+
 TEST_F(RestCatalogTest, DataTokenFileSystemResolvesSchemesThroughTheIdentifierMap) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1", "t1");
     // The merged options resolve the local scheme through "local", but a scheme-to-identifier
     // map routes it to a file system that does not exist. The map must reach both the
     // catalog-level file system and the delegate a data token builds.
@@ -774,6 +973,8 @@ TEST_F(RestCatalogTest, DataTokenFileSystemResolvesSchemesThroughTheIdentifierMa
 
 TEST_F(RestCatalogTest, TableFileSystemIsBoundToTheTableItWasAskedFor) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1.a", "t1");
+    SeedMinimalTable("db1", "a.t1");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> catalog, CreateRestCatalog());
 
     // the database and the table are addressed separately, so identifiers that print the
@@ -790,6 +991,8 @@ TEST_F(RestCatalogTest, TableFileSystemIsBoundToTheTableItWasAskedFor) {
 
 TEST_F(RestCatalogTest, TableFileSystemNormalizesTheBranch) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1", "t1");
+    SeedMinimalTable("db1", "t1$branch_b1");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> catalog, CreateRestCatalog());
 
     // the main branch is the table itself, so it shares the credentials
@@ -812,6 +1015,7 @@ TEST_F(RestCatalogTest, TableFileSystemNormalizesTheBranch) {
 
 TEST_F(RestCatalogTest, TableFileSystemIsNotRetainedPerTable) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    SeedMinimalTable("db1", "t1");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> catalog, CreateRestCatalog());
 
     // The catalog remembers no file system of a table, so a table dropped and recreated at
@@ -1832,6 +2036,888 @@ TEST_F(RestCatalogTest, FileStoreCommitIsBuiltFromTheCatalog) {
         std::lock_guard<std::mutex> lock(state_->mutex);
         ASSERT_GT(state_->get_table_requests, requests_before);
     }
+}
+
+TEST_F(RestCatalogTest, ExternalAppendTableUsesFilesystemSnapshots) {
+    options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    std::unique_ptr<UniqueTestDirectory> ext_dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(ext_dir);
+
+    const std::map<std::string, std::string> table_options = {{Options::FILE_FORMAT, "orc"},
+                                                              {"manifest.format", "avro"},
+                                                              {Options::BUCKET, "1"},
+                                                              {Options::BUCKET_KEY, "f0"}};
+    std::shared_ptr<arrow::Schema> arrow_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    const std::string schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1",)"
+        R"( "bucket-key": "f0"}})";
+
+    ASSERT_NO_FATAL_FAILURE(
+        SeedLocalTable(ext_dir, arrow_schema, /*primary_keys=*/{}, table_options, R"([[1, "a"]])"));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+    MockCatalogState::TableData ext_data;
+    ext_data.schema_json = schema_json;
+    ext_data.path = ext_dir->Str();
+    ext_data.id = "ext-uuid";
+    ext_data.is_external = true;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext"] = ext_data;
+        state_->get_table_requests = 0;
+    }
+
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier ext_id("db1", "ext");
+
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(catalog, ext_dir->Str(), ext_id, arrow_schema,
+                                                     std::nullopt, R"([[2, "b"]])", 1));
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_EQ(2, state_->get_table_requests);
+    }
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> ext_table, catalog->GetTable(ext_id));
+    ASSERT_EQ(catalog->GetFileSystem(), ext_table->GetFileSystem());
+    ASSERT_EQ(std::optional<std::string>("ext-uuid"), ext_table->CatalogUuid());
+    {
+        WriteContextBuilder write_builder(ext_table->GetRootPath(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_ctx,
+                             write_builder.WithCatalog(catalog, ext_id).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> writer,
+                             ext_table->NewWrite(std::move(write_ctx)));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<RecordBatch> batch,
+            TestHelper::MakeRecordBatch(arrow::struct_(arrow_schema->fields()), R"([[3, "c"]])",
+                                        /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+        ASSERT_OK(writer->Write(std::move(batch)));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> msgs,
+                             writer->PrepareCommit(/*wait_compaction=*/false, 2));
+        ASSERT_OK(writer->Close());
+
+        CommitContextBuilder commit_builder(ext_table->GetRootPath(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> commit_ctx,
+                             commit_builder.WithCatalog(catalog, ext_id)
+                                 .WithTableId(ext_table->CatalogUuid().value())
+                                 .AddOption(Options::REST_COMMIT_ACQUIRE_LOCK, "true")
+                                 .Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> committer,
+                             ext_table->NewCommit(std::move(commit_ctx)));
+        ASSERT_OK(committer->Commit(msgs, 2));
+    }
+
+    SnapshotManager ext_fs_snapshots(ext_dir->GetFileSystem(), ext_dir->Str());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> ext_latest, ext_fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(ext_latest.has_value());
+    ASSERT_EQ(3, ext_latest.value().Id());
+
+    std::shared_ptr<arrow::StructArray> rows;
+    ASSERT_NO_FATAL_FAILURE(ReadAllRowsViaCatalog(catalog, ext_dir->Str(), ext_id, &rows));
+    ASSERT_EQ(3, rows->length());
+    std::shared_ptr<arrow::Int32Array> f0 =
+        checked_pointer_cast<arrow::Int32Array>(rows->GetFieldByName("f0"));
+    std::vector<int32_t> values = {f0->Value(0), f0->Value(1), f0->Value(2)};
+    std::sort(values.begin(), values.end());
+    ASSERT_EQ((std::vector<int32_t>{1, 2, 3}), values);
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_TRUE(state_->snapshot_requests.empty());
+        ASSERT_TRUE(state_->commit_tables.empty());
+        ASSERT_TRUE(state_->lock_tables.empty());
+        ASSERT_TRUE(state_->token_requests.empty());
+        ASSERT_TRUE(state_->auth_requests.empty());
+    }
+}
+
+TEST_F(RestCatalogTest, ExternalPrimaryKeyTableUsesFilesystemSnapshots) {
+    options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    std::unique_ptr<UniqueTestDirectory> ext_pk_dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(ext_pk_dir);
+
+    const std::map<std::string, std::string> pk_options = {
+        {Options::FILE_FORMAT, "orc"}, {"manifest.format", "avro"}, {Options::BUCKET, "1"}};
+    std::shared_ptr<arrow::Schema> arrow_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    ASSERT_NO_FATAL_FAILURE(SeedLocalTable(ext_pk_dir, arrow_schema, /*primary_keys=*/{"f0"},
+                                           pk_options, R"([[1, "old"]])"));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+    MockCatalogState::TableData ext_pk_data;
+    ext_pk_data.schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [],)"
+        R"( "primaryKeys": ["f0"],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1"}})";
+    ext_pk_data.path = ext_pk_dir->Str();
+    ext_pk_data.id = "ext-pk-uuid";
+    ext_pk_data.is_external = true;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_pk"] = ext_pk_data;
+    }
+
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier ext_pk_id("db1", "ext_pk");
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(
+        catalog, ext_pk_dir->Str(), ext_pk_id, arrow_schema, std::nullopt, R"([[1, "new"]])", 1));
+
+    SnapshotManager ext_pk_snapshots(ext_pk_dir->GetFileSystem(), ext_pk_dir->Str());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> ext_pk_latest, ext_pk_snapshots.LatestSnapshot());
+    ASSERT_TRUE(ext_pk_latest.has_value());
+    ASSERT_EQ(2, ext_pk_latest.value().Id());
+
+    std::shared_ptr<arrow::StructArray> pk_rows;
+    ASSERT_NO_FATAL_FAILURE(ReadAllRowsViaCatalog(catalog, ext_pk_dir->Str(), ext_pk_id, &pk_rows));
+    ASSERT_EQ(1, pk_rows->length());
+    ASSERT_EQ(1, checked_pointer_cast<arrow::Int32Array>(pk_rows->GetFieldByName("f0"))->Value(0));
+    ASSERT_EQ(
+        "new",
+        checked_pointer_cast<arrow::StringArray>(pk_rows->GetFieldByName("f1"))->GetString(0));
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_TRUE(state_->snapshot_requests.empty());
+        ASSERT_TRUE(state_->commit_tables.empty());
+        ASSERT_TRUE(state_->lock_tables.empty());
+        ASSERT_TRUE(state_->token_requests.empty());
+        ASSERT_TRUE(state_->auth_requests.empty());
+    }
+}
+
+TEST_F(RestCatalogTest, InternalTableUsesRestSnapshotsAndCommits) {
+    options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    std::unique_ptr<UniqueTestDirectory> internal_dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(internal_dir);
+
+    const std::map<std::string, std::string> table_options = {{Options::FILE_FORMAT, "orc"},
+                                                              {"manifest.format", "avro"},
+                                                              {Options::BUCKET, "1"},
+                                                              {Options::BUCKET_KEY, "f0"}};
+    std::shared_ptr<arrow::Schema> arrow_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    const std::string schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1",)"
+        R"( "bucket-key": "f0"}})";
+
+    ASSERT_NO_FATAL_FAILURE(SeedLocalTable(internal_dir, arrow_schema, /*primary_keys=*/{},
+                                           table_options, R"([[10, "x"]])"));
+
+    SnapshotManager internal_fs_snapshots(internal_dir->GetFileSystem(), internal_dir->Str());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> internal_initial_snapshot,
+                         internal_fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(internal_initial_snapshot.has_value());
+    ASSERT_OK_AND_ASSIGN(std::string internal_snapshot_json,
+                         internal_initial_snapshot.value().ToJsonString());
+    ASSERT_OK(internal_dir->GetFileSystem()->Delete(
+        PathUtil::JoinPath(internal_dir->Str(), "snapshot"), /*recursive=*/true));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+    MockCatalogState::TableData internal_data;
+    internal_data.schema_json = schema_json;
+    internal_data.path = internal_dir->Str();
+    internal_data.id = "internal-uuid";
+    internal_data.is_external = false;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["internal"] = internal_data;
+        state_->snapshots_by_table["internal"] = internal_snapshot_json;
+        state_->update_snapshot_on_commit = true;
+        state_->get_table_requests = 0;
+    }
+
+    RestCatalog* raw_catalog = rest_catalog.get();
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier internal_id("db1", "internal");
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(catalog, internal_dir->Str(), internal_id,
+                                                     arrow_schema, "internal-uuid",
+                                                     R"([[20, "y"]])", 1));
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_EQ(3, state_->get_table_requests);
+        ASSERT_FALSE(state_->snapshot_requests.empty());
+        for (const std::string& table : state_->snapshot_requests) {
+            ASSERT_EQ("internal", table);
+        }
+        ASSERT_EQ(std::vector<std::string>({"internal"}), state_->commit_tables);
+        ASSERT_FALSE(state_->token_requests.empty());
+        for (const std::string& token_path : state_->token_requests) {
+            ASSERT_EQ(TokenPath("db1", "internal"), token_path);
+        }
+    }
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> internal_latest,
+                         raw_catalog->LoadSnapshot(internal_id));
+    ASSERT_TRUE(internal_latest.has_value());
+    ASSERT_EQ(2, internal_latest.value().Id());
+    ASSERT_OK_AND_ASSIGN(
+        bool internal_snapshot_dir_exists,
+        internal_dir->GetFileSystem()->Exists(PathUtil::JoinPath(internal_dir->Str(), "snapshot")));
+    ASSERT_FALSE(internal_snapshot_dir_exists);
+}
+
+TEST_F(RestCatalogTest, ExternalTableRejectsStaleTableIdAfterReregistration) {
+    std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+
+    const std::map<std::string, std::string> table_options = {{Options::FILE_FORMAT, "orc"},
+                                                              {"manifest.format", "avro"},
+                                                              {Options::BUCKET, "1"},
+                                                              {Options::BUCKET_KEY, "f0"}};
+    std::shared_ptr<arrow::Schema> arrow_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    const std::string schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1",)"
+        R"( "bucket-key": "f0"}})";
+
+    ASSERT_NO_FATAL_FAILURE(
+        SeedLocalTable(dir, arrow_schema, /*primary_keys=*/{}, table_options, R"([[1, "a"]])"));
+    SnapshotManager fs_snapshots(dir->GetFileSystem(), dir->Str());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> initial_snapshot, fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(initial_snapshot.has_value());
+    ASSERT_OK_AND_ASSIGN(std::string initial_snapshot_json,
+                         initial_snapshot.value().ToJsonString());
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+    MockCatalogState::TableData table_data;
+    table_data.schema_json = schema_json;
+    table_data.path = dir->Str();
+    table_data.id = "internal-uuid";
+    table_data.is_external = false;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["t1"] = table_data;
+        state_->snapshots_by_table["t1"] = initial_snapshot_json;
+    }
+
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier id("db1", "t1");
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> old_table, catalog->GetTable(id));
+    ASSERT_EQ(std::optional<std::string>("internal-uuid"), old_table->CatalogUuid());
+
+    WriteContextBuilder write_builder(dir->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_ctx,
+                         write_builder.WithCatalog(catalog, id).Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> writer,
+                         old_table->NewWrite(std::move(write_ctx)));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<RecordBatch> batch,
+        TestHelper::MakeRecordBatch(arrow::struct_(arrow_schema->fields()), R"([[2, "b"]])",
+                                    /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+    ASSERT_OK(writer->Write(std::move(batch)));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> msgs,
+                         writer->PrepareCommit(/*wait_compaction=*/false, 1));
+    ASSERT_OK(writer->Close());
+
+    table_data.id = "external-uuid";
+    table_data.is_external = true;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["t1"] = table_data;
+    }
+
+    CommitContextBuilder factory_commit_builder(dir->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> factory_commit_ctx,
+        factory_commit_builder.WithCatalog(catalog, id).WithTableId("internal-uuid").Finish());
+    Status factory_status = FileStoreCommit::Create(std::move(factory_commit_ctx)).status();
+    ASSERT_TRUE(factory_status.IsInvalid()) << factory_status.ToString();
+    ASSERT_NOK_WITH_MSG(factory_status, "db1.t1");
+    ASSERT_NOK_WITH_MSG(factory_status, "internal-uuid");
+    ASSERT_NOK_WITH_MSG(factory_status, "external-uuid");
+
+    CommitContextBuilder table_commit_builder(dir->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> table_commit_ctx,
+        table_commit_builder.WithCatalog(catalog, id).WithTableId("internal-uuid").Finish());
+    Status table_status = old_table->NewCommit(std::move(table_commit_ctx)).status();
+    ASSERT_TRUE(table_status.IsInvalid()) << table_status.ToString();
+    ASSERT_NOK_WITH_MSG(table_status, "db1.t1");
+    ASSERT_NOK_WITH_MSG(table_status, "internal-uuid");
+    ASSERT_NOK_WITH_MSG(table_status, "external-uuid");
+
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> after_reject, fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(after_reject.has_value());
+    ASSERT_EQ(1, after_reject.value().Id());
+
+    CommitContextBuilder matching_commit_builder(dir->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> matching_commit_ctx,
+        matching_commit_builder.WithCatalog(catalog, id).WithTableId("external-uuid").Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> committer,
+                         FileStoreCommit::Create(std::move(matching_commit_ctx)));
+    ASSERT_OK(committer->Commit(msgs, 1));
+
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> after_match, fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(after_match.has_value());
+    ASSERT_EQ(2, after_match.value().Id());
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_TRUE(state_->commit_tables.empty());
+    }
+}
+
+TEST_F(RestCatalogTest, ExternalTableCommitUsesFilesystemLatestSchemaId) {
+    std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+
+    const std::map<std::string, std::string> table_options = {{Options::FILE_FORMAT, "orc"},
+                                                              {"manifest.format", "avro"},
+                                                              {Options::BUCKET, "1"},
+                                                              {Options::BUCKET_KEY, "f0"}};
+    std::shared_ptr<arrow::Schema> arrow_schema_0 =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    std::shared_ptr<arrow::Schema> arrow_schema_1 =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8()), arrow::field("f2", arrow::int32())});
+    const std::string schema_0_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1",)"
+        R"( "bucket-key": "f0"}})";
+
+    ASSERT_NO_FATAL_FAILURE(
+        SeedLocalTable(dir, arrow_schema_0, /*primary_keys=*/{}, table_options, R"([[1, "a"]])"));
+
+    SchemaManager schema_manager(dir->GetFileSystem(), dir->Str());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> schema_1,
+                         TableSchema::Create(/*schema_id=*/1, arrow_schema_1, /*partition_keys=*/{},
+                                             /*primary_keys=*/{}, table_options));
+    ASSERT_OK_AND_ASSIGN(std::string schema_1_json, schema_1->ToJsonString());
+    ASSERT_OK(dir->GetFileSystem()->WriteFile(
+        PathUtil::JoinPath(schema_manager.SchemaDirectory(), "schema-1"), schema_1_json,
+        /*overwrite=*/false));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+    MockCatalogState::TableData ext_data;
+    ext_data.schema_json = schema_0_json;
+    ext_data.schema_id = 0;
+    ext_data.path = dir->Str();
+    ext_data.id = "ext-schema-uuid";
+    ext_data.is_external = true;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_evolved"] = ext_data;
+    }
+
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier ext_id("db1", "ext_evolved");
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(catalog, dir->Str(), ext_id, arrow_schema_0,
+                                                     "ext-schema-uuid", R"([[2, "b"]])", 1));
+
+    SnapshotManager fs_snapshots(dir->GetFileSystem(), dir->Str());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> snapshot_2, fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(snapshot_2.has_value());
+    ASSERT_EQ(2, snapshot_2.value().Id());
+    ASSERT_EQ(1, snapshot_2.value().SchemaId());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> ext_table, catalog->GetTable(ext_id));
+    {
+        WriteContextBuilder write_builder(ext_table->GetRootPath(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_ctx,
+                             write_builder.WithCatalog(catalog, ext_id).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> writer,
+                             ext_table->NewWrite(std::move(write_ctx)));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<RecordBatch> batch,
+            TestHelper::MakeRecordBatch(arrow::struct_(arrow_schema_0->fields()), R"([[3, "c"]])",
+                                        /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+        ASSERT_OK(writer->Write(std::move(batch)));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> msgs,
+                             writer->PrepareCommit(/*wait_compaction=*/false, 2));
+        ASSERT_OK(writer->Close());
+
+        CommitContextBuilder commit_builder(ext_table->GetRootPath(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<CommitContext> commit_ctx,
+            commit_builder.WithCatalog(catalog, ext_id).WithTableId("ext-schema-uuid").Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> committer,
+                             ext_table->NewCommit(std::move(commit_ctx)));
+        ASSERT_OK(committer->Commit(msgs, 2));
+    }
+
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> snapshot_3, fs_snapshots.LatestSnapshot());
+    ASSERT_TRUE(snapshot_3.has_value());
+    ASSERT_EQ(3, snapshot_3.value().Id());
+    ASSERT_EQ(1, snapshot_3.value().SchemaId());
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_TRUE(state_->snapshot_requests.empty());
+        ASSERT_TRUE(state_->commit_tables.empty());
+    }
+}
+
+TEST_F(RestCatalogTest, ExternalTableRejectsMismatchedPath) {
+    std::unique_ptr<UniqueTestDirectory> dir_a = UniqueTestDirectory::Create();
+    std::unique_ptr<UniqueTestDirectory> dir_b = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir_a);
+    ASSERT_TRUE(dir_b);
+
+    const std::map<std::string, std::string> table_options = {{Options::FILE_FORMAT, "orc"},
+                                                              {"manifest.format", "avro"},
+                                                              {Options::BUCKET, "1"},
+                                                              {Options::BUCKET_KEY, "f0"}};
+    std::shared_ptr<arrow::Schema> arrow_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    const std::string schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1",)"
+        R"( "bucket-key": "f0"}})";
+
+    ASSERT_NO_FATAL_FAILURE(
+        SeedLocalTable(dir_a, arrow_schema, /*primary_keys=*/{}, table_options, R"([[1, "a"]])"));
+    ASSERT_NO_FATAL_FAILURE(
+        SeedLocalTable(dir_b, arrow_schema, /*primary_keys=*/{}, table_options, R"([[10, "x"]])"));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+    MockCatalogState::TableData table_data;
+    table_data.schema_json = schema_json;
+    table_data.path = dir_b->Str();
+    table_data.id = "ext-uuid";
+    table_data.is_external = true;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_path"] = table_data;
+    }
+
+    RestCatalog* raw_catalog = rest_catalog.get();
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier id("db1", "ext_path");
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> stale_table, catalog->GetTable(id));
+
+    WriteContextBuilder prepared_write_builder(dir_b->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> prepared_write_ctx,
+                         prepared_write_builder.WithCatalog(catalog, id).Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> prepared_writer,
+                         stale_table->NewWrite(std::move(prepared_write_ctx)));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<RecordBatch> prepared_batch,
+        TestHelper::MakeRecordBatch(arrow::struct_(arrow_schema->fields()), R"([[20, "y"]])",
+                                    /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+    ASSERT_OK(prepared_writer->Write(std::move(prepared_batch)));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> msgs,
+                         prepared_writer->PrepareCommit(/*wait_compaction=*/false, 1));
+    ASSERT_FALSE(msgs.empty());
+    ASSERT_OK(prepared_writer->Close());
+
+    table_data.path = dir_a->Str();
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_path"] = table_data;
+    }
+
+    std::vector<BasicFileStatus> bucket_b_before;
+    ASSERT_OK(dir_b->GetFileSystem()->ListDir(PathUtil::JoinPath(dir_b->Str(), "bucket-0"),
+                                              &bucket_b_before));
+
+    WriteContextBuilder factory_write_builder(dir_b->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> factory_write_ctx,
+                         factory_write_builder.WithCatalog(catalog, id).Finish());
+    Status factory_write_status = FileStoreWrite::Create(std::move(factory_write_ctx)).status();
+    ASSERT_TRUE(factory_write_status.IsInvalid()) << factory_write_status.ToString();
+    ASSERT_NOK_WITH_MSG(factory_write_status, "db1.ext_path");
+    ASSERT_NOK_WITH_MSG(factory_write_status, dir_b->Str());
+    ASSERT_NOK_WITH_MSG(factory_write_status, dir_a->Str());
+
+    WriteContextBuilder table_write_builder(dir_b->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> table_write_ctx,
+                         table_write_builder.WithCatalog(catalog, id).Finish());
+    Status table_write_status = stale_table->NewWrite(std::move(table_write_ctx)).status();
+    ASSERT_TRUE(table_write_status.IsInvalid()) << table_write_status.ToString();
+    ASSERT_NOK_WITH_MSG(table_write_status, "db1.ext_path");
+    ASSERT_NOK_WITH_MSG(table_write_status, dir_b->Str());
+    ASSERT_NOK_WITH_MSG(table_write_status, dir_a->Str());
+
+    std::vector<BasicFileStatus> bucket_b_after;
+    ASSERT_OK(dir_b->GetFileSystem()->ListDir(PathUtil::JoinPath(dir_b->Str(), "bucket-0"),
+                                              &bucket_b_after));
+    ASSERT_EQ(bucket_b_before.size(), bucket_b_after.size());
+
+    CommitContextBuilder factory_commit_builder(dir_b->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> factory_commit_ctx,
+        factory_commit_builder.WithCatalog(catalog, id).WithTableId("ext-uuid").Finish());
+    Status factory_status = FileStoreCommit::Create(std::move(factory_commit_ctx)).status();
+    ASSERT_TRUE(factory_status.IsInvalid()) << factory_status.ToString();
+    ASSERT_NOK_WITH_MSG(factory_status, "db1.ext_path");
+    ASSERT_NOK_WITH_MSG(factory_status, dir_b->Str());
+    ASSERT_NOK_WITH_MSG(factory_status, dir_a->Str());
+
+    CommitContextBuilder table_commit_builder(dir_b->Str(), "commit-user");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> table_commit_ctx,
+        table_commit_builder.WithCatalog(catalog, id).WithTableId("ext-uuid").Finish());
+    Status table_status = stale_table->NewCommit(std::move(table_commit_ctx)).status();
+    ASSERT_TRUE(table_status.IsInvalid()) << table_status.ToString();
+    ASSERT_NOK_WITH_MSG(table_status, "db1.ext_path");
+    ASSERT_NOK_WITH_MSG(table_status, dir_b->Str());
+    ASSERT_NOK_WITH_MSG(table_status, dir_a->Str());
+
+    SnapshotManager snapshots_a(dir_a->GetFileSystem(), dir_a->Str());
+    SnapshotManager snapshots_b(dir_b->GetFileSystem(), dir_b->Str());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> latest_a, snapshots_a.LatestSnapshot());
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> latest_b, snapshots_b.LatestSnapshot());
+    ASSERT_TRUE(latest_a.has_value());
+    ASSERT_TRUE(latest_b.has_value());
+    ASSERT_EQ(1, latest_a.value().Id());
+    ASSERT_EQ(1, latest_b.value().Id());
+
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(catalog, dir_a->Str() + "/", id, arrow_schema,
+                                                     "ext-uuid", R"([[2, "b"]])", 1));
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(catalog, "file://" + dir_a->Str(), id,
+                                                     arrow_schema, "ext-uuid", R"([[3, "c"]])", 2));
+
+    table_data.path = "file://" + dir_a->Str();
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_path"] = table_data;
+    }
+    ASSERT_NO_FATAL_FAILURE(WriteAndCommitViaCatalog(catalog, dir_a->Str(), id, arrow_schema,
+                                                     "ext-uuid", R"([[4, "d"]])", 3));
+
+    ASSERT_OK_AND_ASSIGN(
+        bool localhost_managed,
+        raw_catalog->ManagesTableSnapshots(id, "ext-uuid", "file://localhost" + dir_a->Str()));
+    ASSERT_FALSE(localhost_managed);
+    Status otherhost_status =
+        raw_catalog->ManagesTableSnapshots(id, "ext-uuid", "file://otherhost" + dir_a->Str())
+            .status();
+    ASSERT_TRUE(otherhost_status.IsInvalid()) << otherhost_status.ToString();
+
+    ASSERT_OK_AND_ASSIGN(latest_a, snapshots_a.LatestSnapshot());
+    ASSERT_OK_AND_ASSIGN(latest_b, snapshots_b.LatestSnapshot());
+    ASSERT_TRUE(latest_a.has_value());
+    ASSERT_TRUE(latest_b.has_value());
+    ASSERT_EQ(4, latest_a.value().Id());
+    ASSERT_EQ(1, latest_b.value().Id());
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_TRUE(state_->commit_tables.empty());
+    }
+}
+
+TEST_F(RestCatalogTest, ExternalTableFilesystemOnlyBranchUsesFilesystemSnapshots) {
+    std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
+    std::unique_ptr<UniqueTestDirectory> other_dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    ASSERT_TRUE(other_dir);
+
+    const std::map<std::string, std::string> table_options = {{Options::FILE_FORMAT, "orc"},
+                                                              {"manifest.format", "avro"},
+                                                              {Options::BUCKET, "1"},
+                                                              {Options::BUCKET_KEY, "f0"}};
+    std::shared_ptr<arrow::Schema> arrow_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8())});
+    std::shared_ptr<arrow::Schema> dev_schema =
+        arrow::schema({arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                       arrow::field("f1", arrow::utf8()), arrow::field("f2", arrow::int32())});
+    const std::string schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"},)"
+        R"( {"id": 1, "name": "f1", "type": "STRING"}], "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "orc", "manifest.format": "avro", "bucket": "1",)"
+        R"( "bucket-key": "f0"}})";
+
+    ASSERT_NO_FATAL_FAILURE(
+        SeedLocalTable(dir, arrow_schema, /*primary_keys=*/{}, table_options, R"([[1, "main"]])"));
+    ASSERT_OK(
+        SchemaManager(dir->GetFileSystem(), dir->Str(), "dev")
+            .CreateTable(dev_schema, /*partition_keys=*/{}, /*primary_keys=*/{}, table_options)
+            .status());
+    ASSERT_OK(
+        SchemaManager(other_dir->GetFileSystem(), other_dir->Str(), "dev")
+            .CreateTable(dev_schema, /*partition_keys=*/{}, /*primary_keys=*/{}, table_options)
+            .status());
+    {
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<WriteContext> seed_write_ctx,
+            WriteContextBuilder(dir->Str(), "commit-user").WithBranch("dev").Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> writer,
+                             FileStoreWrite::Create(std::move(seed_write_ctx)));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RecordBatch> batch,
+                             TestHelper::MakeRecordBatch(
+                                 arrow::struct_(dev_schema->fields()), R"([[10, "d1", 100]])",
+                                 /*partition_map=*/{}, /*bucket=*/0, /*row_kinds=*/{}));
+        ASSERT_OK(writer->Write(std::move(batch)));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<CommitMessage>> msgs,
+                             writer->PrepareCommit(/*wait_compaction=*/false, 0));
+        ASSERT_OK(writer->Close());
+
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> seed_commit_ctx,
+                             CommitContextBuilder(dir->Str(), "commit-user")
+                                 .AddOption(Options::BRANCH, "dev")
+                                 .Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> committer,
+                             FileStoreCommit::Create(std::move(seed_commit_ctx)));
+        ASSERT_OK(committer->Commit(msgs, 0));
+    }
+
+    MockCatalogState::TableData ext_data;
+    ext_data.schema_json = schema_json;
+    ext_data.path = dir->Str();
+    ext_data.id = "ext-uuid";
+    ext_data.is_external = true;
+
+    MockCatalogState::TableData internal_data;
+    internal_data.schema_json = schema_json;
+    internal_data.path = dir->Str();
+    internal_data.id = "internal-uuid";
+    internal_data.is_external = false;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext"] = ext_data;
+        state_->databases["db1"]["internal"] = internal_data;
+    }
+
+    const Identifier ext_branch_id("db1", "ext$branch_dev");
+    const Identifier internal_branch_id("db1", "internal$branch_dev");
+    SnapshotManager main_snapshots(dir->GetFileSystem(), dir->Str());
+    SnapshotManager dev_snapshots(dir->GetFileSystem(), dir->Str(), "dev");
+
+    int64_t expected_dev_snapshot = 1;
+    int64_t commit_id = 1;
+    for (bool data_token_enabled : {false, true}) {
+        options_[CatalogOptions::DATA_TOKEN_ENABLED] = data_token_enabled ? "true" : "false";
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog, CreateRestCatalog());
+        RestCatalog* raw_catalog = rest_catalog.get();
+        std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> branch_fs,
+                             raw_catalog->GetTableFileSystem(ext_branch_id));
+        ASSERT_EQ(raw_catalog->GetFileSystem(), branch_fs);
+
+        std::string resolved_location;
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Schema> branch_schema,
+            raw_catalog->LoadTableSchemaAndLocation(ext_branch_id, &resolved_location));
+        ASSERT_EQ(dir->Str(), resolved_location);
+        ASSERT_EQ((std::vector<std::string>{"f0", "f1", "f2"}), branch_schema->FieldNames());
+
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableQueryAuthResult> auth_result,
+                             raw_catalog->AuthTableQuery(ext_branch_id, std::nullopt));
+        ASSERT_TRUE(auth_result->Filter().empty());
+        ASSERT_TRUE(auth_result->ColumnMasking().empty());
+
+        ASSERT_NO_FATAL_FAILURE(
+            WriteAndCommitViaCatalog(catalog, dir->Str(), ext_branch_id, dev_schema, "ext-uuid",
+                                     fmt::format(R"([[{}, "d{}", {}]])", 10 * (commit_id + 1),
+                                                 commit_id + 1, 100 * (commit_id + 1)),
+                                     commit_id));
+        ++expected_dev_snapshot;
+        ++commit_id;
+
+        ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> dev_latest, dev_snapshots.LatestSnapshot());
+        ASSERT_TRUE(dev_latest.has_value());
+        ASSERT_EQ(expected_dev_snapshot, dev_latest.value().Id());
+
+        ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> main_latest, main_snapshots.LatestSnapshot());
+        ASSERT_TRUE(main_latest.has_value());
+        ASSERT_EQ(1, main_latest.value().Id());
+
+        std::shared_ptr<arrow::StructArray> dev_rows;
+        ASSERT_NO_FATAL_FAILURE(
+            ReadAllRowsViaCatalog(catalog, dir->Str(), ext_branch_id, &dev_rows));
+        ASSERT_EQ(expected_dev_snapshot, dev_rows->length());
+        ASSERT_NE(nullptr, dev_rows->GetFieldByName("f2"));
+        std::shared_ptr<arrow::Int32Array> f0 =
+            checked_pointer_cast<arrow::Int32Array>(dev_rows->GetFieldByName("f0"));
+        std::vector<int32_t> values;
+        values.reserve(dev_rows->length());
+        for (int64_t i = 0; i < dev_rows->length(); ++i) {
+            values.push_back(f0->Value(i));
+        }
+        std::sort(values.begin(), values.end());
+        std::vector<int32_t> expected_values;
+        for (int64_t i = 1; i <= expected_dev_snapshot; ++i) {
+            expected_values.push_back(static_cast<int32_t>(10 * i));
+        }
+        ASSERT_EQ(expected_values, values);
+
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<ScanContext> wrong_scan_ctx,
+            ScanContextBuilder(other_dir->Str()).WithCatalog(catalog, ext_branch_id).Finish());
+        Status wrong_scan_status = TableScan::Create(std::move(wrong_scan_ctx)).status();
+        ASSERT_TRUE(wrong_scan_status.IsInvalid()) << wrong_scan_status.ToString();
+
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> missing_branch_scan_ctx,
+                             ScanContextBuilder(dir->Str())
+                                 .WithCatalog(catalog, Identifier("db1", "ext$branch_missing"))
+                                 .Finish());
+        Status missing_branch_status =
+            TableScan::Create(std::move(missing_branch_scan_ctx)).status();
+        ASSERT_TRUE(missing_branch_status.IsNotExist()) << missing_branch_status.ToString();
+
+        CommitContextBuilder stale_uuid_builder(dir->Str(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> stale_uuid_ctx,
+                             stale_uuid_builder.WithCatalog(catalog, ext_branch_id)
+                                 .WithTableId("old-uuid")
+                                 .Finish());
+        Status stale_uuid_status = FileStoreCommit::Create(std::move(stale_uuid_ctx)).status();
+        ASSERT_TRUE(stale_uuid_status.IsInvalid()) << stale_uuid_status.ToString();
+        ASSERT_NOK_WITH_MSG(stale_uuid_status, "old-uuid");
+        ASSERT_NOK_WITH_MSG(stale_uuid_status, "ext-uuid");
+
+        WriteContextBuilder wrong_path_builder(other_dir->Str(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> wrong_path_ctx,
+                             wrong_path_builder.WithCatalog(catalog, ext_branch_id).Finish());
+        Status wrong_path_status = FileStoreWrite::Create(std::move(wrong_path_ctx)).status();
+        ASSERT_TRUE(wrong_path_status.IsInvalid()) << wrong_path_status.ToString();
+        ASSERT_NOK_WITH_MSG(wrong_path_status, other_dir->Str());
+        ASSERT_NOK_WITH_MSG(wrong_path_status, dir->Str());
+
+        Status internal_manages_status =
+            raw_catalog->ManagesTableSnapshots(internal_branch_id).status();
+        ASSERT_TRUE(internal_manages_status.IsNotExist()) << internal_manages_status.ToString();
+        if (data_token_enabled) {
+            Status internal_fs_status =
+                raw_catalog->GetTableFileSystem(internal_branch_id).status();
+            ASSERT_TRUE(internal_fs_status.IsNotExist()) << internal_fs_status.ToString();
+        } else {
+            ASSERT_OK_AND_ASSIGN(
+                std::unique_ptr<ScanContext> internal_scan_ctx,
+                ScanContextBuilder(dir->Str()).WithCatalog(catalog, internal_branch_id).Finish());
+            Status internal_scan_status = TableScan::Create(std::move(internal_scan_ctx)).status();
+            ASSERT_TRUE(internal_scan_status.IsNotExist()) << internal_scan_status.ToString();
+        }
+        CommitContextBuilder internal_commit_builder(dir->Str(), "commit-user");
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<CommitContext> internal_commit_ctx,
+            internal_commit_builder.WithCatalog(catalog, internal_branch_id).Finish());
+        Status internal_commit_status =
+            FileStoreCommit::Create(std::move(internal_commit_ctx)).status();
+        ASSERT_TRUE(internal_commit_status.IsNotExist()) << internal_commit_status.ToString();
+
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->table_error_codes["ext$branch_dev"] = 403;
+        }
+        ASSERT_OK(raw_catalog->GetTable(Identifier("db1", "ext")).status());
+        Status forbidden_manages = raw_catalog->ManagesTableSnapshots(ext_branch_id).status();
+        ASSERT_TRUE(forbidden_manages.IsIOError()) << forbidden_manages.ToString();
+        ASSERT_NOK_WITH_MSG(forbidden_manages, "forbidden");
+        if (data_token_enabled) {
+            Status forbidden_fs = raw_catalog->GetTableFileSystem(ext_branch_id).status();
+            ASSERT_TRUE(forbidden_fs.IsIOError()) << forbidden_fs.ToString();
+            ASSERT_NOK_WITH_MSG(forbidden_fs, "forbidden");
+        } else {
+            ASSERT_OK_AND_ASSIGN(
+                std::unique_ptr<ScanContext> forbidden_scan_ctx,
+                ScanContextBuilder(dir->Str()).WithCatalog(catalog, ext_branch_id).Finish());
+            Status forbidden_scan = TableScan::Create(std::move(forbidden_scan_ctx)).status();
+            ASSERT_TRUE(forbidden_scan.IsIOError()) << forbidden_scan.ToString();
+            ASSERT_NOK_WITH_MSG(forbidden_scan, "forbidden");
+            ASSERT_OK_AND_ASSIGN(
+                std::unique_ptr<ReadContext> forbidden_read_ctx,
+                ReadContextBuilder(dir->Str()).WithCatalog(catalog, ext_branch_id).Finish());
+            Status forbidden_read = TableRead::Create(std::move(forbidden_read_ctx)).status();
+            ASSERT_TRUE(forbidden_read.IsIOError()) << forbidden_read.ToString();
+            ASSERT_NOK_WITH_MSG(forbidden_read, "forbidden");
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->table_error_codes.erase("ext$branch_dev");
+            state_->table_error_codes["ext"] = 403;
+        }
+        Status main_forbidden = raw_catalog->ManagesTableSnapshots(ext_branch_id).status();
+        ASSERT_TRUE(main_forbidden.IsIOError()) << main_forbidden.ToString();
+        ASSERT_NOK_WITH_MSG(main_forbidden, "forbidden");
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->table_error_codes.erase("ext");
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        ASSERT_TRUE(state_->snapshot_requests.empty());
+        ASSERT_TRUE(state_->commit_tables.empty());
+        ASSERT_TRUE(state_->lock_tables.empty());
+        ASSERT_TRUE(state_->token_requests.empty());
+        ASSERT_TRUE(state_->auth_requests.empty());
+    }
+}
+
+TEST_F(RestCatalogTest, ExternalTableRejectsDirectObjectStoreCommit) {
+    std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestCatalog> rest_catalog,
+                         RestCatalog::Create(kWarehouse, options_, dir->GetFileSystem()));
+    ASSERT_OK(rest_catalog->CreateDatabase("db1", {}, /*ignore_if_exists=*/false));
+
+    const std::string schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"}],)"
+        R"( "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "mock_format", "manifest.format": "avro"}})";
+    const std::string ext_path = "oss://bucket/db1.db/ext_oss";
+    const std::string internal_path = "oss://bucket/db1.db/internal_oss";
+    ASSERT_OK_AND_ASSIGN(bool is_object_store, FileSystem::IsObjectStore(ext_path));
+    ASSERT_TRUE(is_object_store);
+
+    MockCatalogState::TableData ext_data;
+    ext_data.schema_json = schema_json;
+    ext_data.path = ext_path;
+    ext_data.is_external = true;
+
+    MockCatalogState::TableData internal_data;
+    internal_data.schema_json = schema_json;
+    internal_data.path = internal_path;
+    internal_data.is_external = false;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["ext_oss"] = ext_data;
+        state_->databases["db1"]["internal_oss"] = internal_data;
+    }
+
+    RestCatalog* raw_catalog = rest_catalog.get();
+    std::shared_ptr<Catalog> catalog(std::move(rest_catalog));
+    const Identifier ext_oss_id("db1", "ext_oss");
+    ASSERT_OK_AND_ASSIGN(bool upper_scheme_managed,
+                         raw_catalog->ManagesTableSnapshots(ext_oss_id, std::nullopt,
+                                                            "OSS://bucket/db1.db/ext_oss/"));
+    ASSERT_FALSE(upper_scheme_managed);
+    ASSERT_TRUE(
+        raw_catalog->ManagesTableSnapshots(ext_oss_id, std::nullopt, "oss://other/db1.db/ext_oss")
+            .status()
+            .IsInvalid());
+    ASSERT_TRUE(
+        raw_catalog->ManagesTableSnapshots(ext_oss_id, std::nullopt, "s3://bucket/db1.db/ext_oss")
+            .status()
+            .IsInvalid());
+
+    CommitContextBuilder ext_builder(ext_path, "commit-user");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> ext_ctx,
+                         ext_builder.WithCatalog(catalog, ext_oss_id).Finish());
+    Status ext_status = FileStoreCommit::Create(std::move(ext_ctx)).status();
+    ASSERT_TRUE(ext_status.IsNotImplemented()) << ext_status.ToString();
+    ASSERT_NOK_WITH_MSG(ext_status,
+                        "commit operation does not support object store file system for now");
+
+    CommitContextBuilder internal_builder(internal_path, "commit-user");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CommitContext> internal_ctx,
+        internal_builder.WithCatalog(catalog, Identifier("db1", "internal_oss")).Finish());
+    ASSERT_OK(FileStoreCommit::Create(std::move(internal_ctx)).status());
 }
 
 TEST_F(RestCatalogTest, ReadThroughTheCatalogAppliesItsQueryAuth) {
