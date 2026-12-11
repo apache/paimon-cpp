@@ -50,6 +50,7 @@ Result<FileIndexOptions> FileIndexOptions::FromCoreOptions(const CoreOptions& op
     FileIndexOptions result;
     result.in_manifest_threshold_ = options.FileIndexInManifestThreshold();
     result.format_version_ = options.FileIndexFormatVersion();
+    result.payload_alignment_ = options.FileIndexPayloadAlignment();
 
     std::set<std::pair<std::string, std::string>> declared;
     for (const auto& [key, value] : raw_options) {

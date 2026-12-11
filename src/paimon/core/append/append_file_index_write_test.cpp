@@ -591,6 +591,7 @@ TEST_P(VersionedAppendFileIndexWriteTest, MergeAndCommit) {
             {{before->file_name,
               {{"value", "bitmap", bitmap}, {"value", "bsi", bsi}, {"other", "bitmap", other}}}},
             {{Options::FILE_INDEX_FORMAT_VERSION, std::to_string(new_version)},
+             {Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "3000"},
              {Options::FILE_INDEX_WRITE_ENABLED, "true"},
              {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "1GB"}}));
     AssertNoSnapshot();
@@ -625,6 +626,14 @@ TEST_P(VersionedAppendFileIndexWriteTest, MergeAndCommit) {
     ASSERT_EQ(FileIndexFormat::MAGIC, magic);
     ASSERT_OK_AND_ASSIGN(int32_t version, in.ReadValue<int32_t>());
     ASSERT_EQ(new_version, version);
+    ASSERT_OK(index->Seek(0, FS_SEEK_SET));
+    ASSERT_OK_AND_ASSIGN(auto entries, FileIndexFormatUtils::ReadIndexEntries(index, pool_));
+    for (const auto& [column, indexes] : entries) {
+        for (const auto& [type, range] : indexes) {
+            ASSERT_EQ(0, range.first % 3000) << column << "." << type;
+            ASSERT_EQ(payloads.at(column).at(type).value().size(), range.second);
+        }
+    }
     ASSERT_OK(index->Close());
     ASSERT_OK(Commit(updates));
     ASSERT_OK_AND_ASSIGN(Snapshot committed, LatestSnapshot());
@@ -1284,6 +1293,10 @@ TEST_F(AppendFileIndexWriteTest, ReusesExistingIndexAndPreparesWholeBatch) {
     auto unused_payload = std::make_shared<PayloadInput>("unused payload");
     unused_payload->fail_length = true;
     unused_payload->fail_read = true;
+    ASSERT_NOK_WITH_MSG(
+        Prepare(written, {{first->file_name, {{"value", "opaque", unused_payload}}}},
+                {{Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "4096"}}),
+        "expected a multiple of 4096");
     auto payload = std::make_shared<PayloadInput>("payload");
     ASSERT_OK_AND_ASSIGN(Messages updates,
                          AppendFileIndexWrite::AttachIndexes(

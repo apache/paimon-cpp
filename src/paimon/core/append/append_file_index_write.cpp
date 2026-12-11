@@ -131,11 +131,38 @@ Result<IndexPayloads> ReadExistingIndexes(const std::shared_ptr<DataFileMeta>& f
     return payloads;
 }
 
+Status CheckExistingAlignment(const std::string& path, std::optional<int32_t> alignment,
+                              const std::shared_ptr<FileSystem>& fs,
+                              const std::shared_ptr<MemoryPool>& pool) {
+    if (!alignment) {
+        return Status::OK();
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, fs->Open(path));
+    ScopeGuard close([&input]() { [[maybe_unused]] Status ignored = input->Close(); });
+    PAIMON_ASSIGN_OR_RAISE(FileIndexFormatUtils::FileIndexEntries entries,
+                           FileIndexFormatUtils::ReadIndexEntries(input, pool));
+    for (const auto& [column, indexes] : entries) {
+        for (const auto& [type, range] : indexes) {
+            const auto [offset, length] = range;
+            if (offset == FileIndexFormat::EMPTY_INDEX_FLAG && length == 0) {
+                continue;
+            }
+            if (offset < 0 || offset % *alignment != 0) {
+                return Status::Invalid(fmt::format(
+                    "Existing file index {} has offset {} for {}.{}, expected a multiple of {}",
+                    path, offset, column, type, *alignment));
+            }
+        }
+    }
+    return Status::OK();
+}
+
 Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
     const DataFileIndexInput& request, const std::shared_ptr<DataFileMeta>& file,
-    const std::shared_ptr<DataFilePathFactory>& path_factory, int32_t format_version,
-    const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& pool,
-    std::vector<std::string>* generated) {
+    const std::shared_ptr<DataFilePathFactory>& path_factory, const CoreOptions& options,
+    const std::shared_ptr<MemoryPool>& pool, std::vector<std::string>* generated) {
+    const auto fs = options.GetFileSystem();
+    const auto alignment = options.FileIndexPayloadAlignment();
     std::optional<std::string> source_path;
     std::vector<std::optional<std::string>> extras;
     for (const auto& extra : file->extra_files) {
@@ -156,6 +183,7 @@ Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
     auto indexed_file = file->CopyWithExtraFiles(extras);
     indexed_file->embedded_index.reset();
     if (use_existing) {
+        PAIMON_RETURN_NOT_OK(CheckExistingAlignment(index_path, alignment, fs, pool));
         return indexed_file;
     }
     std::shared_ptr<InputStream> source;
@@ -183,8 +211,9 @@ Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
                            fs->Create(temporary_path, /*overwrite=*/false));
     generated->push_back(temporary_path);
     ScopeGuard close_output([&output]() { [[maybe_unused]] Status ignored = output->Close(); });
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileIndexFormat::Writer> writer,
-                           FileIndexFormat::CreateWriter(output, format_version, pool));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FileIndexFormat::Writer> writer,
+        FileIndexFormat::CreateWriter(output, options.FileIndexFormatVersion(), alignment, pool));
     for (const auto& [column, indexes] : payloads) {
         for (const auto& [type, payload] : indexes) {
             PAIMON_RETURN_NOT_OK(writer->WriteIndex(column, type, payload));
@@ -210,6 +239,7 @@ Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
         // Reuse the existing target without claiming it for failure cleanup.
         [[maybe_unused]] Status ignored = fs->Delete(temporary_path, /*recursive=*/false);
         generated->pop_back();
+        PAIMON_RETURN_NOT_OK(CheckExistingAlignment(index_path, alignment, fs, pool));
     }
     return indexed_file;
 }
@@ -341,8 +371,9 @@ std::vector<std::shared_ptr<DataFileMeta>> ReplaceIndexedFiles(
 Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages(
     const std::vector<std::shared_ptr<CommitMessage>>& messages, const FileIndexRequests& requests,
     const std::map<std::string, IndexTarget>& targets,
-    const std::shared_ptr<FileStorePathFactory>& path_factory, int32_t format_version,
-    const std::shared_ptr<FileSystem>& fs, const std::shared_ptr<MemoryPool>& memory_pool) {
+    const std::shared_ptr<FileStorePathFactory>& path_factory, const CoreOptions& options,
+    const std::shared_ptr<MemoryPool>& memory_pool) {
+    const auto fs = options.GetFileSystem();
     std::vector<std::string> generated;
     ScopeGuard cleanup([&]() {
         for (const auto& path : generated) {
@@ -356,8 +387,8 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages
                                                                        target.message->Bucket()));
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<DataFileMeta> indexed_file,
-            WriteFileIndexes(*requests.at(name), target.file, data_file_path_factory,
-                             format_version, fs, memory_pool, &generated));
+            WriteFileIndexes(*requests.at(name), target.file, data_file_path_factory, options,
+                             memory_pool, &generated));
         replacements.emplace(name, std::move(indexed_file));
     }
     std::vector<std::shared_ptr<CommitMessage>> updated;
@@ -417,9 +448,8 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AppendFileIndexWrite::Attach
         std::shared_ptr<FileStorePathFactory> path_factory,
         store.NewPathFactory(arrow_schema, context.schema->PartitionKeys(),
                              context.options.GetFileFormat()->Identifier(), memory_pool));
-    return WriteIndexesAndBuildMessages(messages, requests, targets, path_factory,
-                                        context.options.FileIndexFormatVersion(),
-                                        context.options.GetFileSystem(), memory_pool);
+    return WriteIndexesAndBuildMessages(messages, requests, targets, path_factory, context.options,
+                                        memory_pool);
 }
 
 }  // namespace paimon

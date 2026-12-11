@@ -96,7 +96,8 @@ class FileIndexFormatV1 {
 
 class FileIndexFormatV1::Writer : public FileIndexFormat::Writer {
  public:
-    Writer(const std::shared_ptr<OutputStream>& output, const std::shared_ptr<MemoryPool>& pool);
+    Writer(const std::shared_ptr<OutputStream>& output, int32_t alignment,
+           const std::shared_ptr<MemoryPool>& pool);
     Status WriteIndex(const std::string& column, const std::string& type,
                       const PayloadWriter& payload_writer) override;
     Status Finish() override;
@@ -106,10 +107,10 @@ class FileIndexFormatV1::Writer : public FileIndexFormat::Writer {
     static constexpr int32_t kRedundantLength = 0;
     static Result<int32_t> CalculateHeadLength(const FileIndexFormat::ColumnIndexes& indexes);
     Status WriteIndexes(const FileIndexFormat::ColumnIndexes& indexes);
-    Status WriteHead(const FileIndexFormat::ColumnIndexes& indexes);
 
     std::shared_ptr<OutputStream> output_stream_;
     std::shared_ptr<MemoryPool> pool_;
+    int32_t alignment_;
     FileIndexFormat::ColumnIndexes buffered_indexes_;
     bool failed_ = false;
     bool finished_ = false;

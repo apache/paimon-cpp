@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,10 @@ class FileIndexOptions {
         return definitions_.empty();
     }
 
+    std::optional<int32_t> PayloadAlignment() const {
+        return payload_alignment_;
+    }
+
     const std::map<std::string, std::string>& GetIndexerOptions(
         const std::string& column_name, const std::string& index_type) const;
 
@@ -74,6 +79,7 @@ class FileIndexOptions {
     std::vector<FileIndexDefinition> definitions_;
     int64_t in_manifest_threshold_ = 0;
     int32_t format_version_ = 1;
+    std::optional<int32_t> payload_alignment_;
 };
 
 }  // namespace paimon

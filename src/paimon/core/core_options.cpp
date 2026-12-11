@@ -356,6 +356,7 @@ struct CoreOptions::Impl {
     int64_t manifest_full_compaction_file_size = 16 * 1024 * 1024;
     int64_t file_index_in_manifest_threshold = 500;
     int32_t file_index_format_version = 1;
+    std::optional<int32_t> file_index_payload_alignment;
     int64_t write_buffer_size = 256 * 1024 * 1024;
     int64_t commit_timeout = std::numeric_limits<int64_t>::max();
     int64_t commit_min_retry_wait = 10;
@@ -936,6 +937,11 @@ struct CoreOptions::Impl {
             parser.Parse<int32_t>(Options::FILE_INDEX_FORMAT_VERSION, &file_index_format_version));
         if (file_index_format_version != 1 && file_index_format_version != 2) {
             return Status::Invalid("file-index.format.version must be 1 or 2");
+        }
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::FILE_INDEX_PAYLOAD_ALIGNMENT,
+                                                   &file_index_payload_alignment));
+        if (file_index_payload_alignment && *file_index_payload_alignment <= 0) {
+            return Status::Invalid("file-index.payload-alignment must be a positive byte count");
         }
         // Parse file-index.in-manifest-threshold - max inline file index size, default 500B
         PAIMON_RETURN_NOT_OK(parser.ParseMemorySize(Options::FILE_INDEX_IN_MANIFEST_THRESHOLD,
@@ -1896,6 +1902,10 @@ bool CoreOptions::FileIndexWriteEnabled() const {
 
 int32_t CoreOptions::FileIndexFormatVersion() const {
     return impl_->file_index_format_version;
+}
+
+std::optional<int32_t> CoreOptions::FileIndexPayloadAlignment() const {
+    return impl_->file_index_payload_alignment;
 }
 
 int64_t CoreOptions::FileIndexInManifestThreshold() const {

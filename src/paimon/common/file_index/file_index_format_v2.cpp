@@ -18,6 +18,7 @@
 
 #include "paimon/common/file_index/file_index_format_v2.h"
 
+#include <limits>
 #include <utility>
 
 #include "paimon/common/io/data_output_stream.h"
@@ -36,11 +37,12 @@ constexpr int64_t kV2TailMagic = 0x5041464944583032LL;
 
 }  // namespace
 
-FileIndexFormatV2::Writer::Writer(const std::shared_ptr<OutputStream>& output) : output_(output) {}
+FileIndexFormatV2::Writer::Writer(const std::shared_ptr<OutputStream>& output, int32_t alignment)
+    : output_(output), alignment_(alignment) {}
 
 Result<std::unique_ptr<FileIndexFormatV2::Writer>> FileIndexFormatV2::Writer::Create(
-    const std::shared_ptr<OutputStream>& output) {
-    auto writer = std::unique_ptr<Writer>(new Writer(output));
+    const std::shared_ptr<OutputStream>& output, int32_t alignment) {
+    auto writer = std::unique_ptr<Writer>(new Writer(output, alignment));
     DataOutputStream data_output(output);
     PAIMON_RETURN_NOT_OK(data_output.WriteValue<int64_t>(FileIndexFormat::MAGIC));
     PAIMON_RETURN_NOT_OK(data_output.WriteValue<int32_t>(FileIndexFormat::V_2));
@@ -63,6 +65,12 @@ Status FileIndexFormatV2::Writer::WriteIndex(const std::string& column, const st
     int64_t length = 0;
     if (payload_writer) {
         PAIMON_ASSIGN_OR_RAISE(start, output_->GetPos());
+        int32_t padding = FileIndexFormatUtils::PayloadPadding(start, alignment_);
+        if (start > std::numeric_limits<int64_t>::max() - padding) {
+            return Status::Invalid("Aligned file index offset exceeds int64");
+        }
+        PAIMON_RETURN_NOT_OK(FileIndexFormatUtils::WritePadding(padding, output_.get()));
+        start += padding;
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<OffsetOutputStream> payload_output,
                                OffsetOutputStream::Create(output_.get()));
         PAIMON_ASSIGN_OR_RAISE(bool written, payload_writer(payload_output.get()));

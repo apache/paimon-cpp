@@ -81,8 +81,8 @@ class DataFileIndexWriter {
         std::shared_ptr<FileIndexWriter> writer;
     };
 
-    DataFileIndexWriter(std::vector<IndexWriterEntry>&& writers, int64_t in_manifest_threshold,
-                        int32_t format_version, const std::shared_ptr<FileSystem>& file_system,
+    DataFileIndexWriter(std::vector<IndexWriterEntry>&& writers, const FileIndexOptions& options,
+                        const std::shared_ptr<FileSystem>& file_system,
                         const std::shared_ptr<DataFilePathFactory>& path_factory,
                         const std::shared_ptr<MemoryPool>& pool);
 
@@ -96,6 +96,7 @@ class DataFileIndexWriter {
     std::vector<IndexWriterEntry> writers_;
     int64_t in_manifest_threshold_;
     int32_t format_version_;
+    std::optional<int32_t> payload_alignment_;
     std::shared_ptr<FileSystem> file_system_;
     std::shared_ptr<DataFilePathFactory> path_factory_;
     std::shared_ptr<MemoryPool> pool_;

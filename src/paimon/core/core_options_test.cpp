@@ -173,6 +173,7 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_TRUE(core_options.FileIndexWriteEnabled());
     ASSERT_EQ(500, core_options.FileIndexInManifestThreshold());
     ASSERT_EQ(1, core_options.FileIndexFormatVersion());
+    ASSERT_FALSE(core_options.FileIndexPayloadAlignment().has_value());
     ASSERT_EQ(std::nullopt, core_options.GetDataFileExternalPaths());
     ASSERT_EQ(ExternalPathStrategy::NONE, core_options.GetExternalPathStrategy());
     ASSERT_TRUE(core_options.EnableAdaptivePrefetchStrategy());
@@ -307,6 +308,7 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::FILE_INDEX_WRITE_ENABLED, "false"},
         {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "2KB"},
         {Options::FILE_INDEX_FORMAT_VERSION, "2"},
+        {Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "4096"},
         {Options::DATA_FILE_EXTERNAL_PATHS, "FILE:///tmp/index"},
         {Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY, "round-robin"},
         {Options::FILE_COMPRESSION, "snappy"},
@@ -483,6 +485,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_FALSE(core_options.FileIndexWriteEnabled());
     ASSERT_EQ(2 * 1024, core_options.FileIndexInManifestThreshold());
     ASSERT_EQ(2, core_options.FileIndexFormatVersion());
+    ASSERT_EQ(4096, core_options.FileIndexPayloadAlignment());
     ASSERT_EQ(core_options.GetDataFileExternalPaths(),
               std::optional<std::string>("FILE:///tmp/index"));
     ASSERT_EQ(core_options.GetExternalPathStrategy(), ExternalPathStrategy::ROUND_ROBIN);
@@ -599,6 +602,9 @@ TEST(CoreOptionsTest, TestInvalidCase) {
     }
     ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{"file-index.format.version", "invalid"}}),
                         "Invalid Config [file-index.format.version: invalid]");
+    for (const std::string alignment : {"0", "-1", "invalid", "2147483648"}) {
+        ASSERT_NOK(CoreOptions::FromMap({{Options::FILE_INDEX_PAYLOAD_ALIGNMENT, alignment}}));
+    }
     ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::TARGET_FILE_ROW_NUM, "0"}}),
                         "target-file-row-num should be at least 1");
     ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::BUCKET, "3.5"}}),
