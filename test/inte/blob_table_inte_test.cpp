@@ -1479,9 +1479,24 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
         }
     }
 
-    ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, delta),
-                        "placeholder");
-    ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"_SEQUENCE_NUMBER"}, delta), "placeholder");
+    // The placeholder has no older layer in this delta. The explicit NULL is a real update.
+    for (const auto& projection : std::vector<std::vector<std::string>>{
+             {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, {"_SEQUENCE_NUMBER"}}) {
+        ASSERT_OK_AND_ASSIGN(auto result, ReadTable(table_path, projection, delta));
+        auto rows = checked_pointer_cast<arrow::StructArray>(
+            arrow::Concatenate(result->chunks()).ValueOrDie());
+        ASSERT_EQ(2, rows->length());
+        auto seq =
+            checked_pointer_cast<arrow::Int64Array>(rows->GetFieldByName("_SEQUENCE_NUMBER"));
+        ASSERT_EQ(-1, seq->Value(0));
+        ASSERT_EQ(delta_split->DataFiles()[0]->max_sequence_number, seq->Value(1));
+        if (projection.size() > 1) {
+            ASSERT_EQ(2, rows->GetFieldByName("video")->null_count());
+            auto ids = checked_pointer_cast<arrow::Int64Array>(rows->GetFieldByName("_ROW_ID"));
+            ASSERT_EQ(first_row_id, ids->Value(0));
+            ASSERT_EQ(first_row_id + 1, ids->Value(1));
+        }
+    }
     ASSERT_OK_AND_ASSIGN(auto missing, ReadTable(table_path, {"id"}, delta));
     ASSERT_EQ(2, missing->length());
     for (const auto& chunk : missing->chunks()) {
@@ -1596,24 +1611,30 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
     ASSERT_EQ(2u, committed->DataFiles().size());
     ASSERT_OK_AND_ASSIGN(
         auto single_split,
-        DataSplitImpl::Builder(split->Partition(), split->Bucket(), split->BucketPath(), {b})
+        DataSplitImpl::Builder(split->Partition(), split->Bucket(), split->BucketPath(), {a})
             .WithSnapshot(committed->SnapshotId())
             .WithTotalBuckets(split->TotalBuckets())
             .RawConvertible(false)
             .Build());
     auto single = std::make_shared<PlanImpl>(delta->SnapshotId(),
                                              std::vector<std::shared_ptr<Split>>{single_split});
+    // Adding an update to b must not change how a's placeholder and explicit NULL resolve.
+    ASSERT_OK_AND_ASSIGN(auto alone, ReadTable(path, {"a", "_ROW_ID"}, single));
+    ASSERT_OK_AND_ASSIGN(auto together, ReadTable(path, {"a", "_ROW_ID"}, delta));
+    ASSERT_TRUE(alone->Equals(*together));
     for (const auto& name : {"id", "part"}) {
         ASSERT_OK_AND_ASSIGN(auto result, ReadTable(path, {name}, single));
-        ASSERT_EQ(1, result->length());
-        auto rows = checked_pointer_cast<arrow::StructArray>(result->chunk(0));
-        ASSERT_EQ(nullptr, rows->GetFieldByName("b"));
+        ASSERT_EQ(2, result->length());
+        auto rows = checked_pointer_cast<arrow::StructArray>(
+            arrow::Concatenate(result->chunks()).ValueOrDie());
+        ASSERT_EQ(nullptr, rows->GetFieldByName("a"));
         auto values = rows->GetFieldByName(name);
         ASSERT_TRUE(values);
         if (std::string(name) == "id") {
-            ASSERT_TRUE(values->IsNull(0));
+            ASSERT_EQ(2, values->null_count());
         } else {
-            ASSERT_EQ(7, checked_pointer_cast<arrow::Int32Array>(values)->Value(0));
+            ASSERT_TRUE(values->Equals(
+                arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[7,7]").ValueOrDie()));
         }
     }
     const auto update_sequence = committed->DataFiles().front()->max_sequence_number;
