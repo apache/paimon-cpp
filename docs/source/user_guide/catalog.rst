@@ -348,6 +348,11 @@ and ``TableRead::Create`` select one schema for both the fields and the
 2. If a catalog is configured, load the branch schema from that catalog.
 3. Otherwise, load the latest schema under the branch's table path.
 
+If the filesystem schema enables query auth before the catalog schema does,
+a scan or read that loads its schema through ``WithCatalog()`` uses the catalog
+setting. Query auth stays off unless the scan or read options enable it, or
+the caller loads the schema again after the catalog reflects the change.
+
 A failure to load the selected schema is returned to the caller. A loaded
 table reuses its bound schema for ``NewScan`` and ``NewRead``. When query auth
 is enabled, each plan still asks the catalog for row filters and column masks
