@@ -46,12 +46,11 @@ Result<RealtimeOffsetMap> RealtimeSnapshotOffsets::ReadAllOffsets(
     }
     PAIMON_RETURN_NOT_OK(BranchManager::CheckValidBranch(branch));
 
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(options_map, file_system));
-    SnapshotManager snapshot_manager(options.GetFileSystem(), table_path,
-                                     BranchManager::NormalizeBranch(branch));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> fs,
+                           CoreOptions::ResolveFileSystem(options_map, file_system));
+    SnapshotManager snapshot_manager(fs, table_path, BranchManager::NormalizeBranch(branch));
     PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot, snapshot_manager.LoadSnapshot(snapshot_id));
-    return RealtimeCommitProperties::ReadOffsets(std::optional<Snapshot>(std::move(snapshot)),
-                                                 options.GetFileSystem());
+    return RealtimeCommitProperties::ReadOffsets(std::optional<Snapshot>(std::move(snapshot)), fs);
 }
 
 Result<int64_t> RealtimeSnapshotOffsets::ReadOffset(

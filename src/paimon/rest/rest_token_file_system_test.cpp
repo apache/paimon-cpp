@@ -501,9 +501,8 @@ TEST_F(RestTokenFileSystemTest, ConcurrentFirstAccessLoadsTheTokenOnce) {
 }
 
 TEST_F(RestTokenFileSystemTest, ValidTokenNeedsNoDelegate) {
-    // a caller that brings its own file system only needs the credentials, so an option
-    // the delegate cannot be built from must not keep it from getting them
-    catalog_options_["manifest.format"] = "no-such-format";
+    // Callers with their own file system can fetch credentials independently of the backend.
+    catalog_options_[Options::FILE_SYSTEM] = "no-such-file-system";
     std::string path = WriteFile("data", "paimon");
     std::shared_ptr<RestTokenFileSystem> fs = CreateFileSystem();
     ASSERT_NE(nullptr, fs);
@@ -512,10 +511,8 @@ TEST_F(RestTokenFileSystemTest, ValidTokenNeedsNoDelegate) {
     ASSERT_EQ("ak-1", token.token.at("fs.oss.accessKeyId"));
     ASSERT_EQ(kExpiresAtMillis, token.expires_at_millis);
 
-    // a file operation does need the delegate and reports why it cannot be built
-    Status status = fs->Exists(path).status();
-    ASSERT_NOK(status);
-    ASSERT_NOK_WITH_MSG(status, "no-such-format");
+    // The first file operation resolves the configured backend.
+    ASSERT_NOK_WITH_MSG(fs->Exists(path), "no-such-file-system");
 }
 
 TEST_F(RestTokenFileSystemTest, FileSystemsOfEqualCredentialsAreShared) {

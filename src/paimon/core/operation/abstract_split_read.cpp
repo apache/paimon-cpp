@@ -432,10 +432,6 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         // load schema to get data schema
         PAIMON_ASSIGN_OR_RAISE(data_schema, schema_manager_->ReadSchema(file_meta->schema_id));
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions data_options,
-                           CoreOptions::FromMap(data_schema->Options(), options_.GetFileSystem()));
-    auto blob_inline_fields = data_options.GetBlobInlineFields();
-
     std::unique_ptr<FieldMapping> field_mapping;
     if (!data_schema->PrimaryKeys().empty()) {
         // for pk table, add special fields to file schema when field mapping
@@ -449,10 +445,15 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         PAIMON_ASSIGN_OR_RAISE(
             std::vector<DataField> projected_data_fields,
             ProjectFieldsForRowTrackingAndDataEvolution(data_schema, file_meta->write_cols));
-        auto converted_fields =
-            BlobUtils::ConvertBlobInlineDataFields(projected_data_fields, blob_inline_fields);
+        // Inline storage follows the schema that wrote the file, including after schema evolution.
+        PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> blob_inline_fields,
+                               CoreOptions::ResolveBlobInlineFields(data_schema->Options()));
+        if (!blob_inline_fields.empty()) {
+            projected_data_fields =
+                BlobUtils::ConvertBlobInlineDataFields(projected_data_fields, blob_inline_fields);
+        }
         PAIMON_ASSIGN_OR_RAISE(field_mapping,
-                               field_mapping_builder->CreateFieldMapping(converted_fields));
+                               field_mapping_builder->CreateFieldMapping(projected_data_fields));
     }
 
     auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
@@ -491,11 +492,11 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
             final_reader,
             ApplyBitmapSelection(std::move(file_reader), read_schema, predicate, *exact_selection));
     } else {
-        auto all_data_schema = DataField::ConvertDataFieldsToArrowSchema(data_schema->Fields());
-        auto field_name_mapping = FieldMappingBuilder::CreateFieldNameMapping(
-            context_->GetTableSchema()->Fields(), data_schema->Fields());
+        auto all_data_schema = data_schema->LogicalArrowSchema();
         std::map<std::string, std::string> file_index_options;
-        if (options_.FileIndexReadEnabled()) {
+        if (predicate && options_.FileIndexReadEnabled()) {
+            auto field_name_mapping = FieldMappingBuilder::CreateFieldNameMapping(
+                context_->GetTableSchema()->Fields(), data_schema->Fields());
             PAIMON_ASSIGN_OR_RAISE(file_index_options, FileIndexOptions::RewriteFieldNames(
                                                            options_.ToMap(), field_name_mapping));
         }

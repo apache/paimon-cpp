@@ -282,8 +282,7 @@ Result<std::unique_ptr<TableRead>> QueryAuthTableRead::Create(
         PredicateValidator::ValidatePredicateFieldNames(predicate_fields,
                                                         /*allowed_system_fields=*/{}));
     PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
-        *DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields()),
-        context->GetPredicate()));
+        *table_schema->LogicalArrowSchema(), context->GetPredicate()));
     std::unique_ptr<QueryAuthTableRead> read(new QueryAuthTableRead(
         context, table_schema, arrow_pool, std::move(create_inner), std::move(output_fields)));
     // Built now, so a read the table cannot serve fails here rather than at the first split.
@@ -441,8 +440,7 @@ Result<std::unique_ptr<BatchReader>> QueryAuthTableRead::CreateReader(
             std::vector<std::unique_ptr<BatchReader>>(), arrow_pool_));
     }
 
-    std::shared_ptr<arrow::Schema> source_schema =
-        DataField::ConvertDataFieldsToArrowSchema(table_schema_->Fields());
+    std::shared_ptr<arrow::Schema> source_schema = table_schema_->LogicalArrowSchema();
     std::shared_ptr<arrow::Schema> output_schema = source_schema;
     if (output_fields_) {
         arrow::FieldVector fields;

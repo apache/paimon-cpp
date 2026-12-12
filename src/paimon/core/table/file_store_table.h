@@ -21,6 +21,8 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 
 #include "paimon/catalog/identifier.h"
@@ -100,8 +102,6 @@ class FileStoreTable : public Table {
 
  private:
     friend class TableFactory;
-    // Only the legacy static factory may use its context to load the fallback branch.
-    bool loaded_from_read_context_ = false;
 
     Result<std::unique_ptr<TableScan>> NewScan(const std::shared_ptr<ScanContext>& context,
                                                bool query_auth_applied) const;
@@ -129,6 +129,13 @@ class FileStoreTable : public Table {
         const std::shared_ptr<InternalReadContext>& internal_context,
         const std::shared_ptr<MemoryPool>& memory_pool,
         const std::shared_ptr<Executor>& executor) const;
+
+    // Only the legacy static factory may use its context to load the fallback branch.
+    bool loaded_from_read_context_ = false;
+
+    // Catalog metadata can be loaded before the data-format plugins are available.
+    mutable std::mutex options_mutex_;
+    mutable std::optional<CoreOptions> core_options_;
 
  protected:
     FileStoreTable(const std::shared_ptr<FileSystem>& file_system, const std::string& root_path,

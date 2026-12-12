@@ -112,6 +112,15 @@ TEST(CatalogFactoryTest, TestBuiltinFilesystemCatalog) {
     ASSERT_EQ(by_mixed_case->GetRootPath(), "/tmp/wh");
 }
 
+TEST(CatalogFactoryTest, FileSystemCatalogDoesNotLoadTableFormat) {
+    auto fs = std::make_shared<MockFileSystem>();
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Catalog> catalog,
+        CatalogFactory::Get("filesystem", "/tmp/wh", {{Options::FILE_FORMAT, "missing_format"}}, fs,
+                            /*fs_scheme_to_identifier_map=*/{}));
+    ASSERT_EQ(fs, catalog->GetFileSystem());
+}
+
 TEST(CatalogFactoryTest, TestCustomCatalogFactoryDispatch) {
     auto custom_fs = std::make_shared<MockFileSystem>();
     const std::map<std::string, std::string> scheme_map = {{"oss", "local"}, {"s3", "mock_fs"}};

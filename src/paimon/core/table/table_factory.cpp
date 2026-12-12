@@ -88,9 +88,10 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
         PAIMON_ASSIGN_OR_RAISE(specific_fs,
                                ctx->GetCatalog()->GetTableFileSystem(ctx->GetIdentifier().value()));
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
-                           CoreOptions::FromMap(ctx->GetOptions(), specific_fs,
-                                                ctx->GetFileSystemSchemeToIdentifierMap()));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FileSystem> metadata_fs,
+        CoreOptions::ResolveFileSystem(ctx->GetOptions(), specific_fs,
+                                       ctx->GetFileSystemSchemeToIdentifierMap()));
     std::string branch = ctx->GetBranch();
     if (ctx->GetRealtimeContext()) {
         PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(branch));
@@ -102,9 +103,7 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
             CatalogUtils::BranchIdentifier(ctx->GetIdentifier().value(), branch));
         catalog_identifier.emplace(std::move(branch_identifier));
     }
-    // Only the main branch may have a current schema the catalog alone holds. A branch publishes
-    // its own under `branch/branch-<name>`, which is where the load below and a read of the branch
-    // both read it, so a catalog answering for no branch schema does not fail a write to one.
+    // Writes to a non-main branch load its published schema from the branch directory.
     std::optional<std::string> catalog_table_schema;
     if (ctx->GetCatalog() != nullptr) {
         if (!catalog_identifier) {
@@ -118,14 +117,12 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
     }
     // A format table writes plain data files into a directory, so it never reaches the manifest
     // path below.
-    auto schema_manager =
-        std::make_shared<SchemaManager>(tmp_options.GetFileSystem(), ctx->GetRootPath(), branch);
+    auto schema_manager = std::make_shared<SchemaManager>(metadata_fs, ctx->GetRootPath(), branch);
     std::shared_ptr<TableSchema> latest_schema;
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<FormatTable> format_table,
-        FormatTableLoader::TryLoad(tmp_options.GetFileSystem(), ctx->GetRootPath(), branch,
-                                   ctx->GetOptions(), catalog_table_schema, schema_manager.get(),
-                                   &latest_schema));
+        FormatTableLoader::TryLoad(metadata_fs, ctx->GetRootPath(), branch, ctx->GetOptions(),
+                                   catalog_table_schema, schema_manager.get(), &latest_schema));
     if (format_table != nullptr) {
         return std::shared_ptr<Table>(format_table);
     }
@@ -172,8 +169,8 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
         PAIMON_ASSIGN_OR_RAISE(specific_fs,
                                ctx->GetCatalog()->GetTableFileSystem(ctx->GetIdentifier().value()));
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options,
-                           CoreOptions::FromMap(ctx->GetOptions(), specific_fs));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(ctx->GetOptions(), specific_fs));
     const std::string& root_path = ctx->GetRootPath();
     // The branch the context was built for, already validated by `CommitContextBuilder`.
     PAIMON_ASSIGN_OR_RAISE(std::string branch, BranchManager::ResolveBranch(
@@ -186,10 +183,7 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
             CatalogUtils::BranchIdentifier(ctx->GetIdentifier().value(), branch));
         catalog_identifier.emplace(std::move(branch_identifier));
     }
-    // Catalog-managed schemas may be absent from the table directory, but only on the main branch:
-    // a branch publishes its own under `branch/branch-<name>`, which is where the load below and a
-    // read of the branch both read it, so a catalog answering for no branch schema does not fail
-    // a commit to one.
+    // Commits to a non-main branch load its published schema from the branch directory.
     std::optional<std::string> catalog_table_schema;
     if (ctx->GetCatalog() != nullptr) {
         if (!catalog_identifier) {
@@ -206,13 +200,12 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
     // A format table commits by renaming files into place, so it never reaches the snapshot path
     // below. The managed path here reads the commit's branch, so this reads the same one: the two
     // must not dispatch on different schemas.
-    auto schema_manager =
-        std::make_shared<SchemaManager>(tmp_options.GetFileSystem(), root_path, branch);
+    auto schema_manager = std::make_shared<SchemaManager>(metadata_fs, root_path, branch);
     std::shared_ptr<TableSchema> latest_schema;
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FormatTable> format_table,
-                           FormatTableLoader::TryLoad(
-                               tmp_options.GetFileSystem(), root_path, branch, ctx->GetOptions(),
-                               catalog_table_schema, schema_manager.get(), &latest_schema));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FormatTable> format_table,
+        FormatTableLoader::TryLoad(metadata_fs, root_path, branch, ctx->GetOptions(),
+                                   catalog_table_schema, schema_manager.get(), &latest_schema));
     if (format_table != nullptr) {
         return std::shared_ptr<Table>(format_table);
     }
@@ -232,151 +225,100 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
                         ctx->GetIdentifier(), ctx->GetTableId(), {}, schema_manager);
 }
 
-Result<std::shared_ptr<Table>> TableFactory::Create(const ScanContext* context) {
-    PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "scan"));
+namespace {
 
-    // A table the caller already loaded says what it is, so nothing is read to find out.
-    if (context->GetFormatTable() != nullptr) {
+template <typename Context>
+Result<std::shared_ptr<Table>> CreateReadTable(
+    const Context* context, const std::string& branch,
+    const std::map<std::string, std::string>& fs_scheme_map, bool precise_file_index,
+    const std::string& operation) {
+    if (context->GetFormatTable()) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FormatTable> format_table,
                                FormatTable::Copy(context->GetFormatTable(), context->GetOptions()));
         return std::shared_ptr<Table>(format_table);
     }
-    // load schema
-    PAIMON_ASSIGN_OR_RAISE(
-        CoreOptions tmp_options,
-        CoreOptions::FromMap(context->GetOptions(), context->GetSpecificFileSystem(), {}));
     if (context->GetRealtimeContext()) {
-        PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(tmp_options.GetBranch()));
+        PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(branch));
     }
-    std::map<std::string, std::string> read_options;
+    const auto& path = context->GetPath();
+    const auto& overrides = context->GetOptions();
+    const auto& supplied = context->GetSpecificTableSchema();
     PAIMON_ASSIGN_OR_RAISE(
-        read_options,
-        CatalogUtils::ResolveQueryAuthReadOptions(
-            context->GetCatalog(), context->GetIdentifier(), context->GetOptions(),
-            BranchManager::NormalizeBranch(tmp_options.GetBranch()), tmp_options.GetFileSystem(),
-            context->GetPath(), context->GetSpecificTableSchema().has_value(), "scan"));
-    PAIMON_ASSIGN_OR_RAISE(std::optional<SystemTablePath> system_table_path,
-                           SystemTableLoader::TryParsePath(context->GetPath()));
-    if (system_table_path) {
+        std::shared_ptr<FileSystem> fs,
+        CoreOptions::ResolveFileSystem(overrides, context->GetSpecificFileSystem(), fs_scheme_map));
+    PAIMON_ASSIGN_OR_RAISE(std::optional<SystemTablePath> system_path,
+                           SystemTableLoader::TryParsePath(path));
+    if (system_path) {
+        if (precise_file_index) {
+            return Status::NotImplemented(
+                "Precise file-index evaluation is not supported for system tables");
+        }
+        std::map<std::string, std::string> read_options;
+        PAIMON_ASSIGN_OR_RAISE(read_options, CatalogUtils::ResolveSystemTableReadOptions(
+                                                 context->GetCatalog(), context->GetIdentifier(),
+                                                 overrides, branch, *system_path, operation));
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<SystemTable> system_table,
-            SystemTableLoader::LoadFromPath(tmp_options.GetFileSystem(), context->GetPath(),
-                                            read_options, {}, context->GetSpecificTableSchema()));
+            SystemTableLoader::LoadFromPath(fs, path, read_options, fs_scheme_map, supplied));
         return std::shared_ptr<Table>(system_table);
     }
-    // A format table is planned by listing directories, so it never reaches the manifest path
-    // below. One `TableScan` interface serves both, as Java Paimon serves both through one
-    // `ReadBuilder`.
-    std::shared_ptr<TableSchema> latest_schema;
+
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<TableSchema> schema,
+        CatalogUtils::LoadReadSchema(context->GetCatalog(), context->GetIdentifier(), overrides,
+                                     branch, fs, path, supplied, operation));
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<FormatTable> format_table,
-        FormatTableLoader::TryLoad(tmp_options.GetFileSystem(), context->GetPath(),
-                                   BranchManager::NormalizeBranch(tmp_options.GetBranch()),
-                                   read_options, context->GetSpecificTableSchema(),
-                                   /*schema_manager=*/nullptr, &latest_schema));
-    if (format_table != nullptr) {
+        FormatTableLoader::TryCreate(fs, path, branch, overrides, schema,
+                                     context->GetCatalog().get(), context->GetIdentifier()));
+    if (format_table) {
         return std::shared_ptr<Table>(format_table);
     }
-    if (!latest_schema) {
-        return Status::Invalid("not found latest schema");
-    }
-    auto options_map = latest_schema->Options();
-    for (const auto& [key, value] : read_options) {
+    auto options_map = schema->Options();
+    for (const auto& [key, value] : overrides) {
         options_map[key] = value;
     }
     PAIMON_ASSIGN_OR_RAISE(
-        std::string branch,
-        BranchManager::ResolveBranch(std::nullopt, options_map, std::nullopt, "scan"));
+        std::string resolved_branch,
+        BranchManager::ResolveBranch(std::nullopt, options_map, std::nullopt, operation));
     if (options_map.count(Options::BRANCH) != 0) {
-        options_map[Options::BRANCH] = branch;
+        options_map[Options::BRANCH] = resolved_branch;
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions options,
-                           CoreOptions::FromMap(options_map, context->GetSpecificFileSystem(), {}));
-    return ManagedTable(context->GetPath(), branch, latest_schema, std::move(options),
-                        context->GetIdentifier(), std::nullopt, {});
+    PAIMON_ASSIGN_OR_RAISE(
+        CoreOptions options,
+        CoreOptions::FromMap(options_map, context->GetSpecificFileSystem(), fs_scheme_map));
+    return ManagedTable(path, resolved_branch, schema, std::move(options), context->GetIdentifier(),
+                        std::nullopt, fs_scheme_map);
+}
+
+}  // namespace
+
+Result<std::shared_ptr<Table>> TableFactory::Create(const ScanContext* context) {
+    PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "scan"));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::string branch,
+        BranchManager::ResolveBranch(std::nullopt, context->GetOptions(), std::nullopt, "scan"));
+    return CreateReadTable(context, branch, {}, /*precise_file_index=*/false, "scan");
 }
 
 Result<std::shared_ptr<Table>> TableFactory::Create(const ReadContext* context) {
     PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "read"));
-
-    // A table the caller already loaded says what it is, so nothing is read to find out.
-    if (context->GetFormatTable() != nullptr) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FormatTable> format_table,
-                               FormatTable::Copy(context->GetFormatTable(), context->GetOptions()));
-        return std::shared_ptr<Table>(format_table);
-    }
-    PAIMON_ASSIGN_OR_RAISE(
-        CoreOptions tmp_core_options,
-        CoreOptions::FromMap(context->GetOptions(), context->GetSpecificFileSystem(),
-                             context->GetFileSystemSchemeToIdentifierMap()));
-    std::map<std::string, std::string> read_options;
-    PAIMON_ASSIGN_OR_RAISE(
-        read_options,
-        CatalogUtils::ResolveQueryAuthReadOptions(
-            context->GetCatalog(), context->GetIdentifier(), context->GetOptions(),
-            context->GetBranch(), tmp_core_options.GetFileSystem(), context->GetPath(),
-            context->GetSpecificTableSchema().has_value(), "read"));
-    PAIMON_ASSIGN_OR_RAISE(std::optional<SystemTablePath> system_table_path,
-                           SystemTableLoader::TryParsePath(context->GetPath()));
-    if (system_table_path) {
-        if (context->EnablePreciseFileIndexEvaluate()) {
-            return Status::NotImplemented(
-                "Precise file-index evaluation is not supported for system tables");
-        }
-        PAIMON_ASSIGN_OR_RAISE(
-            std::shared_ptr<SystemTable> system_table,
-            SystemTableLoader::LoadFromPath(
-                tmp_core_options.GetFileSystem(), context->GetPath(), read_options,
-                context->GetFileSystemSchemeToIdentifierMap(), context->GetSpecificTableSchema()));
-        return std::shared_ptr<Table>(system_table);
-    }
-
-    // A format table has no manifest and a file another engine wrote carries no field ids, so
-    // which files there are and how a row is put back together is its own. How a file is opened
-    // is not: both paths go through `DataFileReaderFactory`.
-    std::shared_ptr<TableSchema> latest_schema;
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<FormatTable> format_table,
-        FormatTableLoader::TryLoad(tmp_core_options.GetFileSystem(), context->GetPath(),
-                                   context->GetBranch(), read_options,
-                                   context->GetSpecificTableSchema(),
-                                   /*schema_manager=*/nullptr, &latest_schema));
-    if (format_table != nullptr) {
-        return std::shared_ptr<Table>(format_table);
-    }
-
-    if (!latest_schema) {
-        return Status::Invalid("not found latest schema");
-    }
-    auto options_map = latest_schema->Options();
-    for (const auto& [key, value] : read_options) {
-        options_map[key] = value;
-    }
-    PAIMON_ASSIGN_OR_RAISE(
-        std::string branch,
-        BranchManager::ResolveBranch(std::nullopt, options_map, std::nullopt, "read"));
-    if (options_map.count(Options::BRANCH) != 0) {
-        options_map[Options::BRANCH] = branch;
-    }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions options,
-                           CoreOptions::FromMap(options_map, context->GetSpecificFileSystem(),
-                                                context->GetFileSystemSchemeToIdentifierMap()));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Table> table,
-                           ManagedTable(context->GetPath(), branch, latest_schema,
-                                        std::move(options), context->GetIdentifier(), std::nullopt,
-                                        context->GetFileSystemSchemeToIdentifierMap()));
-    checked_pointer_cast<FileStoreTable>(table)->loaded_from_read_context_ = true;
+                           CreateReadTable(context, context->GetBranch(),
+                                           context->GetFileSystemSchemeToIdentifierMap(),
+                                           context->EnablePreciseFileIndexEvaluate(), "read"));
+    if (auto managed = std::dynamic_pointer_cast<FileStoreTable>(table)) {
+        managed->loaded_from_read_context_ = true;
+    }
     return table;
 }
 
 Result<std::unique_ptr<TableScan>> TableScan::Create(std::unique_ptr<ScanContext> context) {
-    PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "scan"));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Table> table, TableFactory::Create(context.get()));
     return table->NewScan(std::move(context));
 }
 
 Result<std::unique_ptr<TableRead>> TableRead::Create(std::unique_ptr<ReadContext> context) {
-    PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "read"));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Table> table, TableFactory::Create(context.get()));
     return table->NewRead(std::move(context));
 }

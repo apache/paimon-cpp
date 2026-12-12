@@ -431,16 +431,17 @@ Result<std::unique_ptr<ReadContext>> ReadContextBuilder::Finish() {
     if (impl_->format_table_ == nullptr) {
         PAIMON_ASSIGN_OR_RAISE(system_table_path, SystemTableLoader::TryParsePath(impl_->path_));
     }
-    std::map<std::string, std::string> branch_options = impl_->options_;
-    if (system_table_path && system_table_path->branch) {
+    std::map<std::string, std::string> options = impl_->options_;
+    const bool has_path_branch = system_table_path && system_table_path->branch;
+    if (has_path_branch) {
         PAIMON_ASSIGN_OR_RAISE(std::string path_branch,
-                               BranchManager::ResolveBranch(impl_->identifier_, branch_options,
+                               BranchManager::ResolveBranch(impl_->identifier_, options,
                                                             system_table_path->branch, "read"));
-        branch_options[Options::BRANCH] = path_branch;
+        options[Options::BRANCH] = path_branch;
     }
     PAIMON_ASSIGN_OR_RAISE(
         std::string branch,
-        BranchManager::ResolveBranch(impl_->identifier_, branch_options, impl_->branch_, "read"));
+        BranchManager::ResolveBranch(impl_->identifier_, options, impl_->branch_, "read"));
     if (impl_->catalog_ != nullptr && !BranchManager::IsMainBranch(branch)) {
         PAIMON_RETURN_NOT_OK(BranchManager::CheckCatalogAddressableBranch(branch));
     }
@@ -457,13 +458,12 @@ Result<std::unique_ptr<ReadContext>> ReadContextBuilder::Finish() {
         PAIMON_ASSIGN_OR_RAISE(file_system,
                                impl_->catalog_->GetTableFileSystem(identifier.value()));
     }
-    std::map<std::string, std::string> options = impl_->options_;
     std::optional<std::string> named_branch;
     if (impl_->identifier_) {
         PAIMON_ASSIGN_OR_RAISE(named_branch, impl_->identifier_->GetBranchName());
     }
-    if (impl_->branch_ || named_branch || options.count(Options::BRANCH) != 0 ||
-        (system_table_path && system_table_path->branch)) {
+    if (!has_path_branch &&
+        (impl_->branch_ || named_branch || options.count(Options::BRANCH) != 0)) {
         options[Options::BRANCH] = branch;
     }
     if (impl_->enable_prefetch_ && impl_->prefetch_max_parallel_num_ == 0) {
