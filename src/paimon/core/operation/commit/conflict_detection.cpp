@@ -808,6 +808,9 @@ std::unordered_set<int32_t> SourceFileFieldIds(const TableSchema& schema,
 
 Status ConflictDetection::CheckCentroidSourceChanges(
     const Snapshot& latest_snapshot, const std::vector<IndexManifestEntry>& index_entries) const {
+    // TODO(xinyu.lxy): Revisit freshness for vector-only centroid indexes together with Java.
+    // An indexed vector update committed after the index, or in the same commit as the index,
+    // can leave queries ranking rows by their old vectors.
     if (!options_.DataEvolutionEnabled() || index_entries.empty()) {
         return Status::OK();
     }
