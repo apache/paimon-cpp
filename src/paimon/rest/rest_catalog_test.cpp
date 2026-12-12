@@ -60,6 +60,7 @@
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/defs.h"
 #include "paimon/file_store_commit.h"
+#include "paimon/file_store_write.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/literal.h"
@@ -79,6 +80,7 @@
 #include "paimon/testing/utils/snapshot_test_helper.h"
 #include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/write_context.h"
 
 namespace paimon::test {
 
@@ -1407,6 +1409,67 @@ TEST_F(RestCatalogTest, FormatTableIsLoadedInOneRequest) {
     ASSERT_NOK_WITH_MSG(catalog->GetFormatTable(Identifier("sys", "all_table_options")),
                         "for system table");
     ASSERT_NOK_WITH_MSG(catalog->GetFormatTable(Identifier("sys", "a$b$c$d")), "for system table");
+}
+
+TEST_F(RestCatalogTest, ScanWithCatalogReadsFormatPartitionsNamedSchemaAndBranch) {
+    options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    const Identifier identifier("db1", "fmt");
+    MockCatalogState::TableData data;
+    data.schema_json = R"({"fields": [{"id": 0, "name": "id", "type": "INT"},)"
+                       R"( {"id": 1, "name": "dt", "type": "STRING"}],)"
+                       R"( "partitionKeys": ["dt"], "primaryKeys": [],)"
+                       R"( "options": {"type": "format-table", "file.format": "orc",)"
+                       R"( "format-table.partition-path-only-value": "true"}})";
+    data.path = dir->Str();
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["fmt"] = data;
+    }
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Catalog> catalog, CreateRestCatalog());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FormatTable> table, catalog->GetFormatTable(identifier));
+    ASSERT_OK_AND_ASSIGN(auto write_context, WriteContextBuilder(table).Finish());
+    ASSERT_OK_AND_ASSIGN(auto write, table->NewWrite(std::move(write_context)));
+    auto type =
+        arrow::struct_({arrow::field("id", arrow::int32()), arrow::field("dt", arrow::utf8())});
+    for (const std::string partition : {"schema", "branch"}) {
+        ASSERT_OK_AND_ASSIGN(auto batch, TestHelper::MakeRecordBatch(
+                                             type, fmt::format(R"([[1, "{}"]])", partition),
+                                             {{"dt", partition}}, /*bucket=*/0, /*row_kinds=*/{}));
+        ASSERT_OK(write->Write(std::move(batch)));
+    }
+    ASSERT_OK_AND_ASSIGN(auto messages, write->PrepareCommit());
+    ASSERT_OK_AND_ASSIGN(auto commit_context, CommitContextBuilder(table).Finish());
+    ASSERT_OK_AND_ASSIGN(auto commit, table->NewCommit(std::move(commit_context)));
+    ASSERT_OK(commit->Commit(messages));
+
+    ASSERT_OK_AND_ASSIGN(auto scan_context,
+                         ScanContextBuilder(dir->Str()).WithCatalog(catalog, identifier).Finish());
+    ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+    ASSERT_FALSE(plan->Splits().empty());
+    ASSERT_EQ((std::vector<std::string>{TokenPath("db1", "fmt")}), TokenRequests());
+    ASSERT_OK_AND_ASSIGN(auto read_context,
+                         ReadContextBuilder(dir->Str()).WithCatalog(catalog, identifier).Finish());
+    ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(auto chunks, ReadResultCollector::CollectResult(std::move(reader)));
+    auto rows = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(chunks->chunks(), arrow::default_memory_pool()).ValueOrDie());
+    ASSERT_EQ(2, rows->length());
+    auto dt = checked_pointer_cast<arrow::StringArray>(rows->GetFieldByName("dt"));
+    std::vector<std::string> partitions = {dt->GetString(0), dt->GetString(1)};
+    std::ranges::sort(partitions);
+    ASSERT_EQ((std::vector<std::string>{"branch", "schema"}), partitions);
+
+    ASSERT_OK_AND_ASSIGN(std::string schema_json, table->GetSchema()->GetJsonSchema());
+    ASSERT_OK_AND_ASSIGN(auto wrong_location,
+                         ScanContextBuilder(PathUtil::JoinPath(dir->Str(), "other"))
+                             .WithCatalog(catalog, identifier)
+                             .SetTableSchema(schema_json)
+                             .Finish());
+    ASSERT_NOK_WITH_MSG(TableScan::Create(std::move(wrong_location)), "but the context targets");
 }
 
 TEST_F(RestCatalogTest, FormatTableUsesBoundFileSystemForStorageAccess) {

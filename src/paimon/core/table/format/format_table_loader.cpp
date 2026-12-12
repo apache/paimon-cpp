@@ -22,9 +22,11 @@
 #include <optional>
 
 #include "fmt/format.h"
+#include "paimon/catalog/catalog.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/core/catalog/catalog_utils.h"
 #include "paimon/core/options/table_type.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
@@ -62,13 +64,15 @@ Result<std::shared_ptr<FormatTable>> FormatTableLoader::TryLoad(
         table_schema = *latest_schema;
     }
     *table_schema_out = table_schema;
-    return TryCreate(file_system, table_path, branch, options, table_schema);
+    return TryCreate(file_system, table_path, branch, options, table_schema, /*catalog=*/nullptr,
+                     /*catalog_identifier=*/std::nullopt);
 }
 
 Result<std::shared_ptr<FormatTable>> FormatTableLoader::TryCreate(
     const std::shared_ptr<FileSystem>& file_system, const std::string& table_path,
     const std::string& branch, const std::map<std::string, std::string>& options,
-    const std::shared_ptr<TableSchema>& table_schema) {
+    const std::shared_ptr<TableSchema>& table_schema, const Catalog* catalog,
+    const std::optional<Identifier>& catalog_identifier) {
     // From the schema alone: see `FormatTable::Create()`.
     PAIMON_ASSIGN_OR_RAISE(bool is_format_table,
                            TableTypeDefine::IsFormatTable(table_schema->Options()));
@@ -82,8 +86,23 @@ Result<std::shared_ptr<FormatTable>> FormatTableLoader::TryCreate(
             fmt::format("a format table has no branches, so {} cannot be read on branch '{}'",
                         table_path, branch));
     }
-    // A context names a path, never a catalog identifier, so the table is known by the directory
-    // it sits in.
+    if (catalog) {
+        if (!catalog_identifier) {
+            return Status::Invalid("a catalog read requires a table identifier");
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FormatTable> table,
+                               catalog->GetFormatTable(*catalog_identifier));
+        PAIMON_ASSIGN_OR_RAISE(bool same_location,
+                               CatalogUtils::SameTableLocation(table_path, table->Location()));
+        if (!same_location) {
+            return Status::Invalid(
+                fmt::format("Format table {} is at {}, but the context targets {}",
+                            catalog_identifier->GetFullName(), table->Location(), table_path));
+        }
+        // The context's file system may carry per-table credentials or a caller override.
+        return FormatTable::Create(file_system, table_path, *catalog_identifier, table_schema,
+                                   table->LocationCarriesPaimonMetadata(), options);
+    }
     Identifier identifier(Identifier::kUnknownDatabase, PathUtil::GetName(table_path));
     return FormatTable::Create(file_system, table_path, identifier,
                                checked_pointer_cast<DataSchema>(table_schema),

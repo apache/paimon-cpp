@@ -267,8 +267,10 @@ Result<std::shared_ptr<Table>> CreateReadTable(
         std::shared_ptr<TableSchema> schema,
         CatalogUtils::LoadReadSchema(context->GetCatalog(), context->GetIdentifier(), overrides,
                                      branch, fs, path, supplied, operation));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FormatTable> format_table,
-                           FormatTableLoader::TryCreate(fs, path, branch, overrides, schema));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FormatTable> format_table,
+        FormatTableLoader::TryCreate(fs, path, branch, overrides, schema,
+                                     context->GetCatalog().get(), context->GetIdentifier()));
     if (format_table) {
         return std::shared_ptr<Table>(format_table);
     }

@@ -23,10 +23,12 @@
 #include <optional>
 #include <string>
 
+#include "paimon/catalog/identifier.h"
 #include "paimon/result.h"
 
 namespace paimon {
 
+class Catalog;
 class FileSystem;
 class FormatTable;
 class SchemaManager;
@@ -41,11 +43,12 @@ class FormatTableLoader {
     FormatTableLoader() = delete;
     ~FormatTableLoader() = delete;
 
-    /// Dispatches an already resolved schema without loading it again.
+    /// Recognises a format table from its resolved schema. A catalog supplies the directory layout.
     static Result<std::shared_ptr<FormatTable>> TryCreate(
         const std::shared_ptr<FileSystem>& file_system, const std::string& table_path,
         const std::string& branch, const std::map<std::string, std::string>& options,
-        const std::shared_ptr<TableSchema>& table_schema);
+        const std::shared_ptr<TableSchema>& table_schema, const Catalog* catalog,
+        const std::optional<Identifier>& catalog_identifier);
 
     /// Loads `table_path` as a format table, or returns null when it is not one.
     ///
