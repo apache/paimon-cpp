@@ -457,7 +457,9 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
 
     const bool is_video = BlobUtils::IsVideoFile(file_meta->file_name);
     std::shared_ptr<arrow::Field> required_field;
-    if (is_video && NeedCompleteRowTrackingFields(options_.RowTrackingEnabled(), read_schema) &&
+    const bool complete_tracking =
+        NeedCompleteRowTrackingFields(options_.RowTrackingEnabled(), read_schema);
+    if (is_video && (complete_tracking || read_schema->num_fields() == 0) &&
         std::none_of(read_schema->fields().begin(), read_schema->fields().end(),
                      BlobUtils::IsAnyBlobField)) {
         if (!file_meta->write_cols || file_meta->write_cols->size() != 1) {
@@ -470,7 +472,12 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
             return Status::Invalid("video reader requires a context-aware builder");
         }
         auto context = std::make_shared<BlobReadContext>();
-        context->placeholder_only = true;
+        if (complete_tracking) {
+            context->placeholder_only = true;
+        } else {
+            // Missing and partition columns need only the selected row count.
+            context->request = BlobBatchRequest{options_.GetReadBatchSize(), false};
+        }
         builder->SetBlobReadContext(context);
     }
     PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
@@ -496,7 +503,7 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         file_reader = std::move(shredding_result.first);
         skip_map_selected_keys_filter_field_ids = std::move(shredding_result.second);
     }
-    if (NeedCompleteRowTrackingFields(options_.RowTrackingEnabled(), read_schema)) {
+    if (complete_tracking || required_field) {
         // A blob file has no self-describing schema: its physical fields are declared by the
         // file meta's write cols instead of queried from the format reader.
         std::optional<std::vector<std::string>> file_field_names;

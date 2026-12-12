@@ -150,9 +150,15 @@ CompleteRowTrackingFieldsBatchReader::NextBatchWithBitmap() {
             sub_array_vec.push_back(sub_array);
         }
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-        std::shared_ptr<arrow::Array> target_array,
-        arrow::StructArray::Make(sub_array_vec, read_schema_->field_names()));
+    std::shared_ptr<arrow::Array> target_array;
+    if (sub_array_vec.empty()) {
+        // Preserve the selected row count when dropping the only physical field.
+        target_array = std::make_shared<arrow::StructArray>(
+            arrow::struct_({}), src_struct_array->length(), arrow::ArrayVector{});
+    } else {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            target_array, arrow::StructArray::Make(sub_array_vec, read_schema_->field_names()));
+    }
     PAIMON_RETURN_NOT_OK_FROM_ARROW(
         arrow::ExportArray(*target_array, c_array.get(), c_schema.get()));
     PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(c_array.get(), c_schema.get(), arrow_pool_));

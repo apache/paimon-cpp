@@ -1482,6 +1482,12 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
     ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, delta),
                         "placeholder");
     ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"_SEQUENCE_NUMBER"}, delta), "placeholder");
+    ASSERT_OK_AND_ASSIGN(auto missing, ReadTable(table_path, {"id"}, delta));
+    ASSERT_EQ(2, missing->length());
+    for (const auto& chunk : missing->chunks()) {
+        auto rows = checked_pointer_cast<arrow::StructArray>(chunk);
+        ASSERT_EQ(rows->length(), rows->GetFieldByName("id")->null_count());
+    }
     auto selected_split = std::make_shared<IndexedSplitImpl>(
         delta_split, std::vector<Range>{Range(first_row_id + 1, first_row_id + 1)});
     auto selected_plan = std::make_shared<PlanImpl>(
@@ -1588,6 +1594,28 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
     ASSERT_EQ(1u, delta->Splits().size());
     auto committed = checked_pointer_cast<DataSplitImpl>(delta->Splits()[0]);
     ASSERT_EQ(2u, committed->DataFiles().size());
+    ASSERT_OK_AND_ASSIGN(
+        auto single_split,
+        DataSplitImpl::Builder(split->Partition(), split->Bucket(), split->BucketPath(), {b})
+            .WithSnapshot(committed->SnapshotId())
+            .WithTotalBuckets(split->TotalBuckets())
+            .RawConvertible(false)
+            .Build());
+    auto single = std::make_shared<PlanImpl>(delta->SnapshotId(),
+                                             std::vector<std::shared_ptr<Split>>{single_split});
+    for (const auto& name : {"id", "part"}) {
+        ASSERT_OK_AND_ASSIGN(auto result, ReadTable(path, {name}, single));
+        ASSERT_EQ(1, result->length());
+        auto rows = checked_pointer_cast<arrow::StructArray>(result->chunk(0));
+        ASSERT_EQ(nullptr, rows->GetFieldByName("b"));
+        auto values = rows->GetFieldByName(name);
+        ASSERT_TRUE(values);
+        if (std::string(name) == "id") {
+            ASSERT_TRUE(values->IsNull(0));
+        } else {
+            ASSERT_EQ(7, checked_pointer_cast<arrow::Int32Array>(values)->Value(0));
+        }
+    }
     const auto update_sequence = committed->DataFiles().front()->max_sequence_number;
     for (const std::vector<std::string>& projection : std::vector<std::vector<std::string>>{
              {"a", "b", "_ROW_ID", "part", "id", "_SEQUENCE_NUMBER"},
