@@ -621,6 +621,22 @@ TEST_F(BlobFallbackBatchReaderTest, TestCreateValidation) {
                                                         1024, GetArrowPool(pool_)),
                         "file segment needs a blob read context");
 
+    std::vector<std::vector<BlobFallbackBatchReader::Segment>> conflicting_sources;
+    conflicting_sources.push_back(MakeGroup({SegmentSpec::File({"b0"})}, 1024));
+    conflicting_sources.front().front().open_file =
+        [](std::shared_ptr<BlobReadContext>*) -> Result<std::unique_ptr<FileBatchReader>> {
+        return Status::Invalid("Unexpected deferred open.");
+    };
+    ASSERT_NOK_WITH_MSG(BlobFallbackBatchReader::Create(std::move(conflicting_sources),
+                                                        read_schema_, 1024, GetArrowPool(pool_)),
+                        "cannot have both reader and open_file");
+
+    std::vector<std::vector<BlobFallbackBatchReader::Segment>> null_partition;
+    null_partition.push_back(MakeGroup({SegmentSpec::File({"b0"})}, 1024));
+    ASSERT_NOK_WITH_MSG(BlobFallbackBatchReader::Create(std::move(null_partition), read_schema_,
+                                                        1024, GetArrowPool(pool_), {{0, nullptr}}),
+                        "partition value at index 0 cannot be nullptr");
+
     // a gap segment must cover at least one selected row id
     std::vector<std::vector<BlobFallbackBatchReader::Segment>> with_empty_gap;
     with_empty_gap.push_back(MakeGroup({SegmentSpec::File({"b0"})}, 1024));

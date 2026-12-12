@@ -39,6 +39,9 @@ class PAIMON_EXPORT DeltaVarintCompressor {
     template <typename Allocator>
     static Status DecompressInto(const char* data, size_t size,
                                  std::vector<int64_t, Allocator>* values) {
+        if (values == nullptr || (size > 0 && data == nullptr)) {
+            return Status::Invalid("Invalid delta varint input or output pointer.");
+        }
         values->clear();
         values->reserve(size);
         uint64_t value = 0;

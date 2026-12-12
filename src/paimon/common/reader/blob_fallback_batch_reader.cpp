@@ -54,6 +54,12 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
         return Status::Invalid(fmt::format(
             "Blob fallback read batch size '{}' should be larger than zero", read_batch_size));
     }
+    for (const auto& [index, value] : partition_values) {
+        if (!value) {
+            return Status::Invalid(
+                fmt::format("Blob fallback partition value at index {} cannot be nullptr.", index));
+        }
+    }
     int32_t blob_field_idx = -1;
     for (int32_t i = 0; i < read_schema->num_fields(); i++) {
         if (BlobUtils::IsAnyBlobField(read_schema->field(i))) {
@@ -76,6 +82,10 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
             return Status::Invalid("Blob fallback sequence group should not be empty.");
         }
         for (const auto& segment : segments) {
+            if (segment.reader && segment.open_file) {
+                return Status::Invalid(
+                    "Blob fallback segment cannot have both reader and open_file.");
+            }
             if (segment.reader != nullptr && segment.blob_context == nullptr) {
                 return Status::Invalid("Blob fallback file segment needs a blob read context.");
             }
