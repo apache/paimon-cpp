@@ -155,6 +155,11 @@ Result<int64_t> BlobFallbackBatchReader::FillWindow(size_t group_idx, int64_t wa
             }
             segment.reader = std::move(reader).value();
             segment.open_file = nullptr;
+            if (!segment.reader || !segment.blob_context) {
+                Close();
+                return Status::Invalid(
+                    "Opening a blob segment requires a reader and a blob read context");
+            }
         }
         if (segment.reader == nullptr) {
             // gap segment: all rows are placeholders, stepped range by range so the row ids

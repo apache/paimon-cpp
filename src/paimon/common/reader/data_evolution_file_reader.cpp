@@ -56,6 +56,12 @@ Result<std::unique_ptr<DataEvolutionFileReader>> DataEvolutionFileReader::Create
             return Status::Invalid("reader offset is out of range of readers");
         }
     }
+    for (const auto& [reader, field] : sequence_columns) {
+        if (reader < 0 || static_cast<size_t>(reader) >= readers.size() || !readers[reader] ||
+            field < 0) {
+            return Status::Invalid("Invalid sequence column mapping");
+        }
+    }
     auto result = std::unique_ptr<DataEvolutionFileReader>(
         new DataEvolutionFileReader(std::move(readers), read_schema, read_batch_size,
                                     reader_offsets, field_offsets, arrow_pool));
@@ -118,8 +124,15 @@ Result<BatchReader::ReadBatchWithBitmap> DataEvolutionFileReader::NextBatchWithB
             read_schema_->field(i)->name() == SpecialFields::SequenceNumber().Name()) {
             std::vector<const int64_t*> sequences;
             for (const auto& [reader, field] : sequence_columns_) {
-                const auto values = checked_pointer_cast<arrow::Int64Array>(
-                    array_for_each_reader[reader]->field(field));
+                const auto& batch = array_for_each_reader[reader];
+                if (field >= batch->num_fields()) {
+                    return Status::Invalid("Sequence field index out of range");
+                }
+                const auto& column = batch->field(field);
+                if (column->type_id() != arrow::Type::INT64 || column->null_count() != 0) {
+                    return Status::Invalid("Expected non-null int64 sequence numbers");
+                }
+                const auto values = checked_pointer_cast<arrow::Int64Array>(column);
                 sequences.push_back(values->raw_values());
             }
             arrow::Int64Builder builder(arrow_pool_.get());

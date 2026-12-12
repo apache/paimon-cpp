@@ -37,14 +37,12 @@ namespace paimon {
 CompleteRowTrackingFieldsBatchReader::CompleteRowTrackingFieldsBatchReader(
     std::unique_ptr<FileBatchReader>&& reader, const std::optional<int64_t>& first_row_id,
     int64_t snapshot_id, const std::optional<std::vector<std::string>>& file_field_names,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
-    std::shared_ptr<arrow::Field> required_field)
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : first_row_id_(first_row_id),
       snapshot_id_(snapshot_id),
       file_field_names_(file_field_names),
       arrow_pool_(arrow_pool),
-      reader_(std::move(reader)),
-      required_field_(std::move(required_field)) {}
+      reader_(std::move(reader)) {}
 
 Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     ::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
@@ -74,10 +72,6 @@ Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     if (sequence_id_idx != -1 &&
         !ObjectUtils::Contains(file_field_names, SpecialFields::SequenceNumber().Name())) {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow_schema, arrow_schema->RemoveField(sequence_id_idx));
-    }
-    // Keep the physical field needed to produce rows for a metadata-only projection.
-    if (arrow_schema->num_fields() == 0 && required_field_) {
-        arrow_schema = arrow::schema({required_field_});
     }
     // Physically present row-tracking fields can also contain nulls that will be completed.
     // Keep their predicates out of physical pushdown until the logical values are available.
@@ -159,15 +153,9 @@ CompleteRowTrackingFieldsBatchReader::NextBatchWithBitmap() {
             sub_array_vec.push_back(sub_array);
         }
     }
-    std::shared_ptr<arrow::Array> target_array;
-    if (sub_array_vec.empty()) {
-        // Preserve the selected row count when dropping the only physical field.
-        target_array = std::make_shared<arrow::StructArray>(
-            arrow::struct_({}), src_struct_array->length(), arrow::ArrayVector{});
-    } else {
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-            target_array, arrow::StructArray::Make(sub_array_vec, read_schema_->field_names()));
-    }
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+        std::shared_ptr<arrow::Array> target_array,
+        arrow::StructArray::Make(sub_array_vec, read_schema_->field_names()));
     PAIMON_RETURN_NOT_OK_FROM_ARROW(
         arrow::ExportArray(*target_array, c_array.get(), c_schema.get()));
     PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(c_array.get(), c_schema.get(), arrow_pool_));

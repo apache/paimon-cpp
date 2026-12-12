@@ -334,8 +334,9 @@ Implementation Guidance
 Reading Video Columns
 ---------------------
 
-Paimon C++ reads scalar BLOB columns using the same ``moov``-based v1 layout
-as Java (29-byte footer). The estimated peak memory for indexes is limited to 64 MiB.
+For scalar BLOB columns configured with ``video-frame-field``, Paimon C++ reads
+``.video`` files using Java's ``moov``-based v1 layout (29-byte footer).
+The estimated peak memory for indexes is limited to 64 MiB.
 
 Reimport older ``.video`` files with a Java reader for the original layout and a
 current Java writer. Regenerate stored frame descriptors and verify row counts,
