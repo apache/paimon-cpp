@@ -455,11 +455,29 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
     auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
         field_mapping->non_partition_info.non_partition_data_schema);
 
+    const bool is_video = BlobUtils::IsVideoFile(file_meta->file_name);
+    std::shared_ptr<arrow::Field> required_field;
+    if (is_video && NeedCompleteRowTrackingFields(options_.RowTrackingEnabled(), read_schema) &&
+        std::none_of(read_schema->fields().begin(), read_schema->fields().end(),
+                     BlobUtils::IsAnyBlobField)) {
+        if (!file_meta->write_cols || file_meta->write_cols->size() != 1) {
+            return Status::Invalid("video file requires one physical column");
+        }
+        // Validate placeholders without serializing descriptors for metadata-only reads.
+        required_field = BlobUtils::ToArrowField(file_meta->write_cols->front(), true);
+        auto* builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
+        if (!builder) {
+            return Status::Invalid("video reader requires a context-aware builder");
+        }
+        auto context = std::make_shared<BlobReadContext>();
+        context->placeholder_only = true;
+        builder->SetBlobReadContext(context);
+    }
     PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
                            CreateFileBatchReader(file_format_identifier, data_file_path,
                                                  file_meta->file_size, std::move(reader_builder)));
-    if (BlobUtils::IsVideoFile(file_meta->file_name)) {
+    if (is_video) {
         PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
         if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
             return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
@@ -487,7 +505,7 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         }
         file_reader = std::make_unique<CompleteRowTrackingFieldsBatchReader>(
             std::move(file_reader), file_meta->first_row_id, file_meta->max_sequence_number,
-            file_field_names, arrow_pool_);
+            file_field_names, arrow_pool_, std::move(required_field));
     }
     std::unique_ptr<FileBatchReader> final_reader;
     const auto& predicate = field_mapping->non_partition_info.non_partition_filter;

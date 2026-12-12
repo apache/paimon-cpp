@@ -27,6 +27,7 @@
 #include "arrow/c/bridge.h"
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
+#include "paimon/common/io/offset_input_stream.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/reader/blob_read_context.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
@@ -36,7 +37,6 @@
 #include "paimon/fs/file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/io/data_input_stream.h"
-#include "paimon/io/file_offset_input_stream.h"
 #include "paimon/memory/bytes.h"
 
 namespace paimon::blob {
@@ -124,7 +124,7 @@ Result<std::unique_ptr<VideoFileBatchReader>> VideoFileBatchReader::Create(
         return reader->uri_.empty() ? status
                                     : status.WithMessage(status.message(), " (", reader->uri_, ")");
     }
-    PAIMON_ASSIGN_OR_RAISE(int64_t base, FileOffsetInputStream::GetFileOffset(*input));
+    PAIMON_ASSIGN_OR_RAISE(int64_t base, OffsetInputStream::GetFileOffset(*input));
     if (base != 0) {
         for (auto& video : reader->videos_) {
             if (base > std::numeric_limits<int64_t>::max() - video.offset - video.length) {
@@ -173,11 +173,11 @@ Status VideoFileBatchReader::DecodeVideoIndexes(std::string_view data,
     using Index = std::vector<int64_t, arrow::stl::allocator<int64_t>>;
     std::vector<Index> indexes;
     indexes.reserve(index_lengths.size());
-    for (size_t i = 0; i < index_lengths.size(); ++i) {
+    for (const auto length : index_lengths) {
         indexes.emplace_back(arrow::stl::allocator<int64_t>(arrow_pool_.get()));
         PAIMON_RETURN_NOT_OK(
-            DeltaVarintCompressor::DecompressInto(data.data(), index_lengths[i], &indexes.back()));
-        data.remove_prefix(index_lengths[i]);
+            DeltaVarintCompressor::DecompressInto(data.data(), length, &indexes.back()));
+        data.remove_prefix(length);
     }
 
     const auto& video_lengths = indexes[0];
@@ -243,10 +243,8 @@ Status VideoFileBatchReader::SetReadSchema(::ArrowSchema* schema, const std::sha
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> arrow_schema,
                                       arrow::ImportSchema(schema));
-    if (arrow_schema->num_fields() > 1 ||
-        (arrow_schema->num_fields() == 1 && !BlobUtils::IsBlobField(arrow_schema->field(0)))) {
-        return Status::Invalid(
-            "video reader supports only an empty projection or one scalar BLOB field");
+    if (arrow_schema->num_fields() != 1 || !BlobUtils::IsBlobField(arrow_schema->field(0))) {
+        return Status::Invalid("video reader requires exactly one scalar BLOB field");
     }
     // Create() bounds row_count_ by INT32_MAX. Seek once to check the entire upper range,
     // including bitmap entries above INT32_MAX, which appear negative when dereferenced.
@@ -316,13 +314,9 @@ Result<BatchReader::ReadBatch> VideoFileBatchReader::NextBatch() try {
             selected_rows.push_back(*selected);
         }
     }
-    arrow::ArrayVector columns;
-    if (read_type_->num_fields() != 0) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> frames,
-                               ReadFrames(count, selected_rows, !request || request->read_payload));
-        columns.push_back(std::move(frames));
-    }
-    arrow::StructArray array(read_type_, count, columns);
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> frames,
+                           ReadFrames(count, selected_rows, !request || request->read_payload));
+    arrow::StructArray array(read_type_, count, {std::move(frames)});
     auto c_array = std::make_unique<::ArrowArray>();
     auto c_schema = std::make_unique<::ArrowSchema>();
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(array, c_array.get(), c_schema.get()));

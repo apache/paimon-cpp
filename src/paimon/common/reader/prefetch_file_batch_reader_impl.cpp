@@ -38,7 +38,6 @@
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/format/reader_builder.h"
 #include "paimon/fs/file_system.h"
-#include "paimon/io/file_offset_input_stream.h"
 #include "paimon/memory/memory_pool.h"
 
 namespace arrow {
@@ -104,7 +103,7 @@ void RecordLatency(uint64_t latency_us, std::atomic<uint64_t>* count,
     sum_us->fetch_add(latency_us, kMetricsMemoryOrder);
 }
 
-class MetricsInputStream : public FileOffsetInputStream {
+class MetricsInputStream : public InputStream {
  public:
     MetricsInputStream(const std::shared_ptr<InputStream>& stream,
                        const std::shared_ptr<PrefetchIoMetricsState>& metrics)
@@ -161,10 +160,6 @@ class MetricsInputStream : public FileOffsetInputStream {
 
     Result<std::string> GetUri() const override {
         return stream_->GetUri();
-    }
-
-    Result<int64_t> GetFileOffset() const override {
-        return FileOffsetInputStream::GetFileOffset(*stream_);
     }
 
     Result<int64_t> Length() const override {

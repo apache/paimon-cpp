@@ -133,7 +133,7 @@ TEST_F(CacheInputStreamTest, CachedBufferedSliceKeepsFileOffset) {
     ASSERT_OK_AND_ASSIGN(int64_t size, stream.Read(bytes.data(), bytes.size(), /*offset=*/0));
     ASSERT_EQ(size, 4);
     ASSERT_EQ(bytes, content_.substr(5, 4));
-    ASSERT_OK_AND_ASSIGN(int64_t base, stream.GetFileOffset());
+    ASSERT_OK_AND_ASSIGN(int64_t base, OffsetInputStream::GetFileOffset(stream));
     ASSERT_EQ(base, 5);
 }
 

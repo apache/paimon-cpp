@@ -275,12 +275,7 @@ TEST(VideoFileBatchReaderTest, RequiresUriOnlyWhenEmittingFrames) {
     ASSERT_EQ(2u, count);
     ::ArrowSchema schema;
     ASSERT_TRUE(arrow::ExportSchema(*arrow::schema({}), &schema).ok());
-    ASSERT_OK(reader->SetReadSchema(&schema, nullptr, std::nullopt));
-    ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
-    ASSERT_GT(batch.first->length, 0);
-    ArrowArrayRelease(batch.first.get());
-    ArrowSchemaRelease(batch.second.get());
-    ASSERT_OK_AND_ASSIGN(reader, builder->Build(input));
+    ASSERT_NOK_WITH_MSG(reader->SetReadSchema(&schema, nullptr, std::nullopt), "one scalar BLOB");
     ASSERT_TRUE(
         arrow::ExportSchema(*arrow::schema({BlobUtils::ToArrowField("video", true)}), &schema)
             .ok());
@@ -457,28 +452,6 @@ TEST(VideoFileBatchReaderTest, ReadsDenseSelectionInSmallBatches) {
             reader->SetReadSchema(&c_schema, nullptr, RoaringBitmap32::From({1, invalid})),
             "video selection row exceeds row count");
     }
-}
-
-TEST(VideoFileBatchReaderTest, EmptyProjectionPreservesSelectedFileRows) {
-    auto input = std::make_shared<VideoTailStream>(0, MakeVideoFile(/*placeholder=*/true));
-    ASSERT_OK_AND_ASSIGN(auto reader,
-                         VideoFileBatchReader::Create(input, 2, false, nullptr, GetDefaultPool()));
-    ::ArrowSchema c_schema;
-    ASSERT_TRUE(arrow::ExportSchema(*arrow::schema({}), &c_schema).ok());
-    ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, RoaringBitmap32::From({0, 2, 3})));
-    for (const auto& file_rows : {std::vector<uint64_t>{0, 2}, std::vector<uint64_t>{3}}) {
-        ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
-        ASSERT_EQ(0, batch.first->n_children);
-        ASSERT_EQ(file_rows.size(), batch.first->length);
-        for (size_t i = 0; i < file_rows.size(); ++i) {
-            ASSERT_OK_AND_ASSIGN(uint64_t row, reader->GetPreviousBatchFileRowId(i));
-            ASSERT_EQ(file_rows[i], row);
-        }
-        ArrowArrayRelease(batch.first.get());
-        ArrowSchemaRelease(batch.second.get());
-    }
-    ASSERT_OK_AND_ASSIGN(auto eof, reader->NextBatch());
-    ASSERT_TRUE(BatchReader::IsEofBatch(eof));
 }
 
 TEST(VideoFileBatchReaderTest, ReadsJavaIndexesWithOneTailRead) {

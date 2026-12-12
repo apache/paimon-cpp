@@ -24,7 +24,7 @@
 #include <memory>
 #include <string>
 
-#include "paimon/io/file_offset_input_stream.h"
+#include "paimon/fs/file_system.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
 #include "paimon/visibility.h"
@@ -33,7 +33,7 @@ namespace paimon {
 /// An `InputStream` wrapping another `InputStream` with offset and length.
 /// @note Not safe for concurrent or interleaved use with other views of the wrapped stream: Seek
 /// and sequential Read share the wrapped stream's position and may read from the wrong offset.
-class PAIMON_EXPORT OffsetInputStream : public FileOffsetInputStream {
+class PAIMON_EXPORT OffsetInputStream : public InputStream {
  public:
     static Result<std::unique_ptr<OffsetInputStream>> Create(
         const std::shared_ptr<InputStream>& wrapped, int64_t length, int64_t offset);
@@ -60,7 +60,7 @@ class PAIMON_EXPORT OffsetInputStream : public FileOffsetInputStream {
     Result<std::string> GetUri() const override;
 
     /// Offset of this view in the file identified by GetUri(), including enclosing slices.
-    Result<int64_t> GetFileOffset() const override;
+    static Result<int64_t> GetFileOffset(const InputStream& stream);
 
  private:
     OffsetInputStream(const std::shared_ptr<InputStream>& wrapped, int64_t length, int64_t offset);

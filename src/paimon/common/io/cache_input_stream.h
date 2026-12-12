@@ -23,11 +23,11 @@
 
 #include "paimon/common/utils/math.h"
 #include "paimon/common/utils/read_ahead_cache.h"
-#include "paimon/io/file_offset_input_stream.h"
+#include "paimon/fs/file_system.h"
 
 namespace paimon {
 
-class CacheInputStream : public FileOffsetInputStream {
+class CacheInputStream : public InputStream {
  public:
     CacheInputStream(std::unique_ptr<InputStream> input_stream,
                      const std::shared_ptr<ReadAheadCache>& cache)
@@ -89,15 +89,13 @@ class CacheInputStream : public FileOffsetInputStream {
         return input_stream_->GetUri();
     }
 
-    Result<int64_t> GetFileOffset() const override {
-        return FileOffsetInputStream::GetFileOffset(*input_stream_);
-    }
-
     Result<int64_t> Length() const override {
         return input_stream_->Length();
     }
 
  private:
+    friend class OffsetInputStream;
+
     std::shared_ptr<ReadAheadCache> cache_;
     std::unique_ptr<InputStream> input_stream_;
 };

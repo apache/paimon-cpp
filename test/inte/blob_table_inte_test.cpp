@@ -1481,10 +1481,20 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
 
     ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, delta),
                         "placeholder");
+    ASSERT_NOK_WITH_MSG(ReadTable(table_path, {"_SEQUENCE_NUMBER"}, delta), "placeholder");
     auto selected_split = std::make_shared<IndexedSplitImpl>(
         delta_split, std::vector<Range>{Range(first_row_id + 1, first_row_id + 1)});
     auto selected_plan = std::make_shared<PlanImpl>(
         delta->SnapshotId(), std::vector<std::shared_ptr<Split>>{selected_split});
+    ASSERT_OK_AND_ASSIGN(auto sequences,
+                         ReadTable(table_path, {"_SEQUENCE_NUMBER"}, selected_plan));
+    ASSERT_EQ(1, sequences->length());
+    auto sequence_rows = checked_pointer_cast<arrow::StructArray>(sequences->chunk(0));
+    ASSERT_EQ(nullptr, sequence_rows->GetFieldByName("video"));
+    auto numbers = sequence_rows->GetFieldByName("_SEQUENCE_NUMBER");
+    ASSERT_TRUE(numbers);
+    ASSERT_EQ(delta_split->DataFiles()[0]->max_sequence_number,
+              checked_pointer_cast<arrow::Int64Array>(numbers)->Value(0));
     ASSERT_OK_AND_ASSIGN(auto selected, ReadTable(table_path, {"_ROW_ID"}, selected_plan));
     auto selected_rows = checked_pointer_cast<arrow::StructArray>(
         arrow::Concatenate(selected->chunks()).ValueOrDie());

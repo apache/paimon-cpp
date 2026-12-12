@@ -35,12 +35,14 @@ namespace paimon {
 CompleteRowTrackingFieldsBatchReader::CompleteRowTrackingFieldsBatchReader(
     std::unique_ptr<FileBatchReader>&& reader, const std::optional<int64_t>& first_row_id,
     int64_t snapshot_id, const std::optional<std::vector<std::string>>& file_field_names,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+    std::shared_ptr<arrow::Field> required_field)
     : first_row_id_(first_row_id),
       snapshot_id_(snapshot_id),
       file_field_names_(file_field_names),
       arrow_pool_(arrow_pool),
-      reader_(std::move(reader)) {}
+      reader_(std::move(reader)),
+      required_field_(std::move(required_field)) {}
 
 Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     ::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
@@ -70,6 +72,10 @@ Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     if (sequence_id_idx != -1 &&
         !ObjectUtils::Contains(file_field_names, SpecialFields::SequenceNumber().Name())) {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow_schema, arrow_schema->RemoveField(sequence_id_idx));
+    }
+    // Some formats must inspect a physical field before we synthesize tracking columns.
+    if (arrow_schema->num_fields() == 0 && required_field_) {
+        arrow_schema = arrow::schema({required_field_});
     }
     ArrowSchema c_schema;
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*arrow_schema, &c_schema));
