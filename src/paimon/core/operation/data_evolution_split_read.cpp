@@ -448,19 +448,33 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
             std::make_shared<DataEvolutionSplitRead>(path_factory_, context_, pool_, executor_);
         group_read->file_indexes_evaluated_ = true;
         group_read->group_selection_ = std::move(group_selection);
-        // A video-only delta can contain placeholders even when no older layer is present.
-        if (need_merge_files.size() == 1 &&
-            !BlobUtils::IsVideoFile(need_merge_files.front()->file_name)) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::vector<std::unique_ptr<FileBatchReader>> readers,
-                group_read->CreateRawFileReaders(split_impl->Partition(), need_merge_files,
-                                                 read_schema, push_down_predicate, group_dv_factory,
-                                                 row_ranges, data_file_path_factory, {}));
-            if (readers.size() > 1) {
-                return Status::Invalid("Single-file data evolution group created multiple readers");
-            }
-            if (!readers.empty()) {
-                sub_readers.push_back(std::move(readers.front()));
+        if (need_merge_files.size() == 1) {
+            auto open = [group_read, partition = split_impl->Partition(),
+                         file = need_merge_files.front(), read_schema, push_down_predicate,
+                         group_dv_factory, row_ranges,
+                         data_file_path_factory]() -> Result<std::unique_ptr<BatchReader>> {
+                PAIMON_ASSIGN_OR_RAISE(
+                    std::vector<std::unique_ptr<FileBatchReader>> readers,
+                    group_read->CreateRawFileReaders(partition, {file}, read_schema,
+                                                     push_down_predicate, group_dv_factory,
+                                                     row_ranges, data_file_path_factory, {}));
+                if (readers.empty()) {
+                    return std::unique_ptr<BatchReader>();
+                }
+                if (readers.size() != 1) {
+                    return Status::Invalid(
+                        "Single-file data evolution group created multiple readers");
+                }
+                return std::move(readers.front());
+            };
+            if (BlobUtils::IsVideoFile(need_merge_files.front()->file_name)) {
+                std::vector<LazyConcatBatchReader::Source> sources;
+                sources.push_back({need_merge_files.front()->file_name, std::move(open)});
+                sub_readers.push_back(
+                    std::make_unique<LazyConcatBatchReader>(std::move(sources), arrow_pool_));
+            } else {
+                PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader, open());
+                if (reader) sub_readers.push_back(std::move(reader));
             }
         } else {
             PAIMON_ASSIGN_OR_RAISE(

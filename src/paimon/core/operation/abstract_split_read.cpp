@@ -337,21 +337,12 @@ Result<AbstractSplitRead::RawFileReaderWithMeta> AbstractSplitRead::CreateRawFil
     PAIMON_ASSIGN_OR_RAISE(std::string data_file_identifier, file->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
                            PrepareReaderBuilder(data_file_identifier, extra_format_options));
-    std::shared_ptr<BlobReadContext> blob_context;
-    if (attach_blob_context) {
-        auto* blob_builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
-        if (blob_builder == nullptr) {
-            return Status::Invalid("Blob fallback requires a context-aware reader builder.");
-        }
-        // Attach before wrapping so the bottom blob reader receives the per-file context.
-        blob_context = std::make_shared<BlobReadContext>();
-        blob_builder->SetBlobReadContext(blob_context);
-    }
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<FileBatchReader> reader,
-        CreateFieldMappingReader(data_file_path, file, partition, std::move(reader_builder),
-                                 field_mapping_builder, dv_factory, row_ranges,
-                                 data_file_path_factory, /*exact_selection=*/nullptr));
+    auto blob_context = attach_blob_context ? std::make_shared<BlobReadContext>() : nullptr;
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
+                           CreateFieldMappingReader(
+                               data_file_path, file, partition, std::move(reader_builder),
+                               field_mapping_builder, dv_factory, row_ranges,
+                               data_file_path_factory, /*exact_selection=*/nullptr, blob_context));
     return RawFileReaderWithMeta{file, std::move(reader), std::move(blob_context)};
 }
 
@@ -424,7 +415,7 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
     const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
     const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
-    const RoaringBitmap32* exact_selection) const {
+    const RoaringBitmap32* exact_selection, std::shared_ptr<BlobReadContext> blob_context) const {
     std::shared_ptr<TableSchema> data_schema;
     if (file_meta->schema_id == context_->GetTableSchema()->Id()) {
         data_schema = context_->GetTableSchema();
@@ -458,11 +449,40 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
     auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
         field_mapping->non_partition_info.non_partition_data_schema);
 
+    const bool is_video = BlobUtils::IsVideoFile(file_meta->file_name);
+    std::shared_ptr<arrow::Field> required_field;
+    const bool complete_tracking =
+        NeedCompleteRowTrackingFields(options_.RowTrackingEnabled(), read_schema);
+    if (is_video && (complete_tracking || read_schema->num_fields() == 0) &&
+        std::none_of(read_schema->fields().begin(), read_schema->fields().end(),
+                     BlobUtils::IsAnyBlobField)) {
+        if (!file_meta->write_cols || file_meta->write_cols->size() != 1) {
+            return Status::Invalid("video file requires one physical column");
+        }
+        // The video reader needs a physical BLOB even when only metadata is requested.
+        required_field = BlobUtils::ToArrowField(file_meta->write_cols->front(), true);
+        if (!blob_context) {
+            blob_context = std::make_shared<BlobReadContext>();
+            if (read_schema->GetFieldIndex(SpecialFields::SequenceNumber().Name()) >= 0) {
+                blob_context->placeholder_only = true;
+            } else {
+                // Row IDs, missing fields and partition values depend only on row positions.
+                blob_context->request = BlobBatchRequest{options_.GetReadBatchSize(), false};
+            }
+        }
+    }
+    if (blob_context) {
+        auto* builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
+        if (!builder) {
+            return Status::Invalid("Blob read context requires a context-aware reader builder.");
+        }
+        builder->SetBlobReadContext(blob_context);
+    }
     PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
                            CreateFileBatchReader(file_format_identifier, data_file_path,
                                                  file_meta->file_size, std::move(reader_builder)));
-    if (BlobUtils::IsVideoFile(file_meta->file_name)) {
+    if (is_video) {
         PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
         if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
             return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
@@ -481,7 +501,7 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         file_reader = std::move(shredding_result.first);
         skip_map_selected_keys_filter_field_ids = std::move(shredding_result.second);
     }
-    if (NeedCompleteRowTrackingFields(options_.RowTrackingEnabled(), read_schema)) {
+    if (complete_tracking || required_field) {
         // A blob file has no self-describing schema: its physical fields are declared by the
         // file meta's write cols instead of queried from the format reader.
         std::optional<std::vector<std::string>> file_field_names;
@@ -490,7 +510,7 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         }
         file_reader = std::make_unique<CompleteRowTrackingFieldsBatchReader>(
             std::move(file_reader), file_meta->first_row_id, file_meta->max_sequence_number,
-            file_field_names, arrow_pool_);
+            file_field_names, arrow_pool_, std::move(required_field));
     }
     std::unique_ptr<FileBatchReader> final_reader;
     const auto& predicate = field_mapping->non_partition_info.non_partition_filter;

@@ -347,6 +347,10 @@ Use ``VideoFrameDescriptor::Deserialize()`` for the frame index and MP4 moov ran
 Open the encoded video with ``Blob::FromPath()`` using the URI, offset and length
 from ``Payload()``.
 
+In a single-file ``.video`` delta, reading a placeholder as a video value or
+``_SEQUENCE_NUMBER`` returns ``Invalid``. Merged reads fall back to older layers
+and return NULL if no layer supplies a value.
+
 Use Java Paimon to write video columns. C++ rejects writes to
 ``video-frame-field`` columns and rejects frame descriptors in ordinary BLOB
 writes.

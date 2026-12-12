@@ -1479,24 +1479,19 @@ TEST_P(BlobTableInteTest, TestReadVideoLayersInManagedSplit) {
         }
     }
 
-    // The placeholder has no older layer in this delta. The explicit NULL is a real update.
+    // A single raw file has no fallback layer. Never report its sequence for a placeholder.
     for (const auto& projection : std::vector<std::vector<std::string>>{
-             {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, {"_SEQUENCE_NUMBER"}}) {
-        ASSERT_OK_AND_ASSIGN(auto result, ReadTable(table_path, projection, delta));
-        auto rows = checked_pointer_cast<arrow::StructArray>(
-            arrow::Concatenate(result->chunks()).ValueOrDie());
-        ASSERT_EQ(2, rows->length());
-        auto seq =
-            checked_pointer_cast<arrow::Int64Array>(rows->GetFieldByName("_SEQUENCE_NUMBER"));
-        ASSERT_EQ(-1, seq->Value(0));
-        ASSERT_EQ(delta_split->DataFiles()[0]->max_sequence_number, seq->Value(1));
-        if (projection.size() > 1) {
-            ASSERT_EQ(2, rows->GetFieldByName("video")->null_count());
-            auto ids = checked_pointer_cast<arrow::Int64Array>(rows->GetFieldByName("_ROW_ID"));
-            ASSERT_EQ(first_row_id, ids->Value(0));
-            ASSERT_EQ(first_row_id + 1, ids->Value(1));
-        }
+             {"video"}, {"video", "_ROW_ID", "_SEQUENCE_NUMBER"}, {"_SEQUENCE_NUMBER"}}) {
+        ASSERT_NOK_WITH_MSG(ReadTable(table_path, projection, delta), "placeholder");
     }
+    ASSERT_OK_AND_ASSIGN(auto positions, ReadTable(table_path, {"_ROW_ID"}, delta));
+    auto position_rows = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(positions->chunks()).ValueOrDie());
+    ASSERT_EQ(2, position_rows->length());
+    auto position_ids =
+        checked_pointer_cast<arrow::Int64Array>(position_rows->GetFieldByName("_ROW_ID"));
+    ASSERT_EQ(first_row_id, position_ids->Value(0));
+    ASSERT_EQ(first_row_id + 1, position_ids->Value(1));
     ASSERT_OK_AND_ASSIGN(auto missing, ReadTable(table_path, {"id"}, delta));
     ASSERT_EQ(2, missing->length());
     for (const auto& chunk : missing->chunks()) {
@@ -1618,10 +1613,14 @@ TEST_P(BlobTableInteTest, VideoOnlyDeltaAlignsColumnsAndPreservesPartition) {
             .Build());
     auto single = std::make_shared<PlanImpl>(delta->SnapshotId(),
                                              std::vector<std::shared_ptr<Split>>{single_split});
-    // Adding an update to b must not change how a's placeholder and explicit NULL resolve.
-    ASSERT_OK_AND_ASSIGN(auto alone, ReadTable(path, {"a", "_ROW_ID"}, single));
+    // Only a merged group resolves placeholders through BLOB fallback.
+    ASSERT_NOK_WITH_MSG(ReadTable(path, {"a", "_ROW_ID"}, single), "placeholder");
     ASSERT_OK_AND_ASSIGN(auto together, ReadTable(path, {"a", "_ROW_ID"}, delta));
-    ASSERT_TRUE(alone->Equals(*together));
+    ASSERT_EQ(2, together->length());
+    for (const auto& chunk : together->chunks()) {
+        auto rows = checked_pointer_cast<arrow::StructArray>(chunk);
+        ASSERT_EQ(rows->length(), rows->GetFieldByName("a")->null_count());
+    }
     for (const auto& name : {"id", "part"}) {
         ASSERT_OK_AND_ASSIGN(auto result, ReadTable(path, {name}, single));
         ASSERT_EQ(2, result->length());
