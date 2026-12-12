@@ -98,6 +98,8 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_EQ(256 * 1024 * 1024, core_options.GetWriteBufferSize());
     ASSERT_TRUE(core_options.GetWriteBufferSpillable());
     ASSERT_EQ(std::numeric_limits<int64_t>::max(), core_options.GetWriteBufferSpillMaxDiskSize());
+    ASSERT_FALSE(core_options.GetWriteBufferForAppend());
+    ASSERT_EQ(10, core_options.GetWriteMaxWritersToSpill());
     ASSERT_EQ(128, core_options.GetLocalSortMaxNumFileHandles());
     ASSERT_EQ("zstd", core_options.GetSpillCompressOptions().compress);
     ASSERT_EQ(1, core_options.GetSpillCompressOptions().zstd_level);
@@ -128,6 +130,8 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_EQ(CoreOptions::SequenceNumberInitMode::SCAN,
               core_options.WriteSequenceNumberInitMode());
     ASSERT_EQ(5, core_options.GetCompactionMinFileNum());
+    ASSERT_EQ(3, core_options.GetCompactionPrefetchBatchCount());
+    ASSERT_EQ(1, core_options.GetCompactionPrefetchMaxParallelNum());
     ASSERT_FALSE(core_options.CompactionForceRewriteAllFiles());
     ASSERT_FALSE(core_options.CompactionForceUpLevel0());
     ASSERT_EQ(std::nullopt, core_options.GetFieldsDefaultFunc());
@@ -166,6 +170,7 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_EQ(std::nullopt, core_options.GetScanFallbackBranch());
     ASSERT_EQ("main", core_options.GetBranch());
     ASSERT_TRUE(core_options.FileIndexReadEnabled());
+    ASSERT_TRUE(core_options.FileIndexWriteEnabled());
     ASSERT_EQ(500, core_options.FileIndexInManifestThreshold());
     ASSERT_EQ(1, core_options.FileIndexFormatVersion());
     ASSERT_EQ(std::nullopt, core_options.GetDataFileExternalPaths());
@@ -243,6 +248,8 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::WRITE_BATCH_SIZE, "1234"},
         {Options::WRITE_BUFFER_SPILLABLE, "false"},
         {Options::WRITE_BUFFER_SPILL_MAX_DISK_SIZE, "7GB"},
+        {Options::WRITE_BUFFER_FOR_APPEND, "true"},
+        {Options::WRITE_MAX_WRITERS_TO_SPILL, "3"},
         {Options::LOCAL_SORT_MAX_NUM_FILE_HANDLES, "64"},
         {Options::SPILL_COMPRESSION, "lz4"},
         {Options::COMMIT_FORCE_COMPACT, "true"},
@@ -297,6 +304,7 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::SCAN_FALLBACK_BRANCH, "fallback"},
         {Options::BRANCH, "rt"},
         {Options::FILE_INDEX_READ_ENABLED, "false"},
+        {Options::FILE_INDEX_WRITE_ENABLED, "false"},
         {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "2KB"},
         {Options::FILE_INDEX_FORMAT_VERSION, "2"},
         {Options::DATA_FILE_EXTERNAL_PATHS, "FILE:///tmp/index"},
@@ -325,6 +333,8 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::BUCKET_APPEND_ORDERED, "false"},
         {Options::WRITE_SEQUENCE_NUMBER_INIT_MODE, "snapshot"},
         {Options::COMPACTION_MIN_FILE_NUM, "10"},
+        {Options::COMPACTION_PREFETCH_BATCH_COUNT, "8"},
+        {Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, "4"},
         {Options::COMPACTION_FORCE_REWRITE_ALL_FILES, "true"},
         {Options::COMPACTION_FORCE_UP_LEVEL_0, "true"},
         {Options::COMPACTION_MAX_SIZE_AMPLIFICATION_PERCENT, "123"},
@@ -399,6 +409,8 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(16 * 1024 * 1024, core_options.GetWriteBufferSize());
     ASSERT_FALSE(core_options.GetWriteBufferSpillable());
     ASSERT_EQ(7L * 1024 * 1024 * 1024, core_options.GetWriteBufferSpillMaxDiskSize());
+    ASSERT_TRUE(core_options.GetWriteBufferForAppend());
+    ASSERT_EQ(3, core_options.GetWriteMaxWritersToSpill());
     ASSERT_EQ(64, core_options.GetLocalSortMaxNumFileHandles());
     ASSERT_EQ("lz4", core_options.GetSpillCompressOptions().compress);
     ASSERT_EQ(2, core_options.GetSpillCompressOptions().zstd_level);
@@ -468,6 +480,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(core_options.GetScanFallbackBranch(), std::optional<std::string>("fallback"));
     ASSERT_EQ(core_options.GetBranch(), "rt");
     ASSERT_FALSE(core_options.FileIndexReadEnabled());
+    ASSERT_FALSE(core_options.FileIndexWriteEnabled());
     ASSERT_EQ(2 * 1024, core_options.FileIndexInManifestThreshold());
     ASSERT_EQ(2, core_options.FileIndexFormatVersion());
     ASSERT_EQ(core_options.GetDataFileExternalPaths(),
@@ -497,8 +510,9 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_FALSE(core_options.GlobalIndexEnabled());
     ASSERT_TRUE(core_options.GlobalIndexFilterRefineFromData());
     ASSERT_EQ(core_options.GetGlobalIndexThreadNum(), 4);
-    ASSERT_TRUE(core_options.GetGlobalIndexExternalPaths());
-    ASSERT_EQ(core_options.GetGlobalIndexExternalPaths().value(), "FILE:///tmp/global_index/");
+    ASSERT_OK_AND_ASSIGN(std::optional<std::string> global_index_path,
+                         core_options.CreateGlobalIndexExternalPath());
+    ASSERT_EQ(global_index_path, "FILE:/tmp/global_index");
     ASSERT_EQ("test-tag", core_options.GetScanTagName().value());
     ASSERT_EQ(StartupMode::FromSnapshotFull(), core_options.GetStartupMode());
     ASSERT_EQ(375809637, core_options.GetCompactionFileSize(/*has_primary_key=*/true));
@@ -508,6 +522,9 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(CoreOptions::SequenceNumberInitMode::SNAPSHOT,
               core_options.WriteSequenceNumberInitMode());
     ASSERT_EQ(10, core_options.GetCompactionMinFileNum());
+    ASSERT_EQ(8, core_options.GetCompactionPrefetchBatchCount());
+    ASSERT_EQ(4, core_options.GetCompactionPrefetchMaxParallelNum());
+    ASSERT_OK(CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, "3"}}));
     ASSERT_EQ(123, core_options.GetCompactionMaxSizeAmplificationPercent());
     ASSERT_EQ(9, core_options.GetCompactionSizeRatio());
     ASSERT_EQ(11, core_options.GetNumSortedRunsCompactionTrigger());
@@ -549,6 +566,30 @@ TEST(CoreOptionsTest, TestFromMap) {
 }
 
 TEST(CoreOptionsTest, TestInvalidCase) {
+    for (const std::string value : {"0", "-1"}) {
+        SCOPED_TRACE(value);
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, value}}),
+            "compaction.prefetch.max-parallel-num must be positive");
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_BATCH_COUNT, value}}),
+            "compaction.prefetch.batch-count must be greater than or equal to "
+            "compaction.prefetch.max-parallel-num");
+    }
+    ASSERT_NOK_WITH_MSG(
+        CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_BATCH_COUNT, "2"},
+                              {Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, "3"}}),
+        "compaction.prefetch.batch-count must be greater than or equal to "
+        "compaction.prefetch.max-parallel-num");
+    for (const std::string value : {"invalid", "1.5", "2147483648"}) {
+        SCOPED_TRACE(value);
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_BATCH_COUNT, value}}),
+            "Invalid Config [compaction.prefetch.batch-count:");
+        ASSERT_NOK_WITH_MSG(
+            CoreOptions::FromMap({{Options::COMPACTION_PREFETCH_MAX_PARALLEL_NUM, value}}),
+            "Invalid Config [compaction.prefetch.max-parallel-num:");
+    }
     ASSERT_NOK_WITH_MSG(
         CoreOptions::FromMap({{Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "2147483648B"}}),
         "file index inline threshold");
@@ -900,25 +941,82 @@ TEST(CoreOptionsTest, TestCreateGlobalIndexExternalPaths) {
 }
 
 TEST(CoreOptionsTest, GlobalIndexExternalPathsList) {
-    for (const std::string value : {"FILE:///a, FILE:///b", ",FILE:///a,,FILE:///b,"}) {
+    for (const std::string value :
+         {"FILE:///a, FILE:///b", " FILE:///a/ , FILE:///b/ ", "FILE:///a,FILE:///b,",
+          "FILE:///a,FILE:///b,,", ",FILE:///a,FILE:///b", "FILE:///a,,FILE:///b",
+          ",FILE:///a,,FILE:///b,"}) {
         ASSERT_OK_AND_ASSIGN(CoreOptions options,
-                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATH, value}}));
+                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, value}}));
         ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
                              options.CreateGlobalIndexExternalPaths());
         ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a", "FILE:/b"}));
     }
-    for (const std::string value : {",", " ", "FILE:///a,/b", "FILE:///a, ,FILE:///b"}) {
+    for (const std::string value :
+         {"FILE:///a", " FILE:///a/ ", ",FILE:///a", "FILE:///a,", ",,FILE:///a,,"}) {
         ASSERT_OK_AND_ASSIGN(CoreOptions options,
-                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATH, value}}));
+                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, value}}));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                             options.CreateGlobalIndexExternalPaths());
+        ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a"}));
+    }
+    for (const std::string value : {",", ",,", " ", "a", " ,FILE:///a", "FILE:///a, ",
+                                    "FILE:///a,/b", "FILE:///a, ,FILE:///b"}) {
+        ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, value}}));
         ASSERT_NOK(options.CreateGlobalIndexExternalPaths());
     }
     ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap({}));
     ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths, options.CreateGlobalIndexExternalPaths());
     ASSERT_TRUE(paths.empty());
     ASSERT_OK_AND_ASSIGN(options,
-                         CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATH, ""}}));
+                         CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, ""}}));
     ASSERT_OK_AND_ASSIGN(paths, options.CreateGlobalIndexExternalPaths());
     ASSERT_TRUE(paths.empty());
+}
+
+TEST(CoreOptionsTest, LegacyGlobalIndexExternalPath) {
+    for (const auto& [value, expected] :
+         std::map<std::string, std::string>{{"FILE:///a", "FILE:/a"},
+                                            {" FILE:///a/ ", "FILE:/a"},
+                                            {"FILE:///index,archive", "FILE:/index,archive"},
+                                            {"FILE:///a,", "FILE:/a,"},
+                                            {"FILE:///a,,", "FILE:/a,,"}}) {
+        ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATH, value}}));
+        ASSERT_OK_AND_ASSIGN(std::optional<std::string> path,
+                             options.CreateGlobalIndexExternalPath());
+        ASSERT_EQ(path, expected);
+        ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                             options.CreateGlobalIndexExternalPaths());
+        ASSERT_EQ(paths, std::vector<std::string>({expected}));
+    }
+    for (const std::string value : {" ", "a", "/index", ",", ",,"}) {
+        ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                             CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATH, value}}));
+        ASSERT_NOK(options.CreateGlobalIndexExternalPath());
+        ASSERT_NOK(options.CreateGlobalIndexExternalPaths());
+    }
+}
+
+TEST(CoreOptionsTest, GlobalIndexExternalPathsPrecedence) {
+    for (const std::string legacy : {"FILE:///index,archive", "/invalid-legacy-root"}) {
+        std::map<std::string, std::string> raw_options = {
+            {Options::GLOBAL_INDEX_EXTERNAL_PATH, legacy},
+            {Options::GLOBAL_INDEX_EXTERNAL_PATHS, "FILE:///a,FILE:///b"},
+            {Options::DATA_FILE_EXTERNAL_PATHS_STRATEGY, "round-robin"},
+            {Options::DATA_FILE_EXTERNAL_PATHS_WEIGHTS, "1,99"}};
+        ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap(raw_options));
+        ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                             options.CreateGlobalIndexExternalPaths());
+        ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a", "FILE:/b"}));
+        raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "";
+        ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
+        ASSERT_OK_AND_ASSIGN(paths, options.CreateGlobalIndexExternalPaths());
+        ASSERT_TRUE(paths.empty());
+        raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "FILE:///a,/b";
+        ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
+        ASSERT_NOK(options.CreateGlobalIndexExternalPaths());
+    }
 }
 
 TEST(CoreOptionsTest, ExternalPathWeights) {

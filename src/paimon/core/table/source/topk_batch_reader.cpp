@@ -71,8 +71,7 @@ TopKBatchReader::TopKBatchReader(std::unique_ptr<BatchReader> reader,
       score_order_(score_order),
       limit_(limit),
       batch_size_(batch_size),
-      read_type_(arrow::struct_(read_schema->fields())),
-      remove_score_(read_schema->GetFieldIndex(score_field_name) < 0) {}
+      read_type_(arrow::struct_(read_schema->fields())) {}
 
 Result<BatchReader::ReadBatch> TopKBatchReader::NextBatch() {
     if (!initialized_) {
@@ -185,10 +184,6 @@ Status TopKBatchReader::ReadTopK() {
     std::sort(candidates.begin(), candidates.end(), better);
     PAIMON_RETURN_NOT_OK(CompactCandidates(&candidates));
     output_ = checked_pointer_cast<arrow::StructArray>(candidates.front().values);
-    if (remove_score_) {
-        PAIMON_ASSIGN_OR_RAISE(output_,
-                               ArrowUtils::RemoveFieldFromStructArray(output_, score_name_));
-    }
     return Status::OK();
 }
 

@@ -148,8 +148,8 @@ Result<std::unique_ptr<FileStoreWrite>> AppendOnlyFileStoreTable::CreateWrite(
         file_store_path_factory, snapshot_manager, schema_manager, ctx.GetCommitUser(), root_path_,
         schema, arrow_schema, write_schema, realtime_schema_layout, partition_schema,
         dv_maintainer_factory, io_manager, options, ignore_previous_files, ctx.IsStreamingMode(),
-        ctx.IgnoreNumBucketCheck(), ctx.GetRealtimeContext(), ctx.GetExecutor(),
-        ctx.GetMemoryPool());
+        ctx.IgnoreNumBucketCheck(), ctx.EnableMultiThreadSpill(), ctx.GetRealtimeContext(),
+        ctx.GetExecutor(), ctx.GetMemoryPool());
     if (ctx.GetRealtimeContext() && realtime_deduplicate) {
         PAIMON_ASSIGN_OR_RAISE(std::optional<Snapshot> latest_snapshot,
                                snapshot_manager->LatestSnapshot());

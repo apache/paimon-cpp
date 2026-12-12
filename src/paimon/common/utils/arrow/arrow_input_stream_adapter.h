@@ -40,11 +40,13 @@ class PAIMON_EXPORT ArrowInputStreamAdapter : public arrow::io::RandomAccessFile
     // NOTE: In paimon file system definition, position + nbytes should not exceed file_size_.
     arrow::Result<int64_t> Read(int64_t nbytes, void* out) override;
     arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t nbytes) override;
+    using arrow::io::RandomAccessFile::ReadAt;
     arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override;
     arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override;
+    using arrow::io::RandomAccessFile::ReadAsync;
     arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
-                                                            int64_t position,
-                                                            int64_t nbytes) override;
+                                                            int64_t position, int64_t nbytes,
+                                                            bool allow_short_read) override;
     arrow::Status Seek(int64_t position) override;
     arrow::Result<int64_t> Tell() const override;
     arrow::Result<int64_t> GetSize() override;

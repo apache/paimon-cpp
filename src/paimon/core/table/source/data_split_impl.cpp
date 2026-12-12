@@ -29,26 +29,6 @@
 
 namespace paimon {
 
-bool DataSplit::SimpleDataFileMeta::operator==(const SimpleDataFileMeta& other) const {
-    if (this == &other) {
-        return true;
-    }
-    return file_path == other.file_path && file_size == other.file_size &&
-           row_count == other.row_count && min_sequence_number == other.min_sequence_number &&
-           max_sequence_number == other.max_sequence_number && schema_id == other.schema_id &&
-           level == other.level && creation_time == other.creation_time &&
-           delete_row_count == other.delete_row_count;
-}
-std::string DataSplit::SimpleDataFileMeta::ToString() const {
-    return fmt::format(
-        "{{filePath: {}, fileSize: {}, rowCount: {}, minSequenceNumber: {}, "
-        "maxSequenceNumber:{}, schemaId: {}, level: {}, creationTime: {}, deleteRowCount: "
-        "{}}}",
-        file_path, file_size, row_count, min_sequence_number, max_sequence_number, schema_id, level,
-        creation_time.ToString(),
-        delete_row_count == std::nullopt ? "null" : std::to_string(delete_row_count.value()));
-}
-
 Result<std::optional<int64_t>> DataSplitImpl::LatestFileCreationEpochMillis() const {
     if (data_files_.empty()) {
         return std::optional<int64_t>();
@@ -69,20 +49,11 @@ int64_t DataSplitImpl::RowCount() const {
     return row_count;
 }
 
-std::vector<DataSplit::SimpleDataFileMeta> DataSplitImpl::GetFileList() const {
-    std::vector<DataSplit::SimpleDataFileMeta> result_files;
+std::vector<SimpleDataFileMeta> DataSplitImpl::GetFileList() const {
+    std::vector<SimpleDataFileMeta> result_files;
     result_files.reserve(data_files_.size());
     for (const auto& file : data_files_) {
-        std::string result_file_path;
-        if (!file->external_path) {
-            result_file_path = PathUtil::JoinPath(bucket_path_, file->file_name);
-        } else {
-            result_file_path = file->external_path.value();
-        }
-        result_files.emplace_back(result_file_path, file->file_size, file->row_count,
-                                  file->min_sequence_number, file->max_sequence_number,
-                                  file->schema_id, file->level, file->creation_time,
-                                  file->delete_row_count);
+        result_files.push_back(file->ToSimpleDataFileMeta(bucket_path_));
     }
     return result_files;
 }

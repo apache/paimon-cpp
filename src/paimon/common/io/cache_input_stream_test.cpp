@@ -234,7 +234,7 @@ TEST_F(CacheInputStreamTest, TestReadAsyncCacheReadError) {
         config.SetPreBufferLimit(1024 * 1024);
         auto cache = std::make_shared<ReadAheadCache>(std::move(cache_stream), config,
                                                       /*file_size=*/0, pool_);
-        ASSERT_OK(cache->AddRanges(std::vector<ByteRange>{{0, 10}}).status());
+        ASSERT_OK(cache->AddRanges(std::vector<ByteRange>{{0, 10}}));
 
         // Now activate IOHook so that the prefetch IO (triggered by cache_->Read -> PreBuffer)
         // will fail at the i-th IO operation

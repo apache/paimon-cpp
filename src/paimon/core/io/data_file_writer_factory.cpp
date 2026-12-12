@@ -66,6 +66,9 @@ Result<DataFileWriterFactory::WriterResources> DataFileWriterFactory::CreateWrit
 Result<std::unique_ptr<DataFileIndexWriter>> DataFileWriterFactory::CreateFileIndexWriter(
     const std::shared_ptr<arrow::Schema>& logical_schema,
     const std::shared_ptr<DataFilePathFactory>& path_factory) const {
+    if (!options_.FileIndexWriteEnabled()) {
+        return std::unique_ptr<DataFileIndexWriter>();
+    }
     PAIMON_ASSIGN_OR_RAISE(FileIndexOptions file_index_options,
                            FileIndexOptions::FromCoreOptions(options_));
     if (file_index_options.Empty()) {

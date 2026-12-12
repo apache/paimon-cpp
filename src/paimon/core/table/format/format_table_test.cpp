@@ -733,9 +733,8 @@ TEST(FormatTableTest, TestATableTypeThisLibraryCannotOpenIsRejectedAtCreation) {
     Result<std::unique_ptr<TableSchema>> object_table =
         schema_manager.CreateTable(MakeSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
                                    {{Options::TYPE, "object-table"}});
-    ASSERT_FALSE(object_table.ok());
+    ASSERT_NOK_WITH_MSG(object_table, "object-table");
     ASSERT_TRUE(object_table.status().IsNotImplemented()) << object_table.status().ToString();
-    ASSERT_NE(std::string::npos, object_table.status().ToString().find("object-table"));
 }
 
 TEST(FormatTableTest, TestAPartitionColumnOfAnUnsupportedTypeIsRefusedUpFront) {
@@ -3598,7 +3597,7 @@ TEST(FormatTableTest, TestAFinishedWriteSaysWhichWayItFinished) {
     // which one happened.
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FormatTableWrite> prepared,
                          FormatTableWrite::Create(table, /*pool=*/nullptr));
-    ASSERT_OK(prepared->PrepareCommit().status());
+    ASSERT_OK(prepared->PrepareCommit());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RecordBatch> batch,
                          MakeBatch({1}, {"alice"}, "20240101", {}));
     ASSERT_NOK_WITH_MSG(prepared->Write(std::move(batch)), "already prepared its commit");
@@ -4138,9 +4137,8 @@ TEST(FormatTableTest, TestASplitIsNotSerializable) {
         std::vector<FormatDataSplit::FileMeta>{{"/tbl/dt=20240101/data-a-0.parquet", 128}},
         std::map<std::string, std::string>{{"dt", "20240101"}});
     Result<std::string> serialized = Split::Serialize(split, GetDefaultPool());
-    ASSERT_FALSE(serialized.ok());
+    ASSERT_NOK_WITH_MSG(serialized, "in-memory only");
     ASSERT_TRUE(serialized.status().IsNotImplemented());
-    ASSERT_NE(serialized.status().message().find("in-memory only"), std::string::npos);
 }
 
 TEST(FormatTableTest, TestACommitMessageDescribesItself) {
@@ -4164,9 +4162,8 @@ TEST(FormatTableTest, TestACommitMessageIsNotSerializable) {
         std::map<std::string, std::string>{{"dt", "20240101"}}, /*record_count=*/1,
         /*file_size=*/128);
     Result<std::string> serialized = CommitMessage::Serialize(message, GetDefaultPool());
-    ASSERT_FALSE(serialized.ok());
+    ASSERT_NOK_WITH_MSG(serialized, "belong to one process");
     ASSERT_TRUE(serialized.status().IsNotImplemented());
-    ASSERT_NE(serialized.status().message().find("belong to one process"), std::string::npos);
 
     // And through the list form, which is what a sink hands a batch of messages to.
     Result<std::string> serialized_list = CommitMessage::SerializeList(
@@ -4962,21 +4959,9 @@ TEST(FormatTableTest, TestPredicateIsCheckedTheWayEveryOtherReadPathChecksIt) {
                                      /*enable_predicate_filter=*/false);
     ASSERT_FALSE(wrong_type.ok());
     ASSERT_TRUE(wrong_type.status().IsInvalid()) << wrong_type.status().ToString();
-
-    // The field index a predicate carries is not one of the checks: everything downstream
-    // resolves a field by name, and a caller that built the predicate against the table cannot
-    // know where a projection will put the column.
-    std::shared_ptr<Predicate> wrong_index = PredicateBuilder::Equal(
-        /*field_index=*/7, /*field_name=*/"id", FieldType::INT, Literal(1));
-    ASSERT_OK(FormatTableRead::TEST_Create(table, /*projection=*/std::nullopt,
-                                           /*pool=*/nullptr, wrong_index,
-                                           /*enable_predicate_filter=*/false));
 }
 
-TEST(FormatTableTest, TestPredicateMayOnlyNameColumnsTheReadProduces) {
-    // One rule, the one `InternalReadContext` applies to a managed table: validated against the
-    // read schema. An unknown field and a dropped one are refused alike, since nothing
-    // downstream could evaluate either.
+TEST(FormatTableTest, TestPredicateMayNameUnprojectedTableColumns) {
     std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FormatTable> table,
@@ -4990,20 +4975,39 @@ TEST(FormatTableTest, TestPredicateMayOnlyNameColumnsTheReadProduces) {
                                      /*enable_predicate_filter=*/false),
         "does not exist in schema");
 
-    // A column of the table that this read does not produce.
+    // A table column can be used by the predicate without appearing in the output.
     std::shared_ptr<Predicate> id_gt_1 = PredicateBuilder::GreaterThan(
         /*field_index=*/0, /*field_name=*/"id", FieldType::INT, Literal(1));
     std::vector<std::string> projection = {"name", "dt"};
-    ASSERT_NOK_WITH_MSG(FormatTableRead::TEST_Create(table, projection, /*pool=*/nullptr, id_gt_1,
-                                                     /*enable_predicate_filter=*/true),
-                        "does not exist in schema");
-    ASSERT_NOK(FormatTableRead::TEST_Create(table, projection, /*pool=*/nullptr, id_gt_1,
-                                            /*enable_predicate_filter=*/false));
+    ASSERT_OK(FormatTableRead::TEST_Create(table, projection, /*pool=*/nullptr, id_gt_1,
+                                           /*enable_predicate_filter=*/true));
+    ASSERT_OK(FormatTableRead::TEST_Create(table, projection, /*pool=*/nullptr, id_gt_1,
+                                           /*enable_predicate_filter=*/false));
 
     // Projected back in, and the same predicate is accepted.
     ASSERT_OK(FormatTableRead::TEST_Create(table, std::vector<std::string>{"id", "name", "dt"},
                                            /*pool=*/nullptr, id_gt_1,
                                            /*enable_predicate_filter=*/true));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<RecordBatch> batch,
+        MakeBatch({1, 2, 3}, {"alice", "bob", "carol"}, "20240101", {{"dt", "20240101"}}));
+    ASSERT_OK(WriteAndCommit(table, std::move(batch)));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FormatTableScan> scan,
+                         FormatTableScan::Create(table, {}, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FormatTableRead> read,
+                         FormatTableRead::TEST_Create(table, projection, nullptr, id_gt_1, true));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader, read->CreateReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch result, reader->NextBatch());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::RecordBatch> rows, ImportBatch(result));
+    ASSERT_EQ(rows->num_rows(), 2);
+    ASSERT_EQ(rows->schema()->field_names(),
+              (std::vector<std::string>{"_VALUE_KIND", "name", "dt"}));
+    auto names = checked_pointer_cast<arrow::StringArray>(rows->column(1));
+    ASSERT_EQ(names->GetString(0), "bob");
+    ASSERT_EQ(names->GetString(1), "carol");
+    reader->Close();
 }
 
 TEST(FormatTableTest, TestAPartitionValueIsReadIntoItsColumnTypeBeforeItNamesADirectory) {

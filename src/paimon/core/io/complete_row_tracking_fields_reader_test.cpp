@@ -18,6 +18,7 @@
 
 #include "paimon/core/io/complete_row_tracking_fields_reader.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,10 +28,13 @@
 #include "arrow/api.h"
 #include "arrow/array/array_base.h"
 #include "arrow/array/array_nested.h"
+#include "arrow/c/bridge.h"
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
+#include "paimon/common/reader/predicate_batch_reader.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/predicate/predicate_builder.h"
 #include "paimon/status.h"
 #include "paimon/testing/mock/mock_file_batch_reader.h"
 #include "paimon/testing/utils/read_result_collector.h"
@@ -281,6 +285,59 @@ TEST_F(CompleteRowTrackingFieldsBatchReaderTest, TestWithAllNullRowTrackingField
             .ValueOrDie());
 
     CheckResult(src_array, /*first_row_id=*/100, /*snapshot_id=*/8, read_schema, target_array);
+}
+
+TEST_F(CompleteRowTrackingFieldsBatchReaderTest, TestPredicatesWithNullSequenceNumbers) {
+    class PredicateRecordingFileBatchReader : public MockFileBatchReader {
+     public:
+        using MockFileBatchReader::MockFileBatchReader;
+
+        Status SetReadSchema(ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
+                             const std::optional<RoaringBitmap32>& selection_bitmap) override {
+            predicate_ = predicate;
+            return MockFileBatchReader::SetReadSchema(read_schema, predicate, selection_bitmap);
+        }
+
+        std::shared_ptr<Predicate> predicate_;
+    };
+
+    auto read_schema = arrow::schema(
+        {arrow::field("f0", arrow::int32()), arrow::field("_SEQUENCE_NUMBER", arrow::int64())});
+    auto read_type = arrow::struct_(read_schema->fields());
+    auto data_predicate = PredicateBuilder::GreaterOrEqual(0, "f0", FieldType::INT, Literal(0));
+    auto sequence_predicate =
+        PredicateBuilder::Equal(1, "_SEQUENCE_NUMBER", FieldType::BIGINT, Literal(int64_t{8}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                         PredicateBuilder::And({data_predicate, sequence_predicate}));
+    const std::vector<std::pair<std::string, std::string>> test_cases = {
+        {"[[0,null],[1,null]]", "[[0,8],[1,8]]"},
+        {"[[0,null],[1,3]]", "[[0,8]]"},
+    };
+    for (const auto& [src_json, expected_json] : test_cases) {
+        auto src_array =
+            arrow::ipc::internal::json::ArrayFromJSON(read_type, src_json).ValueOrDie();
+        auto file_reader = std::make_unique<PredicateRecordingFileBatchReader>(
+            src_array, read_type, /*read_batch_size=*/2);
+        auto* mock_reader = file_reader.get();
+        auto completing_reader = std::make_unique<CompleteRowTrackingFieldsBatchReader>(
+            std::move(file_reader), /*first_row_id=*/std::nullopt, /*snapshot_id=*/8,
+            /*file_field_names=*/std::nullopt, GetArrowPool(pool_));
+        ArrowSchema c_read_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*read_schema, &c_read_schema).ok());
+        ASSERT_OK(completing_reader->SetReadSchema(&c_read_schema, predicate,
+                                                   /*selection_bitmap=*/std::nullopt));
+        ASSERT_TRUE(mock_reader->predicate_);
+        ASSERT_TRUE(*mock_reader->predicate_ == *data_predicate);
+
+        ASSERT_OK_AND_ASSIGN(auto reader,
+                             PredicateBatchReader::Create(std::move(completing_reader), predicate,
+                                                          GetArrowPool(pool_)));
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+        auto expected_array =
+            arrow::ipc::internal::json::ArrayFromJSON(read_type, expected_json).ValueOrDie();
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected_array))) << result->ToString();
+    }
 }
 
 TEST_F(CompleteRowTrackingFieldsBatchReaderTest,

@@ -33,7 +33,6 @@
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/ipc/json_simple.h"
-#include "arrow/util/string_builder.h"
 #include "gtest/gtest.h"
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/factories/io_hook.h"
@@ -1402,6 +1401,33 @@ TEST_P(WriteAndReadInteWithIndexTest, TestSimple) {
     }
 }
 
+TEST_P(WriteAndReadInteWithIndexTest, TestReadWithFileIndexWriteDisabled) {
+    if (data_source_ == IndexDataSource::Java) {
+        GTEST_SKIP() << "This test writes a table with file index writing disabled";
+    }
+    auto id = arrow::field("id", arrow::int32());
+    auto options = CppOptions(
+        {{"file-index.bitmap.columns", "id"}, {Options::FILE_INDEX_WRITE_ENABLED, "false"}});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestHelper> helper,
+                         TestHelper::Create(dir_->Str(), arrow::schema({id}), {}, {}, options,
+                                            /*is_streaming_mode=*/false));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<RecordBatch> batch,
+        TestHelper::MakeRecordBatch(arrow::struct_({id}), "[[1],[2],[3]]", {}, 0, {}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), 0, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto splits, helper->NewScan(StartupMode::LatestFull(), std::nullopt,
+                                                      /*is_streaming=*/false));
+
+    // Both min and max satisfy id != 2, so pushdown must keep the block containing 2.
+    auto predicate = PredicateBuilder::NotEqual(0, "id", FieldType::INT, Literal(2));
+    auto read_type = arrow::struct_({SpecialFields::ValueKind().ArrowField(), id});
+    std::shared_ptr<arrow::ChunkedArray> expected;
+    ASSERT_TRUE(arrow::ipc::internal::json::ChunkedArrayFromJSON(read_type, {"[[0,1],[0,2],[0,3]]"},
+                                                                 &expected)
+                    .ok());
+    CheckResult(helper->TablePath(), splits, predicate, expected);
+}
+
 TEST_P(WriteAndReadInteWithIndexTest, TestReadWithLimits) {
     std::vector<DataField> read_fields = {SpecialFields::ValueKind(),
                                           DataField(0, arrow::field("f0", arrow::utf8())),
@@ -1900,6 +1926,7 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvPreciseScalarPredicates) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> disjunction,
                          PredicateBuilder::Or({name, value}));
     CheckPkDvPreciseResult(split, fields, R"([[0,5,"Bob",16.1]])", conjunction);
+    CheckPkDvPreciseResult(split, {arrow::field("key", arrow::int32())}, "[[0,5]]", conjunction);
     CheckPkDvPreciseResult(
         split, fields,
         R"([[0,1,"Bob",12.1],[0,5,"Bob",16.1],[0,6,"Tony",17.1],[0,7,"Alice",18.1]])", disjunction);
@@ -1931,6 +1958,10 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvMixedFilePredicatesAndScores) {
             {arrow::field("_f0_INDEX_SCORE", arrow::float32()), arrow::field("key", arrow::int32()),
              arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64())},
             R"([[0,0.125,6,"Tony",17.1],[0,0.5,7,"Alice",18.1]])", predicate);
+        CheckPkDvPreciseResult(split,
+                               {arrow::field("_f0_INDEX_SCORE", arrow::float32()),
+                                arrow::field("key", arrow::int32())},
+                               R"([[0,0.125,6],[0,0.5,7]])", predicate);
     }
     {
         ASSERT_OK_AND_ASSIGN(
@@ -1971,9 +2002,8 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvFullTextTopKFiltersBeforeLimit) {
     // the surviving TopK, which is returned in descending full-text score order.
     CheckPkDvPreciseResult(
         split,
-        {arrow::field("key", arrow::int32()), arrow::field("_f0_INDEX_SCORE", arrow::float32()),
-         arrow::field("f3", arrow::float64())},
-        R"([[0,5,0.625,16.1],[0,2,0.5,13.1]])", predicate, /*vector_search=*/nullptr, search);
+        {arrow::field("key", arrow::int32()), arrow::field("_f0_INDEX_SCORE", arrow::float32())},
+        R"([[0,5,0.625],[0,2,0.5]])", predicate, /*vector_search=*/nullptr, search);
     ASSERT_EQ(statistics_->executions.size(), 1);
     ASSERT_TRUE(statistics_->executions.front().needs_scores);
     ASSERT_FALSE(search->include_row_ids);

@@ -423,11 +423,11 @@ TEST(DataSplitTest, TestDeserializeVersion5PkWithExternalPath) {
 
     ASSERT_EQ(*result_data_split, *expected_data_split);
 
-    std::vector<DataSplit::SimpleDataFileMeta> file_list = {DataSplit::SimpleDataFileMeta(
-        {"file:/tmp/bucket-0/data-80110e15-97b5-4bcf-ac09-6ca2659a4950-0.orc",
+    std::vector<SimpleDataFileMeta> file_list = {
+        {"file:/tmp/bucket-0/data-80110e15-97b5-4bcf-ac09-6ca2659a4950-0.orc", file_meta->file_name,
          /*file_size=*/645, /*row_count=*/5, /*min_sequence_number=*/0,
          /*max_sequence_number=*/4, /*schema_id=*/0, /*level=*/0,
-         /*creation_time=*/Timestamp(1737111915429ll, 0), /*delete_row_count=*/0})};
+         /*creation_time=*/Timestamp(1737111915429ll, 0), /*delete_row_count=*/0}};
     ASSERT_EQ(file_list, result_data_split->GetFileList());
 
     ASSERT_OK(Split::Serialize(result_data_split, pool));
@@ -718,20 +718,19 @@ TEST(DataSplitTest, TestDeserializeAppendWithSnapshot3) {
         builder.WithSnapshot(3).IsStreaming(false).RawConvertible(true).Build().value());
     ASSERT_EQ(*result_data_split, *expected_data_split);
 
-    std::vector<DataSplit::SimpleDataFileMeta> file_list = {
-        DataSplit::SimpleDataFileMeta(
-            {"data/append_09.db/append_09/f1=20/bucket-0/"
-             "data-db2b44c0-0d73-449d-82a0-4075bd2cb6e3-0.orc",
-             /*file_size=*/541, /*row_count=*/1, /*min_sequence_number=*/0,
-             /*max_sequence_number=*/0, /*schema_id=*/0, /*level=*/0,
-             /*creation_time=*/Timestamp(1721643142472ll, 0), /*delete_row_count=*/0}),
-        DataSplit::SimpleDataFileMeta({"data/append_09.db/append_09/f1=20/bucket-0/"
-                                       "data-b913a160-a4d1-4084-af2a-18333c35668e-0.orc",
-                                       /*file_size=*/506, /*row_count=*/1,
-                                       /*min_sequence_number=*/1,
-                                       /*max_sequence_number=*/1, /*schema_id=*/0, /*level=*/0,
-                                       /*creation_time=*/Timestamp(1721643267404ll, 0),
-                                       /*delete_row_count=*/0})};
+    std::vector<SimpleDataFileMeta> file_list = {
+        {"data/append_09.db/append_09/f1=20/bucket-0/"
+         "data-db2b44c0-0d73-449d-82a0-4075bd2cb6e3-0.orc",
+         file_meta1->file_name,
+         /*file_size=*/541, /*row_count=*/1, /*min_sequence_number=*/0,
+         /*max_sequence_number=*/0, /*schema_id=*/0, /*level=*/0,
+         /*creation_time=*/Timestamp(1721643142472ll, 0), /*delete_row_count=*/0},
+        {"data/append_09.db/append_09/f1=20/bucket-0/"
+         "data-b913a160-a4d1-4084-af2a-18333c35668e-0.orc",
+         file_meta2->file_name,
+         /*file_size=*/506, /*row_count=*/1, /*min_sequence_number=*/1,
+         /*max_sequence_number=*/1, /*schema_id=*/0, /*level=*/0,
+         /*creation_time=*/Timestamp(1721643267404ll, 0), /*delete_row_count=*/0}};
 
     ASSERT_EQ(file_list, result_data_split->GetFileList());
 }

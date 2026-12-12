@@ -20,6 +20,7 @@
 
 #include <optional>
 
+#include "arrow/c/abi.h"
 #include "fmt/format.h"
 #include "paimon/commit_context.h"
 #include "paimon/common/utils/checked_cast.h"

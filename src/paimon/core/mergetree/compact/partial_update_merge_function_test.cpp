@@ -93,13 +93,6 @@ class PartialUpdateMergeFunctionTest : public testing::Test {
                                                   GetDefaultPool());
     }
 
-    std::string CreateMergeFunctionWithInvalidOptions(
-        int32_t value_arity, const std::map<std::string, std::string>& options_map) {
-        auto mfunc = CreateMergeFunctionResult(value_arity, options_map);
-        EXPECT_FALSE(mfunc.ok());
-        return mfunc.status().ToString();
-    }
-
     std::unique_ptr<PartialUpdateMergeFunction> CreateMergeFunction(
         int32_t value_arity, const std::map<std::string, std::string>& options_map) {
         EXPECT_OK_AND_ASSIGN(std::unique_ptr<PartialUpdateMergeFunction> mfunc,
@@ -256,10 +249,8 @@ TEST_F(PartialUpdateMergeFunctionTest, TestMultiSequenceFieldsDefaultAggFunc) {
 TEST_F(PartialUpdateMergeFunctionTest, TestSequenceGroupDefinedNoField) {
     std::map<std::string, std::string> options = {{"fields.f7.sequence-group", "f1,f2"},
                                                   {"fields.f6.sequence-group", "f4,f5"}};
-    auto error_msg = CreateMergeFunctionWithInvalidOptions(/*value_arity=*/7, options);
-    ASSERT_TRUE(
-        error_msg.find("cannot find sequence group field f7 in value schema, unexpected.") !=
-        std::string::npos);
+    ASSERT_NOK_WITH_MSG(CreateMergeFunctionResult(/*value_arity=*/7, options),
+                        "cannot find sequence group field f7 in value schema, unexpected.");
 }
 
 TEST_F(PartialUpdateMergeFunctionTest, TestSequenceGroupRepeatDefine) {
@@ -666,44 +657,33 @@ TEST_F(PartialUpdateMergeFunctionTest,
 
 TEST_F(PartialUpdateMergeFunctionTest, TestAggregationWithoutSequenceGroup) {
     std::map<std::string, std::string> options = {{"fields.f1.aggregate-function", "sum"}};
-    auto error_msg = CreateMergeFunctionWithInvalidOptions(/*value_arity=*/2, options);
-    ASSERT_TRUE(
-        error_msg.find(
-            "Must use sequence group for aggregation functions but not found for field f1") !=
-        std::string::npos)
-        << error_msg;
+    ASSERT_NOK_WITH_MSG(
+        CreateMergeFunctionResult(/*value_arity=*/2, options),
+        "Must use sequence group for aggregation functions but not found for field f1");
 }
 
 TEST_F(PartialUpdateMergeFunctionTest, TestConflictsInDeleteConfig) {
     {
         std::map<std::string, std::string> options = {
             {"ignore-delete", "true"}, {"partial-update.remove-record-on-delete", "true"}};
-        auto error_msg = CreateMergeFunctionWithInvalidOptions(/*value_arity=*/2, options);
-        ASSERT_TRUE(
-            error_msg.find("ignore-delete and partial-update.remove-record-on-delete have "
-                           "conflicting behavior so should not be enabled at the same time.") !=
-            std::string::npos)
-            << error_msg;
+        ASSERT_NOK_WITH_MSG(CreateMergeFunctionResult(/*value_arity=*/2, options),
+                            "ignore-delete and partial-update.remove-record-on-delete have "
+                            "conflicting behavior so should not be enabled at the same time.");
     }
     {
         std::map<std::string, std::string> options = {
             {"fields.f1.sequence-group", "f2"}, {"partial-update.remove-record-on-delete", "true"}};
-        auto error_msg = CreateMergeFunctionWithInvalidOptions(/*value_arity=*/3, options);
-        ASSERT_TRUE(
-            error_msg.find("sequence group and partial-update.remove-record-on-delete have "
-                           "conflicting behavior so should not be enabled at the same time.") !=
-            std::string::npos)
-            << error_msg;
+        ASSERT_NOK_WITH_MSG(CreateMergeFunctionResult(/*value_arity=*/3, options),
+                            "sequence group and partial-update.remove-record-on-delete have "
+                            "conflicting behavior so should not be enabled at the same time.");
     }
     {
         std::map<std::string, std::string> options = {
             {"fields.f1.sequence-group", "f2"},
             {"partial-update.remove-record-on-sequence-group", "f2,f3"}};
-        auto error_msg = CreateMergeFunctionWithInvalidOptions(/*value_arity=*/3, options);
-        ASSERT_TRUE(
-            error_msg.find("field f2,f3 defined in partial-update.remove-record-on-sequence-group "
-                           "option must be part of sequence groups.") != std::string::npos)
-            << error_msg;
+        ASSERT_NOK_WITH_MSG(CreateMergeFunctionResult(/*value_arity=*/3, options),
+                            "field f2,f3 defined in partial-update.remove-record-on-sequence-group "
+                            "option must be part of sequence groups.");
     }
 }
 

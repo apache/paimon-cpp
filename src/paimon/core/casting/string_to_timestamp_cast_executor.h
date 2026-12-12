@@ -37,11 +37,8 @@ class StringToTimestampCastExecutor : public CastExecutor {
     Result<Literal> Cast(const Literal& literal,
                          const std::shared_ptr<arrow::DataType>& target_type) const override;
 
-    // Noted that: 1.Java Paimon can cast timestamp range [0000-01-01 00:00:00.00000000, 9999-12-31
-    // 23:59:59.999999999] while C++ Paimon can cast timestamp range [min_int64, max_int64] while
-    // target type is nano, ns value beyond C++ Paimon range will be undefined behavior; 2.Java
-    // Paimon supports passing a numeric value in TimestampType while C++ Paimon does not; 3. C++
-    // Paimon supports the format "1970-01-01T00:00:00" while Java paimon does not
+    // Arrow checks the whole-second component before adding fractional seconds, so some
+    // timestamps near the lower nanosecond bound are rejected.
     Result<std::shared_ptr<arrow::Array>> Cast(const std::shared_ptr<arrow::Array>& array,
                                                const std::shared_ptr<arrow::DataType>& target_type,
                                                arrow::MemoryPool* pool) const override;

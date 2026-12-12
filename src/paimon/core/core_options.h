@@ -131,6 +131,8 @@ class PAIMON_EXPORT CoreOptions {
     int64_t GetWriteBufferSize() const;
     bool GetWriteBufferSpillable() const;
     int64_t GetWriteBufferSpillMaxDiskSize() const;
+    bool GetWriteBufferForAppend() const;
+    int32_t GetWriteMaxWritersToSpill() const;
     int32_t GetLocalSortMaxNumFileHandles() const;
     const CompressOptions& GetSpillCompressOptions() const;
 
@@ -150,6 +152,8 @@ class PAIMON_EXPORT CoreOptions {
     bool DynamicPartitionOverwrite() const;
     bool OverwriteUpgrade() const;
     int32_t GetCompactionMinFileNum() const;
+    int32_t GetCompactionPrefetchBatchCount() const;
+    int32_t GetCompactionPrefetchMaxParallelNum() const;
     int32_t GetCompactionMaxSizeAmplificationPercent() const;
     int32_t GetCompactionSizeRatio() const;
     int32_t GetNumSortedRunsCompactionTrigger() const;
@@ -230,6 +234,7 @@ class PAIMON_EXPORT CoreOptions {
     bool NeedLookup() const;
     bool PrepareCommitWaitCompaction() const;
     bool FileIndexReadEnabled() const;
+    bool FileIndexWriteEnabled() const;
     int64_t FileIndexInManifestThreshold() const;
     int32_t FileIndexFormatVersion() const;
 
@@ -278,6 +283,7 @@ class PAIMON_EXPORT CoreOptions {
     std::string FormatTableFileCompression() const;
 
     bool GlobalIndexEnabled() const;
+    Result<std::optional<std::string>> CreateGlobalIndexExternalPath() const;
     Result<std::vector<std::string>> CreateGlobalIndexExternalPaths() const;
 
     std::optional<std::string> GetScanTagName() const;

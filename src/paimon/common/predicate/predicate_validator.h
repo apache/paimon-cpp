@@ -20,22 +20,29 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "arrow/type.h"
 #include "arrow/util/decimal.h"
 #include "fmt/format.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/field_type_utils.h"
+#include "paimon/core/core_options.h"
+#include "paimon/core/schema/table_schema.h"
 #include "paimon/data/decimal.h"
+#include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/function.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate.h"
+#include "paimon/predicate/predicate_utils.h"
+#include "paimon/result.h"
 #include "paimon/status.h"
 
 namespace paimon {
@@ -44,11 +51,58 @@ class PredicateValidator {
     PredicateValidator() = delete;
     ~PredicateValidator() = delete;
 
+    /// Checks user predicate names against the system fields supported by the scan/read entry.
+    static Status ValidatePredicateFieldNames(
+        const std::set<std::string>& field_names,
+        const std::vector<std::shared_ptr<arrow::Field>>& allowed_system_fields) {
+        for (const auto& name : field_names) {
+            if (!SpecialFields::IsSystemField(name)) {
+                continue;
+            }
+            bool allowed = false;
+            for (const auto& field : allowed_system_fields) {
+                if (field->name() == name) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) {
+                return Status::Invalid("Predicate on system field '", name, "' are not supported");
+            }
+        }
+        return Status::OK();
+    }
+
+    /// Resolves the schema available to scan/read predicates and checks system-field admission.
+    static Result<std::shared_ptr<arrow::Schema>> ResolvePredicateSchema(
+        const std::shared_ptr<TableSchema>& table_schema,
+        const std::shared_ptr<Predicate>& predicate, const CoreOptions& core_options) {
+        auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
+        if (!predicate) {
+            return arrow_schema;
+        }
+        std::set<std::string> field_names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &field_names));
+        arrow::FieldVector allowed_system_fields;
+        if (core_options.RowTrackingEnabled()) {
+            allowed_system_fields.push_back(
+                DataField::ConvertDataFieldToArrowField(SpecialFields::RowId()));
+        }
+        if (core_options.RowTrackingEnabled() || (!table_schema->PrimaryKeys().empty() &&
+                                                  core_options.KeyValueSequenceNumberEnabled())) {
+            allowed_system_fields.push_back(
+                DataField::ConvertDataFieldToArrowField(SpecialFields::SequenceNumber()));
+        }
+        PAIMON_RETURN_NOT_OK(ValidatePredicateFieldNames(field_names, allowed_system_fields));
+        arrow::FieldVector fields = arrow_schema->fields();
+        fields.insert(fields.end(), allowed_system_fields.begin(), allowed_system_fields.end());
+        return arrow::schema(fields, arrow_schema->metadata());
+    }
+
     static Status ValidatePredicateWithSchema(const arrow::Schema& schema,
-                                              const std::shared_ptr<Predicate>& predicate,
-                                              bool validate_field_idx) {
+                                              const std::shared_ptr<Predicate>& predicate) {
         PAIMON_RETURN_NOT_OK(ValidatePredicateWithLiterals(predicate));
-        return ValidatePredicateWithSchemaImpl(schema, predicate, validate_field_idx);
+        return ValidatePredicateWithSchemaImpl(schema, predicate);
     }
 
  private:
@@ -90,21 +144,14 @@ class PredicateValidator {
     }
 
     static Status ValidatePredicateWithSchemaImpl(const arrow::Schema& schema,
-                                                  const std::shared_ptr<Predicate>& predicate,
-                                                  bool validate_field_idx) {
+                                                  const std::shared_ptr<Predicate>& predicate) {
         if (auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
             const auto& field_name = leaf_predicate->FieldName();
-            // check field index
+            // check field existence
             int32_t schema_field_idx = schema.GetFieldIndex(field_name);
             if (schema_field_idx == -1) {
                 return Status::Invalid(
                     fmt::format("field {} does not exist in schema", field_name));
-            }
-            if (validate_field_idx && schema_field_idx != leaf_predicate->FieldIndex()) {
-                return Status::Invalid(
-                    fmt::format("field {} has field idx {} in input schema, mismatch field idx "
-                                "{} in predicate",
-                                field_name, schema_field_idx, leaf_predicate->FieldIndex()));
             }
             // check field type (schema vs. predicate)
             const std::shared_ptr<arrow::DataType>& schema_type =
@@ -116,13 +163,15 @@ class PredicateValidator {
                     *checked_pointer_cast<arrow::Decimal128Type>(schema_type), *leaf_predicate));
             } else if (schema_type->id() == arrow::Type::TIME32) {
                 PAIMON_RETURN_NOT_OK(ValidateTimeLiterals(*leaf_predicate));
+            } else if (schema_type->id() == arrow::Type::TIMESTAMP) {
+                PAIMON_RETURN_NOT_OK(ValidateTimestampLiterals(
+                    *checked_pointer_cast<arrow::TimestampType>(schema_type), *leaf_predicate));
             }
         } else if (auto compound_predicate =
                        std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
             const auto& children = compound_predicate->Children();
             for (const auto& child : children) {
-                PAIMON_RETURN_NOT_OK(
-                    ValidatePredicateWithSchemaImpl(schema, child, validate_field_idx));
+                PAIMON_RETURN_NOT_OK(ValidatePredicateWithSchemaImpl(schema, child));
             }
         }
         return Status::OK();
@@ -145,6 +194,39 @@ class PredicateValidator {
                 return Status::Invalid(fmt::format(
                     "decimal literal {} for field {} does not fit field type DECIMAL({}, {})",
                     decimal.ToString(), field_name, field_type.precision(), field_type.scale()));
+            }
+        }
+        return Status::OK();
+    }
+
+    static Status ValidateTimestampLiterals(const arrow::TimestampType& field_type,
+                                            const LeafPredicate& predicate) {
+        for (const Literal& literal : predicate.Literals()) {
+            if (literal.IsNull()) {
+                continue;
+            }
+            const auto timestamp = literal.GetValue<Timestamp>();
+            const int32_t nanos = timestamp.GetNanoOfMillisecond();
+            bool aligned = false;
+            switch (field_type.unit()) {
+                case arrow::TimeUnit::SECOND:
+                    aligned = timestamp.GetMillisecond() % 1000 == 0 && nanos == 0;
+                    break;
+                case arrow::TimeUnit::MILLI:
+                    aligned = nanos == 0;
+                    break;
+                case arrow::TimeUnit::MICRO:
+                    aligned = nanos % 1000 == 0;
+                    break;
+                case arrow::TimeUnit::NANO:
+                    aligned = true;
+                    break;
+            }
+            if (!aligned) {
+                return Status::Invalid(fmt::format(
+                    "timestamp literal for field {} cannot be represented without precision "
+                    "loss in {}",
+                    predicate.FieldName(), field_type.ToString()));
             }
         }
         return Status::OK();

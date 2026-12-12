@@ -420,9 +420,8 @@ in append and append deduplicate modes. PK modes are unsupported. For example:
 
 The built-in ``hash`` plugin is **experimental**; its implementation and supported
 capabilities may change. It supports equality and ``IN`` predicates on boolean,
-integer, floating-point, string, binary, and date fields. Decimal, timestamp, and
-nested types are currently unsupported. Use a comma-separated list to index
-multiple fields; indexing ``_REALTIME_OFFSET`` is unsupported.
+integer, string, binary, date, and time fields. Use a comma-separated list to
+index multiple fields; indexing ``_REALTIME_OFFSET`` is unsupported.
 
 Note that this index does not currently handle hash collisions.
 
@@ -431,8 +430,10 @@ For ``id = 7 AND score > 100``, an index supporting equality on ``id`` selects
 candidate offsets; statistics can then skip batches whose maximum ``score``
 is at most 100.
 Statistics cover entire batches, so mixed batches still need row-level
-filtering. Keep predicate fields in the read schema and enable
-``ReadContextBuilder::EnablePredicateFilter(true)`` for exact filtering.
+filtering. Enable ``ReadContextBuilder::EnablePredicateFilter(true)`` for exact
+filtering. Predicate fields are resolved by name; supplied ``field_index`` values
+are not validated, and execution indices are rebound internally. The reader
+fetches any unprojected predicate columns internally.
 
 In-memory and disk indexes are configured independently. Use
 ``file-index.<type>.columns`` to enable indexes for committed files.

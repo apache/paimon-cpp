@@ -119,22 +119,27 @@ class DenseHashTable {
     }
 
     std::optional<Value> Find(Key key) const {
+        std::optional<Value> result;
         if (key == kEmptyKey || key == kOtherSpecialKey) {
             const Bucket bucket = ReadBucket(header_.bucket_count + (key == kOtherSpecialKey));
-            return bucket.key == 0 ? std::nullopt : std::optional<Value>(bucket.value);
+            if (bucket.key != 0) {
+                result = bucket.value;
+            }
+            return result;
         }
         uint64_t index = key % header_.bucket_count;
         for (uint64_t probe = 0; probe < header_.bucket_count; ++probe) {
             const Bucket bucket = ReadBucket(index);
             if (bucket.key == kEmptyKey) {
-                return std::nullopt;
+                break;
             }
             if (bucket.key == key) {
-                return bucket.value;
+                result = bucket.value;
+                break;
             }
             index = (index + 1) % header_.bucket_count;
         }
-        return std::nullopt;
+        return result;
     }
 
     /// Writes the container layout at the stream's current position. The caller owns flush/close.

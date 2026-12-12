@@ -257,7 +257,9 @@ struct PAIMON_EXPORT Options {
     static const char WRITE_BATCH_SIZE[];
 
     /// "write-buffer-size" - Amount of data to build up in memory before converting to a sorted
-    /// on-disk file. The default value is 256 mb
+    /// on-disk file. For an append-only table with write buffers, the estimated memory shared by
+    /// the write buffers of one write before the largest one spills or flushes data files. The
+    /// default value is 256 mb
     static const char WRITE_BUFFER_SIZE[];
 
     /// "write-buffer-spillable" - Whether the write buffer can be spillable. Default value is true.
@@ -266,6 +268,16 @@ struct PAIMON_EXPORT Options {
     /// "write-buffer-spill.max-disk-size" - The max disk to use for write buffer spill. This only
     /// works when the write buffer spill is enabled. Default value is unlimited.
     static const char WRITE_BUFFER_SPILL_MAX_DISK_SIZE[];
+
+    /// "write-buffer-for-append" - This option only works for append-only tables. Whether the write
+    /// uses a write buffer to avoid out-of-memory errors. Default value is false.
+    static const char WRITE_BUFFER_FOR_APPEND[];
+
+    /// "write-max-writers-to-spill" - When writing to an append-only table, if the number of
+    /// active writers is greater than this option, all writers switch to spillable write buffers
+    /// to avoid out-of-memory errors, even with `write-buffer-spillable` = false. This requires a
+    /// temporary directory for spill files. Default value is 10.
+    static const char WRITE_MAX_WRITERS_TO_SPILL[];
 
     /// "local-sort.max-num-file-handles" - The maximal fan-in for external merge sort. It limits
     /// the number of file handles. If it is too small, may cause intermediate merging. But if it is
@@ -498,6 +510,9 @@ struct PAIMON_EXPORT Options {
     /// "file-index.read.enabled" - Whether enabled read file index. Default value is "true".
     static const char FILE_INDEX_READ_ENABLED[];
 
+    /// "file-index.write.enabled" - Build configured file indexes during data writes. Default true.
+    static const char FILE_INDEX_WRITE_ENABLED[];
+
     /// "file-index.in-manifest-threshold" - The threshold to store file index bytes in the
     /// manifest. Default value is 500B.
     static const char FILE_INDEX_IN_MANIFEST_THRESHOLD[];
@@ -635,10 +650,15 @@ struct PAIMON_EXPORT Options {
     /// "global-index.thread-num" - The maximum number of concurrent scanner for global index. No
     /// default value. By default is the number of processors available to the machine.
     static const char GLOBAL_INDEX_THREAD_NUM[];
-    /// "global-index.external-path" - Comma-separated global index root directories. New files
-    /// and checkpoints use independent round robin. If not set, the global index
-    /// files will be stored under the index directory.
+    /// "global-index.external-path" - A single global index root URI, including literal commas.
+    /// Used when "global-index.external-paths" is absent. If neither option is set, global index
+    /// files are stored under the table index directory.
     static const char GLOBAL_INDEX_EXTERNAL_PATH[];
+    /// "global-index.external-paths" - Comma-separated global index root directories. New files
+    /// and checkpoints use independent round robin. Takes precedence over
+    /// "global-index.external-path", including when empty; an empty value uses the table index
+    /// directory.
+    static const char GLOBAL_INDEX_EXTERNAL_PATHS[];
     /// "global-index.search-mode" - Fallback for full-text, scalar and vector index search modes.
     /// Accepts "fast", "full" or "detail". Families default to "fast" when neither option is set.
     static const char GLOBAL_INDEX_SEARCH_MODE[];
@@ -732,6 +752,14 @@ struct PAIMON_EXPORT Options {
     /// "compaction.min.file-num" - For file set [f_0,...,f_N], the minimum file number to trigger a
     /// compaction for append-only table. Default value is 5.
     static const char COMPACTION_MIN_FILE_NUM[];
+    /// "compaction.prefetch.batch-count" - Number of batches to buffer per file during
+    /// compaction. Defaults to 3 and must be at least "compaction.prefetch.max-parallel-num".
+    /// C++ only. Java Paimon does not support this option.
+    static const char COMPACTION_PREFETCH_BATCH_COUNT[];
+    /// "compaction.prefetch.max-parallel-num" - Maximum number of parallel prefetch threads per
+    /// compaction read context. Must be positive and defaults to 1.
+    /// C++ only. Java Paimon does not support this option.
+    static const char COMPACTION_PREFETCH_MAX_PARALLEL_NUM[];
     /// "compaction.force-rewrite-all-files" - Whether to force pick all files for a full
     /// compaction. Usually seen in a compaction task to external paths. Default value is "false".
     static const char COMPACTION_FORCE_REWRITE_ALL_FILES[];

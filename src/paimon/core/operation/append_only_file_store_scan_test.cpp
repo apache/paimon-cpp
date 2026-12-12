@@ -983,9 +983,8 @@ TEST(AppendOnlyFileStoreScanTest, SnapshotCachePropagatesPartitionPredicateError
             scan->partition_filter_ = failing;
             // A transient predicate failure must reach the caller, without an internal retry.
             auto result = scan->CreatePlan();
-            ASSERT_FALSE(result.ok());
+            ASSERT_NOK_WITH_MSG(result, error.message());
             ASSERT_EQ(result.status().code(), error.code());
-            ASSERT_NE(result.status().message().find(error.message()), std::string::npos);
             ASSERT_EQ(failing->row_calls_.load(), 1);
             // The failure must leave the complete cached snapshot available for the next request.
             ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());

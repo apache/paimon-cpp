@@ -428,10 +428,9 @@ TEST(RestHttpClientTest, ReusedHandleDoesNotCarryRequestState) {
                          }));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RestHttpClient> client,
                          RestHttpClient::Create(server->GetBaseUri()));
-    ASSERT_OK(client->Execute("POST", "/v1/databases", {}, {}, R"({"name": "db1"})").status());
-    ASSERT_OK(
-        client->Execute("DELETE", "/v1/databases/db1", {}, {}, R"({"purge": true})").status());
-    ASSERT_OK(client->Execute("GET", "/v1/databases", {}, {}, "").status());
+    ASSERT_OK(client->Execute("POST", "/v1/databases", {}, {}, R"({"name": "db1"})"));
+    ASSERT_OK(client->Execute("DELETE", "/v1/databases/db1", {}, {}, R"({"purge": true})"));
+    ASSERT_OK(client->Execute("GET", "/v1/databases", {}, {}, ""));
     std::lock_guard<std::mutex> lock(mutex);
     ASSERT_EQ(3, requests.size());
     ASSERT_EQ("GET", requests[2].method);

@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -53,20 +54,22 @@ class Predicate;
 namespace paimon::parquet {
 
 // The FileReaderWrapper is a decorator class designed to support seek functionality, as well as the
-// methods GetPreviousBatchFirstRowNumber and GetNextRowToRead.
+// methods GetPreviousBatchFirstRowNumber and GetNextRowToRead, while bounding input pre-buffering
+// with a sliding row-group window.
 class FileReaderWrapper {
  public:
     ~FileReaderWrapper();
 
     static Result<std::unique_ptr<FileReaderWrapper>> Create(
         std::unique_ptr<::parquet::arrow::FileReader>&& reader, int64_t batch_size,
-        bool enable_offset_index_cache, std::shared_ptr<arrow::MemoryPool> pool);
+        bool enable_offset_index_cache, int64_t prefetch_budget, int64_t prefetch_row_groups,
+        std::shared_ptr<arrow::MemoryPool> pool);
 
     /// Seek to the specified row number.
     /// @param row_number The row to seek to (must be at a row group boundary).
-    /// When the reader is not yet initialized (before the first Next()), the reader
-    /// construction is deferred to PrepareForReading to avoid building a batch reader
-    /// that would be immediately discarded.
+    /// When the reader is not yet initialized (before the first Next()), reader construction
+    /// is deferred to the first Next() to avoid eagerly initializing a batch reader that
+    /// would be immediately discarded.
     Status SeekToRow(uint64_t row_number);
 
     /// Read the next batch of rows.
@@ -117,11 +120,10 @@ class FileReaderWrapper {
 
     /// Prepare for lazy reading of the specified row groups and columns.
     /// Actual reader initialization is deferred until the first Next() call.
-    Status PrepareForReadingLazy(const std::vector<TargetRowGroup>& target_row_groups,
-                                 const std::vector<int32_t>& column_indices);
+    Status PrepareForReadingLazy(TargetRowGroups target_row_groups,
+                                 std::vector<int32_t> column_indices);
 
-    /// Prepare for immediate reading of the specified row groups and columns.
-    /// Initializes the reader and starts pre-buffering I/O.
+    /// Start prefetching the first window. Decoding begins on the first Next().
     Status PrepareForReading(const std::vector<TargetRowGroup>& target_row_groups,
                              const std::vector<int32_t>& column_indices);
 
@@ -148,7 +150,7 @@ class FileReaderWrapper {
         int32_t row_group_index);
 
     /// Compute the (offset, length) byte ranges required by the current target row groups
-    /// and columns. Unlike the arrow-internal PreBuffer path, this covers row groups that
+    /// and columns. Unlike the per-reader prefetch window, this covers row groups that
     /// are excluded by read-range dispatch as well, because the shared prefetch cache must
     /// serve data consumed by all sub-readers. Relies only on file metadata, so it is safe
     /// to call before the lazy reader initialization.
@@ -156,73 +158,68 @@ class FileReaderWrapper {
 
  private:
     FileReaderWrapper(std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
-                      const std::vector<std::pair<uint64_t, uint64_t>>& all_row_group_ranges,
-                      uint64_t num_rows, int64_t batch_size,
-                      std::shared_ptr<::arrow::MemoryPool> pool);
+                      std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges,
+                      uint64_t num_rows, int64_t batch_size, int64_t prefetch_budget,
+                      int64_t prefetch_row_groups, std::shared_ptr<::arrow::MemoryPool> pool);
 
-    /// Wait for all pending PreBuffer operations to complete.
-    void WaitForPendingPreBuffer();
+    struct PrefetchPlan {
+        std::vector<::arrow::io::ReadRange> ranges;
+        int64_t bytes;
+    };
 
-    /// Advance current_row_group_idx_ to the next row group and update next_row_to_read_.
+    struct PrefetchedRowGroup {
+        uint64_t target_index;
+        int64_t bytes;
+        std::shared_ptr<::arrow::io::internal::ReadRangeCache> cache;
+    };
+
+    Status FillPrefetchWindow();
+    Result<PrefetchPlan> PlanRowGroupPrefetch(const TargetRowGroup& target);
+    void RetirePrefetchedRowGroupsBefore(uint64_t index);
+    void ResetPrefetchWindow();
+    void ResetRowGroupReaders();
+    void InitializeReadPosition();
+    Status OpenCurrentRowGroup();
+    void SetCurrentRowGroup(uint64_t index);
+    uint64_t NextReadableRowGroup(uint64_t index) const;
+
     void AdvanceToNextRowGroup();
 
-    /// Read next batch from a page-filtered row group. Returns nullptr when the RG is exhausted.
     Result<std::shared_ptr<arrow::RecordBatch>> NextPageFiltered();
 
-    /// Read next batch from the fully-matched batch_reader_. Returns nullptr when exhausted.
     Result<std::shared_ptr<arrow::RecordBatch>> NextFullyMatched();
 
-    /// Collect all byte ranges that need pre-buffering (page-filtered + fully-matched),
-    /// skipping row groups excluded by ApplyReadRanges and row groups before start_idx
-    /// (already skipped by a deferred seek).
-    Result<std::vector<::arrow::io::ReadRange>> CollectPreBufferRanges(
-        const std::vector<int32_t>& column_indices, uint64_t start_idx);
+    Result<std::vector<::arrow::io::ReadRange>> CollectRowGroupRanges(const TargetRowGroup& target);
 
-    /// Core byte-range collection shared by CollectPreBufferRanges and GetPreBufferRanges.
-    /// When skip_read_range_excluded is true, row groups excluded by ApplyReadRanges are
-    /// skipped (arrow-internal PreBuffer for this reader); when false, they are included
-    /// (shared prefetch cache covering all sub-readers). Ranges before start_idx are
-    /// never collected. Metadata and page index lookups throw on malformed files or IO
-    /// failures, so the exceptions are converted to a Status here.
-    Result<std::vector<::arrow::io::ReadRange>> DoCollectPreBufferRanges(
-        const std::vector<int32_t>& column_indices, bool skip_read_range_excluded,
-        uint64_t start_idx);
-
-    /// Dispatch a single PreBufferRanges call with merged ranges.
-    void DispatchPreBuffer(std::vector<::arrow::io::ReadRange> ranges);
+    void EraseEmptyRowGroups(TargetRowGroups* target_row_groups) const;
 
     std::unique_ptr<::parquet::arrow::FileReader> file_reader_;
     std::unique_ptr<arrow::RecordBatchReader> batch_reader_;
+    std::unique_ptr<arrow::RecordBatchReader> current_page_filtered_reader_;
 
     std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges_;
     std::vector<int32_t> target_column_indices_;
 
     std::shared_ptr<::arrow::MemoryPool> pool_;
     int64_t batch_size_;  // 0 means no limit
+    const int64_t prefetch_budget_;
+    const int64_t max_prefetch_row_groups_;
 
     const uint64_t num_rows_;
     uint64_t next_row_to_read_ = std::numeric_limits<uint64_t>::max();
     uint64_t previous_first_row_ = std::numeric_limits<uint64_t>::max();
     uint64_t current_row_group_idx_ = 0;
+    bool current_row_group_opened_ = false;
     bool reader_initialized_ = false;
-    // Target index recorded by SeekToRow when the reader was still uninitialized;
-    // consumed by PrepareForReading so the deferred initialization starts at the seeked
-    // position instead of rebuilding readers twice.
-    std::optional<uint64_t> pending_start_idx_;
+    std::optional<uint64_t> pending_seek_row_group_idx_;
 
-    // Streaming reader for the currently-active page-filtered row group. Created lazily
-    // on the first Next() call into a page-filtered RG, drained batch-by-batch, then reset
-    // when ReadNext returns nullptr (end of that RG).
-    std::unique_ptr<arrow::RecordBatchReader> current_page_filtered_reader_;
-    int64_t filtered_global_offset_ = 0;      // Cumulative filtered-row offset within RG
-    RowRanges current_filtered_row_ranges_;   // RowRanges for the active page-filtered RG
-    uint64_t current_filtered_rg_start_ = 0;  // Absolute row-group start row number
-
-    // Target row groups with row ranges for none page-level filtering and page-level filtering
+    int64_t filtered_row_offset_ = 0;
     std::vector<TargetRowGroup> target_row_groups_;
 
-    // Track pre-buffered ranges so we can wait on destruction
-    std::vector<::arrow::io::ReadRange> prebuffered_ranges_;
+    std::deque<PrefetchedRowGroup> prefetched_row_groups_;
+    int64_t reserved_prefetch_bytes_ = 0;
+    uint64_t next_prefetch_row_group_idx_ = 0;
+    std::optional<PrefetchPlan> pending_prefetch_plan_;
 
     bool enable_offset_index_cache_ = false;
 

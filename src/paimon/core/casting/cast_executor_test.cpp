@@ -128,15 +128,14 @@ class CastExecutorTest : public ::testing::Test {
         ASSERT_TRUE(target_array->Equals(expected_array))
             << "target:" << target_array->ToString() << "expected:" << expected_array->ToString();
     }
-    std::string CheckArrayInvalidResult(const std::shared_ptr<CastExecutor>& cast_executor,
-                                        const std::shared_ptr<arrow::DataType>& src_type,
-                                        const std::shared_ptr<arrow::DataType>& target_type,
-                                        const std::string& src_array_str) const {
+    Status CastArrayStatus(const std::shared_ptr<CastExecutor>& cast_executor,
+                           const std::shared_ptr<arrow::DataType>& src_type,
+                           const std::shared_ptr<arrow::DataType>& target_type,
+                           const std::string& src_array_str) const {
         auto src_array =
             arrow::ipc::internal::json::ArrayFromJSON(src_type, src_array_str).ValueOrDie();
         auto target_array = cast_executor->Cast(src_array, target_type, arrow_pool_.get());
-        EXPECT_FALSE(target_array.ok()) << target_array.value()->ToString();
-        return target_array.status().ToString();
+        return target_array.status();
     }
 
     /// Casts through the fixture's memory pool, which the test bodies cannot reach themselves.
@@ -218,13 +217,12 @@ class CastExecutorTest : public ::testing::Test {
     }
 
     template <typename SrcType>
-    std::string CheckLiteralInvalidResult(
-        const std::shared_ptr<CastExecutor>& cast_executor, const FieldType& src_type,
-        const SrcType& src_data, const std::shared_ptr<arrow::DataType>& target_type) const {
+    Status CastLiteralStatus(const std::shared_ptr<CastExecutor>& cast_executor,
+                             const FieldType& src_type, const SrcType& src_data,
+                             const std::shared_ptr<arrow::DataType>& target_type) const {
         Literal src_literal = CreateLiteral<SrcType>(src_type, src_data);
         auto result = cast_executor->Cast(src_literal, target_type);
-        EXPECT_FALSE(result.ok());
-        return result.status().ToString();
+        return result.status();
     }
 
  public:
@@ -957,21 +955,18 @@ TEST_F(CastExecutorTest, TestStringToBooleanCastExecutorCastLiteral) {
     {
         // invalid src string
         std::string src_data = "";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::boolean());
-        ASSERT_TRUE(
-            msg.find("StringToBooleanCastExecutor cast failed: STRING '' cannot cast to BOOLEAN") !=
-            std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastLiteralStatus<std::string>(cast_executor, FieldType::STRING, src_data,
+                                           arrow::boolean()),
+            "StringToBooleanCastExecutor cast failed: STRING '' cannot cast to BOOLEAN");
     }
     {
         // invalid src string
         std::string src_data = "ttrue";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::boolean());
-        ASSERT_TRUE(
-            msg.find(
-                "StringToBooleanCastExecutor cast failed: STRING 'ttrue' cannot cast to BOOLEAN") !=
-            std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastLiteralStatus<std::string>(cast_executor, FieldType::STRING, src_data,
+                                           arrow::boolean()),
+            "StringToBooleanCastExecutor cast failed: STRING 'ttrue' cannot cast to BOOLEAN");
     }
 }
 
@@ -984,20 +979,15 @@ TEST_F(CastExecutorTest, TestStringToBooleanCastExecutorCastArray) {
     }
     {
         // invalid src string
-        auto msg =
-            CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::boolean(), R"([""])");
-        ASSERT_TRUE(
-            msg.find("StringToBooleanCastExecutor cast failed: STRING '' cannot cast to BOOLEAN") !=
-            std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::utf8(), arrow::boolean(), R"([""])"),
+            "StringToBooleanCastExecutor cast failed: STRING '' cannot cast to BOOLEAN");
     }
     {
         // invalid src string
-        auto msg = CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::boolean(),
-                                           R"(["true", "ttrue"])");
-        ASSERT_TRUE(
-            msg.find(
-                "StringToBooleanCastExecutor cast failed: STRING 'ttrue' cannot cast to BOOLEAN") !=
-            std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::utf8(), arrow::boolean(), R"(["true", "ttrue"])"),
+            "StringToBooleanCastExecutor cast failed: STRING 'ttrue' cannot cast to BOOLEAN");
     }
 }
 
@@ -1060,61 +1050,59 @@ TEST_F(CastExecutorTest, TestStringToNumericPrimitiveCastExecutorCastLiteral) {
     // test overflow
     {
         std::string src_data = "128";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int8());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '128' from STRING to TINYINT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int8()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '128' from STRING to TINYINT");
     }
     {
         std::string src_data = "-129";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int8());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '-129' from STRING to TINYINT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int8()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '-129' from STRING to TINYINT");
     }
     {
         std::string src_data = "32768";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int16());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '32768' from STRING to SMALLINT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int16()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '32768' from STRING to SMALLINT");
     }
     {
         std::string src_data = "-32769";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int16());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '-32769' from STRING to SMALLINT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int16()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '-32769' from STRING to SMALLINT");
     }
     {
         std::string src_data = "2147483648";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int32());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '2147483648' from STRING to INT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int32()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '2147483648' from STRING to INT");
     }
     {
         std::string src_data = "-2147483649";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int32());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '-2147483649' from STRING to INT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int32()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '-2147483649' from STRING to INT");
     }
     {
         std::string src_data = "9223372036854775808";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int64());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '9223372036854775808' from STRING to BIGINT") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int64()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '9223372036854775808' from STRING to BIGINT");
     }
     {
         std::string src_data = "-9223372036854775809";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int64());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '-9223372036854775809' from STRING to BIGINT") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int64()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '-9223372036854775809' from STRING to BIGINT");
     }
     {
         std::vector<std::string> src_data = {"3.4028235e+39", "-3.4028235e+39"};
@@ -1131,17 +1119,17 @@ TEST_F(CastExecutorTest, TestStringToNumericPrimitiveCastExecutorCastLiteral) {
     // test invalid str
     {
         std::string src_data = "";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int16());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast '' from STRING to SMALLINT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int16()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast '' from STRING to SMALLINT");
     }
     {
         std::string src_data = "abc";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::int32());
-        ASSERT_TRUE(msg.find("cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
-                             "cast 'abc' from STRING to INT") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::int32()),
+                            "cast literal in StringToNumericPrimitiveCastExecutor failed: cannot "
+                            "cast 'abc' from STRING to INT");
     }
 }
 
@@ -1199,16 +1187,16 @@ TEST_F(CastExecutorTest, TestStringToNumericPrimitiveCastExecutorCastArray) {
     CheckArrayResult(cast_executor, arrow::utf8(), arrow::float64(),
                      R"(["-1.7976931348623157e+309"])", "[-Inf]");
 
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int8(), R"(["128"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int8(), R"(["-129"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int16(), R"(["32768"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int16(), R"(["-32769"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int32(), R"(["2147483648"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int32(), R"(["-2147483649"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int64(),
-                            R"(["9223372036854775808"])");
-    CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::int64(),
-                            R"(["-9223372036854775809"])");
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int8(), R"(["128"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int8(), R"(["-129"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int16(), R"(["32768"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int16(), R"(["-32769"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int32(), R"(["2147483648"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int32(), R"(["-2147483649"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int64(),
+                               R"(["9223372036854775808"])"));
+    ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), arrow::int64(),
+                               R"(["-9223372036854775809"])"));
 }
 
 TEST_F(CastExecutorTest, TestNumericToStringCastExecutorCastLiteral) {
@@ -1350,19 +1338,10 @@ TEST_F(CastExecutorTest, TestStringToBinaryCastExecutorCastArray) {
                      R"(["foo", "bar", "", "这首歌送给你", null])");
 
     {
-        // invalid utf-8 is not an error for binary
-        std::string invalid_utf8_str =
-            "["
-            R"(
-                       "Hi",
-                       "olá mundo",
-                       "你好世界",
-                       "",
-                       )"
-            "\"\xa0\xa1\""
-            "]";
-        CheckArrayResult(cast_executor, arrow::utf8(), arrow::binary(), invalid_utf8_str,
-                         invalid_utf8_str);
+        const std::vector<std::string> values = {"Hi", "olá mundo", "你好世界", "", "\xa0\xa1"};
+        auto src_array = MakeArrowArray<std::string, arrow::StringBuilder>(arrow::utf8(), values);
+        auto expected = MakeArrowArray<std::string, arrow::BinaryBuilder>(arrow::binary(), values);
+        CheckArrayResult(cast_executor, arrow::binary(), src_array, expected);
     }
 }
 
@@ -1391,19 +1370,10 @@ TEST_F(CastExecutorTest, TestBinaryToStringCastExecutorCastArray) {
                      R"(["foo", "bar", "", "这首歌送给你", null])");
 
     {
-        // invalid utf-8 is not an error for string
-        std::string invalid_utf8_str =
-            "["
-            R"(
-                       "Hi",
-                       "olá mundo",
-                       "你好世界",
-                       "",
-                       )"
-            "\"\xa0\xa1\""
-            "]";
-        CheckArrayResult(cast_executor, arrow::binary(), arrow::utf8(), invalid_utf8_str,
-                         invalid_utf8_str);
+        const std::vector<std::string> values = {"Hi", "olá mundo", "你好世界", "", "\xa0\xa1"};
+        auto src_array = MakeArrowArray<std::string, arrow::BinaryBuilder>(arrow::binary(), values);
+        auto expected = MakeArrowArray<std::string, arrow::StringBuilder>(arrow::utf8(), values);
+        CheckArrayResult(cast_executor, arrow::utf8(), src_array, expected);
     }
 }
 
@@ -1512,10 +1482,10 @@ TEST_F(CastExecutorTest, TestDateToTimestampCastExecutorCastArray) {
     {
         auto target_type = arrow::timestamp(arrow::TimeUnit::NANO);
         // now not support date time at 0000-01-01 and 9999-12-31
-        auto msg = CheckArrayInvalidResult(cast_executor, arrow::date32(), target_type,
-                                           R"([2932896, -719528])");
-        ASSERT_TRUE(msg.find("Casting from date32[day] to timestamp[ns] would result in out of "
-                             "bounds timestamp: 2932896") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::date32(), target_type, R"([2932896, -719528])"),
+            "Casting from date32[day] to timestamp[ns] would result in out of "
+            "bounds timestamp: 2932896");
     }
 }
 
@@ -1591,40 +1561,37 @@ TEST_F(CastExecutorTest, TestStringToDateCastExecutorCastLiteral) {
     {
         // invalid value, overflow int32
         std::string src_data = "9223372036854775807";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::date32());
-        ASSERT_TRUE(msg.find("failed to convert string '9223372036854775807' to date") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::date32()),
+                            "failed to convert string '9223372036854775807' to date");
     }
     {
         // invalid date str
         std::string src_data = "11970-01-02";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::date32());
-        ASSERT_TRUE(msg.find("failed to convert string '11970-01-02' to date") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::date32()),
+                            "failed to convert string '11970-01-02' to date");
     }
     {
         // invalid date str
         std::string src_data = "-1970-01-02";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::date32());
-        ASSERT_TRUE(msg.find("failed to convert string '-1970-01-02' to date") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::date32()),
+                            "failed to convert string '-1970-01-02' to date");
     }
     {
         // invalid date str
         std::string src_data = "";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::date32());
-        ASSERT_TRUE(msg.find("failed to convert string '' to date") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::date32()),
+                            "failed to convert string '' to date");
     }
     {
         // invalid date str
         std::string src_data = "0x1";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::date32());
-        ASSERT_TRUE(msg.find("failed to convert string '0x1' to date") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::date32()),
+                            "failed to convert string '0x1' to date");
     }
 }
 
@@ -1645,13 +1612,12 @@ TEST_F(CastExecutorTest, TestStringToTimeCastExecutorCastLiteral) {
     std::vector<int32_t> target_data = {0, 123, 86399999, 3723000, 45296123};
     CheckLiteralResult<std::string, int32_t>(cast_executor, FieldType::STRING, src_data, time_type,
                                              target_data);
-    auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING, "24:00:00",
-                                                      time_type);
-    ASSERT_TRUE(msg.find("failed to convert string '24:00:00' to time") != std::string::npos)
-        << msg;
-    msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING, "00:00:01",
-                                                 arrow::time32(arrow::TimeUnit::SECOND));
-    ASSERT_TRUE(msg.find("Only millisecond TIME is supported") != std::string::npos) << msg;
+    ASSERT_NOK_WITH_MSG(
+        CastLiteralStatus<std::string>(cast_executor, FieldType::STRING, "24:00:00", time_type),
+        "failed to convert string '24:00:00' to time");
+    ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING, "00:00:01",
+                                                       arrow::time32(arrow::TimeUnit::SECOND)),
+                        "Only millisecond TIME is supported");
 }
 
 TEST_F(CastExecutorTest, TestStringToTimeCastExecutorCastArray) {
@@ -1660,12 +1626,11 @@ TEST_F(CastExecutorTest, TestStringToTimeCastExecutorCastArray) {
     CheckArrayResult(cast_executor, arrow::utf8(), time_type,
                      R"(["00:00:00", "00:00:00.123", "23:59:59.999", "1:2:3", null])",
                      R"([0, 123, 86399999, 3723000, null])");
-    auto msg = CheckArrayInvalidResult(cast_executor, arrow::utf8(), time_type, R"(["24:00:00"])");
-    ASSERT_TRUE(msg.find("failed to convert string '24:00:00' to time") != std::string::npos)
-        << msg;
-    msg = CheckArrayInvalidResult(cast_executor, arrow::utf8(),
-                                  arrow::time32(arrow::TimeUnit::SECOND), R"(["00:00:01"])");
-    ASSERT_TRUE(msg.find("Only millisecond TIME is supported") != std::string::npos) << msg;
+    ASSERT_NOK_WITH_MSG(CastArrayStatus(cast_executor, arrow::utf8(), time_type, R"(["24:00:00"])"),
+                        "failed to convert string '24:00:00' to time");
+    ASSERT_NOK_WITH_MSG(CastArrayStatus(cast_executor, arrow::utf8(),
+                                        arrow::time32(arrow::TimeUnit::SECOND), R"(["00:00:01"])"),
+                        "Only millisecond TIME is supported");
 }
 
 TEST_F(CastExecutorTest, TestTimeToStringCastExecutorCastLiteral) {
@@ -1686,10 +1651,10 @@ TEST_F(CastExecutorTest, TestTimeToStringCastExecutorCastArray) {
     CheckArrayResult(std::make_shared<TimeToStringCastExecutor>(/*precision=*/9), time_type,
                      arrow::utf8(), R"([0, 45296123, 86399999, null])",
                      R"(["00:00:00.0", "12:34:56.123", "23:59:59.999", null])");
-    auto msg =
-        CheckArrayInvalidResult(std::make_shared<TimeToStringCastExecutor>(),
-                                arrow::time32(arrow::TimeUnit::SECOND), arrow::utf8(), R"([1])");
-    ASSERT_TRUE(msg.find("Only millisecond TIME is supported") != std::string::npos) << msg;
+    ASSERT_NOK_WITH_MSG(
+        CastArrayStatus(std::make_shared<TimeToStringCastExecutor>(),
+                        arrow::time32(arrow::TimeUnit::SECOND), arrow::utf8(), R"([1])"),
+        "Only millisecond TIME is supported");
 }
 
 TEST_F(CastExecutorTest, TestTimestampToTimeCastExecutorCastArray) {
@@ -1720,10 +1685,10 @@ TEST_F(CastExecutorTest, TestTimestampToTimeCastExecutorCastLiteral) {
             FieldType::TIMESTAMP, {Timestamp(0, 0), Timestamp(1686227696123, 0)}, time_type,
             {28800000, 74096123});
     }
-    auto msg = CheckLiteralInvalidResult<Timestamp>(std::make_shared<TimestampToTimeCastExecutor>(),
-                                                    FieldType::TIMESTAMP, Timestamp(0, 0),
-                                                    arrow::time32(arrow::TimeUnit::SECOND));
-    ASSERT_TRUE(msg.find("Only millisecond TIME is supported") != std::string::npos) << msg;
+    ASSERT_NOK_WITH_MSG(CastLiteralStatus<Timestamp>(
+                            std::make_shared<TimestampToTimeCastExecutor>(), FieldType::TIMESTAMP,
+                            Timestamp(0, 0), arrow::time32(arrow::TimeUnit::SECOND)),
+                        "Only millisecond TIME is supported");
 }
 
 TEST_F(CastExecutorTest, TestTimeToTimestampCastExecutorCastArray) {
@@ -1740,9 +1705,9 @@ TEST_F(CastExecutorTest, TestTimeToTimestampCastExecutorCastArray) {
     CheckArrayResult(cast_executor, time_type,
                      arrow::timestamp(arrow::TimeUnit::MILLI, "Asia/Shanghai"),
                      R"([28800000, 0, null])", R"([0, -28800000, null])");
-    auto msg = CheckArrayInvalidResult(cast_executor, arrow::time32(arrow::TimeUnit::SECOND),
-                                       arrow::timestamp(arrow::TimeUnit::MILLI), R"([1])");
-    ASSERT_TRUE(msg.find("Only millisecond TIME is supported") != std::string::npos) << msg;
+    ASSERT_NOK_WITH_MSG(CastArrayStatus(cast_executor, arrow::time32(arrow::TimeUnit::SECOND),
+                                        arrow::timestamp(arrow::TimeUnit::MILLI), R"([1])"),
+                        "Only millisecond TIME is supported");
 }
 
 TEST_F(CastExecutorTest, TestTimeToTimestampCastExecutorCastLiteral) {
@@ -1944,14 +1909,14 @@ TEST_F(CastExecutorTest, TestTimestampToNumericPrimitiveCastExecutorCastArray) {
 TEST_F(CastExecutorTest, TestStringToTimestampCastExecutorCastArray) {
     auto cast_executor = std::make_shared<StringToTimestampCastExecutor>();
     {
-        // timestamp ranges from MIN_INT64 ns to MAX_INT64 ns in arrow timestamp array
         auto target_type = arrow::timestamp(arrow::TimeUnit::NANO);
         auto src_array = arrow::ipc::internal::json::ArrayFromJSON(arrow::utf8(),
                                                                    R"([
                     "2024-11-21", "2024-11-21 09:41:56", "2024-11-21 09:41:56.80160",
                     "1970-01-02 00:00:00.000000001", "1970-01-01 00:00:00.000000500",
                     "1969-12-31 00:00:00.000000500", "2023-06-08 00:00:00.000000000",
-                    "1677-09-21 00:12:43.145224192", "2262-04-11 23:47:16.854775807", null])")
+                    "1677-09-21 00:12:44", "1677-09-21 00:12:44.000000001",
+                    "2262-04-11 23:47:16.854775807", null])")
                              .ValueOrDie();
 
         std::vector<int64_t> target_data = {
@@ -1962,12 +1927,17 @@ TEST_F(CastExecutorTest, TestStringToTimestampCastExecutorCastArray) {
             0l * DateTimeUtils::MILLIS_PER_DAY * NANOS_PER_MILLIS + 500,
             -1l * DateTimeUtils::MILLIS_PER_DAY * NANOS_PER_MILLIS + 500,
             19516l * DateTimeUtils::MILLIS_PER_DAY * NANOS_PER_MILLIS,
-            MIN_INT64,
+            -9223372036000000000LL,
+            -9223372035999999999LL,
             MAX_INT64};
         std::shared_ptr<arrow::Array> target_array =
             MakeArrowArray<int64_t, arrow::TimestampBuilder>(target_type, target_data);
 
         CheckArrayResult(cast_executor, target_type, src_array, target_array);
+        for (const char* input :
+             {R"(["1677-09-21 00:12:43.145224191"])", R"(["2262-04-11 23:47:16.854775808"])"}) {
+            ASSERT_NOK(CastArrayStatus(cast_executor, arrow::utf8(), target_type, input));
+        }
     }
     {
         auto target_type = arrow::timestamp(arrow::TimeUnit::MICRO, "Asia/Shanghai");
@@ -2361,9 +2331,9 @@ TEST_F(CastExecutorTest, TestNumericPrimitiveToDecimalCastExecutorCastLiteral) {
     {
         // Java Cannot cast INFINITY, -INFINITY, NAN, will throw exception
         float src_data = INFINITY;
-        auto msg = CheckLiteralInvalidResult<float>(cast_executor, FieldType::FLOAT, src_data,
-                                                    arrow::decimal128(38, 0));
-        ASSERT_TRUE(msg.find("Invalid: Cannot cast inf to decimal") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<float>(cast_executor, FieldType::FLOAT, src_data,
+                                                     arrow::decimal128(38, 0)),
+                            "Invalid: Cannot cast inf to decimal");
     }
     {
         // double to decimal
@@ -2391,9 +2361,9 @@ TEST_F(CastExecutorTest, TestNumericPrimitiveToDecimalCastExecutorCastLiteral) {
     {
         // Java Cannot cast INFINITY, -INFINITY, NAN, will throw exception
         double src_data = NAN;
-        auto msg = CheckLiteralInvalidResult<double>(cast_executor, FieldType::DOUBLE, src_data,
-                                                     arrow::decimal128(38, 0));
-        ASSERT_TRUE(msg.find("Invalid: Cannot cast nan to decimal") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<double>(cast_executor, FieldType::DOUBLE, src_data,
+                                                      arrow::decimal128(38, 0)),
+                            "Invalid: Cannot cast nan to decimal");
     }
 }
 
@@ -2469,15 +2439,15 @@ TEST_F(CastExecutorTest, TestNumericPrimitiveToDecimalCastExecutorCastArray) {
     }
     {
         // invalid numeric
-        auto msg = CheckArrayInvalidResult(cast_executor, arrow::float32(),
-                                           arrow::decimal128(38, 0), R"([NaN])");
-        ASSERT_TRUE(msg.find("Invalid: Cannot cast nan to decimal") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::float32(), arrow::decimal128(38, 0), R"([NaN])"),
+            "Invalid: Cannot cast nan to decimal");
     }
     {
         // invalid numeric
-        auto msg = CheckArrayInvalidResult(cast_executor, arrow::float64(),
-                                           arrow::decimal128(38, 0), R"([-Inf])");
-        ASSERT_TRUE(msg.find("Invalid: Cannot cast -inf to decimal") != std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::float64(), arrow::decimal128(38, 0), R"([-Inf])"),
+            "Invalid: Cannot cast -inf to decimal");
     }
 }
 
@@ -2559,10 +2529,9 @@ TEST_F(CastExecutorTest, TestStringToDecimalCastExecutorCastLiteral) {
     {
         // invalid str
         std::string src_data = "inf";
-        auto msg = CheckLiteralInvalidResult<std::string>(cast_executor, FieldType::STRING,
-                                                          src_data, arrow::decimal128(5, 2));
-        ASSERT_TRUE(msg.find("The string \'inf' is not a valid decimal128 number") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(CastLiteralStatus<std::string>(cast_executor, FieldType::STRING,
+                                                           src_data, arrow::decimal128(5, 2)),
+                            "The string \'inf' is not a valid decimal128 number");
     }
 }
 
@@ -2587,17 +2556,15 @@ TEST_F(CastExecutorTest, TestStringToDecimalCastExecutorCastArray) {
                      R"([null])");
     {
         // invalid str
-        auto msg = CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::decimal128(5, 2),
-                                           R"(["1+2"])");
-        ASSERT_TRUE(msg.find("The string \'1+2\' is not a valid decimal128 number") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::utf8(), arrow::decimal128(5, 2), R"(["1+2"])"),
+            "The string \'1+2\' is not a valid decimal128 number");
     }
     {
         // invalid str
-        auto msg = CheckArrayInvalidResult(cast_executor, arrow::utf8(), arrow::decimal128(5, 2),
-                                           R"(["nan"])");
-        ASSERT_TRUE(msg.find("The string \'nan' is not a valid decimal128 number") !=
-                    std::string::npos);
+        ASSERT_NOK_WITH_MSG(
+            CastArrayStatus(cast_executor, arrow::utf8(), arrow::decimal128(5, 2), R"(["nan"])"),
+            "The string \'nan' is not a valid decimal128 number");
     }
 }
 
