@@ -262,6 +262,8 @@ class PAIMON_EXPORT CoreOptions {
     bool RowTrackingEnabled() const;
     bool RowTrackingPartitionGroupOnCommit() const;
     bool DataEvolutionEnabled() const;
+    bool DataEvolutionNestedFieldEnabled() const;
+    bool DataEvolutionWriteColsOptimizationEnabled() const;
 
     bool LegacyPartitionNameEnabled() const;
 

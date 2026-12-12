@@ -489,6 +489,8 @@ struct CoreOptions::Impl {
     bool row_tracking_enabled = false;
     bool row_tracking_partition_group_on_commit = true;
     bool data_evolution_enabled = false;
+    bool data_evolution_nested_field_enabled = false;
+    bool data_evolution_write_cols_optimization_enabled = false;
     bool variant_infer_shredding_schema = false;
     bool blob_view_resolve_enabled = true;
     bool blob_as_descriptor = false;
@@ -607,6 +609,11 @@ struct CoreOptions::Impl {
         // Parse data-evolution.enabled - whether to enable data evolution for row tracking
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DATA_EVOLUTION_ENABLED, &data_evolution_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED,
+                                                &data_evolution_nested_field_enabled));
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED,
+                               &data_evolution_write_cols_optimization_enabled));
         // Parse bucket-function - bucket function type, default "DEFAULT"
         PAIMON_RETURN_NOT_OK(parser.ParseBucketFunctionType(&bucket_function_type));
         // Parse blob-field - column names to store as blob type, comma separated
@@ -1975,6 +1982,14 @@ bool CoreOptions::RowTrackingPartitionGroupOnCommit() const {
 
 bool CoreOptions::DataEvolutionEnabled() const {
     return impl_->data_evolution_enabled;
+}
+
+bool CoreOptions::DataEvolutionNestedFieldEnabled() const {
+    return impl_->data_evolution_nested_field_enabled;
+}
+
+bool CoreOptions::DataEvolutionWriteColsOptimizationEnabled() const {
+    return impl_->data_evolution_write_cols_optimization_enabled;
 }
 
 bool CoreOptions::LegacyPartitionNameEnabled() const {

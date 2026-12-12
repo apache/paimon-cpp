@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -81,6 +82,9 @@ class FileStorePathFactory : public std::enable_shared_from_this<FileStorePathFa
     Result<std::unique_ptr<IndexCheckpointPathFactory>> CreateGlobalIndexCheckpointPathFactory(
         const std::string& index_type, const std::string& field_name, const Range& range,
         const std::string& task_id);
+    Result<std::unique_ptr<IndexCheckpointPathFactory>> CreateGlobalIndexCheckpointPathFactory(
+        const std::string& index_type, const std::string& field_name, const Range& range,
+        std::optional<int32_t> centroid_id, const std::string& task_id);
     Result<std::shared_ptr<DataFilePathFactory>> CreateDataFilePathFactory(
         const BinaryRow& partition, int32_t bucket) const;
     Result<BinaryRow> ToBinaryRow(const std::map<std::string, std::string>& partition) const;

@@ -62,8 +62,8 @@ Result<std::optional<std::shared_ptr<RealtimeSegmentHandle>>> RealtimeWriter::Se
 }
 
 Status RealtimeWriter::SealCurrentSegment(bool allow_spill) {
-    PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<RealtimeSegmentHandle>> segment,
-                           SealStore(allow_spill));
+    std::optional<std::shared_ptr<RealtimeSegmentHandle>> segment = std::nullopt;
+    PAIMON_ASSIGN_OR_RAISE(segment, SealStore(allow_spill));
     std::lock_guard<std::mutex> lock(realtime_store_mutex_);
     if (!segment) {
         return Status::OK();

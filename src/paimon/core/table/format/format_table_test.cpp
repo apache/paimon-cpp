@@ -3311,10 +3311,6 @@ TEST(FormatTableTest, TestTheGenericCommitRefusesEveryCallAboutSnapshots) {
     ASSERT_NOK_WITH_MSG(commit->TruncateTable(BATCH_WRITE_COMMIT_IDENTIFIER),
                         "emptying a format table");
 
-    // The one call that cannot refuse, since it returns a reference: it has to be a no-op that
-    // hands back the same commit. A format table records no row ids, so there is no conflict.
-    ASSERT_EQ(&commit->RowIdCheckConflict(/*row_id_check_from_snapshot=*/std::nullopt),
-              commit.get());
     // Empty rather than null, so a caller merging metrics need not tell a table type that keeps
     // none apart from one that does.
     ASSERT_NE(commit->GetCommitMetrics(), nullptr);

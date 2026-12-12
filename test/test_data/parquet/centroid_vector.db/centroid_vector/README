@@ -1,0 +1,33 @@
+item_id BIGINT, category STRING, embedding ARRAY<FLOAT> (all nullable)
+No partition key or bucket key. Bucket count -1.
+Parquet data, Avro manifests. Row tracking and data evolution enabled.
+
+Snapshot 1 (APPEND), schema 0
+One Parquet file contains all eight rows. The Paimon scan supplies _ROW_ID.
+The last column below gives the Java router assignment for each embedding.
+
+_ROW_ID  item_id  category  embedding   centroid ID
+      0     1001  book      [0, 0]      3
+      1     1002  toy       [10, 0]     2
+      2     1003  book      [0, 10]     0
+      3     1004  game      NULL        -
+      4     1005  toy       [0, 1]      3
+      5     1006  book      [9, 0]      2
+      6     1007  game      [1, 10]     0
+      7     1008  toy       [1, 0]      3
+
+index/vector-lumina-global-index-training-model-5fbff321-4c2f-46ac-9e84-0daf4fe72733.index
+CentroidGlobalIndexTopoBuilder.writeRouter wrote the router and created its
+commit message. Java trained the two-dimensional L2 router with centroid.nlist=4 using
+paimon-vector-index-java 0.6.0. The training batch repeated the sequence
+[0, 0], [10, 0], [0, 10], [10, 10] 64 times. The saved model routes those
+four points to IDs 3, 2, 0, 1 respectively. Centroid 1 has no source rows.
+The NULL at row 3 belongs to no centroid.
+
+commit_messages/commit_messages-01
+One pending router CommitMessage serialized by Java CommitMessageSerializer
+version 14 (single message, raw bytes). Its R entry covers embedding (field
+ID 2), index type lumina, inclusive row range [0, 7]. Source metadata records
+snapshot 1 and schema 0, and checkFromSnapshot is 1. Snapshot 1 contains the
+source data only. A consumer can commit this message together with the three
+shard messages it produces for centroid IDs 0, 2 and 3 in a copy of the table.

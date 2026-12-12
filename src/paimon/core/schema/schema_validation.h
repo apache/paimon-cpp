@@ -126,6 +126,7 @@ class SchemaValidation {
     ValidateVortexArrowSchema(const std::shared_ptr<arrow::Schema>& schema);
 
  private:
+    static Status ValidateSupportedOptions(const CoreOptions& options);
     static Status ValidateNoDuplicateField(const std::vector<std::string>& field_names,
                                            const std::string& error_message_intro);
     /// The rules `ValidateGenericTableSchema()` and `ValidateGenericDataSchema()` share, on the

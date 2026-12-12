@@ -399,10 +399,24 @@ Status SchemaValidation::ValidateFormatTableSchema(
     return Status::OK();
 }
 
+Status SchemaValidation::ValidateSupportedOptions(const CoreOptions& options) {
+    if (options.DataEvolutionNestedFieldEnabled()) {
+        return Status::NotImplemented(fmt::format("Paimon C++ only supports {}=false",
+                                                  Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED));
+    }
+    if (options.DataEvolutionWriteColsOptimizationEnabled()) {
+        return Status::NotImplemented(
+            fmt::format("Paimon C++ only supports {}=false",
+                        Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED));
+    }
+    return Status::OK();
+}
+
 Status SchemaValidation::ValidateTableSchema(const TableSchema& schema) {
     PAIMON_RETURN_NOT_OK(ValidateGenericTableSchema(schema));
 
     PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(schema.Options()));
+    PAIMON_RETURN_NOT_OK(ValidateSupportedOptions(options));
     PAIMON_RETURN_NOT_OK(ValidateBucket(schema, options));
     PAIMON_RETURN_NOT_OK(ValidateRealtime(schema, options));
     // PAIMON_RETURN_NOT_OK(ValidateDefaultValues(schema));

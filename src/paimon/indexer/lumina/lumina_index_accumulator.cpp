@@ -28,26 +28,42 @@
 namespace paimon::lumina {
 
 Status LuminaIndexAccumulator::AddBatch(const std::shared_ptr<arrow::StructArray>& struct_array,
-                                        const std::shared_ptr<arrow::ListArray>& vectors,
+                                        const std::shared_ptr<arrow::Array>& vectors,
                                         uint32_t dimension,
                                         const std::vector<LuminaTagField>& tag_fields,
-                                        int64_t first_row_id) {
+                                        const std::vector<int64_t>& relative_row_ids) {
+    if (vectors->type_id() == arrow::Type::FIXED_SIZE_LIST) {
+        return AddVectors(struct_array, static_cast<const arrow::FixedSizeListArray&>(*vectors),
+                          dimension, tag_fields, relative_row_ids);
+    }
+    if (vectors->type_id() != arrow::Type::LIST) {
+        return Status::Invalid("Lumina vector column must be a list of floats");
+    }
+    return AddVectors(struct_array, static_cast<const arrow::ListArray&>(*vectors), dimension,
+                      tag_fields, relative_row_ids);
+}
+
+template <typename ListArray>
+Status LuminaIndexAccumulator::AddVectors(const std::shared_ptr<arrow::StructArray>& struct_array,
+                                          const ListArray& vectors, uint32_t dimension,
+                                          const std::vector<LuminaTagField>& tag_fields,
+                                          const std::vector<int64_t>& relative_row_ids) {
     // Split into contiguous non-null segments, skipping null rows in the list field.
     int64_t segment_start = -1;
-    for (int64_t i = 0; i <= vectors->length(); ++i) {
-        bool is_null = i < vectors->length() && vectors->IsNull(i);
-        bool is_end = i == vectors->length();
+    for (int64_t i = 0; i <= vectors.length(); ++i) {
+        bool is_null = i < vectors.length() && vectors.IsNull(i);
+        bool is_end = i == vectors.length();
         if (!is_null && !is_end && segment_start < 0) {
             segment_start = i;
         }
         if ((is_null || is_end) && segment_start >= 0) {
             int64_t segment_length = i - segment_start;
             // Use value_offset to precisely locate the float range for this segment.
-            int64_t value_start = vectors->value_offset(segment_start);
-            int64_t value_end = vectors->value_offset(i);
+            int64_t value_start = vectors.value_offset(segment_start);
+            int64_t value_end = vectors.value_offset(i);
             std::shared_ptr<arrow::FloatArray> values =
                 std::dynamic_pointer_cast<arrow::FloatArray>(
-                    vectors->values()->Slice(value_start, value_end - value_start));
+                    vectors.values()->Slice(value_start, value_end - value_start));
             if (!values) {
                 return Status::Invalid(
                     "invalid sliced value array in LuminaIndexWriter, must be float array");
@@ -57,7 +73,7 @@ Status LuminaIndexAccumulator::AddBatch(const std::shared_ptr<arrow::StructArray
                     "field value array in LuminaIndexWriter is invalid, must not null");
             }
             for (int64_t row = segment_start; row < i; ++row) {
-                int64_t vector_length = vectors->value_offset(row + 1) - vectors->value_offset(row);
+                int64_t vector_length = vectors.value_offset(row + 1) - vectors.value_offset(row);
                 if (vector_length != static_cast<int64_t>(dimension)) {
                     return Status::Invalid(fmt::format(
                         "invalid input array in LuminaIndexWriter, vector at row [{}] has length "
@@ -73,7 +89,8 @@ Status LuminaIndexAccumulator::AddBatch(const std::shared_ptr<arrow::StructArray
                 tag_data_vec_.push_back(std::move(tag_data));
             }
             arrays_.push_back(std::move(values));
-            array_start_ids_.push_back(first_row_id + segment_start);
+            segment_ids_.emplace_back(relative_row_ids.begin() + segment_start,
+                                      relative_row_ids.begin() + i);
             indexed_count_ += segment_length;
             segment_start = -1;
         }
@@ -114,18 +131,18 @@ Result<std::unique_ptr<LuminaIndexBuildContext>> LuminaIndexAccumulator::Build(
     }
 
     // Pretrain before inserting the accumulated vectors.
-    LuminaDataset pretrain_data(indexed_count_, dimension, arrays_, array_start_ids_);
+    LuminaDataset pretrain_data(indexed_count_, dimension, arrays_, segment_ids_);
     PAIMON_RETURN_NOT_OK_FROM_LUMINA(context->builder.PretrainFrom(pretrain_data));
 
     // insert data
     if (!with_tag) {
-        LuminaDataset insert_data(indexed_count_, dimension, arrays_, array_start_ids_);
+        LuminaDataset insert_data(indexed_count_, dimension, arrays_, segment_ids_);
         if (!context->checkpoint_extension) {
             std::vector<std::shared_ptr<arrow::FloatArray>>().swap(arrays_);
         }
         PAIMON_RETURN_NOT_OK_FROM_LUMINA(context->builder.InsertFrom(insert_data));
     } else {
-        LuminaDatasetWithTag insert_data(indexed_count_, dimension, arrays_, array_start_ids_,
+        LuminaDatasetWithTag insert_data(indexed_count_, dimension, arrays_, segment_ids_,
                                          tag_data_vec_);
         if (context->checkpoint_tag_extension) {
             PAIMON_RETURN_NOT_OK_FROM_LUMINA(

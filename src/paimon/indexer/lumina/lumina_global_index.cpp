@@ -46,6 +46,22 @@ namespace paimon::lumina {
         }                                      \
     } while (0)
 
+namespace {
+Status ValidateVectorType(const arrow::DataType& type, uint32_t dimension, const char* operation) {
+    if ((type.id() != arrow::Type::LIST && type.id() != arrow::Type::FIXED_SIZE_LIST) ||
+        static_cast<const arrow::BaseListType&>(type).value_type()->id() != arrow::Type::FLOAT) {
+        return Status::Invalid(
+            fmt::format("field type must be list[float] when create {}", operation));
+    }
+    if (type.id() == arrow::Type::FIXED_SIZE_LIST &&
+        static_cast<const arrow::FixedSizeListType&>(type).list_size() !=
+            static_cast<int64_t>(dimension)) {
+        return Status::Invalid("Vector column dimension differs from Lumina index dimension");
+    }
+    return Status::OK();
+}
+}  // namespace
+
 Result<std::shared_ptr<GlobalIndexWriter>> LuminaGlobalIndex::CreateWriter(
     const std::string& field_name, ::ArrowSchema* arrow_schema,
     const std::shared_ptr<GlobalIndexFileWriter>& file_writer,
@@ -59,11 +75,6 @@ Result<std::shared_ptr<GlobalIndexWriter>> LuminaGlobalIndex::CreateWriter(
     CHECK_NOT_NULL(index_field,
                    fmt::format("field {} not exist in arrow schema when create LuminaIndexWriter",
                                field_name));
-    auto list_type = std::dynamic_pointer_cast<arrow::ListType>(index_field->type());
-    CHECK_NOT_NULL(list_type, "field type must be list[float] when create LuminaIndexWriter");
-    if (list_type->value_type()->id() != arrow::Type::type::FLOAT) {
-        return Status::Invalid("field type must be list[float] when create LuminaIndexWriter");
-    }
 
     // check options
     auto lumina_options =
@@ -72,6 +83,7 @@ Result<std::shared_ptr<GlobalIndexWriter>> LuminaGlobalIndex::CreateWriter(
                            LuminaTagUtils::ParseTagSchema(lumina_options));
     PAIMON_RETURN_NOT_OK(LuminaTagUtils::ValidateTagFields(*struct_type, tag_fields));
     PAIMON_ASSIGN_OR_RAISE(uint32_t dimension, LuminaIndexOptions::GetDimension(lumina_options));
+    PAIMON_RETURN_NOT_OK(ValidateVectorType(*index_field->type(), dimension, "LuminaIndexWriter"));
     PAIMON_ASSIGN_OR_RAISE(::lumina::api::BuilderOptions builder_options,
                            LuminaIndexOptions::CreateBuilderOptions(lumina_options));
     std::shared_ptr<GlobalIndexCheckpointFileManager> checkpoint_file_manager;
@@ -118,15 +130,12 @@ Result<std::shared_ptr<GlobalIndexReader>> LuminaGlobalIndex::CreateReader(
         return Status::Invalid("LuminaGlobalIndex now only support one field");
     }
     auto index_field = arrow_schema->field(0);
-    auto list_type = std::dynamic_pointer_cast<arrow::ListType>(index_field->type());
-    CHECK_NOT_NULL(list_type, "field type must be list[float] when create LuminaIndexReader");
-    if (list_type->value_type()->id() != arrow::Type::type::FLOAT) {
-        return Status::Invalid("field type must be list[float] when create LuminaIndexReader");
-    }
 
     // get index info from meta
     PAIMON_ASSIGN_OR_RAISE(LuminaIndexReader::IndexInfo index_info,
                            LuminaIndexReader::GetIndexInfo(io_meta));
+    PAIMON_RETURN_NOT_OK(
+        ValidateVectorType(*index_field->type(), index_info.dimension, "LuminaIndexReader"));
 
     auto lumina_pool = std::make_shared<LuminaMemoryPool>(/*track_memory=*/false, pool);
     auto lumina_options =
@@ -167,9 +176,14 @@ LuminaIndexWriter::LuminaIndexWriter(
 Status LuminaIndexWriter::AddBatch(::ArrowArray* arrow_array,
                                    std::vector<int64_t>&& relative_row_ids) {
     PAIMON_RETURN_NOT_OK(
-        GlobalIndexUtils::CheckRelativeRowIds(arrow_array, relative_row_ids, count_));
+        GlobalIndexUtils::CheckRelativeRowIds(arrow_array, relative_row_ids, std::nullopt));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
                                       arrow::ImportArray(arrow_array, arrow_type_));
+    for (int64_t id : relative_row_ids) {
+        if (id < 0) {
+            return Status::Invalid("negative Lumina vector ID");
+        }
+    }
     if (array->null_count() != 0) {
         return Status::Invalid("arrow_array in LuminaIndexWriter is invalid, must not null");
     }
@@ -180,12 +194,8 @@ Status LuminaIndexWriter::AddBatch(::ArrowArray* arrow_array,
         field_array,
         fmt::format("invalid input array in LuminaIndexWriter, field {} not in input array",
                     field_name_));
-    auto list_field_array = std::dynamic_pointer_cast<arrow::ListArray>(field_array);
-    CHECK_NOT_NULL(list_field_array,
-                   "invalid input array in LuminaIndexWriter, field array must be list array");
-
-    PAIMON_RETURN_NOT_OK(
-        accumulator_.AddBatch(struct_array, list_field_array, dimension_, tag_fields_, count_));
+    PAIMON_RETURN_NOT_OK(accumulator_.AddBatch(struct_array, field_array, dimension_, tag_fields_,
+                                               relative_row_ids));
 
     count_ += array->length();
     return Status::OK();

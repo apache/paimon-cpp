@@ -143,8 +143,6 @@ class FileStoreCommitImpl : public FileStoreCommit {
 
     Result<bool> RollbackToAsLatest(int64_t target_snapshot_id) override;
 
-    FileStoreCommit& RowIdCheckConflict(std::optional<int64_t> row_id_check_from_snapshot) override;
-
     std::shared_ptr<Metrics> GetCommitMetrics() const override {
         return metrics_;
     }
