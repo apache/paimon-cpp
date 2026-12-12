@@ -53,8 +53,10 @@ TEST(BufferedInputStreamTest, TestSimple) {
     ASSERT_EQ(6, input_stream->GetPos().value());
 
     // read from pos 1
-    ASSERT_NOK_WITH_MSG(input_stream->Read(value.data(), value.size(), /*offset=*/1),
-                        "BufferedInputStream does not support Read from offset");
+    ASSERT_OK_AND_ASSIGN(int64_t bytes_read,
+                         input_stream->Read(value.data(), value.size(), /*offset=*/1));
+    ASSERT_EQ(3, bytes_read);
+    ASSERT_EQ("bcd", value);
     ASSERT_EQ(6, input_stream->GetPos().value());
 
     // seek to pos 3

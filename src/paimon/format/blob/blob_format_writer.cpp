@@ -41,6 +41,7 @@
 #include "paimon/common/utils/math.h"
 #include "paimon/data/blob_descriptor.h"
 #include "paimon/data/decimal.h"
+#include "paimon/data/video_frame_descriptor.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/logging.h"
@@ -419,6 +420,10 @@ Result<std::vector<int64_t>> BlobFormatWriter::WriteBlobElements(
 
 Result<BlobFormatWriter::BlobCopySource> BlobFormatWriter::OpenBlobInputStream(
     std::string_view blob_data, std::optional<int32_t> element_index) {
+    if (VideoFrameDescriptor::HasMagic(blob_data.data(), blob_data.size()) &&
+        VideoFrameDescriptor::Deserialize(blob_data.data(), blob_data.size()).ok()) {
+        return Status::NotImplemented("video frame descriptors cannot be written to .blob files");
+    }
     // Whether blob_data is a serialized BlobDescriptor is detected by its magic header rather
     // than taken from a blob_as_descriptor option, so each value may hold either form.
     PAIMON_ASSIGN_OR_RAISE(bool is_descriptor,

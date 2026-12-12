@@ -2147,6 +2147,21 @@ const std::vector<std::string>& CoreOptions::GetBlobDescriptorFields() const {
     return impl_->blob_descriptor_fields;
 }
 
+std::vector<std::string> CoreOptions::GetVideoFrameFields(
+    const std::map<std::string, std::string>& options) {
+    auto it = options.find(Options::VIDEO_FRAME_FIELD);
+    if (it == options.end()) {
+        return {};
+    }
+    auto names = StringUtils::Split(it->second, ",");
+    for (auto& name : names) {
+        StringUtils::Trim(&name);
+    }
+    std::set<std::string> fields(names.begin(), names.end());
+    fields.erase("");
+    return {fields.begin(), fields.end()};
+}
+
 const std::vector<std::string>& CoreOptions::GetBlobViewFields() const {
     return impl_->blob_view_fields;
 }

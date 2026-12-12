@@ -320,6 +320,9 @@ class PAIMON_EXPORT CoreOptions {
 
     const std::vector<std::string>& GetBlobFields() const;
     const std::vector<std::string>& GetBlobDescriptorFields() const;
+    static std::vector<std::string> GetVideoFrameFields(
+        const std::map<std::string, std::string>& options);
+
     const std::vector<std::string>& GetBlobViewFields() const;
     bool BlobViewResolveEnabled() const;
     std::vector<std::string> GetBlobInlineFields() const;

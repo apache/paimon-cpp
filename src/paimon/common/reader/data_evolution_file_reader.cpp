@@ -20,11 +20,13 @@
 #include "paimon/common/reader/data_evolution_file_reader.h"
 
 #include "arrow/array/array_nested.h"
+#include "arrow/array/builder_primitive.h"
 #include "arrow/array/util.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/reader/reader_utils.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -36,7 +38,8 @@ Result<std::unique_ptr<DataEvolutionFileReader>> DataEvolutionFileReader::Create
     std::vector<std::unique_ptr<BatchReader>>&& readers,
     const std::shared_ptr<arrow::Schema>& read_schema, int32_t read_batch_size,
     const std::vector<int32_t>& reader_offsets, const std::vector<int32_t>& field_offsets,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+    std::vector<std::pair<int32_t, int32_t>> sequence_columns) {
     if (read_schema->num_fields() == 0) {
         return Status::Invalid("read schema must not be empty");
     }
@@ -53,9 +56,17 @@ Result<std::unique_ptr<DataEvolutionFileReader>> DataEvolutionFileReader::Create
             return Status::Invalid("reader offset is out of range of readers");
         }
     }
-    return std::unique_ptr<DataEvolutionFileReader>(
+    for (const auto& [reader, field] : sequence_columns) {
+        if (reader < 0 || static_cast<size_t>(reader) >= readers.size() || !readers[reader] ||
+            field < 0) {
+            return Status::Invalid("Invalid sequence column mapping");
+        }
+    }
+    auto result = std::unique_ptr<DataEvolutionFileReader>(
         new DataEvolutionFileReader(std::move(readers), read_schema, read_batch_size,
                                     reader_offsets, field_offsets, arrow_pool));
+    result->sequence_columns_ = std::move(sequence_columns);
+    return result;
 }
 
 Result<BatchReader::ReadBatchWithBitmap> DataEvolutionFileReader::NextBatchWithBitmap() {
@@ -107,6 +118,33 @@ Result<BatchReader::ReadBatchWithBitmap> DataEvolutionFileReader::NextBatchWithB
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> null_array,
                                    GetOrCreateNonExistArray(i, array_length));
             target_sub_array_vec.push_back(null_array);
+            continue;
+        }
+        if (!sequence_columns_.empty() &&
+            read_schema_->field(i)->name() == SpecialFields::SequenceNumber().Name()) {
+            std::vector<const int64_t*> sequences;
+            for (const auto& [reader, field] : sequence_columns_) {
+                const auto& batch = array_for_each_reader[reader];
+                if (field >= batch->num_fields()) {
+                    return Status::Invalid("Sequence field index out of range");
+                }
+                const auto& column = batch->field(field);
+                if (column->type_id() != arrow::Type::INT64 || column->null_count() != 0) {
+                    return Status::Invalid("Expected non-null int64 sequence numbers");
+                }
+                const auto values = checked_pointer_cast<arrow::Int64Array>(column);
+                sequences.push_back(values->raw_values());
+            }
+            arrow::Int64Builder builder(arrow_pool_.get());
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Reserve(array_length));
+            for (int64_t row = 0; row < array_length; ++row) {
+                int64_t latest = -1;
+                for (const auto* values : sequences) latest = std::max(latest, values[row]);
+                builder.UnsafeAppend(latest);
+            }
+            PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> merged,
+                                              builder.Finish());
+            target_sub_array_vec.push_back(std::move(merged));
             continue;
         }
         const auto& sub_array = array_for_each_reader[reader_offsets_[i]];

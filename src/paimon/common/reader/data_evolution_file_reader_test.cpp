@@ -171,6 +171,28 @@ TEST_F(DataEvolutionFileReaderTest, TestInvalid) {
     }
 }
 
+TEST_F(DataEvolutionFileReaderTest, RejectsInvalidSequenceColumns) {
+    auto schema = arrow::schema({arrow::field("_SEQUENCE_NUMBER", arrow::int64())});
+    auto array =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()), "[[null]]")
+            .ValueOrDie();
+    auto create = [&](int32_t reader, int32_t field) {
+        std::vector<std::unique_ptr<BatchReader>> readers;
+        readers.push_back(std::make_unique<MockFileBatchReader>(array, array->type(), 1));
+        readers.push_back(nullptr);
+        return DataEvolutionFileReader::Create(std::move(readers), schema, 1, {0}, {0},
+                                               GetArrowPool(pool_), {{reader, field}});
+    };
+    for (int32_t reader : {-1, 1, 2}) {
+        ASSERT_NOK_WITH_MSG(create(reader, 0), "Invalid sequence column mapping");
+    }
+    ASSERT_NOK_WITH_MSG(create(0, -1), "Invalid sequence column mapping");
+    ASSERT_OK_AND_ASSIGN(auto invalid_field, create(0, 1));
+    ASSERT_NOK_WITH_MSG(invalid_field->NextBatchWithBitmap(), "field index out of range");
+    ASSERT_OK_AND_ASSIGN(auto null_sequence, create(0, 0));
+    ASSERT_NOK_WITH_MSG(null_sequence->NextBatchWithBitmap(), "non-null int64 sequence numbers");
+}
+
 TEST_F(DataEvolutionFileReaderTest, TestNoActiveReader) {
     auto read_schema = arrow::schema({arrow::field("missing", arrow::int32())});
     std::vector<std::unique_ptr<BatchReader>> readers;

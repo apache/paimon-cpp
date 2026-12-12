@@ -42,7 +42,8 @@ namespace paimon {
 Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create(
     std::vector<std::vector<Segment>>&& sequence_groups,
     const std::shared_ptr<arrow::Schema>& read_schema, int32_t read_batch_size,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+    std::map<int32_t, std::shared_ptr<arrow::Scalar>> partition_values) {
     if (sequence_groups.empty()) {
         return Status::Invalid("Blob fallback needs at least one sequence group.");
     }
@@ -52,6 +53,12 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
     if (read_batch_size <= 0) {
         return Status::Invalid(fmt::format(
             "Blob fallback read batch size '{}' should be larger than zero", read_batch_size));
+    }
+    for (const auto& [index, value] : partition_values) {
+        if (!value) {
+            return Status::Invalid(
+                fmt::format("Blob fallback partition value at index {} cannot be nullptr.", index));
+        }
     }
     int32_t blob_field_idx = -1;
     for (int32_t i = 0; i < read_schema->num_fields(); i++) {
@@ -75,10 +82,14 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
             return Status::Invalid("Blob fallback sequence group should not be empty.");
         }
         for (const auto& segment : segments) {
+            if (segment.reader && segment.open_file) {
+                return Status::Invalid(
+                    "Blob fallback segment cannot have both reader and open_file.");
+            }
             if (segment.reader != nullptr && segment.blob_context == nullptr) {
                 return Status::Invalid("Blob fallback file segment needs a blob read context.");
             }
-            if (segment.reader == nullptr && segment.gap_selected_ranges.empty()) {
+            if (!segment.reader && !segment.open_file && segment.gap_selected_ranges.empty()) {
                 return Status::Invalid(
                     "Blob fallback gap segment should cover at least one selected row id.");
             }
@@ -87,9 +98,11 @@ Result<std::unique_ptr<BlobFallbackBatchReader>> BlobFallbackBatchReader::Create
         cursor.segments = std::move(segments);
         groups.push_back(std::move(cursor));
     }
-    return std::unique_ptr<BlobFallbackBatchReader>(new BlobFallbackBatchReader(
+    auto reader = std::unique_ptr<BlobFallbackBatchReader>(new BlobFallbackBatchReader(
         std::move(groups), read_schema, blob_field_idx, row_id_field_idx, seq_num_field_idx,
         read_batch_size, arrow_pool));
+    reader->partition_values_ = std::move(partition_values);
+    return reader;
 }
 
 BlobFallbackBatchReader::BlobFallbackBatchReader(
@@ -140,6 +153,24 @@ Result<int64_t> BlobFallbackBatchReader::FillWindow(size_t group_idx, int64_t wa
             break;
         }
         Segment& segment = cursor.segments[cursor.segment_idx];
+        if (segment.open_file) {
+            // The newest layer sets the window. Return available rows before opening another file.
+            if (group_idx == 0 && collected > 0) {
+                break;
+            }
+            auto reader = segment.open_file(&segment.blob_context);
+            if (!reader.ok()) {
+                Close();
+                return reader.status();
+            }
+            segment.reader = std::move(reader).value();
+            segment.open_file = nullptr;
+            if (!segment.reader || !segment.blob_context) {
+                Close();
+                return Status::Invalid(
+                    "Opening a blob segment requires a reader and a blob read context");
+            }
+        }
         if (segment.reader == nullptr) {
             // gap segment: all rows are placeholders, stepped range by range so the row ids
             // stay available for all-placeholder rows
@@ -300,6 +331,13 @@ Result<std::shared_ptr<arrow::Array>> BlobFallbackBatchReader::AssembleColumn(
     int32_t field_idx, const std::vector<int32_t>& group_choice,
     const std::vector<std::vector<Chunk>>& group_chunks) const {
     const auto row_count = static_cast<int64_t>(group_choice.size());
+    auto partition = partition_values_.find(field_idx);
+    if (partition != partition_values_.end()) {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            std::shared_ptr<arrow::Array> values,
+            arrow::MakeArrayFromScalar(*partition->second, row_count, arrow_pool_.get()));
+        return values;
+    }
     arrow::ArrayVector pieces;
     std::vector<ChunkCursor> cursors(group_chunks.size());
     int64_t run_start = 0;
@@ -442,6 +480,7 @@ void BlobFallbackBatchReader::Close() {
             }
         }
     }
+    groups_.clear();
     closed_ = true;
 }
 

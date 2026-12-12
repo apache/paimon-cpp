@@ -34,6 +34,15 @@
 
 namespace paimon::test {
 
+TEST(DeltaVarintCompressorTest, TestNullPointers) {
+    ASSERT_TRUE(DeltaVarintCompressor::Decompress(nullptr, 1).status().IsInvalid());
+    std::vector<int64_t>* output = nullptr;
+    ASSERT_TRUE(DeltaVarintCompressor::DecompressInto("", 0, output).IsInvalid());
+
+    ASSERT_OK_AND_ASSIGN(auto empty, DeltaVarintCompressor::Decompress(nullptr, 0));
+    ASSERT_TRUE(empty.empty());
+}
+
 TEST(DeltaVarintCompressorTest, TestCompatibleWithJava) {
     std::shared_ptr<FileSystem> fs = std::make_shared<LocalFileSystem>();
 

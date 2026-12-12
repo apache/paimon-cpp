@@ -94,6 +94,8 @@ class CacheInputStream : public InputStream {
     }
 
  private:
+    friend class OffsetInputStream;
+
     std::shared_ptr<ReadAheadCache> cache_;
     std::unique_ptr<InputStream> input_stream_;
 };
