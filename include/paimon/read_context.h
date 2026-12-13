@@ -524,8 +524,10 @@ class PAIMON_EXPORT ReadContextBuilder {
     ///
     /// @param table_schema String representation of the table schema.
     /// @return Reference to this builder for method chaining.
-    /// @note The user must ensure that the schema string is valid and matches the table.
-    /// @note If not set, the schema will be loaded from the table path.
+    /// @note Supply a valid schema for the main branch and refresh it after schema or
+    ///       permission changes. Other branches load their own schema.
+    /// @note Otherwise the schema comes from the configured catalog or, without one,
+    ///       the table path.
     ReadContextBuilder& SetTableSchema(const std::string& table_schema);
 
     /// Set the specific branch to read from in a versioned table.
@@ -571,17 +573,15 @@ class PAIMON_EXPORT ReadContextBuilder {
     /// Reads a native table through its catalog, which supplies its file system:
     /// `catalog->GetTableFileSystem(identifier)`, with any per-table temporary credentials; an
     /// explicit `WithFileSystem()` takes precedence, so the catalog is not asked for one.
-    /// `TableRead::Create()` reads `query-auth.enabled` from the schema the catalog holds for the
-    /// branch read. A branch named by a system table path is resolved before requesting the table's
+    /// `TableRead::Create()` uses the supplied main-branch schema when present. Otherwise it
+    /// loads the branch schema from the catalog. The selected schema supplies both the fields
+    /// and `query-auth.enabled`.
+    /// A branch named by a system table path is resolved before requesting the table's
     /// file system and must agree with the identifier, `branch` option and `WithBranch()`.
-    /// The fields the read reads with still come from `SetTableSchema()` on the main
-    /// branch or from the latest schema under the table path. When the catalog does not enable it,
-    /// the read path must be `catalog->GetTableLocation()` of the branch read.
-    /// A `sys` identifier requires a global system table path. A branch the catalog
-    /// would read as another object, such as `MAIN` or one holding a `$`, is rejected before the
-    /// catalog is asked for anything.
-    /// @param catalog Non-null catalog, read when `Finish()` builds the context and when
-    ///        `TableRead::Create()` runs.
+    /// Use a `sys` identifier if and only if the path is a global system table path.
+    /// A branch the catalog would read as another object, such as `MAIN` or one holding a `$`,
+    /// is rejected before the catalog is asked for anything.
+    /// @param catalog Non-null catalog for the table.
     /// @param identifier The native table to read.
     /// @return Reference to this builder for method chaining.
     ReadContextBuilder& WithCatalog(const std::shared_ptr<Catalog>& catalog,

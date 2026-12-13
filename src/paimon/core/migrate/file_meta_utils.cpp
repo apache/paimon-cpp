@@ -110,9 +110,10 @@ Result<std::unique_ptr<CommitMessage>> FileMetaUtils::GenerateCommitMessage(
     const std::shared_ptr<FileSystem>& file_system) {
     auto memory_pool = GetDefaultPool();
     // load table schema
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options, CoreOptions::FromMap(options, file_system));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(options, file_system));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> table_schema,
-                           LoadTableSchema(tmp_options.GetFileSystem(), dst_table_path));
+                           LoadTableSchema(metadata_fs, dst_table_path));
     if (!table_schema->PrimaryKeys().empty() || table_schema->NumBuckets() != -1) {
         return Status::Invalid("migrate only support append table with unaware-bucket");
     }

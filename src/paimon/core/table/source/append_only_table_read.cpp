@@ -131,8 +131,7 @@ AppendOnlyTableRead::AppendOnlyTableRead(const std::shared_ptr<FileStorePathFact
     const auto& core_options = context->GetCoreOptions();
     if (!core_options.GetRealtimeDeduplicateKeyFields().empty()) {
         realtime_file_schema_ = std::make_shared<RealtimeFileSchema>(
-            DataField::ConvertDataFieldsToArrowSchema(context->GetTableSchema()->Fields()),
-            context->GetTableSchema()->Id(),
+            context->GetTableSchema()->LogicalArrowSchema(), context->GetTableSchema()->Id(),
             std::make_shared<SchemaManager>(core_options.GetFileSystem(), context->GetPath(),
                                             core_options.GetBranch()));
     }
@@ -206,8 +205,7 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyTableRead::CreateRealtimeReader(
         return result;
     }
 
-    auto table_schema =
-        DataField::ConvertDataFieldsToArrowSchema(context_->GetTableSchema()->Fields());
+    auto table_schema = context_->GetTableSchema()->LogicalArrowSchema();
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<RealtimeSchemaLayout> schema_layout,
                            RealtimeSchemaLayout::Create(memory.mode, table_schema));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<RealtimeStoreReadPipeline> pipeline,

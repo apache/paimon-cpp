@@ -307,6 +307,22 @@ Status SchemaValidation::ValidateGenericDataSchema(const DataSchema& schema) {
                                  schema.PartitionKeys());
 }
 
+Status SchemaValidation::ValidateFormatTableQueryAuth(
+    const DataSchema& schema, const std::map<std::string, std::string>& options) {
+    PAIMON_ASSIGN_OR_RAISE(
+        bool schema_enabled,
+        OptionsUtils::GetValueFromMap<bool>(schema.Options(), Options::QUERY_AUTH_ENABLED, false));
+    PAIMON_ASSIGN_OR_RAISE(bool enabled, OptionsUtils::GetValueFromMap<bool>(
+                                             options, Options::QUERY_AUTH_ENABLED, false));
+    if (schema_enabled || enabled) {
+        return Status::Invalid(fmt::format(
+            "{} is not supported on a format table: its read does not apply row filters or column "
+            "masks.",
+            Options::QUERY_AUTH_ENABLED));
+    }
+    return Status::OK();
+}
+
 Status SchemaValidation::ValidateFormatTableSchema(
     const DataSchema& schema, const std::map<std::string, std::string>& effective_options,
     const std::shared_ptr<FileSystem>& file_system) {
@@ -335,16 +351,7 @@ Status SchemaValidation::ValidateFormatTableSchema(
         return Status::Invalid("a format table does not support real-time options");
     }
 
-    // The schema's own value too, which the options of a call cannot disable.
-    PAIMON_ASSIGN_OR_RAISE(
-        bool schema_query_auth,
-        OptionsUtils::GetValueFromMap<bool>(schema.Options(), Options::QUERY_AUTH_ENABLED, false));
-    if (schema_query_auth || core_options.QueryAuthEnabled()) {
-        return Status::Invalid(fmt::format(
-            "{} is not supported on a format table: its read does not apply row filters or column "
-            "masks.",
-            Options::QUERY_AUTH_ENABLED));
-    }
+    PAIMON_RETURN_NOT_OK(ValidateFormatTableQueryAuth(schema, effective_options));
 
     // A format table has no branches: its data is the files under its one location, which is
     // where a read or a write would go whatever this named. Refused wherever the option comes

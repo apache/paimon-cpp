@@ -20,6 +20,7 @@
 
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,9 +33,22 @@
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/statistics_mode.h"
 #include "paimon/testing/mock/mock_file_system.h"
+#include "paimon/testing/utils/counting_cache_test_utils.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/testing/utils/timezone_guard.h"
 namespace paimon::test {
+
+TEST(CoreOptionsTest, TestCopiesKeepIndependentCaches) {
+    ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap({{Options::BUCKET, "3"}}));
+    auto cache = std::make_shared<CountingRoutingCache>(CacheKind::MANIFEST, 1024);
+    options.WithCache(cache);
+    CoreOptions copy = options;
+    ASSERT_EQ(cache, copy.GetCache());
+    copy.WithCache(nullptr);
+    ASSERT_EQ(cache, options.GetCache());
+    ASSERT_EQ(nullptr, copy.GetCache());
+    ASSERT_EQ(3, copy.GetBucket());
+}
 
 TEST(CoreOptionsTest, TestPrimaryKeyIndexOptions) {
     ASSERT_OK_AND_ASSIGN(CoreOptions defaults, CoreOptions::FromMap({}));
@@ -505,6 +519,14 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(core_options.GetBlobViewFields(), std::vector<std::string>({"blob5"}));
     ASSERT_EQ(core_options.GetBlobInlineFields(),
               std::vector<std::string>({"blob3", "blob4", "blob5"}));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::string> inline_fields,
+                         CoreOptions::ResolveBlobInlineFields(options));
+    ASSERT_EQ(core_options.GetBlobInlineFields(), inline_fields);
+    ASSERT_OK_AND_ASSIGN(inline_fields,
+                         CoreOptions::ResolveBlobInlineFields(
+                             {{Options::FALLBACK_BLOB_DESCRIPTOR_FIELD, " old1, old2 "},
+                              {Options::BLOB_VIEW_FIELD, " view "}}));
+    ASSERT_EQ((std::vector<std::string>{"old1", "old2", "view"}), inline_fields);
     ASSERT_FALSE(core_options.BlobViewResolveEnabled());
     ASSERT_FALSE(core_options.LegacyPartitionNameEnabled());
     ASSERT_FALSE(core_options.GlobalIndexEnabled());

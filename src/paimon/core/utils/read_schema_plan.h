@@ -46,6 +46,10 @@ class ReadSchemaPlan {
             }
         }
         PAIMON_RETURN_NOT_OK(ArrowSchemaValidator::ValidateSchema(*output_schema));
+        if (required_fields.empty() || source_schema->Equals(*output_schema)) {
+            return std::shared_ptr<ReadSchemaPlan>(
+                new ReadSchemaPlan(output_schema, output_schema));
+        }
         arrow::FieldVector fields = output_schema->fields();
         std::set<std::string> included;
         for (const auto& field : fields) {

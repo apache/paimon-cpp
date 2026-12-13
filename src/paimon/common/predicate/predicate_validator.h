@@ -77,7 +77,7 @@ class PredicateValidator {
     static Result<std::shared_ptr<arrow::Schema>> ResolvePredicateSchema(
         const std::shared_ptr<TableSchema>& table_schema,
         const std::shared_ptr<Predicate>& predicate, const CoreOptions& core_options) {
-        auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
+        auto arrow_schema = table_schema->LogicalArrowSchema();
         if (!predicate) {
             return arrow_schema;
         }
@@ -94,6 +94,9 @@ class PredicateValidator {
                 DataField::ConvertDataFieldToArrowField(SpecialFields::SequenceNumber()));
         }
         PAIMON_RETURN_NOT_OK(ValidatePredicateFieldNames(field_names, allowed_system_fields));
+        if (allowed_system_fields.empty()) {
+            return arrow_schema;
+        }
         arrow::FieldVector fields = arrow_schema->fields();
         fields.insert(fields.end(), allowed_system_fields.begin(), allowed_system_fields.end());
         return arrow::schema(fields, arrow_schema->metadata());

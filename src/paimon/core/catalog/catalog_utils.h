@@ -33,6 +33,8 @@ class Catalog;
 class FileSystem;
 class FormatTable;
 class Schema;
+class TableSchema;
+struct SystemTablePath;
 
 /// Checks shared by the catalog implementations. Every check takes an `action` naming
 /// the rejected operation in the error message, e.g. "dropTable".
@@ -82,12 +84,24 @@ class CatalogUtils {
                                            const Result<std::string>& location,
                                            const std::string& path, const std::string& operation);
 
-    /// Preserves current query-auth settings when a caller supplies a cached schema.
-    static Result<std::map<std::string, std::string>> ResolveQueryAuthReadOptions(
+    /// Uses a supplied main-branch schema, then the catalog, then the branch's schema directory.
+    /// Returns an error if no schema has been published in the directory.
+    static Result<std::shared_ptr<TableSchema>> LoadReadSchema(
         const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
         const std::map<std::string, std::string>& options, const std::string& branch,
         const std::shared_ptr<FileSystem>& file_system, const std::string& path,
-        bool has_specific_table_schema, const std::string& operation);
+        const std::optional<std::string>& supplied, const std::string& operation);
+
+    /// Checks the fallback branch's catalog and published schema for query auth.
+    static Result<bool> FallbackBranchQueryAuthEnabled(
+        const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
+        const std::map<std::string, std::string>& options, const std::string& branch,
+        const std::shared_ptr<FileSystem>& file_system, const std::string& path);
+
+    static Result<std::map<std::string, std::string>> ResolveSystemTableReadOptions(
+        const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
+        const std::map<std::string, std::string>& options, const std::string& branch,
+        const SystemTablePath& path, const std::string& operation);
 
     /// Fails when `db_name` cannot be used as a single path component, which is required to
     /// keep the database path under the warehouse.

@@ -272,19 +272,17 @@ class PAIMON_EXPORT ScanContextBuilder {
     /// with `query-auth.enabled`, its rules. The file system is
     /// `catalog->GetTableFileSystem(identifier)`, with any per-table temporary credentials; an
     /// explicit `WithFileSystem()` takes precedence, so the catalog is not asked for one.
-    /// `TableScan::Create()` reads `query-auth.enabled` from the schema the catalog holds for the
-    /// branch scanned; the fields the scan plans with still come from `SetTableSchema()` on the
-    /// main branch or from the latest schema under the table path. The scan path must be
-    /// `catalog->GetTableLocation()` of the branch scanned, so the catalog's setting is taken only
-    /// for the table it keeps there. A `sys` identifier requires a global system table path.
-    /// A query-auth scan checks the location again on every plan, along with whether its selected
+    /// `TableScan::Create()` uses the supplied main-branch schema when present. Otherwise it
+    /// loads the branch schema from the catalog. The selected schema supplies both the fields
+    /// and `query-auth.enabled`. Use a `sys` identifier if and only if the path is a global
+    /// system table path.
+    /// A query-auth scan checks the location on every plan, along with whether its selected
     /// and rule columns keep their field ids in the catalog's current schema.
     /// A branch the `branch` option or a system table path names is carried into the identifier,
     /// as `tbl$branch_dev`, before requesting the table's file system; an
     /// identifier naming another branch, or a branch the catalog would read as another object, such
     /// as `MAIN` or one holding a `$`, is rejected before the catalog is asked for anything.
-    /// @param catalog Non-null catalog, read when `Finish()` builds the context and when
-    ///        `TableScan::Create()` runs.
+    /// @param catalog Non-null catalog for the table.
     /// @param identifier The native table to scan.
     /// @return Reference to this builder for method chaining.
     ScanContextBuilder& WithCatalog(const std::shared_ptr<Catalog>& catalog,
@@ -298,8 +296,10 @@ class PAIMON_EXPORT ScanContextBuilder {
     ///
     /// @param table_schema String representation of the table schema.
     /// @return Reference to this builder for method chaining.
-    /// @note The user must ensure that the schema string is valid and matches the table.
-    /// @note If not set, the schema will be loaded from the table path.
+    /// @note Supply a valid schema for the main branch and refresh it after schema or
+    ///       permission changes. Other branches load their own schema.
+    /// @note Otherwise the schema comes from the configured catalog or, without one,
+    ///       the table path.
     ScanContextBuilder& SetTableSchema(const std::string& table_schema);
 
     /// Inject a cache for scan operations. Passing nullptr disables cache.

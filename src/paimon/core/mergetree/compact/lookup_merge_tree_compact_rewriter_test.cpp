@@ -1676,13 +1676,14 @@ TEST_F(LookupMergeTreeCompactRewriterTest, TestRemoteLookupFileWithSchemaEvoluti
         table_path, table_schema0, core_options, {file0}, {file0}, /*rewrite=*/false);
 
     // simulate alter table with schema1
-    auto table_schema1 = std::make_shared<TableSchema>(*table_schema0);
     std::vector<DataField> fields = {DataField(0, arrow::field("key", arrow::int32())),
                                      DataField(1, arrow::field("value", arrow::utf8()))};
-    table_schema1->id_ = 1;
-    table_schema1->fields_ = fields;
     arrow_schema_ = DataField::ConvertDataFieldsToArrowSchema(fields);
     key_schema_ = DataField::ConvertDataFieldsToArrowSchema({fields[0]});
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema1,
+        TableSchema::Create(/*schema_id=*/1, arrow_schema_, table_schema0->PartitionKeys(),
+                            table_schema0->PrimaryKeys(), table_schema0->Options()));
     ASSERT_OK_AND_ASSIGN(std::string schema_content, table_schema1->ToJsonString());
     ASSERT_OK(fs_->AtomicStore(schema_manager->ToSchemaPath(1), schema_content));
 

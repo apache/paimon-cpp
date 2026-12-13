@@ -265,12 +265,9 @@ Result<AppendFileIndexWriteContext> LoadWriteContext(
     PAIMON_ASSIGN_OR_RAISE(
         std::string resolved_branch,
         BranchManager::ResolveBranch(std::nullopt, options, branch, "AppendFileIndexWrite"));
-    std::shared_ptr<FileSystem> fs = file_system;
-    if (!fs) {
-        PAIMON_ASSIGN_OR_RAISE(CoreOptions initial_options, CoreOptions::FromMap(options));
-        fs = initial_options.GetFileSystem();
-    }
-    SchemaManager schema_manager(fs, table_path, resolved_branch);
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(options, file_system));
+    SchemaManager schema_manager(metadata_fs, table_path, resolved_branch);
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest,
                            schema_manager.Latest());
     if (!latest) {

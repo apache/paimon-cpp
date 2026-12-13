@@ -32,8 +32,9 @@ namespace {
 Result<std::shared_ptr<TableSchema>> LoadSchema(const std::string& root_path,
                                                 const std::map<std::string, std::string>& options,
                                                 const std::shared_ptr<FileSystem>& file_system) {
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions tmp_options, CoreOptions::FromMap(options, file_system));
-    SchemaManager schema_manager(tmp_options.GetFileSystem(), root_path);
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(options, file_system));
+    SchemaManager schema_manager(metadata_fs, root_path);
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest_table_schema,
                            schema_manager.Latest());
     if (latest_table_schema == std::nullopt) {

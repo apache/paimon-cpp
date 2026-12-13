@@ -208,6 +208,7 @@ Result<std::unique_ptr<TableSchema>> TableSchema::Copy(
     auto merged = std::unique_ptr<TableSchema>(
         new TableSchema(version_, id_, fields_, highest_field_id_, partition_keys_, primary_keys_,
                         options, comment_, time_millis_));
+    merged->arrow_schema_ = arrow_schema_;
     PAIMON_RETURN_NOT_OK(merged->DeriveBucketInfo());
     return merged;
 }
@@ -232,7 +233,7 @@ bool TableSchema::operator==(const TableSchema& other) const {
 }
 
 Result<std::unique_ptr<::ArrowSchema>> TableSchema::GetArrowSchema() const {
-    auto schema = DataField::ConvertDataFieldsToArrowSchema(fields_);
+    auto schema = LogicalArrowSchema();
     auto c_schema = std::make_unique<::ArrowSchema>();
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*schema, c_schema.get()));
     return c_schema;
@@ -362,12 +363,14 @@ Result<std::unique_ptr<TableSchema>> TableSchema::InitSchema(
     auto table_schema = std::unique_ptr<TableSchema>(
         new TableSchema(TableSchema::CURRENT_VERSION, schema_id, fields, highest_field_id,
                         partition_keys, primary_keys, options, comment, time_millis));
+    table_schema->arrow_schema_ = std::move(arrow_schema);
     PAIMON_RETURN_NOT_OK(table_schema->DeriveBucketInfo());
 
     return table_schema;
 }
 
 void TableSchema::FromJson(const rapidjson::Value& obj) noexcept(false) {
+    arrow_schema_.reset();
     version_ = RapidJsonUtil::DeserializeKeyValue<int32_t>(obj, "version", PAIMON_07_VERSION);
     id_ = RapidJsonUtil::DeserializeKeyValue<int64_t>(obj, "id");
     fields_ = RapidJsonUtil::DeserializeKeyValue<std::vector<DataField>>(obj, "fields");

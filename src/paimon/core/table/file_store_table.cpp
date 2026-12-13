@@ -19,8 +19,10 @@
 
 #include "paimon/core/table/file_store_table.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -252,6 +254,8 @@ Result<std::shared_ptr<FileStoreTable>> FileStoreTable::Create(
         std::shared_ptr<FileStoreTable> table,
         CreateWithOptions(store->GetFileSystem(), store->GetRootPath(), schema, identifier, uuid,
                           store->GetOptions().ToMap(), fs_scheme_map));
+    table->core_options_ = store->GetOptions();
+    table->core_options_->WithCache(nullptr);
     if (schema_manager) {
         table->schema_manager_ = schema_manager;
     }
@@ -285,6 +289,19 @@ Result<std::shared_ptr<FileStoreTable>> FileStoreTable::CreateWithOptions(
 
 Result<CoreOptions> FileStoreTable::ResolveOptions(
     const std::map<std::string, std::string>& overrides) const {
+    PAIMON_ASSIGN_OR_RAISE(TableType bound_type, TableTypeDefine::FromOptions(options_));
+    // Static operator factories already merged the context options into the table.
+    if (std::all_of(overrides.begin(), overrides.end(), [this](const auto& entry) {
+            auto it = options_.find(entry.first);
+            return it != options_.end() && it->second == entry.second;
+        })) {
+        std::lock_guard<std::mutex> lock(options_mutex_);
+        if (!core_options_) {
+            PAIMON_ASSIGN_OR_RAISE(core_options_,
+                                   CoreOptions::FromMap(options_, file_system_, fs_scheme_map_));
+        }
+        return *core_options_;
+    }
     auto options = options_;
     for (const auto& [key, value] : overrides) {
         options[key] = value;
@@ -295,7 +312,6 @@ Result<CoreOptions> FileStoreTable::ResolveOptions(
         return Status::Invalid("context branch contradicts the loaded table");
     }
     PAIMON_ASSIGN_OR_RAISE(TableType type, TableTypeDefine::FromOptions(options));
-    PAIMON_ASSIGN_OR_RAISE(TableType bound_type, TableTypeDefine::FromOptions(options_));
     if (type != bound_type) {
         return Status::Invalid("context type contradicts the loaded table");
     }
@@ -458,14 +474,10 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
         PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(CurrentBranch()));
     }
     std::shared_ptr<TableSchema> table_schema = checked_pointer_cast<TableSchema>(schema_);
-    std::map<std::string, std::string> read_options;
-    PAIMON_ASSIGN_OR_RAISE(
-        read_options, CatalogUtils::ResolveQueryAuthReadOptions(
-                          context->GetCatalog(), context->GetIdentifier(), context->GetOptions(),
-                          CurrentBranch(), file_system_, root_path_, true, "scan"));
+    const auto& read_options = context->GetOptions();
     PAIMON_ASSIGN_OR_RAISE(bool query_auth, SchemaValidation::QueryAuthReadEnabled(
                                                 table_schema->Options(), read_options));
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options, ResolveOptions(read_options));
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(read_options));
     if (query_auth) {
         // The authorization scope and the bound data source must name the same table.
         PAIMON_RETURN_NOT_OK(CheckContextNamesThisTable("scan", context->GetPath(),
@@ -474,7 +486,7 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
     if (query_auth && !query_auth_applied) {
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<FileStoreTable> table,
-            FileStoreTable::Create(std::make_unique<FileStore>(root_path_, core_options),
+            FileStoreTable::Create(std::make_unique<FileStore>(root_path_, std::move(options)),
                                    table_schema, identifier_, CatalogUuid().value_or(""),
                                    fs_scheme_map_));
         return QueryAuthTableScan::Create(
@@ -483,11 +495,12 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
                 return table->NewScan(inner_context, true);
             });
     }
+    options.WithCache(context->GetCache());
+    FileStore file_store(root_path_, std::move(options));
+    const auto& core_options = file_store.GetOptions();
     PAIMON_ASSIGN_OR_RAISE(
         bool read_optimized,
         OptionsUtils::GetValueFromMap<bool>(core_options.ToMap(), kReadOptimizedScanOption, false));
-    core_options.WithCache(context->GetCache());
-    FileStore file_store(root_path_, core_options);
 
     PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateRealtime(*table_schema, core_options));
 
@@ -504,7 +517,7 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
             fmt::format("do not support bucket={} in scan process", core_options.GetBucket()));
     }
 
-    auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
+    auto arrow_schema = table_schema->LogicalArrowSchema();
     if (context->GetScanFilters() && context->GetScanFilters()->GetPredicate()) {
         const auto& predicate = context->GetScanFilters()->GetPredicate();
         PAIMON_ASSIGN_OR_RAISE(
@@ -587,7 +600,7 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::CreateTableRead(
         return Status::Invalid("real-time read requires realtime.enabled=true");
     }
     PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateRealtime(*table_schema, core_options));
-    auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
+    auto arrow_schema = table_schema->LogicalArrowSchema();
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<FileStorePathFactory> path_factory,
         file_store.NewPathFactory(arrow_schema, table_schema->PartitionKeys(),
@@ -612,12 +625,7 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
         PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(CurrentBranch()));
     }
     std::shared_ptr<TableSchema> loaded_schema = checked_pointer_cast<TableSchema>(schema_);
-    std::map<std::string, std::string> read_options;
-    PAIMON_ASSIGN_OR_RAISE(
-        read_options,
-        CatalogUtils::ResolveQueryAuthReadOptions(
-            read_context->GetCatalog(), read_context->GetIdentifier(), read_context->GetOptions(),
-            CurrentBranch(), file_system_, root_path_, true, "read"));
+    const auto& read_options = read_context->GetOptions();
     PAIMON_ASSIGN_OR_RAISE(bool query_auth, SchemaValidation::QueryAuthReadEnabled(
                                                 loaded_schema->Options(), read_options));
     PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(read_options));
@@ -666,22 +674,20 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
             "Fallback reads are not supported on a query-auth table: each branch requires its "
             "own authorized splits and schema validation.");
     }
-    std::map<std::string, std::string> fallback_read_options;
     PAIMON_ASSIGN_OR_RAISE(
-        fallback_read_options,
-        CatalogUtils::ResolveQueryAuthReadOptions(
-            read_context->GetCatalog(), read_context->GetIdentifier(), read_context->GetOptions(),
-            scan_fallback_branch.value(), file_system_, root_path_, true, "read"));
+        bool fallback_branch_query_auth,
+        CatalogUtils::FallbackBranchQueryAuthEnabled(
+            read_context->GetCatalog(), read_context->GetIdentifier(), read_options,
+            scan_fallback_branch.value(), file_system_, root_path_));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InternalReadContext> fallback_context,
                            InternalReadContext::CreateForFallbackBranch(
                                read_context, /*branch=*/scan_fallback_branch.value(), file_system_,
                                root_path_, fs_scheme_map, loaded_from_read_context_));
 
-    PAIMON_ASSIGN_OR_RAISE(
-        bool fallback_query_auth,
-        SchemaValidation::QueryAuthReadEnabled(fallback_context->GetTableSchema()->Options(),
-                                               fallback_read_options));
-    if (fallback_query_auth) {
+    PAIMON_ASSIGN_OR_RAISE(bool fallback_query_auth,
+                           SchemaValidation::QueryAuthReadEnabled(
+                               fallback_context->GetTableSchema()->Options(), read_options));
+    if (fallback_branch_query_auth || fallback_query_auth) {
         return Status::NotImplemented(fmt::format(
             "Cannot read fallback branch '{}', which enables '{}', of a table that does not.",
             scan_fallback_branch.value(), Options::QUERY_AUTH_ENABLED));

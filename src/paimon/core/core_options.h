@@ -74,7 +74,14 @@ class PAIMON_EXPORT CoreOptions {
         const std::shared_ptr<FileSystem>& specified_file_system = nullptr,
         const std::map<std::string, std::string>& fs_scheme_to_identifier_map = {});
 
+    static Result<std::shared_ptr<FileSystem>> ResolveFileSystem(
+        const std::map<std::string, std::string>& options,
+        const std::shared_ptr<FileSystem>& specified_file_system,
+        const std::map<std::string, std::string>& fs_scheme_to_identifier_map = {});
+
     CoreOptions();
+    CoreOptions(CoreOptions&&) noexcept;
+    CoreOptions& operator=(CoreOptions&&) noexcept;
     CoreOptions(const CoreOptions&);
     CoreOptions& operator=(const CoreOptions&);
     ~CoreOptions();
@@ -323,6 +330,8 @@ class PAIMON_EXPORT CoreOptions {
     const std::vector<std::string>& GetBlobViewFields() const;
     bool BlobViewResolveEnabled() const;
     std::vector<std::string> GetBlobInlineFields() const;
+    static Result<std::vector<std::string>> ResolveBlobInlineFields(
+        const std::map<std::string, std::string>& options);
 
     const std::map<std::string, std::string>& ToMap() const;
 
@@ -332,7 +341,11 @@ class PAIMON_EXPORT CoreOptions {
 
  private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    explicit CoreOptions(std::shared_ptr<const Impl> impl);
+
+    // Parsed settings are immutable. Each operator can attach its own cache to a copy.
+    std::shared_ptr<const Impl> impl_;
+    std::shared_ptr<Cache> cache_;
 };
 
 }  // namespace paimon

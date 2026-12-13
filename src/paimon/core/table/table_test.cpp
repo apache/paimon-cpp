@@ -69,6 +69,7 @@
 #include "paimon/executor.h"
 #include "paimon/file_store_commit.h"
 #include "paimon/file_store_write.h"
+#include "paimon/fs/local/local_file_system.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/global_index/global_index_scan.h"
 #include "paimon/memory/memory_pool.h"
@@ -929,7 +930,71 @@ TEST(TableTest, TestQueryAuthTableAsksForTheRulesOfTheBranchPlanned) {
     AssertColumn(*rows, "phone", "[null]");
 }
 
-TEST(TableTest, TestQueryAuthTableIsNotSkippedThroughAStaleCachedSchema) {
+TEST(TableTest, ScanAndReadLoadSchemaOnlyWhenNeeded) {
+    class CountingFileSystem : public LocalFileSystem {
+     public:
+        Status ListDir(const std::string& path,
+                       std::vector<BasicFileStatus>* files) const override {
+            ++list_count;
+            return LocalFileSystem::ListDir(path, files);
+        }
+        Status ReadFile(const std::string& path, std::string* content) override {
+            ++read_count;
+            return LocalFileSystem::ReadFile(path, content);
+        }
+        mutable int32_t list_count = 0;
+        int32_t read_count = 0;
+    };
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto fs = std::make_shared<CountingFileSystem>();
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> table,
+                         CreateManagedTable(fs, dir->Str(), Identifier("db", "tbl")));
+    ASSERT_OK_AND_ASSIGN(std::string json, table->GetSchema()->GetJsonSchema());
+    fs->list_count = 0;
+    fs->read_count = 0;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ScanContext> context,
+        ScanContextBuilder(dir->Str()).WithFileSystem(fs).SetTableSchema(json).Finish());
+    ASSERT_OK(TableScan::Create(std::move(context)));
+    ASSERT_OK_AND_ASSIGN(context, ScanContextBuilder(dir->Str()).WithFileSystem(fs).Finish());
+    ASSERT_OK(table->NewScan(std::move(context)));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ReadContext> read_context,
+        ReadContextBuilder(dir->Str()).WithFileSystem(fs).SetTableSchema(json).Finish());
+    ASSERT_OK(TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(dir->Str()).WithFileSystem(fs).Finish());
+    ASSERT_OK(table->NewRead(std::move(read_context)));
+    ASSERT_EQ(0, fs->list_count);
+    ASSERT_EQ(0, fs->read_count);
+
+    auto catalog = std::make_shared<MockVersionManagedCatalog>();
+    const Identifier identifier("db", "tbl");
+    catalog->SetFileSystem(fs);
+    catalog->SetTableSchema(table->GetSchema());
+    catalog->SetTableLocation(dir->Str());
+    ASSERT_OK_AND_ASSIGN(context,
+                         ScanContextBuilder(dir->Str()).WithCatalog(catalog, identifier).Finish());
+    ASSERT_OK(TableScan::Create(std::move(context)));
+    ASSERT_EQ(1u, catalog->LoadTableSchemaCalls());
+    ASSERT_OK_AND_ASSIGN(read_context,
+                         ReadContextBuilder(dir->Str()).WithCatalog(catalog, identifier).Finish());
+    ASSERT_OK(TableRead::Create(std::move(read_context)));
+    ASSERT_EQ(2u, catalog->LoadTableSchemaCalls());
+    ASSERT_EQ(0, fs->list_count);
+    ASSERT_EQ(0, fs->read_count);
+
+    ASSERT_OK_AND_ASSIGN(context, ScanContextBuilder(dir->Str()).WithFileSystem(fs).Finish());
+    ASSERT_OK(TableScan::Create(std::move(context)));
+    ASSERT_EQ(1, fs->list_count);
+    ASSERT_EQ(1, fs->read_count);
+    ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(dir->Str()).WithFileSystem(fs).Finish());
+    ASSERT_OK(TableRead::Create(std::move(read_context)));
+    ASSERT_EQ(2, fs->list_count);
+    ASSERT_EQ(2, fs->read_count);
+}
+
+TEST(TableTest, TestQueryAuthWithSuppliedSchema) {
     auto dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestHelper> helper, CreateQueryAuthTable(dir->Str()));
@@ -949,25 +1014,43 @@ TEST(TableTest, TestQueryAuthTableIsNotSkippedThroughAStaleCachedSchema) {
 
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
                          ScanContextBuilder(path).SetTableSchema(stale_schema).Finish());
+    ASSERT_OK(TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(scan_context,
+                         ScanContextBuilder(path).SetTableSchema(schema_json).Finish());
     ASSERT_NOK_WITH_MSG(TableScan::Create(std::move(scan_context)),
                         "without the catalog that serves its row filters and column masks");
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<MockQueryAuthCatalog> catalog,
                          CreateQueryAuthCatalog(*helper, dir->GetFileSystem()));
-    ASSERT_OK_AND_ASSIGN(
-        scan_context,
-        ScanContextBuilder(path).WithCatalog(catalog, Identifier("foo", "bar")).Finish());
+    ASSERT_OK_AND_ASSIGN(scan_context, ScanContextBuilder(path)
+                                           .SetTableSchema(stale_schema)
+                                           .WithCatalog(catalog, Identifier("foo", "bar"))
+                                           .Finish());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
                          TableScan::Create(std::move(scan_context)));
+    ASSERT_EQ(0u, catalog->LoadTableSchemaCalls());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+    ASSERT_TRUE(catalog->auth_identifiers.empty());
+    ASSERT_FALSE(plan->Splits().empty());
+    ASSERT_EQ(nullptr, std::dynamic_pointer_cast<QueryAuthSplit>(plan->Splits()[0]));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context,
-                         ReadContextBuilder(path).SetTableSchema(stale_schema).Finish());
+                         ReadContextBuilder(path)
+                             .SetTableSchema(stale_schema)
+                             .WithCatalog(catalog, Identifier("foo", "bar"))
+                             .Finish());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
                          TableRead::Create(std::move(read_context)));
-    ASSERT_NOK_WITH_MSG(
-        read->CreateReader(
-            std::dynamic_pointer_cast<QueryAuthSplit>(plan->Splits()[0])->GetSplit()),
-        "must be planned by a scan of the table through its catalog");
+    ASSERT_EQ(nullptr, dynamic_cast<QueryAuthTableRead*>(read.get()));
+    ASSERT_EQ(0u, catalog->LoadTableSchemaCalls());
+    ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(path)
+                                           .SetTableSchema(schema_json)
+                                           .WithCatalog(catalog, Identifier("foo", "bar"))
+                                           .Finish());
+    ASSERT_OK_AND_ASSIGN(read, TableRead::Create(std::move(read_context)));
+    ASSERT_NE(nullptr, dynamic_cast<QueryAuthTableRead*>(read.get()));
+    ASSERT_EQ(0u, catalog->LoadTableSchemaCalls());
+    ASSERT_NOK_WITH_MSG(read->CreateReader(plan->Splits()[0]),
+                        "must be planned by a scan of the table through its catalog");
 
     ASSERT_OK(SchemaManager(dir->GetFileSystem(), path, "dev")
                   .CreateTable(QueryAuthTableSchema(), /*partition_keys=*/{}, /*primary_keys=*/{},
@@ -975,6 +1058,13 @@ TEST(TableTest, TestQueryAuthTableIsNotSkippedThroughAStaleCachedSchema) {
     ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(path)
                                            .WithBranch("dev")
                                            .SetTableSchema(stale_schema)
+                                           .AddOption(Options::SCAN_FALLBACK_BRANCH, "main")
+                                           .Finish());
+    ASSERT_NOK_WITH_MSG(TableRead::Create(std::move(read_context)),
+                        "Cannot read fallback branch 'main', which enables 'query-auth.enabled'");
+    ASSERT_OK_AND_ASSIGN(read_context, ReadContextBuilder(path)
+                                           .WithBranch("dev")
+                                           .SetTableSchema(schema_json)
                                            .AddOption(Options::SCAN_FALLBACK_BRANCH, "main")
                                            .Finish());
     ASSERT_NOK_WITH_MSG(TableRead::Create(std::move(read_context)),
@@ -2058,6 +2148,31 @@ TEST(TableTest, TestContextOptionsCannotChangeLoadedTypeOrBranch) {
     }
 }
 
+TEST(TableTest, TestScanReusesResolvedOptionsUntilOverridden) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Table> table,
+        CreateManagedTable(dir->GetFileSystem(), dir->Str(), Identifier("db", "tbl")));
+    auto managed = checked_pointer_cast<FileStoreTable>(table);
+    ASSERT_OK_AND_ASSIGN(CoreOptions first, managed->ResolveOptions({}));
+    ASSERT_OK_AND_ASSIGN(CoreOptions second, managed->ResolveOptions({}));
+    ASSERT_EQ(first.GetFileFormat(), second.GetFileFormat());
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> context,
+                         ScanContextBuilder(dir->Str()).AddOption(Options::BUCKET, "3").Finish());
+    ASSERT_OK_AND_ASSIGN(table, TableFactory::Create(context.get()));
+    managed = checked_pointer_cast<FileStoreTable>(table);
+    ASSERT_OK_AND_ASSIGN(CoreOptions original, managed->ResolveOptions(context->GetOptions()));
+    ASSERT_EQ(3, original.GetBucket());
+    ASSERT_OK_AND_ASSIGN(CoreOptions changed, managed->ResolveOptions({{Options::BUCKET, "4"}}));
+    ASSERT_EQ(4, changed.GetBucket());
+    ASSERT_OK_AND_ASSIGN(CoreOptions again, managed->ResolveOptions({}));
+    ASSERT_EQ(3, again.GetBucket());
+    ASSERT_EQ(original.GetFileFormat(), again.GetFileFormat());
+    ASSERT_OK(table->NewScan(std::move(context)));
+}
+
 TEST(TableTest, TestOperationOptionsDoNotMutateTheLoadedTable) {
     auto dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
@@ -2626,7 +2741,7 @@ TEST(TableTest, StaticFallbackReadUsesSuppliedMainSchema) {
     auto fs = dir->GetFileSystem();
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> main,
                          CreateManagedTable(fs, dir->Str(), Identifier("db", "tbl"), "main"));
-    ASSERT_OK_AND_ASSIGN([[maybe_unused]] std::shared_ptr<Table> dev,
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> dev,
                          CreateManagedTable(fs, dir->Str(), Identifier("db", "tbl", "dev"), "dev"));
     ASSERT_OK_AND_ASSIGN(std::string main_json, main->GetSchema()->GetJsonSchema());
     ASSERT_OK(fs->Delete(dir->Str() + "/schema", true));
@@ -2644,8 +2759,13 @@ TEST(TableTest, StaticFallbackReadUsesSuppliedMainSchema) {
     ASSERT_EQ(main->GetSchema()->FieldNames(),
               fallback_read->context_->GetTableSchema()->FieldNames());
     ASSERT_EQ("main", fallback_read->context_->GetCoreOptions().GetBranch());
+    auto catalog = std::make_shared<MockVersionManagedCatalog>();
+    catalog->SetTableFileSystem(fs);
+    catalog->SetTableLocation(dir->Str());
+    catalog->SetTableSchema(dev->GetSchema());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> missing_schema,
                          ReadContextBuilder(dir->Str())
+                             .WithCatalog(catalog, Identifier("db", "tbl"))
                              .WithBranch("dev")
                              .AddOption(Options::SCAN_FALLBACK_BRANCH, "main")
                              .Finish());
@@ -2741,7 +2861,7 @@ TEST(TableTest, LoadedQueryAuthRejectsForeignContextBeforePlanning) {
     }
 }
 
-TEST(TableTest, LoadedHandlesCheckNewAuthorizationSettings) {
+TEST(TableTest, TestQueryAuthAfterPublishedSchemaChanges) {
     auto dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
     auto fs = dir->GetFileSystem();
@@ -2779,13 +2899,20 @@ TEST(TableTest, LoadedHandlesCheckNewAuthorizationSettings) {
         }
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read,
                              ReadContextBuilder(dir->Str()).WithBranch(branch).Finish());
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> guarded, table->NewRead(std::move(read)));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> bound, table->NewRead(std::move(read)));
+        ASSERT_EQ(nullptr, dynamic_cast<QueryAuthTableRead*>(bound.get()));
+        ASSERT_OK_AND_ASSIGN(read, ReadContextBuilder(dir->Str()).WithBranch(branch).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> guarded,
+                             TableRead::Create(std::move(read)));
         ASSERT_NE(nullptr, dynamic_cast<QueryAuthTableRead*>(guarded.get()));
         ASSERT_NOK_WITH_MSG(guarded->CreateReader(std::shared_ptr<Split>()), "query-auth.enabled");
         ASSERT_OK_AND_ASSIGN(
             std::unique_ptr<ScanContext> scan,
             ScanContextBuilder(dir->Str()).AddOption(Options::BRANCH, branch).Finish());
-        ASSERT_NOK_WITH_MSG(table->NewScan(std::move(scan)), "without the catalog");
+        ASSERT_OK(table->NewScan(std::move(scan)));
+        ASSERT_OK_AND_ASSIGN(
+            scan, ScanContextBuilder(dir->Str()).AddOption(Options::BRANCH, branch).Finish());
+        ASSERT_NOK_WITH_MSG(TableScan::Create(std::move(scan)), "without the catalog");
     }
 }
 

@@ -93,8 +93,8 @@ Result<RealtimePartitionBucketView> TableReadUtils::ResolveRealtimeReadView(
     if (!range || range->end != split.MemoryEndOffset()) {
         return Status::Invalid("real-time read-view ticket does not match the split offset range");
     }
-    PAIMON_RETURN_NOT_OK(memory.ValidateTableSchema(
-        DataField::ConvertDataFieldsToArrowSchema(context.GetTableSchema()->Fields())));
+    PAIMON_RETURN_NOT_OK(
+        memory.ValidateTableSchema(context.GetTableSchema()->LogicalArrowSchema()));
     return memory;
 }
 

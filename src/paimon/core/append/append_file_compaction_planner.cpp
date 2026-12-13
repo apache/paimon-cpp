@@ -211,10 +211,9 @@ Result<PlanningContext> LoadPlanningContext(const std::string& table_path,
                                             const std::optional<int64_t>& snapshot_id,
                                             const std::map<std::string, std::string>& options,
                                             const std::shared_ptr<FileSystem>& file_system) {
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions temporary_options,
-                           CoreOptions::FromMap(options, file_system));
-    SchemaManager temporary_schema_manager(temporary_options.GetFileSystem(), table_path,
-                                           normalized_branch);
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> metadata_fs,
+                           CoreOptions::ResolveFileSystem(options, file_system));
+    SchemaManager temporary_schema_manager(metadata_fs, table_path, normalized_branch);
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<TableSchema>> latest_schema,
                            temporary_schema_manager.Latest());
     if (!latest_schema) {

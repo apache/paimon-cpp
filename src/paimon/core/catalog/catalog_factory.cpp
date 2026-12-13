@@ -48,10 +48,9 @@ class FileSystemCatalogFactory : public CatalogFactory {
         const std::shared_ptr<FileSystem>& file_system,
         const std::map<std::string, std::string>& fs_scheme_to_identifier_map) const override {
         PAIMON_ASSIGN_OR_RAISE(
-            CoreOptions core_options,
-            CoreOptions::FromMap(options, file_system, fs_scheme_to_identifier_map));
-        return std::make_unique<FileSystemCatalog>(core_options.GetFileSystem(), root_path,
-                                                   options);
+            std::shared_ptr<FileSystem> fs,
+            CoreOptions::ResolveFileSystem(options, file_system, fs_scheme_to_identifier_map));
+        return std::make_unique<FileSystemCatalog>(fs, root_path, options);
     }
 };
 
