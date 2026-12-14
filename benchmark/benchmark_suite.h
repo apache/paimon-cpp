@@ -29,6 +29,9 @@ namespace paimon::benchmark {
 Status ParsePaimonBenchmarkCliArgs(int* argc, char** argv);
 bool HasHelpFlag(int32_t argc, char** argv);
 void PrintPaimonBenchmarkCliHelp();
+/// Number of benchmark runs that failed with an error of the case itself, as opposed to the
+/// benchmarks skipped because the options or the build do not support them.
+int64_t FailedBenchmarkRunCount();
 
 void RunBMWrite(::benchmark::State& state);
 void RunBMRead(::benchmark::State& state);

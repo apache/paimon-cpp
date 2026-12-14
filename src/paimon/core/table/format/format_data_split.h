@@ -31,9 +31,9 @@ namespace paimon {
 /// A split of a format table: the data files of one partition directory, or of the table
 /// directory itself when the table is not partitioned.
 ///
-/// A file is never divided between splits: parquet and orc record their own row group and stripe
-/// boundaries, which a reader handed a byte range would have to rediscover. In-memory only, so
-/// plan and read within one process.
+/// A file is never divided between splits: parquet, orc and nimble record their own row group and
+/// stripe boundaries, which a reader handed a byte range would have to rediscover. In-memory only,
+/// so plan and read within one process.
 struct FormatDataSplit : public Split {
     struct FileMeta {
         FileMeta(const std::string& _file_path, int64_t _file_size)

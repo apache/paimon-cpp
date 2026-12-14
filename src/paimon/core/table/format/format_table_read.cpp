@@ -69,7 +69,11 @@ namespace {
 /// - orc records none: a value is a seconds-plus-nanoseconds pair that `OrcAdapter` builds at
 ///   whatever precision the read schema asks for, and its type converter reports `NANO` either
 ///   way. Comparing that would refuse every orc `TIMESTAMP(0)`, `(3)` and `(6)`, this library's
-///   own writes among them.
+///   own writes among them;
+/// - nimble stores every timestamp as microseconds plus nanoseconds, like orc a precision-free
+///   pair, and its reader decodes them in the unit the read schema asks for. A file written
+///   without an Arrow schema reports `NANO`, which a `TIMESTAMP(3)` or `(6)` table reads as
+///   well.
 bool TimestampUnitIsCompatible(arrow::TimeUnit::type file_unit, arrow::TimeUnit::type table_unit,
                                FormatTable::Format format) {
     if (file_unit == table_unit) {
@@ -77,6 +81,7 @@ bool TimestampUnitIsCompatible(arrow::TimeUnit::type file_unit, arrow::TimeUnit:
     }
     switch (format) {
         case FormatTable::Format::ORC:
+        case FormatTable::Format::NIMBLE:
             return true;
         case FormatTable::Format::PARQUET:
             return file_unit == arrow::TimeUnit::MILLI && table_unit == arrow::TimeUnit::SECOND;

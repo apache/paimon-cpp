@@ -90,8 +90,8 @@ bool OrphanFilesCleanerImpl::SupportToClean(const std::string& file_name) {
             return true;
         }
     }
-    static std::vector<std::string> supported_formats = {".orc", ".parquet", ".avro", ".lance",
-                                                         ".mosaic"};
+    static std::vector<std::string> supported_formats = {".orc",   ".parquet", ".avro",
+                                                         ".lance", ".mosaic",  ".nimble"};
     for (const auto& format : supported_formats) {
         if (StringUtils::StartsWith(file_name, "data-") &&
             StringUtils::EndsWith(file_name, format)) {

@@ -40,6 +40,11 @@ Enable benchmarks when configuring CMake::
    cmake --build build --target paimon-read-write-benchmark
    cmake --build build --target paimon-parquet-format-benchmark
 
+The Nimble format benchmark also needs the Nimble format::
+
+   cmake -S . -B build -DPAIMON_BUILD_BENCHMARKS=ON -DPAIMON_ENABLE_NIMBLE=ON
+   cmake --build build --target paimon-nimble-format-benchmark
+
 Run all benchmark cases through CTest::
 
    cmake --build build --target benchmark
@@ -64,11 +69,17 @@ specific options below:
 
 ``--paimon_option=<key1>:<value1>;<key2>:<value2>``
    Repeatable table options passed through to Paimon. The default table file
-   format is ``parquet``. Benchmark output supports ``parquet`` and, when
-   built with ``PAIMON_ENABLE_ORC=ON``, ``orc``; use
-   ``--paimon_option file.format:parquet`` or
-   ``--paimon_option file.format:orc`` to select one. For ``BM_PK_Write`` and
-   ``BM_MOR_Read``, ``bucket`` is forced to ``1``.
+   format is ``parquet``. Benchmark output supports ``parquet``, ``orc`` when
+   built with ``PAIMON_ENABLE_ORC=ON`` and ``nimble`` when built with
+   ``PAIMON_ENABLE_NIMBLE=ON``; use ``--paimon_option file.format:parquet``,
+   ``--paimon_option file.format:orc`` or
+   ``--paimon_option file.format:nimble`` to select one. For ``BM_PK_Write`` and
+   ``BM_MOR_Read``, ``bucket`` is forced to ``1``. Every source batch is written
+   to bucket 0, so an append table with a fixed ``bucket`` supports ``1`` only.
+
+A case whose required option is not set is skipped. A ``file.format`` this build
+lacks fails every case, even without a source file, and makes the process exit
+non-zero, as does a case that fails while it runs.
 
 Examples
 ========
@@ -167,11 +178,11 @@ own metrics.
 
 Read cases also report ``first_batch_ns``, the mean time from opening the file
 through returning the first batch, including metadata, schema setup and
-pre-buffering. ``peak_memory_bytes`` is the maximum tracked Arrow allocation
-across iterations, including pre-buffered data and decoder state. It excludes
-fixture generation and allocations outside the reader's Arrow pool, so it is
-not a process-wide memory measurement. Returned batches are released as they
-are consumed.
+pre-buffering. ``peak_arrow_memory_bytes`` is the maximum tracked Arrow
+allocation across iterations, including pre-buffered data and decoder state. It
+excludes fixture generation and allocations outside the reader's Arrow pool, so
+it is not a process-wide memory measurement. Returned batches are released as
+they are consumed.
 
 Compare filtered cases on ``ns_per_input_row`` and ``bytes_per_input_row``, not
 ``ns_per_row`` and ``bytes_per_row``. The latter pair divides by the rows a case
@@ -218,8 +229,9 @@ Read batch size sweep, repeated for a stable comparison::
 
 Page-filtered decoding with 64, 1024 and 4096 rows per batch, paired with
 page-index filtering disabled. The predicate partially selects the first row
-group; compare ``first_batch_ns`` and ``peak_memory_bytes`` across batch sizes,
-and check ``read_bytes`` to distinguish decoding changes from page pruning::
+group; compare ``first_batch_ns`` and ``peak_arrow_memory_bytes`` across batch
+sizes, and check ``read_bytes`` to distinguish decoding changes from page
+pruning::
 
    paimon-parquet-format-benchmark \
        --benchmark_filter=BM_ParquetRead_FilteredBatchSize \
@@ -229,6 +241,90 @@ and check ``read_bytes`` to distinguish decoding changes from page pruning::
 Null density on both sides, to see what definition levels cost::
 
    paimon-parquet-format-benchmark --benchmark_filter='Parquet(Write|Read)_Nulls'
+
+Nimble Format Benchmark
+=======================
+
+``paimon-nimble-format-benchmark`` mirrors the Parquet one: writer cases
+(``BM_NimbleWrite_*``) sweep value shapes, types, null density, batch size,
+column count, stripe rows and size and the codec, and reader cases
+(``BM_NimbleRead_*``) cover full scans, projections, nested fields, predicate
+and selection-bitmap filtering, value shapes, codecs, batch size and a small
+file. Read cases report ``input_rows`` (the rows of the file),
+``stripe_rows_read`` (the rows of the stripes read), ``rows_read`` (the rows
+returned), ``stripes_after_filter``, ``read_bytes``, ``first_batch_ns`` and
+``peak_arrow_memory_bytes``.
+
+Nimble returns exactly the rows a selection bitmap selects and decodes only
+those rows of flat columns, but whole stripes of timestamp and nested columns.
+``rows_read`` counts the rows returned on both sides - Parquet's sums the
+lengths of the batches it returns - so compare it only with Parquet's
+``rows_read``. ``stripe_rows_read`` has no Parquet counterpart: it counts every
+row of a stripe Nimble keeps, whatever a selection bitmap leaves of it, so
+compare decoding work by ``ns_per_input_row``. ``read_bytes`` records the bytes
+each reader's input stream returns, metadata included, not the work of decoding
+them; Nimble counts every read that returns bytes, so a read that comes up short
+and then fails still counts the bytes it got. Compare I/O by ``read_bytes`` on
+files larger than the 64 KiB tail read described below.
+
+Types Nimble does not support, such as ``DECIMAL(38)``, ``VECTOR`` and Arrow
+dictionary arrays, have no cases, and reads go through one reader rather than
+the parallel prefetch reader. For table-level writes and reads, pass
+``--paimon_option=file.format:nimble`` to ``paimon-read-write-benchmark`` in a
+build with ``-DPAIMON_ENABLE_NIMBLE=ON``.
+
+Nimble has no page index, so a stripe the chunk statistics cannot rule out is
+read whole; a projected struct field reads only the streams of the sub-fields
+named, with the nulls streams of the structs above them.
+
+``peak_arrow_memory_bytes`` is the peak of the reader's Arrow memory pool only.
+For Nimble that pool holds the output arrays, while stream buffers,
+decompression scratch and the file tail are allocated outside it; Parquet's pool
+also holds pre-buffered column chunks and decoder buffers. The counter therefore
+measures different things for the two formats and must not be read as a
+comparison of their memory use, nor as process memory.
+
+Stripe pruning at 1% selectivity - ``rows_read`` moves in whole stripes::
+
+   paimon-nimble-format-benchmark \
+       --benchmark_filter='BM_NimbleRead_Filtered/keep_pct:1/'
+
+The reader reads the last 64 KiB of a file, and the metadata sections that end
+it, when it opens it, so ``read_bytes`` of a pruned read is that tail plus the
+projected streams of the stripes kept. ``BM_NimbleRead_LargeFileFiltered``
+reads a file ten times larger than the other cases - compare ``read_bytes`` of
+``keep_pct:1`` with ``keep_pct:100``::
+
+   paimon-nimble-format-benchmark \
+       --benchmark_filter=BM_NimbleRead_LargeFileFiltered
+
+A small file, read once through the tail the reader reads when it opens it -
+``read_bytes`` equals ``file_bytes``::
+
+   paimon-nimble-format-benchmark --benchmark_filter=BM_NimbleRead_SmallFile
+
+Sparse selection bitmaps. A bitmap saves work in two ways: a stripe holding no
+selected row is skipped whole, saving its I/O as well as its decoding, which
+``read_bytes`` and ``stripes_after_filter`` show; and in a stripe that is read,
+boolean, fixed-width and string columns decode only the selected rows, reading
+Trivial, Constant, FixedBitWidth, Dictionary and Nullable data at those rows
+alone, which saves decoding even though the stripe's streams are read whole and
+``stripe_rows_read`` still counts all its rows::
+
+   paimon-nimble-format-benchmark --benchmark_filter=BM_NimbleRead_SkipHeavy
+
+The ``SkipHeavy`` cases of the two formats do not return the same rows: at
+``stride:8`` Nimble returns the 12,500 selected rows, while Parquet returns
+99,972, as neighbouring selected rows merge into ranges it returns whole. Their
+times measure different work, so each shows only its own format's pruning. For a
+like-for-like comparison, ``BM_NimbleRead_GroupSelection`` and
+``BM_ParquetRead_GroupSelection`` read the same flat data, with 25,000-row
+stripes and row groups, under a selection bitmap of whole groups (``groups:1``,
+``2`` or ``4`` of the file's four), so both read the same groups and return the
+same rows::
+
+   paimon-nimble-format-benchmark --benchmark_filter=BM_NimbleRead_GroupSelection
+   paimon-parquet-format-benchmark --benchmark_filter=BM_ParquetRead_GroupSelection
 
 Sequential small-file reads
 ===========================

@@ -105,8 +105,10 @@ Snapshot WithDataManifests(const Snapshot& snapshot, const std::string& base_man
 TEST(OrphanFilesCleanerTest, TestSupportToClean) {
     ASSERT_TRUE(OrphanFilesCleanerImpl::SupportToClean("data-example.lance"));
     ASSERT_TRUE(OrphanFilesCleanerImpl::SupportToClean("data-example.mosaic"));
+    ASSERT_TRUE(OrphanFilesCleanerImpl::SupportToClean("data-example.nimble"));
     ASSERT_FALSE(OrphanFilesCleanerImpl::SupportToClean("unrelated.lance"));
     ASSERT_FALSE(OrphanFilesCleanerImpl::SupportToClean("unrelated.mosaic"));
+    ASSERT_FALSE(OrphanFilesCleanerImpl::SupportToClean("unrelated.nimble"));
     ASSERT_TRUE(
         OrphanFilesCleanerImpl::SupportToClean("data-2d5ea1ea-77c1-47ff-bb87-19a509962a37-0.orc"));
     ASSERT_TRUE(OrphanFilesCleanerImpl::SupportToClean(

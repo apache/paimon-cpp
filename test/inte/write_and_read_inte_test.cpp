@@ -376,6 +376,54 @@ TEST_P(WriteAndReadInteTest, TestAppendSimple) {
     ASSERT_TRUE(success);
 }
 
+#ifdef PAIMON_ENABLE_NIMBLE
+// Write, commit, scan and read an append table stored as Nimble. The suite's other cases are not
+// run on Nimble, since several use types it does not support, so this runs once, under the local
+// parquet parameter.
+TEST_P(WriteAndReadInteTest, TestAppendWithNimble) {
+    auto [file_format, file_system] = GetParam();
+    if (file_format != "parquet" || file_system != "local") {
+        GTEST_SKIP() << "Runs once, under the local parquet parameter";
+    }
+    arrow::FieldVector fields = {arrow::field("f0", arrow::utf8()),
+                                 arrow::field("f1", arrow::int32()),
+                                 arrow::field("f2", arrow::float64())};
+    auto schema = arrow::schema(fields);
+    std::map<std::string, std::string> options = {
+        {Options::FILE_FORMAT, "nimble"},
+        {Options::BUCKET, "-1"},
+        {Options::FILE_SYSTEM, file_system},
+    };
+    ASSERT_OK_AND_ASSIGN(
+        auto helper, TestHelper::Create(test_dir_, schema, /*partition_keys=*/{},
+                                        /*primary_keys=*/{}, options, /*is_streaming_mode=*/false));
+    std::string data = R"([["banana", 2, 1.5], ["dog", null, -0.5], ["lucy", 14, null],
+                           [null, 100, 3.25]])";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<RecordBatch> batch,
+                         TestHelper::MakeRecordBatch(arrow::struct_(fields), data,
+                                                     /*partition_map=*/{}, /*bucket=*/0, {}));
+    ASSERT_OK(helper
+                  ->WriteAndCommit(std::move(batch), /*commit_identifier=*/0,
+                                   /*expected_commit_messages=*/std::nullopt)
+                  .status());
+    arrow::FieldVector fields_with_row_kind = fields;
+    fields_with_row_kind.insert(fields_with_row_kind.begin(),
+                                arrow::field("_VALUE_KIND", arrow::int8()));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<Split>> data_splits,
+                         helper->NewScan(StartupMode::LatestFull(), /*snapshot_id=*/std::nullopt));
+    std::string expected_data = R"([
+            [0, "banana", 2, 1.5],
+            [0, "dog", null, -0.5],
+            [0, "lucy", 14, null],
+            [0, null, 100, 3.25]
+    ])";
+    ASSERT_OK_AND_ASSIGN(
+        bool success, helper->ReadAndCheckResult(arrow::struct_(fields_with_row_kind), data_splits,
+                                                 expected_data));
+    ASSERT_TRUE(success);
+}
+#endif
+
 TEST_P(WriteAndReadInteTest, TestOrcDictionaryStringExceedsOffsetLimit) {
     auto [file_format, file_system] = GetParam();
     if (file_format != "orc" || file_system != "local") {

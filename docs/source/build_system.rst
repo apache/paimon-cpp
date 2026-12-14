@@ -114,6 +114,7 @@ Paimon provides a set of built-in optional plugins that you can link to as neede
   - ``Paimon::paimon_lance_file_format_shared``
   - ``Paimon::paimon_mosaic_file_format_shared``
   - ``Paimon::paimon_vortex_file_format_shared``
+  - ``Paimon::paimon_nimble_file_format_shared``
 
 - File system plugins:
 

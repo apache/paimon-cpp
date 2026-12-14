@@ -42,5 +42,11 @@ int main(int argc, char** argv) {
     }
     benchmark::RunSpecifiedBenchmarks();
     benchmark::Shutdown();
+    const int64_t failed_runs = paimon::benchmark::FailedBenchmarkRunCount();
+    if (failed_runs > 0) {
+        std::cerr << "paimon-read-write-benchmark: " << failed_runs << " benchmark run(s) failed"
+                  << std::endl;
+        return 1;
+    }
     return 0;
 }

@@ -79,15 +79,19 @@ Result<FormatTable::Format> FormatTable::ParseFormat(const std::string& file_for
     if (normalized == "orc") {
         return Format::ORC;
     }
+    if (normalized == "nimble") {
+        return Format::NIMBLE;
+    }
     if (normalized == "csv" || normalized == "text" || normalized == "json" ||
         normalized == "mosaic") {
         return Status::NotImplemented(
             fmt::format("format table file format '{}' is not supported by paimon-cpp yet. "
-                        "Supported formats: parquet, orc",
+                        "Supported formats: parquet, orc, nimble",
                         file_format));
     }
     return Status::Invalid(fmt::format(
-        "format table unsupported file format: {}. Supported formats: parquet, orc", file_format));
+        "format table unsupported file format: {}. Supported formats: parquet, orc, nimble",
+        file_format));
 }
 
 std::string FormatTable::FormatToString(Format format) {
@@ -96,6 +100,8 @@ std::string FormatTable::FormatToString(Format format) {
             return "parquet";
         case Format::ORC:
             return "orc";
+        case Format::NIMBLE:
+            return "nimble";
     }
     return "unknown";
 }
