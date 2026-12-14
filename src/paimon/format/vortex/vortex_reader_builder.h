@@ -51,6 +51,11 @@ class VortexReaderBuilder : public ReaderBuilder {
         return this;
     }
 
+    ReaderBuilder* WithCache(const std::shared_ptr<Cache>& cache) override {
+        cache_ = cache;
+        return this;
+    }
+
     Result<std::unique_ptr<FileBatchReader>> Build(
         const std::shared_ptr<InputStream>& input) const override {
         if (pool_ == nullptr) {
@@ -73,12 +78,14 @@ class VortexReaderBuilder : public ReaderBuilder {
                                OptionsUtils::GetValueFromMap<uint32_t>(
                                    options_, kVortexWorkerThreads, kDefaultVortexWorkerThreads));
         return VortexFileBatchReader::Create(input, batch_size_, predicate_options,
-                                             coalesce_options, worker_threads, pool_, arrow_pool_);
+                                             coalesce_options, worker_threads, cache_, pool_,
+                                             arrow_pool_);
     }
 
  private:
     std::map<std::string, std::string> options_;
     int32_t batch_size_;
+    std::shared_ptr<Cache> cache_;
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
 };

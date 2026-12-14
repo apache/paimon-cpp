@@ -43,13 +43,22 @@ use futures::TryStreamExt;
 use futures::channel::mpsc;
 use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
+use vortex::array::Array;
+use vortex::array::ArrayParts;
 use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
+use vortex::array::IntoArray;
+use vortex::array::RecursiveCanonical;
 use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::buffer::Alignment;
 use vortex::buffer::ByteBufferMut;
 use vortex::dtype::DType;
+use vortex::dtype::FieldPath;
+use vortex::editions::EditionSessionExt;
+use vortex::encodings::zstd::ZstdBuffers;
+use vortex::encodings::zstd::editions::ZSTD_2026_02;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -78,6 +87,7 @@ use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::ffi_runtime;
 use crate::scan::vx_partition_free;
+use crate::string::vx_view;
 use crate::vx_array;
 use crate::vx_array_ref;
 use crate::vx_partition;
@@ -88,10 +98,14 @@ use crate::vx_session_ref;
 /// Fill `length` bytes starting at `offset` into `dst`.
 ///
 /// Returns 0 on success and non-zero on failure; a partial read must be reported as a failure.
-/// The host is expected to keep its own error detail on the context, since only a status code
-/// crosses the boundary.
-pub type vx_read_at_fn =
-    unsafe extern "C" fn(ctx: *mut c_void, offset: u64, dst: *mut u8, length: usize) -> i32;
+/// On failure the host may set an error view valid until the next read on this worker.
+pub type vx_read_at_fn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    offset: u64,
+    dst: *mut u8,
+    length: usize,
+    error_message: *mut vx_view,
+) -> i32;
 
 /// Release the host context. Called exactly once, when the owning handle is freed.
 pub type vx_release_fn = unsafe extern "C" fn(ctx: *mut c_void);
@@ -208,6 +222,7 @@ impl VortexReadAt for CallbackReadAt {
 
                     let mut buffer = ByteBufferMut::with_capacity_aligned(length, alignment);
                     if length > 0 {
+                        let mut message = vx_view::null();
                         // SAFETY: the spare capacity covers `length` bytes of live allocation, and
                         // the host contract requires the callback to fill exactly that many bytes
                         // before returning success.
@@ -217,11 +232,14 @@ impl VortexReadAt for CallbackReadAt {
                                 offset,
                                 buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
                                 length,
+                                &raw mut message,
                             )
                         };
                         if status != 0 {
+                            // SAFETY: the host keeps the error view valid until this worker's next read.
+                            let detail = String::from_utf8_lossy(unsafe { message.as_bytes() }?);
                             vortex_bail!(
-                                "host read callback failed with status {status} for {offset}..{end}"
+                                "host read callback failed with status {status} for {offset}..{end}: {detail}"
                             );
                         }
                     }
@@ -241,6 +259,7 @@ unsafe fn data_source_new_callback(
     callbacks: vx_input_callbacks,
     size: u64,
     coalesce_config: CoalesceConfig,
+    footer_bytes: *mut usize,
 ) -> VortexResult<*const vx_data_source> {
     // Take ownership before validation so errors also release the context.
     let target = Arc::new(CallbackTarget {
@@ -276,6 +295,10 @@ unsafe fn data_source_new_callback(
     });
 
     let file = ffi_runtime().block_on(async { session.open_options().open(reader).await })?;
+    if !footer_bytes.is_null() {
+        // SAFETY: the caller provides writable storage for this optional size estimate.
+        unsafe { footer_bytes.write(file.footer().approx_byte_size().unwrap_or_default()) };
+    }
     Ok(vx_data_source::new(MultiLayoutDataSource::new_with_first(
         file.layout_reader()?,
         Vec::new(),
@@ -295,6 +318,7 @@ unsafe fn data_source_new_callback(
 ///
 /// # Safety
 ///
+/// A non-null `footer_bytes` must point to writable storage for the footer size estimate.
 /// `session` must be a valid `vx_session`. `callbacks.read_at_fn` must be non-null, thread-safe,
 /// and valid for as long as the data source lives. `callbacks.ctx` must be valid for the supplied
 /// callbacks until `release_fn` is called. `err` must be null or point to a null `*mut vx_error`.
@@ -305,6 +329,7 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
     size: u64,
     max_gap: u64,
     max_size: u64,
+    footer_bytes: *mut usize,
     err: *mut *mut vx_error,
 ) -> *const vx_data_source {
     try_or(err, std::ptr::null(), || unsafe {
@@ -313,6 +338,7 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
             callbacks,
             size,
             CoalesceConfig::new(max_gap, max_size),
+            footer_bytes,
         )
     })
 }
@@ -378,11 +404,119 @@ pub struct vx_callback_sink {
     dtype: DType,
 }
 
+/// Discriminants match VortexColumnCompression in vortex_defs.h.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ColumnCompression {
+    Adaptive = 0,
+    None = 1,
+    Zstd = 2,
+}
+
+/// Top-level column overrides, in the same order as the sink schema.
+#[repr(C)]
+pub struct vx_column_write_options {
+    data_block_target_bytes: u64,
+    row_block_size: u32,
+    zstd_level: i32,
+    compression: ColumnCompression,
+    has_override: bool,
+}
+
+fn uncompressed(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    Ok(chunk
+        .clone()
+        .execute::<RecursiveCanonical>(ctx)?
+        .0
+        .into_array())
+}
+
+// ZstdBuffers compresses the node's own serialized buffers. Nested arrays can store
+// their payload in children (for example list elements), so encode those slots too.
+fn zstd_buffers(
+    chunk: &ArrayRef,
+    level: i32,
+    session: &vortex::session::VortexSession,
+) -> VortexResult<ArrayRef> {
+    let compressed = ZstdBuffers::compress(chunk, level, session)?;
+    if compressed.slots().is_empty() {
+        return Ok(compressed.into_array());
+    }
+    let mut slots = vortex::array::ArraySlots::new();
+    for slot in compressed.slots() {
+        slots.push(
+            slot.as_ref()
+                .map(|child| zstd_buffers(child, level, session))
+                .transpose()?,
+        );
+    }
+    Ok(Array::try_from_parts(ArrayParts::new(
+        ZstdBuffers,
+        compressed.dtype().clone(),
+        compressed.len(),
+        compressed.data().clone(),
+        slots,
+    ))?
+    .into_array())
+}
+
+fn write_strategy(
+    session: &vortex::session::VortexSession,
+    dtype: &DType,
+    columns: &[vx_column_write_options],
+) -> VortexResult<Arc<dyn vortex::layout::LayoutStrategy>> {
+    if columns
+        .iter()
+        .any(|c| c.compression == ColumnCompression::Zstd)
+    {
+        session.enable_edition(ZSTD_2026_02)?;
+    }
+    let mut builder = WriteStrategyBuilder::from_session(session);
+    if !columns.is_empty() {
+        let fields = dtype
+            .as_struct_fields_opt()
+            .ok_or_else(|| vortex_err!("column write options require a struct dtype"))?;
+        vortex_ensure!(
+            fields.names().len() == columns.len(),
+            "column option count mismatch"
+        );
+        for (name, column) in fields.names().iter().zip(columns) {
+            if !column.has_override {
+                continue;
+            }
+            vortex_ensure!(
+                column.row_block_size > 0 && column.data_block_target_bytes > 0,
+                "column block sizes must be positive"
+            );
+            let mut field = WriteStrategyBuilder::from_session(session)
+                .with_row_block_size(column.row_block_size as usize)
+                .with_data_block_target_bytes(Some(column.data_block_target_bytes));
+            field = match column.compression {
+                ColumnCompression::Adaptive => field,
+                ColumnCompression::None => field.with_compressor(uncompressed),
+                ColumnCompression::Zstd => {
+                    let level = column.zstd_level;
+                    field.with_probe_compressor(uncompressed).with_compressor(
+                        move |chunk: &ArrayRef, ctx: &mut ExecutionCtx| {
+                            let canonical = uncompressed(chunk, ctx)?;
+                            zstd_buffers(&canonical, level, ctx.session())
+                        },
+                    )
+                }
+            };
+            builder = builder.with_field_writer(FieldPath::from_name(name.clone()), field.build());
+        }
+    }
+    Ok(builder.build())
+}
+
 unsafe fn callback_sink_open(
     session: *const vx_session,
     callbacks: vx_output_callbacks,
     dtype: *const vx_dtype,
     worker_threads: u32,
+    columns: *const vx_column_write_options,
+    column_count: usize,
 ) -> VortexResult<*mut vx_callback_sink> {
     // Take ownership before validation so errors also release the context.
     let target = Arc::new(CallbackTarget {
@@ -407,7 +541,14 @@ unsafe fn callback_sink_open(
     let (sink, rx) = mpsc::channel(4);
     let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
 
-    let strategy = WriteStrategyBuilder::from_session(session).build();
+    let columns = if column_count == 0 {
+        &[]
+    } else {
+        vortex_ensure!(!columns.is_null(), "null column write options");
+        // SAFETY: the caller keeps this array valid for the duration of sink open.
+        unsafe { std::slice::from_raw_parts(columns, column_count) }
+    };
+    let strategy = write_strategy(session, &dtype, columns)?;
     let writer_session = session.clone();
     ensure_runtime_workers(worker_threads as usize);
     let writer = session.handle().spawn(async move {
@@ -437,17 +578,27 @@ unsafe fn callback_sink_open(
 /// # Safety
 ///
 /// `session` and `dtype` must be valid. `callbacks.write_fn` must be non-null and valid for as long
-/// as the sink lives.
+/// as the sink lives. When `column_count` is positive, `columns` must point to that many
+/// initialized entries for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn vx_callback_sink_open(
     session: *const vx_session,
     callbacks: vx_output_callbacks,
     dtype: *const vx_dtype,
     worker_threads: u32,
+    columns: *const vx_column_write_options,
+    column_count: usize,
     err: *mut *mut vx_error,
 ) -> *mut vx_callback_sink {
     try_or(err, std::ptr::null_mut(), || unsafe {
-        callback_sink_open(session, callbacks, dtype, worker_threads)
+        callback_sink_open(
+            session,
+            callbacks,
+            dtype,
+            worker_threads,
+            columns,
+            column_count,
+        )
     })
 }
 
@@ -726,6 +877,64 @@ mod tests {
     use crate::sink::vx_array_sink_push;
 
     #[test]
+    fn column_options_control_written_blocks() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::StructArray;
+        use vortex::layout::layouts::chunked::Chunked;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default().with_handle(ffi_runtime().handle());
+        let values = PrimitiveArray::from_iter(0..1024i64).into_array();
+        let rows =
+            StructArray::from_fields(&[("small", values.clone()), ("large", values)])?.into_array();
+        let columns = [
+            vx_column_write_options {
+                row_block_size: 16,
+                data_block_target_bytes: 128,
+                zstd_level: 1,
+                compression: ColumnCompression::None,
+                has_override: true,
+            },
+            vx_column_write_options {
+                row_block_size: 64,
+                data_block_target_bytes: 65536,
+                zstd_level: 1,
+                compression: ColumnCompression::Zstd,
+                has_override: true,
+            },
+        ];
+        let strategy = write_strategy(&session, rows.dtype(), &columns)?;
+        let mut bytes = ByteBufferMut::empty();
+        let summary = ffi_runtime().block_on(
+            session
+                .write_options()
+                .with_strategy(strategy)
+                .write(&mut bytes, rows.to_array_stream()),
+        )?;
+        let root = summary.footer().layout();
+        let small = root.slot(1)?.unwrap();
+        let large = root.slot(2)?.unwrap();
+        // A zoned layout stores data in slot 0 and one statistics row per zone in slot 1.
+        assert_eq!(small.slot(1)?.unwrap().row_count(), 64);
+        assert_eq!(large.slot(1)?.unwrap().row_count(), 16);
+        let small_data = small.slot(0)?.unwrap();
+        let large_data = large.slot(0)?.unwrap();
+        assert!(small_data.is::<Chunked>());
+        assert!(!large_data.is::<Chunked>());
+        // Check the actual column payloads, excluding both zone-statistics segments.
+        let has_zstd_frame = |leaf: &vortex::layout::LayoutRef| {
+            let segment = &summary.footer().segment_map()[*leaf.segment_ids()[0] as usize];
+            let start = segment.offset as usize;
+            bytes[start..start + segment.length as usize]
+                .windows(4)
+                .any(|window| window == [0x28, 0xb5, 0x2f, 0xfd])
+        };
+        assert!(!has_zstd_frame(&small_data.slot(0)?.unwrap()));
+        assert!(has_zstd_frame(&large_data));
+        Ok(())
+    }
+
+    #[test]
     fn test_bounded_arrow_batch_lookahead() {
         use std::sync::mpsc::{self, RecvTimeoutError};
         use std::time::Duration;
@@ -870,6 +1079,7 @@ mod tests {
         offset: u64,
         dst: *mut u8,
         length: usize,
+        _error_message: *mut vx_view,
     ) -> i32 {
         // SAFETY: `ctx` is the `FileContext` handed to the callback data source, and `dst`
         // covers `length` bytes, per the callback contract.
@@ -932,6 +1142,7 @@ mod tests {
                 size,
                 config.distance,
                 config.max_size,
+                ptr::null_mut(),
                 &raw mut error,
             );
             assert!(error.is_null());
@@ -972,6 +1183,7 @@ mod tests {
                     0,
                     config.distance,
                     config.max_size,
+                    ptr::null_mut(),
                     &raw mut error,
                 );
                 assert!(data_source.is_null());
@@ -998,6 +1210,8 @@ mod tests {
                     flush_fn: None,
                     release_fn: Some(mark_released),
                 },
+                ptr::null(),
+                0,
                 ptr::null(),
                 0,
                 &raw mut error,
@@ -1039,6 +1253,7 @@ mod tests {
             offset: u64,
             dst: *mut u8,
             length: usize,
+            _error_message: *mut vx_view,
         ) -> i32 {
             // SAFETY: as above; `dst` covers `length` writable bytes.
             let holder = unsafe { &*ctx.cast::<Arc<BufferContext>>() };
@@ -1083,6 +1298,8 @@ mod tests {
                 },
                 vx_dtype_ptr,
                 0,
+                ptr::null(),
+                0,
                 &raw mut error,
             );
             assert!(error.is_null());
@@ -1124,6 +1341,7 @@ mod tests {
                 size,
                 config.distance,
                 config.max_size,
+                ptr::null_mut(),
                 &raw mut error,
             );
             assert!(error.is_null());

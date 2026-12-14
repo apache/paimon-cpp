@@ -65,26 +65,20 @@ class VortexInputContext {
     /// @param offset Byte offset in the file to read from.
     /// @param dst Destination buffer, at least `length` bytes.
     /// @param length Number of bytes to read; a short read is treated as a failure.
-    /// @return 0 on success, -1 on failure (the error is stashed for `GetCallbackStatus()`).
-    static int32_t ReadAt(void* ctx, uint64_t offset, uint8_t* dst, size_t length) noexcept;
+    /// @param error_message Receives error text valid until the next read on the calling thread.
+    /// @return 0 on success, -1 on failure.
+    static int32_t ReadAt(void* ctx, uint64_t offset, uint8_t* dst, size_t length,
+                          vx_view* error_message) noexcept;
 
     /// `vx_release_fn`: drops the shared reference held by the callbacks.
     ///
     /// @param ctx The `VortexInputContext` shared-reference holder to release.
     static void Release(void* ctx) noexcept;
 
-    /// @return The first error reported by a callback, or OK when none failed.
-    Status GetCallbackStatus() const;
-
-    /// Start a new scan after the previous Arrow stream has finished.
-    void ClearCallbackStatus();
-
  private:
-    void SetCallbackStatus(const Status& status);
+    static int32_t ReadFailed(const Status& status, vx_view* error_message);
 
     std::shared_ptr<InputStream> input_;
-    mutable std::mutex mutex_;
-    Status callback_status_;
 };
 
 /// Build a `Status` after a Vortex call, preferring the error a paimon IO callback stashed on

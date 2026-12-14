@@ -39,6 +39,7 @@ enum class CacheKind {
     DATA_FILE_FOOTER,
     SNAPSHOT_LIVE_MANIFEST,
     INDEX_READER,
+    DATA_FILE_SOURCE,
 };
 
 class PAIMON_EXPORT CacheKey {

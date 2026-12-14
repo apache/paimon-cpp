@@ -148,7 +148,7 @@ void AssertNativeRows(
         ASSERT_NE(dtype, nullptr);
         sink = vx_callback_sink_open(
             session.get(), VortexOutputContext::MakeCallbacks(output_context), dtype.get(),
-            /*worker_threads=*/0, &error);
+            /*worker_threads=*/0, /*columns=*/nullptr, /*column_count=*/0, &error);
         ASSERT_OK(VortexFfiError("open Vortex callback sink", error));
         ASSERT_NE(sink, nullptr);
         vx_callback_sink_push(sink, array.get(), &error);
@@ -166,7 +166,7 @@ void AssertNativeRows(
     VxDataSourcePtr source(vx_data_source_new_callback_with_coalesce(
         session.get(), VortexInputContext::MakeCallbacks(input_context),
         static_cast<uint64_t>(length), kDefaultVortexReadIoCoalesceMaxGap,
-        kDefaultVortexReadIoCoalesceMaxSize, &error));
+        kDefaultVortexReadIoCoalesceMaxSize, /*footer_bytes=*/nullptr, &error));
     ASSERT_OK(VortexFfiError("open Vortex callback data source", error));
     ASSERT_NE(source, nullptr);
     ASSERT_OK_AND_ASSIGN(VxExpressionPtr filter,

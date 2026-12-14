@@ -25,6 +25,7 @@
 #include <string>
 
 #include "arrow/type_fwd.h"
+#include "paimon/format/vortex/reader_cache.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_ffi.h"
 #include "paimon/format/vortex/vortex_ffi_util.h"
@@ -51,6 +52,8 @@ class PredicateFilter;
 
 namespace paimon::vortex {
 
+struct VortexFileSource;
+
 /// Reads a Vortex file via the vortex-ffi scan API.
 class VortexFileBatchReader : public FileBatchReader {
  public:
@@ -58,7 +61,7 @@ class VortexFileBatchReader : public FileBatchReader {
         const std::shared_ptr<InputStream>& input, int32_t batch_size,
         const VortexPredicateOptions& predicate_options,
         const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
-        const std::shared_ptr<MemoryPool>& pool,
+        const std::shared_ptr<Cache>& cache, const std::shared_ptr<MemoryPool>& pool,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     ~VortexFileBatchReader() override;
@@ -101,11 +104,10 @@ class VortexFileBatchReader : public FileBatchReader {
         std::shared_ptr<arrow::Array> previous_batch_row_idx_;
     };
 
-    VortexFileBatchReader(const std::shared_ptr<InputStream>& input, int32_t batch_size,
+    friend Result<ReaderCacheEntry> GetReaderCacheEntry(const FileBatchReader& reader);
+
+    VortexFileBatchReader(std::shared_ptr<VortexFileSource> source, int32_t batch_size,
                           uint32_t prefetch_workers,
-                          std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
-                          VxDataSourcePtr data_source, VxScanPtr scan,
-                          const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
                           const VortexPredicateOptions& predicate_options,
                           const std::shared_ptr<MemoryPool>& pool,
                           const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
@@ -124,15 +126,10 @@ class VortexFileBatchReader : public FileBatchReader {
         const std::shared_ptr<arrow::Array>& array) const;
     void CloseInternal();
 
-    // Teardown order matters, so these are declared to be destroyed in a safe reverse order and
-    // also reset explicitly in CloseInternal(): scan_ borrows data_source_, data_source_ reads
-    // through input_context_, and the Arrow stream must be released while session_ is alive.
-    std::shared_ptr<InputStream> input_;
+    // The scan and its partition streams must be destroyed before releasing the source.
+    std::shared_ptr<VortexFileSource> source_;
     int32_t batch_size_;
     uint32_t prefetch_workers_;
-    std::shared_ptr<VortexInputContext> input_context_;
-    VxSessionPtr session_;
-    VxDataSourcePtr data_source_;
     VxScanPtr scan_;
     // Full file schema with standard Arrow types, as reported by GetFileSchema().
     std::shared_ptr<arrow::Schema> file_schema_;

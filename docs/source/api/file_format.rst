@@ -177,6 +177,16 @@ files. The default, ``core2025.10.0``, keeps them readable by the Vortex version
 used in earlier Paimon releases. Upgrade all readers before selecting a newer
 edition such as ``core2026.08.3``.
 
+Replace ``<field>`` with the exact top-level field name, including any dots.
+
+* ``vortex.write.column.compression.<field>`` accepts ``zstd`` or ``none``
+  (alias ``uncompressed``). Omit it for adaptive encoding. Zstd uses
+  ``file.compression.zstd-level`` (default 1).
+* ``vortex.write.column.row-block-size.<field>`` sets the number of rows per
+  block for zone statistics (positive integer, default 8192).
+* ``vortex.write.column.data-block-target-bytes.<field>`` sets the target
+  uncompressed block size (positive byte count or size such as ``64 kb``, default 1 MiB).
+
 Vortex Timestamp Storage
 ========================
 

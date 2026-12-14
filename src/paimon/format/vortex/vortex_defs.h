@@ -20,6 +20,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "paimon/format/vortex/vortex_ffi.h"
 
@@ -33,6 +35,43 @@ inline constexpr uint32_t kDefaultVortexReadInPushdownMaxValues = 32;
 
 inline constexpr char kVortexWorkerThreads[] = "vortex.worker-threads";
 inline constexpr uint32_t kDefaultVortexWorkerThreads = 4;
+
+// Append the exact top-level field name to each prefix, e.g. vortex.write.column.compression.id.
+/// Selects the column's compression codec: zstd or none (uncompressed).
+/// Omit the option to let Vortex choose encodings adaptively.
+inline constexpr char kVortexColumnCompressionPrefix[] = "vortex.write.column.compression.";
+
+/// Sets the number of rows per block for repartitioning this column and computing zone statistics.
+inline constexpr char kVortexColumnRowBlockSizePrefix[] = "vortex.write.column.row-block-size.";
+inline constexpr uint32_t kDefaultVortexRowBlockSize = 8192;
+
+/// Sets the target uncompressed size when coalescing this column's data into blocks.
+/// Accepts bytes or a memory size such as "64 kb". Compressed segments can differ in size.
+inline constexpr char kVortexColumnDataBlockTargetBytesPrefix[] =
+    "vortex.write.column.data-block-target-bytes.";
+inline constexpr uint64_t kDefaultVortexDataBlockTargetBytes = 1024 * 1024;
+
+/// Compression level for zstd columns when file.compression.zstd-level is omitted.
+inline constexpr int32_t kDefaultVortexZstdLevel = 1;
+
+// Keep the numeric values and field layout in sync with the Rust callback sink ABI.
+enum class VortexColumnCompression : uint8_t { ADAPTIVE = 0, NONE = 1, ZSTD = 2 };
+
+struct VortexColumnWriteOptions {
+    uint64_t data_block_target_bytes = kDefaultVortexDataBlockTargetBytes;
+    uint32_t row_block_size = kDefaultVortexRowBlockSize;
+    int32_t zstd_level = kDefaultVortexZstdLevel;
+    VortexColumnCompression compression = VortexColumnCompression::ADAPTIVE;
+    /// Set when any field option requests a dedicated column writer.
+    bool has_override = false;
+};
+
+struct VortexWriteOptions {
+    std::string edition;
+    uint32_t worker_threads = kDefaultVortexWorkerThreads;
+    // Empty when there are no overrides, otherwise indexed by physical schema position.
+    std::vector<VortexColumnWriteOptions> columns;
+};
 
 /// Limits applied independently to each IN or NOT IN predicate.
 struct VortexPredicateOptions {
