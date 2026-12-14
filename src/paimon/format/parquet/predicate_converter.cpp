@@ -229,8 +229,8 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
     auto function_type = function.GetType();
     if (function_type == Function::Type::IN || function_type == Function::Type::NOT_IN) {
         PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
-        return ConvertIn(*leaf_predicate, function_type == Function::Type::NOT_IN, file_schema,
-                         pool);
+        return ConvertInPredicate(*leaf_predicate, function_type == Function::Type::NOT_IN,
+                                  file_schema, pool);
     }
     if (FloatingPointPredicateUtils::IsType(leaf_predicate->GetFieldType()) &&
         FloatingPointPredicateUtils::IsComparison(function_type)) {
@@ -315,10 +315,9 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
     return Status::OK();
 }
 
-Result<arrow::compute::Expression> PredicateConverter::ConvertIn(const LeafPredicate& predicate,
-                                                                 bool negate,
-                                                                 const arrow::Schema* file_schema,
-                                                                 arrow::MemoryPool* pool) {
+Result<arrow::compute::Expression> PredicateConverter::ConvertInPredicate(
+    const LeafPredicate& predicate, bool negate, const arrow::Schema* file_schema,
+    arrow::MemoryPool* pool) {
     const auto& literals = predicate.Literals();
     const FieldType field_type = predicate.GetFieldType();
     auto field = arrow::compute::field_ref(predicate.FieldName());

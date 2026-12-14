@@ -71,9 +71,10 @@ class PredicateConverter {
         const std::shared_ptr<LeafPredicate>& leaf_predicate, const arrow::Schema* file_schema,
         arrow::MemoryPool* pool);
 
-    static Result<arrow::compute::Expression> ConvertIn(const LeafPredicate& predicate, bool negate,
-                                                        const arrow::Schema* file_schema,
-                                                        arrow::MemoryPool* pool);
+    static Result<arrow::compute::Expression> ConvertInPredicate(const LeafPredicate& predicate,
+                                                                 bool negate,
+                                                                 const arrow::Schema* file_schema,
+                                                                 arrow::MemoryPool* pool);
 
     static Result<arrow::compute::Expression> ConvertToArrowLiteral(const Literal& literal);
 };
