@@ -446,20 +446,23 @@ TEST_F(ColumnIndexFilterTest, InWithNaNKeepsPagesWithFiniteBounds) {
     auto pages = page_index->RowGroup(0);
     ASSERT_TRUE(pages);
     const std::map<std::string, int32_t> columns = {{"f", 0}, {"d", 1}};
+    auto filter = [&](const std::shared_ptr<Predicate>& predicate) {
+        return ColumnIndexFilter::CalculateRowRanges(predicate, pages, columns,
+                                                     reader->metadata()->schema(),
+                                                     /*row_group_row_count=*/2);
+    };
     for (const auto& [name, index] : columns) {
         const FieldType type = index == 0 ? FieldType::FLOAT : FieldType::DOUBLE;
         const Literal finite = index == 0 ? Literal(2.0f) : Literal(2.0);
         const Literal nan_literal = index == 0 ? Literal(nan) : Literal(static_cast<double>(nan));
-        auto filter = [&](const std::vector<Literal>& literals) {
-            return ColumnIndexFilter::CalculateRowRanges(
-                PredicateBuilder::In(index, name, type, literals), pages, columns,
-                reader->metadata()->schema(), /*row_group_row_count=*/2);
-        };
-        ASSERT_OK_AND_ASSIGN(auto finite_only, filter({finite}));
+        ASSERT_OK_AND_ASSIGN(auto finite_only,
+                             filter(PredicateBuilder::In(index, name, type, {finite})));
         ASSERT_TRUE(finite_only.IsEmpty());
-        ASSERT_OK_AND_ASSIGN(auto nan_only, filter({nan_literal}));
+        ASSERT_OK_AND_ASSIGN(auto nan_only,
+                             filter(PredicateBuilder::In(index, name, type, {nan_literal})));
         ASSERT_EQ(2, nan_only.RowCount());
-        ASSERT_OK_AND_ASSIGN(auto mixed, filter({finite, nan_literal}));
+        ASSERT_OK_AND_ASSIGN(
+            auto mixed, filter(PredicateBuilder::In(index, name, type, {finite, nan_literal})));
         ASSERT_EQ(2, mixed.RowCount());
     }
 }

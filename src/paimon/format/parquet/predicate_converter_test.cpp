@@ -47,9 +47,9 @@ Literal BigIntLiteral(int64_t value) {
 }
 
 Result<arrow::compute::Expression> ConvertWithoutFileSchema(
-    const std::shared_ptr<Predicate>& predicate, uint32_t node_count_limit) {
-    return PredicateConverter::Convert(predicate, node_count_limit, /*file_schema=*/nullptr,
-                                       arrow::default_memory_pool());
+    const std::shared_ptr<Predicate>& predicate, uint32_t predicate_node_count_limit) {
+    return PredicateConverter::Convert(predicate, predicate_node_count_limit,
+                                       /*file_schema=*/nullptr, arrow::default_memory_pool());
 }
 
 }  // namespace
