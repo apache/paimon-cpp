@@ -192,7 +192,8 @@ class AbstractSplitRead : public SplitRead {
         const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
         const std::optional<std::vector<Range>>& row_ranges,
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
-        const RoaringBitmap32* exact_selection) const;
+        const RoaringBitmap32* exact_selection,
+        std::shared_ptr<BlobReadContext> blob_context = nullptr) const;
 
     /// The returned field ID set contains MAP fields handled by shredding read plans. It tells
     /// FieldMappingReader to skip its generic selected-key filtering because the plans have already

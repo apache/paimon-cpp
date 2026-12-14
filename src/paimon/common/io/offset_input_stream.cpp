@@ -19,13 +19,33 @@
 
 #include "paimon/common/io/offset_input_stream.h"
 
+#include <limits>
 #include <utility>
 
 #include "fmt/format.h"
+#include "paimon/common/io/cache_input_stream.h"
 #include "paimon/common/utils/math.h"
+#include "paimon/io/buffered_input_stream.h"
 #include "paimon/macros.h"
 
 namespace paimon {
+Result<int64_t> OffsetInputStream::GetFileOffset(const InputStream& stream) {
+    if (const auto* slice = dynamic_cast<const OffsetInputStream*>(&stream)) {
+        PAIMON_ASSIGN_OR_RAISE(int64_t base, GetFileOffset(*slice->wrapped_));
+        if (base > std::numeric_limits<int64_t>::max() - slice->offset_) {
+            return Status::Invalid("file slice offset overflows int64");
+        }
+        return base + slice->offset_;
+    }
+    if (const auto* cached = dynamic_cast<const CacheInputStream*>(&stream)) {
+        return GetFileOffset(*cached->input_stream_);
+    }
+    if (const auto* buffered = dynamic_cast<const BufferedInputStream*>(&stream)) {
+        return GetFileOffset(*buffered->in_);
+    }
+    return 0;
+}
+
 Result<std::unique_ptr<OffsetInputStream>> OffsetInputStream::Create(
     const std::shared_ptr<InputStream>& wrapped, int64_t length, int64_t offset) {
     if (PAIMON_UNLIKELY(wrapped == nullptr)) {

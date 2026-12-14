@@ -34,12 +34,30 @@ class PAIMON_EXPORT DeltaVarintCompressor {
     static std::vector<char> Compress(const std::vector<int64_t>& data);
     // Decompresses a byte array back to the original long array
     static Result<std::vector<int64_t>> Decompress(const std::vector<char>& bytes);
+    static Result<std::vector<int64_t>> Decompress(const char* data, size_t size);
+
+    template <typename Allocator>
+    static Status DecompressInto(const char* data, size_t size,
+                                 std::vector<int64_t, Allocator>* values) {
+        if (values == nullptr || (size > 0 && data == nullptr)) {
+            return Status::Invalid("Invalid delta varint input or output pointer.");
+        }
+        values->clear();
+        values->reserve(size);
+        uint64_t value = 0;
+        for (size_t pos = 0; pos < size;) {
+            PAIMON_ASSIGN_OR_RAISE(int64_t delta, DecodeVarint(data, size, &pos));
+            value += static_cast<uint64_t>(delta);
+            values->push_back(static_cast<int64_t>(value));
+        }
+        return Status::OK();
+    }
 
  private:
     // Encodes a long value using ZigZag and Varints
     static void EncodeVarint(int64_t value, std::vector<char>* out);
     // Decodes a Varints-encoded value and reverses ZigZag transformation
-    static Result<int64_t> DecodeVarint(const std::vector<char>& in, size_t* pos);
+    static Result<int64_t> DecodeVarint(const char* data, size_t size, size_t* pos);
 
     inline static uint64_t ZigZag(int64_t value) {
         return ((static_cast<uint64_t>(value) << 1) ^ (value >> 63));

@@ -313,7 +313,7 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const std::optional<std::vector<Range>>& row_ranges,
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         const DeletionVector::Factory& group_dv_factory,
-        const std::optional<GroupDeletionVector>& group_dv) const;
+        const std::optional<GroupDeletionVector>& group_dv, bool placeholder_only = false) const;
 
     /// Set only on a per-group reader after SelectByFileIndex has evaluated its indexes.
     /// Lazy child readers inherit it so no sidecar is reopened during reader construction.

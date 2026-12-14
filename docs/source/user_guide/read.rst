@@ -331,6 +331,30 @@ Implementation Guidance
 - Do not assume identical overflow semantics across C++ and Java; tests should validate acceptable ranges and nullability.
 - For timestamp handling, consider precision/range constraints in C++ when interoperating with Java-produced data splits.
 
+Reading Video Columns
+---------------------
+
+For scalar BLOB columns configured with ``video-frame-field``, Paimon C++ reads
+``.video`` files using Java's ``moov``-based v1 layout (29-byte footer).
+The estimated peak memory for indexes is limited to 64 MiB.
+
+Reimport older ``.video`` files with a Java reader for the original layout and a
+current Java writer. Regenerate stored frame descriptors and verify row counts,
+frame ordinals and row alignment before switching to the new files.
+
+Non-null rows return frame descriptors even with ``blob-as-descriptor=false``.
+Use ``VideoFrameDescriptor::Deserialize()`` for the frame index and MP4 moov range.
+Open the encoded video with ``Blob::FromPath()`` using the URI, offset and length
+from ``Payload()``.
+
+In a single-file ``.video`` delta, reading a placeholder as a video value or
+``_SEQUENCE_NUMBER`` returns ``Invalid``. Merged reads fall back to older layers
+and return NULL if no layer supplies a value.
+
+Use Java Paimon to write video columns. C++ rejects writes to
+``video-frame-field`` columns and rejects frame descriptors in ordinary BLOB
+writes.
+
 .. _data-evolution-deletion-vectors:
 
 Deletion Vectors on Data-Evolution Tables

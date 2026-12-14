@@ -39,7 +39,8 @@ class CompleteRowTrackingFieldsBatchReader : public FileBatchReader {
     CompleteRowTrackingFieldsBatchReader(
         std::unique_ptr<FileBatchReader>&& reader, const std::optional<int64_t>& first_row_id,
         int64_t snapshot_id, const std::optional<std::vector<std::string>>& file_field_names,
-        const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
+        const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+        std::shared_ptr<arrow::Field> required_field = nullptr);
 
     Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const override {
         return Status::Invalid(
@@ -93,5 +94,6 @@ class CompleteRowTrackingFieldsBatchReader : public FileBatchReader {
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::shared_ptr<arrow::Schema> read_schema_;
     std::unique_ptr<FileBatchReader> reader_;
+    std::shared_ptr<arrow::Field> required_field_;
 };
 }  // namespace paimon

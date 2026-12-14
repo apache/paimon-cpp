@@ -52,27 +52,12 @@ std::vector<char> DeltaVarintCompressor::Compress(const std::vector<int64_t>& da
 }
 
 Result<std::vector<int64_t>> DeltaVarintCompressor::Decompress(const std::vector<char>& bytes) {
-    if (bytes.empty()) {
-        return std::vector<int64_t>();
-    }
+    return Decompress(bytes.data(), bytes.size());
+}
 
-    // 1. Decode ZigZag + Varint → delta
-    std::vector<int64_t> deltas;
-    deltas.reserve(bytes.size());
-    size_t pos = 0;
-    while (pos < bytes.size()) {
-        PAIMON_ASSIGN_OR_RAISE(int64_t delta, DecodeVarint(bytes, &pos));
-        deltas.push_back(delta);
-    }
-
-    // 2. Delta decoding (use unsigned addition to avoid signed overflow UB)
-    std::vector<int64_t> result(deltas.size());
-    result[0] = deltas[0];
-    for (size_t i = 1; i < result.size(); i++) {
-        uint64_t reconstructed =
-            static_cast<uint64_t>(result[i - 1]) + static_cast<uint64_t>(deltas[i]);
-        result[i] = static_cast<int64_t>(reconstructed);
-    }
+Result<std::vector<int64_t>> DeltaVarintCompressor::Decompress(const char* data, size_t size) {
+    std::vector<int64_t> result;
+    PAIMON_RETURN_NOT_OK(DecompressInto(data, size, &result));
     return result;
 }
 
@@ -89,14 +74,17 @@ void DeltaVarintCompressor::EncodeVarint(int64_t value, std::vector<char>* out) 
     out->push_back(static_cast<char>(tmp));
 }
 
-Result<int64_t> DeltaVarintCompressor::DecodeVarint(const std::vector<char>& in, size_t* pos) {
+Result<int64_t> DeltaVarintCompressor::DecodeVarint(const char* data, size_t size, size_t* pos) {
     uint64_t result = 0;
     int32_t shift = 0;
     while (true) {
-        if (*pos >= in.size()) {
+        if (*pos >= size) {
             return Status::Invalid("Unexpected end of input");
         }
-        char byte = in[(*pos)++];
+        const auto byte = static_cast<uint8_t>(data[(*pos)++]);
+        if (shift == 63 && byte > 1) {
+            return Status::Invalid("Varint overflow");
+        }
         // Extract 7 bits
         result |= (static_cast<uint64_t>(byte & 0x7F) << shift);
         // MSB is 0, end of encoding
@@ -104,9 +92,6 @@ Result<int64_t> DeltaVarintCompressor::DecodeVarint(const std::vector<char>& in,
             break;
         }
         shift += 7;
-        if (shift > 63) {
-            return Status::Invalid("Varint overflow");
-        }
     }
     return UnZigZag(result);
 }

@@ -41,6 +41,8 @@ struct BlobBatchRequest {
 /// Access is confined to the thread reading that segment.
 struct BlobReadContext {
     std::optional<BlobBatchRequest> request;
+    // The hidden BLOB column only distinguishes placeholders from resolved rows.
+    bool placeholder_only = false;
 };
 
 /// Internal builder hook used before the format reader is wrapped. Only the blob builder

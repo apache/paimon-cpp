@@ -20,9 +20,11 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -93,7 +95,10 @@ class PAIMON_EXPORT BlobUtils {
     /// BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, DATE, DECIMAL, CHAR/VARCHAR and BINARY/VARBINARY.
     static bool IsSupportedMapBlobKeyType(const arrow::DataType& key_type);
     static bool IsBlobMetadata(const std::shared_ptr<const arrow::KeyValueMetadata>& metadata);
+
+    static bool IsVideoFile(const std::string& file_name);
     static bool IsBlobFile(const std::string& file_name);
+    static Result<bool> IsBlobReference(std::string_view bytes);
 
     static std::shared_ptr<arrow::Field> ToArrowField(
         const std::string& field_name, bool nullable = false,

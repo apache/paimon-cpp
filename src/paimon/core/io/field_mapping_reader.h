@@ -55,6 +55,9 @@ class FieldMappingReader : public FileBatchReader {
         std::set<int32_t>&& skip_map_selected_keys_filter_field_ids,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
+    static Result<std::shared_ptr<arrow::Scalar>> ReadPartitionScalar(
+        const BinaryRow& partition, int32_t index, const std::shared_ptr<arrow::DataType>& type);
+
     Result<ReadBatch> NextBatch() override {
         return Status::Invalid(
             "paimon inner reader FieldMappingReader should use NextBatchWithBitmap");

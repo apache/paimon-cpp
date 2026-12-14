@@ -38,6 +38,7 @@
 #include "paimon/common/utils/stream_utils.h"
 #include "paimon/data/blob.h"
 #include "paimon/data/blob_descriptor.h"
+#include "paimon/data/video_frame_descriptor.h"
 #include "paimon/format/blob/blob_file_batch_reader.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/testing/utils/read_result_collector.h"
@@ -712,6 +713,37 @@ TEST_P(BlobFormatWriterTest, TestAddBatchWithNullValues) {
     ASSERT_NOK_WITH_MSG(writer2->AddBatch(null_c_array.get()),
                         "BlobFormatWriter does not support struct-level null.");
     ArrowArrayRelease(null_c_array.get());
+}
+
+TEST_F(BlobFormatWriterWriteNullTest, TestRejectVideoFrameDescriptor) {
+    const std::string path = dir_->Str() + "/payload.mp4";
+    ASSERT_OK(file_system_->WriteFile(path, "encoded", true));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VideoFrameDescriptor> frame,
+                         VideoFrameDescriptor::Create(path, 0, 7, 42, 0, 0));
+    auto bytes = frame->Serialize(pool_);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> array,
+                         MakeBlobArrayFromBytes(std::string(bytes->data(), bytes->size())));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<BlobFormatWriter> writer,
+        BlobFormatWriter::Create(output_stream_, struct_type_, /*write_null_on_missing_file=*/true,
+                                 /*write_null_on_fetch_failure=*/true, file_system_, pool_));
+    ASSERT_NOK_WITH_MSG(AddBatchOnce(writer, array),
+                        "video frame descriptors cannot be written to .blob files");
+}
+
+TEST_F(BlobFormatWriterWriteNullTest, WritesRawBytesWithOnlyVideoHeader) {
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<BlobFormatWriter> writer, CreateDefaultWriter());
+    const std::vector<std::string> headers = {"xMRFOEDIV", "\x01MRFOEDIV"};
+    for (const auto& bytes : headers) {
+        ASSERT_OK_AND_ASSIGN(auto array, MakeBlobArrayFromBytes(bytes));
+        ASSERT_OK(AddBatchOnce(writer, array));
+    }
+    ASSERT_OK(writer->Finish());
+    ASSERT_OK_AND_ASSIGN(auto rows, ReadBackAsData());
+    auto values = checked_pointer_cast<arrow::LargeBinaryArray>(rows->field(0));
+    ASSERT_EQ(values->length(), 2);
+    ASSERT_EQ(values->GetView(0), headers[0]);
+    ASSERT_EQ(values->GetView(1), headers[1]);
 }
 
 TEST_F(BlobFormatWriterWriteNullTest, TestWriteNullOnMissingFile) {

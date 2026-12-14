@@ -59,7 +59,8 @@ class DataEvolutionFileReader : public BatchReader {
         std::vector<std::unique_ptr<BatchReader>>&& readers,
         const std::shared_ptr<arrow::Schema>& read_schema, int32_t read_batch_size,
         const std::vector<int32_t>& reader_offsets, const std::vector<int32_t>& field_offsets,
-        const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
+        const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+        std::vector<std::pair<int32_t, int32_t>> sequence_columns = {});
 
     Result<ReadBatch> NextBatch() override {
         return Status::Invalid(
@@ -87,6 +88,8 @@ class DataEvolutionFileReader : public BatchReader {
           cached_array_vec_(readers_.size()),
           reader_eof_(readers_.size(), false),
           non_exist_array_vec_(read_schema->num_fields(), nullptr) {}
+
+    std::vector<std::pair<int32_t, int32_t>> sequence_columns_;
 
     int64_t CalculateCachedArrayLength(size_t reader_idx) const;
 
