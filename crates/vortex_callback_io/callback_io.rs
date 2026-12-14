@@ -82,8 +82,6 @@ use crate::vx_array;
 use crate::vx_array_ref;
 use crate::vx_partition;
 use crate::vx_partition_into_array_stream;
-use crate::vx_runtime_set_worker_threads;
-use crate::vx_runtime_worker_count;
 use crate::vx_session;
 use crate::vx_session_ref;
 
@@ -551,12 +549,12 @@ impl<I: Iterator> Drop for PrefetchedBatches<I> {
 }
 
 fn ensure_runtime_workers(requested: usize) {
-    // The shared FFI pool holds the current maximum. Serialize the check and resize so
-    // concurrent requests cannot apply a smaller request after a larger one.
+    // Serialize the check and resize so concurrent requests cannot shrink the shared pool.
     static RESIZE: Mutex<()> = Mutex::new(());
     let _guard = RESIZE.lock().unwrap_or_else(|err| err.into_inner());
-    if requested > vx_runtime_worker_count() {
-        vx_runtime_set_worker_threads(requested);
+    if requested > crate::POOL.worker_count() {
+        // Call Rust directly so the enclosing try_or can catch a worker spawn panic.
+        crate::POOL.set_workers(requested);
     }
 }
 
@@ -694,7 +692,6 @@ mod tests {
     use std::fs::File;
     use std::os::unix::fs::FileExt;
     use std::ptr;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;

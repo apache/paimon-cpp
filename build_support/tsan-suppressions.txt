@@ -19,7 +19,7 @@
 race:liblumina.so
 race:libjindosdk_c.so.6
 
-# TODO: CI builds are already slow. Once the pipeline is faster, enable TSan instrumentation
+# TODO(jinli.zjw): CI builds are already slow. Once the pipeline is faster, enable TSan instrumentation
 # for Vortex's Rust code in CI and remove the Vortex suppressions below.
 # Vortex links an un-instrumented Rust staticlib. The handoff between its blocking-pool threads
 # (which invoke the paimon read/write callbacks) and the calling thread happens inside Rust, so
@@ -44,12 +44,21 @@ race:vortex_session
 race:arrow_buffer
 race:bytes::bytes::Bytes
 race:alloc::string::String
+# Rust v0 encodes the same paths with length-prefixed names when demangle=0.
+race:_R*5bytes5bytes5Bytes
+race:_R*5alloc6string6String
 
 # Vortex 0.96 schedules timers and tasks on shared Rust workers. Match both mangled and
 # demangled Rust symbols for the timer queue and executor wakeups.
 race:async_io*Reactor*process_timer
 race:async_executor*Ticker*wake
 race:concurrent_queue*ConcurrentQueue*Runnable
+
+# Rust synchronization is invisible to TSan when only C++ is instrumented. Some
+# stacks end at Vec growth. Match the instantiating crate in the raw Rust symbol
+# so other users of RawVecInner::finish_grow remain visible.
+race:RawVecInner*finish_grow*async_executor
+race:RawVecInner*finish_grow*crossbeam_utils
 
 # Compression workers read Arrow buffers and release compression and predicate state
 # handed to them through the Rust executor.

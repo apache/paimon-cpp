@@ -19,9 +19,13 @@
 
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
 
 #include "paimon/common/utils/arrow/mem_utils.h"
+#include "paimon/common/utils/options_utils.h"
 #include "paimon/format/reader_builder.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_file_batch_reader.h"
@@ -31,14 +35,9 @@ namespace paimon::vortex {
 
 class VortexReaderBuilder : public ReaderBuilder {
  public:
-    explicit VortexReaderBuilder(int32_t batch_size,
-                                 const VortexPredicateOptions& predicate_options,
-                                 const VortexIoCoalesceOptions& coalesce_options,
-                                 uint32_t worker_threads)
-        : batch_size_(batch_size),
-          predicate_options_(predicate_options),
-          coalesce_options_(coalesce_options),
-          worker_threads_(worker_threads),
+    VortexReaderBuilder(const std::map<std::string, std::string>& options, int32_t batch_size)
+        : options_(options),
+          batch_size_(batch_size),
           pool_(GetDefaultPool()),
           arrow_pool_(GetArrowPool(pool_)) {}
 
@@ -57,15 +56,29 @@ class VortexReaderBuilder : public ReaderBuilder {
         if (pool_ == nullptr) {
             return Status::Invalid("Vortex reader memory pool is nullptr");
         }
-        return VortexFileBatchReader::Create(input, batch_size_, predicate_options_,
-                                             coalesce_options_, worker_threads_, arrow_pool_);
+        VortexPredicateOptions predicate_options;
+        PAIMON_ASSIGN_OR_RAISE(
+            predicate_options.max_in_values,
+            OptionsUtils::GetValueFromMap<uint32_t>(options_, kVortexReadInPushdownMaxValues,
+                                                    kDefaultVortexReadInPushdownMaxValues));
+        VortexIoCoalesceOptions coalesce_options;
+        PAIMON_ASSIGN_OR_RAISE(coalesce_options.max_gap, OptionsUtils::GetValueFromMap<uint64_t>(
+                                                             options_, kVortexReadIoCoalesceMaxGap,
+                                                             kDefaultVortexReadIoCoalesceMaxGap));
+        PAIMON_ASSIGN_OR_RAISE(
+            coalesce_options.max_size,
+            OptionsUtils::GetValueFromMap<uint64_t>(options_, kVortexReadIoCoalesceMaxSize,
+                                                    kDefaultVortexReadIoCoalesceMaxSize));
+        PAIMON_ASSIGN_OR_RAISE(uint32_t worker_threads,
+                               OptionsUtils::GetValueFromMap<uint32_t>(
+                                   options_, kVortexWorkerThreads, kDefaultVortexWorkerThreads));
+        return VortexFileBatchReader::Create(input, batch_size_, predicate_options,
+                                             coalesce_options, worker_threads, arrow_pool_);
     }
 
  private:
+    std::map<std::string, std::string> options_;
     int32_t batch_size_;
-    VortexPredicateOptions predicate_options_;
-    VortexIoCoalesceOptions coalesce_options_;
-    uint32_t worker_threads_;
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
 };
