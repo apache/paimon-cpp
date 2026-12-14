@@ -20,11 +20,13 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "paimon/predicate/predicate.h"
 #include "paimon/reader/batch_reader.h"
+#include "paimon/utils/range.h"
 #include "paimon/utils/roaring_bitmap32.h"
 namespace paimon {
 /// The batch reader for a single file supports returning the line number of the last batch read for
@@ -50,7 +52,8 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
     using BatchReader::NextBatchWithBitmap;
 
     /// Get the file-level row ID for a given batch-relative row index
-    /// in the previously read batch.
+    /// in the previously read batch. Bitmap filtering and prefetch range lookup rely on these
+    /// IDs increasing strictly within a batch. Filtering can leave gaps between IDs.
     ///
     /// @param batch_row_id  Zero-based index within the current batch.
     /// @return The corresponding file-level row ID, or Status::Invalid
@@ -83,6 +86,26 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
     /// @warning Whatever it starts, the call itself is not thread-safe: make it from the same
     /// thread that reads this reader, and not concurrently with any other call on it.
     virtual void Warmup() {}
+};
+
+/// Optional statistics filtering interface for an open file reader.
+class PAIMON_EXPORT RowGroupFilter {
+ public:
+    virtual ~RowGroupFilter();
+
+    /// Uses metadata to find sorted, disjoint, inclusive file-local candidate ranges without
+    /// configuring the reader or reading column data. The predicate uses physical column names.
+    /// The expected row count comes from the file manifest. An empty vector means no rows can
+    /// match, and nullopt means no narrower selection is available. The caller must still
+    /// evaluate the predicate on candidate rows.
+    virtual Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
+        int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const = 0;
+
+    /// Records metadata I/O for an open reader discarded before scanning rows. Prefetch wrappers
+    /// count row groups once and may supply the bytes read through a shared cache.
+    virtual std::shared_ptr<Metrics> GetSkippedReaderMetrics(
+        bool count_row_groups = true,
+        std::optional<uint64_t> storage_read_bytes = std::nullopt) const = 0;
 };
 
 }  // namespace paimon

@@ -280,9 +280,12 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateSelectedFil
     PAIMON_ASSIGN_OR_RAISE(std::string format, file_->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
                            split_read_.PrepareReaderBuilder(format, extra_format_options_));
-    return split_read_.CreateFieldMappingReader(path_factory_->ToPath(file_), file_, partition_,
-                                                std::move(builder), field_mapping_builder, nullptr,
-                                                std::nullopt, path_factory_, &selection);
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
+                           split_read_.CreateFileBatchReader(format, path_factory_->ToPath(file_),
+                                                             file_->file_size, std::move(builder)));
+    return split_read_.CreateFieldMappingReader(std::move(file_reader), file_, partition_,
+                                                field_mapping_builder, nullptr, std::nullopt,
+                                                path_factory_, &selection);
 }
 
 Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(

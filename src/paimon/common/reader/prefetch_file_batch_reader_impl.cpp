@@ -39,6 +39,7 @@
 #include "paimon/format/reader_builder.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/reader/file_batch_reader.h"
 
 namespace arrow {
 class Schema;
@@ -63,6 +64,9 @@ struct PrefetchMetricsState {
 };
 
 struct PrefetchIoMetricsState {
+    explicit PrefetchIoMetricsState(bool collect_details) : collect_details(collect_details) {}
+
+    const bool collect_details;
     std::atomic<uint64_t> read_requests{0};
     std::atomic<uint64_t> read_requested_bytes{0};
     std::atomic<uint64_t> read_physical_bytes{0};
@@ -105,10 +109,6 @@ void RecordLatency(uint64_t latency_us, std::atomic<uint64_t>* count,
 
 class MetricsInputStream : public InputStream {
  public:
-    MetricsInputStream(const std::shared_ptr<InputStream>& stream,
-                       const std::shared_ptr<PrefetchIoMetricsState>& metrics)
-        : stream_(stream), metrics_(metrics) {}
-
     MetricsInputStream(std::unique_ptr<InputStream>&& stream,
                        const std::shared_ptr<PrefetchIoMetricsState>& metrics)
         : stream_(std::move(stream)), metrics_(metrics) {}
@@ -131,25 +131,29 @@ class MetricsInputStream : public InputStream {
 
     void ReadAsync(char* buffer, int64_t size, int64_t offset,
                    std::function<void(Status)>&& callback) override {
-        metrics_->async_requests.fetch_add(1, kMetricsMemoryOrder);
-        metrics_->async_requested_bytes.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, size)),
-                                                  kMetricsMemoryOrder);
-        metrics_->async_pending.fetch_add(1, kMetricsMemoryOrder);
-        std::shared_ptr<PrefetchIoMetricsState> metrics = metrics_;
-        const auto start = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point start;
+        if (metrics_->collect_details) {
+            start = std::chrono::steady_clock::now();
+            metrics_->async_requests.fetch_add(1, kMetricsMemoryOrder);
+            metrics_->async_requested_bytes.fetch_add(
+                static_cast<uint64_t>(std::max<int64_t>(0, size)), kMetricsMemoryOrder);
+            metrics_->async_pending.fetch_add(1, kMetricsMemoryOrder);
+        }
         stream_->ReadAsync(
             buffer, size, offset,
-            [metrics, size, start, callback = std::move(callback)](Status status) mutable {
-                metrics->async_pending.fetch_sub(1, kMetricsMemoryOrder);
+            [metrics = metrics_, size, start,
+             callback = std::move(callback)](Status status) mutable {
                 if (status.ok()) {
-                    metrics->async_completed.fetch_add(1, kMetricsMemoryOrder);
                     metrics->async_physical_bytes.fetch_add(
                         static_cast<uint64_t>(std::max<int64_t>(0, size)), kMetricsMemoryOrder);
-                } else {
-                    metrics->async_failed.fetch_add(1, kMetricsMemoryOrder);
                 }
-                RecordLatency(ElapsedMicros(start), &metrics->async_latency_count,
-                              &metrics->async_latency_sum_us);
+                if (metrics->collect_details) {
+                    metrics->async_pending.fetch_sub(1, kMetricsMemoryOrder);
+                    (status.ok() ? metrics->async_completed : metrics->async_failed)
+                        .fetch_add(1, kMetricsMemoryOrder);
+                    RecordLatency(ElapsedMicros(start), &metrics->async_latency_count,
+                                  &metrics->async_latency_sum_us);
+                }
                 callback(status);
             });
     }
@@ -169,23 +173,28 @@ class MetricsInputStream : public InputStream {
  private:
     template <typename ReadFunction>
     Result<int64_t> RecordRead(ReadFunction&& read, int64_t size) {
-        metrics_->read_requests.fetch_add(1, kMetricsMemoryOrder);
-        metrics_->read_requested_bytes.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, size)),
-                                                 kMetricsMemoryOrder);
-        const auto start = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point start;
+        if (metrics_->collect_details) {
+            start = std::chrono::steady_clock::now();
+            metrics_->read_requests.fetch_add(1, kMetricsMemoryOrder);
+            metrics_->read_requested_bytes.fetch_add(
+                static_cast<uint64_t>(std::max<int64_t>(0, size)), kMetricsMemoryOrder);
+        }
         Result<int64_t> result = read();
         if (result.ok()) {
             metrics_->read_physical_bytes.fetch_add(
                 static_cast<uint64_t>(std::max<int64_t>(0, result.value())), kMetricsMemoryOrder);
-        } else {
+        } else if (metrics_->collect_details) {
             metrics_->read_failed.fetch_add(1, kMetricsMemoryOrder);
         }
-        RecordLatency(ElapsedMicros(start), &metrics_->read_latency_count,
-                      &metrics_->read_latency_sum_us);
+        if (metrics_->collect_details) {
+            RecordLatency(ElapsedMicros(start), &metrics_->read_latency_count,
+                          &metrics_->read_latency_sum_us);
+        }
         return result;
     }
 
-    std::shared_ptr<InputStream> stream_;
+    std::unique_ptr<InputStream> stream_;
     std::shared_ptr<PrefetchIoMetricsState> metrics_;
 };
 
@@ -231,8 +240,9 @@ Result<std::unique_ptr<PrefetchFileBatchReaderImpl>> PrefetchFileBatchReaderImpl
     }
 
     std::shared_ptr<PrefetchIoMetricsState> io_metrics;
-    if (enable_io_metrics) {
-        io_metrics = std::make_shared<PrefetchIoMetricsState>();
+    // Cached reads need the completed physical byte counts even when detailed I/O metrics are off.
+    if (enable_io_metrics || read_ahead_cache_enabled) {
+        io_metrics = std::make_shared<PrefetchIoMetricsState>(enable_io_metrics);
     }
     // Opening a file mostly waits on remote I/O, so the streams are all opened concurrently
     // instead of opening the cache's stream first and paying its round trip before the readers'
@@ -271,10 +281,8 @@ Result<std::unique_ptr<PrefetchFileBatchReaderImpl>> PrefetchFileBatchReaderImpl
     size_t next_stream = 0;
     std::shared_ptr<ReadAheadCache> cache;
     if (read_ahead_cache_enabled) {
-        std::shared_ptr<InputStream> input_stream = std::move(streams[next_stream++]);
-        if (io_metrics) {
-            input_stream = std::make_shared<MetricsInputStream>(input_stream, io_metrics);
-        }
+        auto input_stream =
+            std::make_shared<MetricsInputStream>(std::move(streams[next_stream++]), io_metrics);
         // The file size lets the cache align its blocks to the end of the file,
         // where the metadata the readers read before any range is registered
         // lives. A zero size means unknown and disables the block cache.
@@ -961,7 +969,38 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetReaderMetrics() const {
         result->Merge(readers_[0]->GetReaderMetrics());
     }
 
-    auto set_prefetch_counter = [&result](const char* name, const std::atomic<uint64_t>& value) {
+    CollectPrefetchMetrics(result.get());
+    return result;
+}
+
+std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetSkippedReaderMetrics(
+    bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const {
+    const auto* first_filter = dynamic_cast<const RowGroupFilter*>(GetFirstReader());
+    if (first_filter == nullptr) {
+        return GetReaderMetrics();
+    }
+
+    auto result = std::make_shared<MetricsImpl>();
+    CollectPrefetchMetrics(result.get());
+    if (!storage_read_bytes && cache_) {
+        storage_read_bytes = io_metrics_->read_physical_bytes.load(kMetricsMemoryOrder) +
+                             io_metrics_->async_physical_bytes.load(kMetricsMemoryOrder);
+    }
+    if (storage_read_bytes) {
+        result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups, storage_read_bytes));
+    } else {
+        result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups));
+        for (size_t i = 1; i < readers_.size(); ++i) {
+            if (const auto* filter = dynamic_cast<const RowGroupFilter*>(readers_[i].get())) {
+                result->Merge(filter->GetSkippedReaderMetrics(/*count_row_groups=*/false));
+            }
+        }
+    }
+    return result;
+}
+
+void PrefetchFileBatchReaderImpl::CollectPrefetchMetrics(Metrics* result) const {
+    auto set_prefetch_counter = [result](const char* name, const std::atomic<uint64_t>& value) {
         result->SetCounter(name, value.load(kMetricsMemoryOrder));
     };
     set_prefetch_counter(PrefetchMetrics::READ_RANGES_TOTAL, prefetch_metrics_->read_ranges_total);
@@ -995,10 +1034,10 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetReaderMetrics() const {
         result->Merge(cache_metrics);
     }
 
-    if (!io_metrics_) {
-        return result;
+    if (!io_metrics_ || !io_metrics_->collect_details) {
+        return;
     }
-    auto set_io_counter = [&result](const char* name, const std::atomic<uint64_t>& value) {
+    auto set_io_counter = [result](const char* name, const std::atomic<uint64_t>& value) {
         result->SetCounter(name, value.load(kMetricsMemoryOrder));
     };
     set_io_counter(PrefetchIoMetrics::READ_REQUESTS, io_metrics_->read_requests);
@@ -1016,7 +1055,6 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetReaderMetrics() const {
     set_io_counter(PrefetchIoMetrics::ASYNC_LATENCY_SUM_US, io_metrics_->async_latency_sum_us);
     result->SetGauge(PrefetchIoMetrics::ASYNC_PENDING,
                      static_cast<double>(io_metrics_->async_pending.load(kMetricsMemoryOrder)));
-    return result;
 }
 
 Result<std::unique_ptr<::ArrowSchema>> PrefetchFileBatchReaderImpl::GetFileSchema() const {

@@ -20,7 +20,9 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,25 +55,25 @@ class FileSystem;
 namespace paimon::test {
 namespace {
 
-class OffsetFileBatchReader : public MockFileBatchReader {
+class MappedFileBatchReader : public MockFileBatchReader {
  public:
-    OffsetFileBatchReader(const std::shared_ptr<arrow::Array>& data, uint64_t offset)
-        : MockFileBatchReader(data, data->type(), /*read_batch_size=*/2), offset_(offset) {
+    MappedFileBatchReader(const std::shared_ptr<arrow::Array>& data, std::vector<uint64_t> row_ids,
+                          int32_t batch_size)
+        : MockFileBatchReader(data, data->type(), batch_size), row_ids_(std::move(row_ids)) {
         EnableRandomizeBatchSize(false);
     }
 
     Result<uint64_t> GetPreviousBatchFileRowId(uint64_t batch_row_id) const override {
         PAIMON_ASSIGN_OR_RAISE(uint64_t row_id,
                                MockFileBatchReader::GetPreviousBatchFileRowId(batch_row_id));
-        return offset_ + row_id;
+        ++row_id_lookups;
+        return row_ids_.at(row_id);
     }
 
-    Result<uint64_t> GetNumberOfRows() const override {
-        return offset_ + static_cast<uint64_t>(data_->length());
-    }
+    mutable int32_t row_id_lookups = 0;
 
  private:
-    uint64_t offset_;
+    std::vector<uint64_t> row_ids_;
 };
 
 }  // namespace
@@ -261,8 +263,9 @@ TEST(ApplyBitmapIndexBatchReaderBoundaryTest, FiltersAtBitmapRowIdLimit) {
     const uint64_t max_row_id = RoaringBitmap32::MAX_VALUE;
     for (uint64_t offset : {max_row_id - 1, max_row_id + 1}) {
         SCOPED_TRACE(offset);
+        std::vector<uint64_t> row_ids = {offset, offset + 1, offset + 2, offset + 3};
         auto reader = std::make_unique<ApplyBitmapIndexBatchReader>(
-            std::make_unique<OffsetFileBatchReader>(data, offset),
+            std::make_unique<MappedFileBatchReader>(data, std::move(row_ids), /*batch_size=*/2),
             RoaringBitmap32::From({RoaringBitmap32::MAX_VALUE - 1, RoaringBitmap32::MAX_VALUE}));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
                              ReadResultCollector::CollectResult(std::move(reader)));
@@ -274,6 +277,36 @@ TEST(ApplyBitmapIndexBatchReaderBoundaryTest, FiltersAtBitmapRowIdLimit) {
                 << result->ToString();
         }
     }
+}
+
+TEST(ApplyBitmapIndexBatchReaderBoundaryTest, ChecksFullCoverageOfPhysicalRowIds) {
+    auto type = arrow::struct_({arrow::field("f1", arrow::int32())});
+    auto data =
+        arrow::ipc::internal::json::ArrayFromJSON(type, "[[10], [11], [12], [13]]").ValueOrDie();
+    auto check = [&](const std::vector<uint64_t>& physical_ids, RoaringBitmap32 selection,
+                     const std::vector<int32_t>& expected,
+                     std::optional<int32_t> max_lookups = std::nullopt) {
+        auto mapped_reader =
+            std::make_unique<MappedFileBatchReader>(data, physical_ids, /*batch_size=*/4);
+        auto* mapped = mapped_reader.get();
+        ApplyBitmapIndexBatchReader reader(std::move(mapped_reader), std::move(selection));
+        ASSERT_OK_AND_ASSIGN(auto batch, reader.NextBatchWithBitmap());
+        ASSERT_FALSE(BatchReader::IsEofBatch(batch));
+        ASSERT_EQ(RoaringBitmap32::From(expected), batch.second);
+        if (max_lookups) {
+            ASSERT_LE(mapped->row_id_lookups, *max_lookups);
+        }
+        ReaderUtils::ReleaseReadBatch(std::move(batch.first));
+    };
+
+    RoaringBitmap32 full;
+    full.AddRange(10, 17);
+    check({10, 11, 12, 13}, full, {0, 1, 2, 3}, 2);
+    check({10, 12, 14, 16}, full, {0, 1, 2, 3}, 2);
+    // Both endpoints and the first four positions are selected, but row 14 is missing.
+    check({10, 12, 14, 16}, RoaringBitmap32::From({10, 11, 12, 13, 16}), {0, 1, 3});
+    check({10, 12, 14, 16}, RoaringBitmap32::From({10, 16}), {0, 3}, 4);
+    check({10, 11, 12, std::numeric_limits<uint64_t>::max()}, full, {0, 1, 2});
 }
 
 INSTANTIATE_TEST_SUITE_P(EnablePrefetch, ApplyBitmapIndexBatchReaderTest,

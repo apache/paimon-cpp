@@ -110,6 +110,19 @@ class ApplyBitmapIndexBatchReader : public FileBatchReader {
         if (first_file_row_id > static_cast<uint64_t>(RoaringBitmap32::MAX_VALUE)) {
             return result;
         }
+        // Physical row IDs increase within a batch but may have gaps after page filtering.
+        // Check the shortest possible span first so sparse selections need no extra row lookup.
+        const uint64_t contiguous_end = first_file_row_id + static_cast<uint64_t>(batch_size);
+        if (batch_size > 1 && bitmap_.ContainsRange(first_file_row_id, contiguous_end)) {
+            PAIMON_ASSIGN_OR_RAISE(uint64_t last_file_row_id,
+                                   reader_->GetPreviousBatchFileRowId(batch_size - 1));
+            if (last_file_row_id <= static_cast<uint64_t>(RoaringBitmap32::MAX_VALUE) &&
+                bitmap_.ContainsRange(contiguous_end, last_file_row_id + 1)) {
+                result.AddRange(0, batch_size);
+                return result;
+            }
+        }
+
         // Avoid rescanning bitmap entries before this batch while retaining a single linear
         // iterator for all rows in the batch.
         auto bitmap_iter = bitmap_.EqualOrLarger(static_cast<int32_t>(first_file_row_id));
