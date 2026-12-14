@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -422,6 +423,45 @@ TEST_F(ColumnIndexFilterTest, InWithNullKeepsPagesWithPossibleNulls) {
         ranges, ColumnIndexFilter::CalculateRowRanges(predicate, page_reader, column_name_to_index_,
                                                       parquet_reader_->metadata()->schema(), 100));
     ASSERT_EQ(ranges.RowCount(), 100);
+}
+
+TEST_F(ColumnIndexFilterTest, InWithNaNKeepsPagesWithFiniteBounds) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    arrow::FloatBuilder floats;
+    arrow::DoubleBuilder doubles;
+    ASSERT_TRUE(floats.AppendValues({1.0f, nan}).ok());
+    ASSERT_TRUE(doubles.AppendValues({1.0, static_cast<double>(nan)}).ok());
+    auto data = arrow::StructArray::Make(
+                    {floats.Finish().ValueOrDie(), doubles.Finish().ValueOrDie()},
+                    {arrow::field("f", arrow::float32()), arrow::field("d", arrow::float64())})
+                    .ValueOrDie();
+    auto path = dir_->Str() + "/nan.parquet";
+    WriteTestFile(path, data, /*write_batch_size=*/2, /*max_row_group_length=*/2);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> in, fs_->Open(path));
+    ASSERT_OK_AND_ASSIGN(int64_t length, in->Length());
+    auto reader = ::parquet::ParquetFileReader::Open(
+        std::make_shared<ArrowInputStreamAdapter>(in, length, arrow_pool_));
+    auto page_index = reader->GetPageIndexReader();
+    ASSERT_TRUE(page_index);
+    auto pages = page_index->RowGroup(0);
+    ASSERT_TRUE(pages);
+    const std::map<std::string, int32_t> columns = {{"f", 0}, {"d", 1}};
+    for (const auto& [name, index] : columns) {
+        const FieldType type = index == 0 ? FieldType::FLOAT : FieldType::DOUBLE;
+        const Literal finite = index == 0 ? Literal(2.0f) : Literal(2.0);
+        const Literal nan_literal = index == 0 ? Literal(nan) : Literal(static_cast<double>(nan));
+        auto filter = [&](const std::vector<Literal>& literals) {
+            return ColumnIndexFilter::CalculateRowRanges(
+                PredicateBuilder::In(index, name, type, literals), pages, columns,
+                reader->metadata()->schema(), /*row_group_row_count=*/2);
+        };
+        ASSERT_OK_AND_ASSIGN(auto finite_only, filter({finite}));
+        ASSERT_TRUE(finite_only.IsEmpty());
+        ASSERT_OK_AND_ASSIGN(auto nan_only, filter({nan_literal}));
+        ASSERT_EQ(2, nan_only.RowCount());
+        ASSERT_OK_AND_ASSIGN(auto mixed, filter({finite, nan_literal}));
+        ASSERT_EQ(2, mixed.RowCount());
+    }
 }
 
 TEST_F(ColumnIndexFilterTest, NotInWithNullRejectsEveryPage) {

@@ -27,6 +27,7 @@
 #include "fmt/format.h"
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/data/decimal.h"
+#include "paimon/format/parquet/floating_point_predicate_utils.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/compound_predicate.h"
@@ -83,6 +84,13 @@ Result<RowRanges> ColumnIndexFilter::VisitLeafPredicate(
     }
     const auto& function = leaf_predicate->GetFunction();
     auto function_type = function.GetType();
+    const auto& literals = leaf_predicate->Literals();
+    FieldType field_type = leaf_predicate->GetFieldType();
+    // Page bounds can omit NaNs even when the page contains matching rows.
+    if (function_type == Function::Type::IN && FloatingPointPredicateUtils::IsType(field_type) &&
+        std::any_of(literals.begin(), literals.end(), FloatingPointPredicateUtils::IsNaN)) {
+        return RowRanges::CreateSingle(row_group_row_count);
+    }
 
     int32_t column_index = it->second;
     auto column_index_ptr = rg_page_index_reader->GetColumnIndex(column_index);
@@ -93,8 +101,6 @@ Result<RowRanges> ColumnIndexFilter::VisitLeafPredicate(
         return RowRanges::CreateSingle(row_group_row_count);
     }
 
-    const auto& literals = leaf_predicate->Literals();
-    FieldType field_type = leaf_predicate->GetFieldType();
     // The physical type decides how the encoded page statistics are laid out. It cannot
     // be inferred from the length of the encoded bounds: a DECIMAL stored as a 4-byte
     // FIXED_LEN_BYTE_ARRAY (precision 7-9) is indistinguishable from an INT32 one by

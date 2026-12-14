@@ -21,12 +21,16 @@
 #include <cstdint>
 #include <utility>
 
+#include "arrow/array/builder_decimal.h"
 #include "arrow/compute/api.h"
 #include "arrow/compute/expression.h"
 #include "arrow/scalar.h"
-#include "arrow/type_fwd.h"
+#include "arrow/type.h"
 #include "arrow/util/decimal.h"
 #include "fmt/format.h"
+#include "paimon/common/predicate/literal_converter.h"
+#include "paimon/common/utils/arrow/status_utils.h"
+#include "paimon/common/utils/checked_cast.h"
 #include "paimon/data/decimal.h"
 #include "paimon/defs.h"
 #include "paimon/format/parquet/floating_point_predicate_utils.h"
@@ -38,6 +42,60 @@
 
 namespace paimon::parquet {
 namespace {
+
+// The Java reader converts each literal to the column's decimal type with rounding disabled.
+// A null array means that this predicate cannot be pushed down for this file.
+Result<std::shared_ptr<arrow::Array>> MakeDecimalValueSet(const LeafPredicate& predicate,
+                                                          const arrow::Schema* schema,
+                                                          arrow::MemoryPool* pool) {
+    auto column = schema ? schema->GetFieldByName(predicate.FieldName()) : nullptr;
+    if (!column || column->type()->id() != arrow::Type::DECIMAL128) {
+        return std::shared_ptr<arrow::Array>();
+    }
+    const auto& type = checked_cast<const arrow::Decimal128Type&>(*column->type());
+    if (type.scale() < 0 || type.scale() > type.precision()) {
+        return std::shared_ptr<arrow::Array>();
+    }
+    arrow::Decimal128Builder builder(column->type(), pool);
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Reserve(predicate.Literals().size()));
+    for (const auto& literal : predicate.Literals()) {
+        auto value = literal.GetValue<Decimal>();
+        if (value.Scale() < 0 || value.Scale() > Decimal::MAX_PRECISION) {
+            return std::shared_ptr<arrow::Array>();
+        }
+        arrow::Decimal128 unscaled(value.HighBits(), value.LowBits());
+        const int32_t scale_up = type.scale() - value.Scale();
+        // Check before multiplication since a large scale increase can overflow 128 bits.
+        if (scale_up > 0 && unscaled != 0 &&
+            (scale_up >= type.precision() ||
+             !unscaled.FitsInPrecision(type.precision() - scale_up))) {
+            return std::shared_ptr<arrow::Array>();
+        }
+        auto normalized = unscaled.Rescale(value.Scale(), type.scale());
+        if (!normalized.ok() || !normalized->FitsInPrecision(type.precision())) {
+            return std::shared_ptr<arrow::Array>();
+        }
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Append(*normalized));
+    }
+    std::shared_ptr<arrow::Array> values;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Finish(&values));
+    return values;
+}
+
+bool FitsNodeLimit(const std::shared_ptr<Predicate>& predicate, uint32_t* remaining) {
+    if (*remaining == 0) {
+        return false;
+    }
+    --*remaining;
+    if (auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
+        for (const auto& child : compound->Children()) {
+            if (!FitsNodeLimit(child, remaining)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 Result<arrow::compute::Expression> ConvertFloatingPointComparison(
     const std::string& field_name, Function::Type function_type, const Literal& literal,
@@ -55,8 +113,8 @@ Result<arrow::compute::Expression> ConvertFloatingPointComparison(
             return arrow::compute::not_equal(std::move(field), arrow_literal);
         case Function::Type::GREATER_THAN:
             if (FloatingPointPredicateUtils::IsNegativeZero(literal)) {
-                // parquet-mr normalizes a zero upper bound to +0.0. Arrow treats both zero signs
-                // as equal, so >= is the safe pruning equivalent of Java's > -0.0.
+                // The Java reader normalizes a zero upper bound to +0.0. Arrow treats both zero
+                // signs as equal, so >= is the safe pruning equivalent of Java's > -0.0.
                 return arrow::compute::greater_equal(std::move(field), arrow_literal);
             }
             return arrow::compute::greater(std::move(field), arrow_literal);
@@ -65,7 +123,7 @@ Result<arrow::compute::Expression> ConvertFloatingPointComparison(
         case Function::Type::LESS_THAN:
             if (FloatingPointPredicateUtils::IsZero(literal) &&
                 !FloatingPointPredicateUtils::IsNegativeZero(literal)) {
-                // parquet-mr normalizes a zero lower bound to -0.0. Arrow's <= 0.0 retains the
+                // The Java reader normalizes a zero lower bound to -0.0. Arrow's <= 0.0 retains the
                 // page for Java's -0.0 < +0.0.
                 return arrow::compute::less_equal(std::move(field), arrow_literal);
             }
@@ -86,53 +144,32 @@ arrow::compute::Expression PredicateConverter::AlwaysTrue() {
 }
 
 Result<arrow::compute::Expression> PredicateConverter::Convert(
-    const std::shared_ptr<Predicate>& predicate, uint32_t node_count_limit) {
-    if (!predicate) {
+    const std::shared_ptr<Predicate>& predicate, uint32_t node_count_limit,
+    const arrow::Schema* file_schema, arrow::MemoryPool* pool) {
+    if (!predicate || !FitsNodeLimit(predicate, &node_count_limit)) {
         return AlwaysTrue();
     }
-    uint32_t node_count = 0;
-    CollectNodeCount(predicate, &node_count);
-    if (node_count > node_count_limit) {
-        return AlwaysTrue();
-    }
-    return InnerConvert(predicate);
-}
-
-void PredicateConverter::CollectNodeCount(const std::shared_ptr<Predicate>& predicate,
-                                          uint32_t* node_count) {
-    const auto& function_type = predicate->GetFunction().GetType();
-    if (auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
-        if (function_type == Function::Type::IN || function_type == Function::Type::NOT_IN) {
-            // IN and NOT_IN will be converted to Or(Equals) and And(NotEqual)
-            *node_count += leaf_predicate->Literals().size();
-        }
-        *node_count += 1;
-        return;
-    }
-    if (auto compound_predicate = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
-        *node_count += 1;
-        for (const auto& child : compound_predicate->Children()) {
-            CollectNodeCount(child, node_count);
-        }
-    }
+    return InnerConvert(predicate, file_schema, pool);
 }
 
 Result<arrow::compute::Expression> PredicateConverter::InnerConvert(
-    const std::shared_ptr<Predicate>& predicate) {
+    const std::shared_ptr<Predicate>& predicate, const arrow::Schema* file_schema,
+    arrow::MemoryPool* pool) {
     if (!predicate) {
         return AlwaysTrue();
     }
     if (auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
-        return ConvertLeaf(leaf_predicate);
+        return ConvertLeaf(leaf_predicate, file_schema, pool);
     }
     if (auto compound_predicate = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
-        return ConvertCompound(compound_predicate);
+        return ConvertCompound(compound_predicate, file_schema, pool);
     }
     return Status::Invalid("invalid predicate, must be leaf or compound");
 }
 
 Result<arrow::compute::Expression> PredicateConverter::ConvertCompound(
-    const std::shared_ptr<CompoundPredicate>& compound_predicate) {
+    const std::shared_ptr<CompoundPredicate>& compound_predicate, const arrow::Schema* file_schema,
+    arrow::MemoryPool* pool) {
     const auto& children = compound_predicate->Children();
     const auto& function = compound_predicate->GetFunction();
     auto function_type = function.GetType();
@@ -141,7 +178,8 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertCompound(
             std::vector<arrow::compute::Expression> sub_exprs;
             sub_exprs.reserve(children.size());
             for (const auto& child : children) {
-                PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression sub_expr, InnerConvert(child));
+                PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression sub_expr,
+                                       InnerConvert(child, file_schema, pool));
                 sub_exprs.push_back(std::move(sub_expr));
             }
             return arrow::compute::and_(sub_exprs);
@@ -150,7 +188,8 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertCompound(
             std::vector<arrow::compute::Expression> sub_exprs;
             sub_exprs.reserve(children.size());
             for (const auto& child : children) {
-                PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression sub_expr, InnerConvert(child));
+                PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression sub_expr,
+                                       InnerConvert(child, file_schema, pool));
                 sub_exprs.push_back(std::move(sub_expr));
             }
             return arrow::compute::or_(sub_exprs);
@@ -182,14 +221,23 @@ Status PredicateConverter::CheckLiteralNotEmpty(const std::vector<Literal>& lite
     auto arrow_literal = std::move(arrow_literal_result).value();
 
 Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
-    const std::shared_ptr<LeafPredicate>& leaf_predicate) {
+    const std::shared_ptr<LeafPredicate>& leaf_predicate, const arrow::Schema* file_schema,
+    arrow::MemoryPool* pool) {
     const auto& field_name = leaf_predicate->FieldName();
     const auto& literals = leaf_predicate->Literals();
     const auto& function = leaf_predicate->GetFunction();
     auto function_type = function.GetType();
+    if (function_type == Function::Type::IN || function_type == Function::Type::NOT_IN) {
+        PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
+        return ConvertIn(*leaf_predicate, function_type == Function::Type::NOT_IN, file_schema,
+                         pool);
+    }
     if (FloatingPointPredicateUtils::IsType(leaf_predicate->GetFieldType()) &&
         FloatingPointPredicateUtils::IsComparison(function_type)) {
-        return ConvertFloatingPointLeaf(leaf_predicate);
+        PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
+        CONVERT_TO_ARROW_LITERAL(literals[0]);
+        return ConvertFloatingPointComparison(field_name, function_type, literals[0],
+                                              arrow_literal);
     }
     switch (function_type) {
         case Function::Type::IS_NULL: {
@@ -232,31 +280,6 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
             CONVERT_TO_ARROW_LITERAL(literals[0]);
             return arrow::compute::less_equal(arrow::compute::field_ref(field_name), arrow_literal);
         }
-        // Noted that: java paimon don't support pushdown IN and NOT_IN to parquet
-        case Function::Type::IN: {
-            PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
-            // in convert to Or(Equals)
-            std::vector<arrow::compute::Expression> sub_exprs;
-            sub_exprs.reserve(literals.size());
-            for (const auto& literal : literals) {
-                CONVERT_TO_ARROW_LITERAL(literal);
-                sub_exprs.push_back(
-                    arrow::compute::equal(arrow::compute::field_ref(field_name), arrow_literal));
-            }
-            return arrow::compute::or_(sub_exprs);
-        }
-        case Function::Type::NOT_IN: {
-            PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
-            // not in convert to And(NotEqual)
-            std::vector<arrow::compute::Expression> sub_exprs;
-            sub_exprs.reserve(literals.size());
-            for (const auto& literal : literals) {
-                CONVERT_TO_ARROW_LITERAL(literal);
-                sub_exprs.push_back(arrow::compute::not_equal(arrow::compute::field_ref(field_name),
-                                                              arrow_literal));
-            }
-            return arrow::compute::and_(sub_exprs);
-        }
         case Function::Type::STARTS_WITH: {
             PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
             auto options = std::make_shared<arrow::compute::MatchSubstringOptions>(
@@ -292,32 +315,71 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
     return Status::OK();
 }
 
-Result<arrow::compute::Expression> PredicateConverter::ConvertFloatingPointLeaf(
-    const std::shared_ptr<LeafPredicate>& leaf_predicate) {
-    const auto& field_name = leaf_predicate->FieldName();
-    const auto& literals = leaf_predicate->Literals();
-    const auto& function = leaf_predicate->GetFunction();
-    Function::Type function_type = function.GetType();
-    PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
-
-    if (function_type == Function::Type::IN || function_type == Function::Type::NOT_IN) {
-        Function::Type comparison_type =
-            function_type == Function::Type::IN ? Function::Type::EQUAL : Function::Type::NOT_EQUAL;
-        std::vector<arrow::compute::Expression> sub_exprs;
-        sub_exprs.reserve(literals.size());
-        for (const auto& literal : literals) {
-            CONVERT_TO_ARROW_LITERAL(literal);
-            PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression sub_expr,
-                                   ConvertFloatingPointComparison(field_name, comparison_type,
-                                                                  literal, arrow_literal));
-            sub_exprs.push_back(std::move(sub_expr));
+Result<arrow::compute::Expression> PredicateConverter::ConvertIn(const LeafPredicate& predicate,
+                                                                 bool negate,
+                                                                 const arrow::Schema* file_schema,
+                                                                 arrow::MemoryPool* pool) {
+    const auto& literals = predicate.Literals();
+    const FieldType field_type = predicate.GetFieldType();
+    auto field = arrow::compute::field_ref(predicate.FieldName());
+    bool has_negative_zero = false;
+    bool has_positive_zero = false;
+    bool has_nan = false;
+    for (const auto& literal : literals) {
+        if (literal.IsNull()) {
+            return Status::Invalid("literal cannot be null in predicate");
         }
-        return function_type == Function::Type::IN ? arrow::compute::or_(sub_exprs)
-                                                   : arrow::compute::and_(sub_exprs);
+        if (literal.GetType() != field_type) {
+            return Status::Invalid(
+                fmt::format("literal type mismatch for field {}", predicate.FieldName()));
+        }
+        if (FloatingPointPredicateUtils::IsZero(literal)) {
+            if (FloatingPointPredicateUtils::IsNegativeZero(literal)) {
+                has_negative_zero = true;
+            } else {
+                has_positive_zero = true;
+            }
+        } else if (FloatingPointPredicateUtils::IsNaN(literal)) {
+            has_nan = true;
+        }
     }
-
-    CONVERT_TO_ARROW_LITERAL(literals[0]);
-    return ConvertFloatingPointComparison(field_name, function_type, literals[0], arrow_literal);
+    if (field_type == FieldType::BINARY || field_type == FieldType::TIMESTAMP) {
+        return AlwaysTrue();
+    }
+    // The Java reader's StatisticsFilter keeps row groups for NOT IN. Bounds for [1, NaN]
+    // can be [1, 1], so Arrow could incorrectly drop this group for floating NOT IN (1).
+    // TODO(xinyu.lxy): Use Parquet nan_count to prune row groups for IN predicates
+    // containing NaN. Min/max alone cannot rule out a NaN match.
+    if (has_nan || (negate && FloatingPointPredicateUtils::IsType(field_type))) {
+        return AlwaysTrue();
+    }
+    std::shared_ptr<arrow::Array> values;
+    if (field_type == FieldType::DECIMAL) {
+        PAIMON_ASSIGN_OR_RAISE(values, MakeDecimalValueSet(predicate, file_schema, pool));
+        if (!values) {
+            return AlwaysTrue();
+        }
+    } else if (has_negative_zero != has_positive_zero) {
+        // Arrow hashes zero by sign but may fold both signs in Parquet statistics to one
+        // bound. Include both signs in the row group lookup so either bound can match.
+        std::vector<Literal> candidates(literals);
+        const double missing_zero = has_negative_zero ? 0.0 : -0.0;
+        candidates.push_back(field_type == FieldType::FLOAT
+                                 ? Literal(static_cast<float>(missing_zero))
+                                 : Literal(missing_zero));
+        PAIMON_ASSIGN_OR_RAISE(
+            values, LiteralConverter::ConvertLiteralsToArray(field_type, candidates, pool));
+    } else {
+        PAIMON_ASSIGN_OR_RAISE(
+            values, LiteralConverter::ConvertLiteralsToArray(field_type, literals, pool));
+    }
+    // SKIP allows range pruning even with nullable statistics. For NOT IN, a null must
+    // stay null after inversion so all-null row groups can still be pruned.
+    using arrow::compute::SetLookupOptions;
+    auto expr = arrow::compute::call(
+        "is_in", {field},
+        SetLookupOptions(values, negate ? SetLookupOptions::EMIT_NULL : SetLookupOptions::SKIP));
+    return negate ? arrow::compute::not_(std::move(expr)) : expr;
 }
 
 Result<arrow::compute::Expression> PredicateConverter::ConvertToArrowLiteral(
