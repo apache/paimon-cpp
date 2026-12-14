@@ -1112,7 +1112,7 @@ mod tests {
 
             let sink = vx_array_sink_open_file(
                 session,
-                crate::string::vx_view::from_str(&path),
+                vx_view::from_str(&path),
                 vx_dtype_ptr,
                 &raw mut error,
             );
