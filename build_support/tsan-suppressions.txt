@@ -59,6 +59,7 @@ race:concurrent_queue*ConcurrentQueue*Runnable
 # so other users of RawVecInner::finish_grow remain visible.
 race:RawVecInner*finish_grow*async_executor
 race:RawVecInner*finish_grow*crossbeam_utils
+race:RawVecInner*finish_grow*smol
 
 # Compression workers read Arrow buffers and release compression and predicate state
 # handed to them through the Rust executor.
