@@ -160,7 +160,7 @@ Status CheckExistingAlignment(const std::string& path, std::optional<int32_t> al
 Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
     const DataFileIndexInput& request, const std::shared_ptr<DataFileMeta>& file,
     const std::shared_ptr<DataFilePathFactory>& path_factory, const CoreOptions& options,
-    const std::shared_ptr<MemoryPool>& pool, std::vector<std::string>* generated) {
+    const std::shared_ptr<MemoryPool>& pool) {
     const auto fs = options.GetFileSystem();
     const auto alignment = options.FileIndexPayloadAlignment();
     std::optional<std::string> source_path;
@@ -209,7 +209,9 @@ Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
     PAIMON_ASSIGN_OR_RAISE(std::string temporary_path, PathUtil::CreateTempPath(index_path));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<OutputStream> output,
                            fs->Create(temporary_path, /*overwrite=*/false));
-    generated->push_back(temporary_path);
+    ScopeGuard cleanup_temp([&]() {
+        [[maybe_unused]] Status ignored = fs->Delete(temporary_path, /*recursive=*/false);
+    });
     ScopeGuard close_output([&output]() { [[maybe_unused]] Status ignored = output->Close(); });
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FileIndexFormat::Writer> writer,
@@ -225,22 +227,17 @@ Result<std::shared_ptr<DataFileMeta>> WriteFileIndexes(
     PAIMON_ASSIGN_OR_RAISE(use_existing, fs->Exists(index_path));
     if (!use_existing) {
         Status renamed = fs->Rename(temporary_path, index_path);
-        if (!renamed.ok()) {
-            auto destination_exists = fs->Exists(index_path);
-            if (!renamed.IsExist() && !(destination_exists.ok() && destination_exists.value())) {
-                return renamed;
-            }
-            use_existing = true;
-        } else {
-            generated->back() = index_path;
+        if (renamed.ok()) {
+            // Another caller may reuse and commit the published file immediately.
+            cleanup_temp.Release();
+            return indexed_file;
+        }
+        auto destination_exists = fs->Exists(index_path);
+        if (!renamed.IsExist() && !(destination_exists.ok() && destination_exists.value())) {
+            return renamed;
         }
     }
-    if (use_existing) {
-        // Reuse the existing target without claiming it for failure cleanup.
-        [[maybe_unused]] Status ignored = fs->Delete(temporary_path, /*recursive=*/false);
-        generated->pop_back();
-        PAIMON_RETURN_NOT_OK(CheckExistingAlignment(index_path, alignment, fs, pool));
-    }
+    PAIMON_RETURN_NOT_OK(CheckExistingAlignment(index_path, alignment, fs, pool));
     return indexed_file;
 }
 
@@ -370,22 +367,14 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages
     const std::map<std::string, IndexTarget>& targets,
     const std::shared_ptr<FileStorePathFactory>& path_factory, const CoreOptions& options,
     const std::shared_ptr<MemoryPool>& memory_pool) {
-    const auto fs = options.GetFileSystem();
-    std::vector<std::string> generated;
-    ScopeGuard cleanup([&]() {
-        for (const auto& path : generated) {
-            [[maybe_unused]] Status ignored = fs->Delete(path, /*recursive=*/false);
-        }
-    });
     std::map<std::string, std::shared_ptr<DataFileMeta>> replacements;
     for (const auto& [name, target] : targets) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> data_file_path_factory,
                                path_factory->CreateDataFilePathFactory(target.message->Partition(),
                                                                        target.message->Bucket()));
-        PAIMON_ASSIGN_OR_RAISE(
-            std::shared_ptr<DataFileMeta> indexed_file,
-            WriteFileIndexes(*requests.at(name), target.file, data_file_path_factory, options,
-                             memory_pool, &generated));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFileMeta> indexed_file,
+                               WriteFileIndexes(*requests.at(name), target.file,
+                                                data_file_path_factory, options, memory_pool));
         replacements.emplace(name, std::move(indexed_file));
     }
     std::vector<std::shared_ptr<CommitMessage>> updated;
@@ -418,7 +407,6 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> WriteIndexesAndBuildMessages
                 std::vector<std::shared_ptr<IndexFileMeta>>(compact.NewIndexFiles()),
                 std::vector<std::shared_ptr<IndexFileMeta>>(compact.DeletedIndexFiles()))));
     }
-    cleanup.Release();
     return updated;
 }
 

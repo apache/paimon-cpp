@@ -1369,7 +1369,55 @@ TEST_F(AppendFileIndexWriteTest, PreparesCommitForTargetsCreatedDuringRename) {
     }
 }
 
-TEST_F(AppendFileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
+TEST_F(AppendFileIndexWriteTest, FailedAttachPreservesIndexesCommittedByConcurrentAttach) {
+    ASSERT_OK(CreateTable());
+    ASSERT_OK_AND_ASSIGN(Messages first_write, WriteData());
+    ASSERT_OK_AND_ASSIGN(Messages second_write, WriteData());
+    ASSERT_OK_AND_ASSIGN(auto first, NewFile(first_write));
+    ASSERT_OK_AND_ASSIGN(auto second, NewFile(second_write));
+    ASSERT_OK_AND_ASSIGN(Messages pending, WithNewFiles(first_write, {first, second}));
+    ASSERT_OK_AND_ASSIGN(auto bitmap, MakePayload());
+    const std::vector<DataFileIndexInput> inputs = {
+        {first->file_name, {{"value", "bitmap", bitmap}}},
+        {second->file_name, {{"value", "bitmap", bitmap}}}};
+
+    auto fs = std::make_shared<IndexFileSystem>();
+    fs->before_rename = [&](const std::string&, const std::string&) -> Status {
+        if (fs->published.empty()) {
+            return Status::OK();
+        }
+        // The second caller reuses the first published index and wins the second rename.
+        PAIMON_ASSIGN_OR_RAISE(Messages updates, Prepare(pending, inputs));
+        PAIMON_RETURN_NOT_OK(Commit(updates));
+        return Status::Exist("second index already published");
+    };
+    ASSERT_NOK_WITH_MSG(AppendFileIndexWrite::AttachIndexes(
+                            table_path_, branch_, {{Options::FILE_INDEX_PAYLOAD_ALIGNMENT, "4096"}},
+                            pending, inputs, fs, pool_),
+                        "expected a multiple of 4096");
+    ASSERT_EQ(2u, fs->created.size());
+    ASSERT_EQ((std::vector<std::string>{fs->created[1]}), fs->delete_attempts);
+    AssertRemoved(fs->created);
+
+    ASSERT_OK_AND_ASSIGN(auto splits, Scan());
+    size_t indexed_files = 0;
+    for (const auto& split : splits) {
+        auto data_split = std::dynamic_pointer_cast<DataSplitImpl>(split);
+        ASSERT_TRUE(data_split);
+        for (const auto& file : data_split->DataFiles()) {
+            ASSERT_OK_AND_ASSIGN(auto payloads, ReadPayloads(file));
+            ASSERT_EQ(bitmap->BytesValue(), payloads.at("value").at("bitmap"));
+            ++indexed_files;
+        }
+    }
+    ASSERT_EQ(2u, indexed_files);
+    ASSERT_OK_AND_ASSIGN(
+        auto values, ReadValues(std::nullopt, "value",
+                                PredicateBuilder::Equal(0, "value", FieldType::INT, Literal(1))));
+    ASSERT_EQ((std::vector<int32_t>{1, 1, 1, 1}), values);
+}
+
+TEST_F(AppendFileIndexWriteTest, PayloadFailuresRemoveTemporaryIndexes) {
     ASSERT_OK(CreateTable({{"file-index.bitmap.columns", "value"},
                            {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "0B"}}));
     ASSERT_OK_AND_ASSIGN(Messages first, WriteData());
@@ -1400,7 +1448,9 @@ TEST_F(AppendFileIndexWriteTest, PayloadFailuresRemoveAllGeneratedIndexes) {
                 fs, pool_));
             ASSERT_FALSE(fs->created.empty());
             AssertRemoved(fs->created);
-            AssertRemoved(fs->published);
+            ASSERT_EQ(1u, fs->published.size());
+            // Remove the first published index so each failure case exercises both writers.
+            ASSERT_OK(fs_->Delete(fs->published.front(), false));
             ASSERT_EQ(0, good->close_count);
             ASSERT_EQ(0, bad->close_count);
             AssertNoSnapshot();
@@ -1469,11 +1519,10 @@ TEST_F(AppendFileIndexWriteTest, CleanupFailuresPreserveOriginalError) {
                         "injected payload read failure");
     ASSERT_EQ(2u, fs->created.size());
     ASSERT_EQ(1u, fs->published.size());
-    const std::vector<std::string> cleanup_paths = {fs->published[0], fs->created[1]};
-    ASSERT_EQ(cleanup_paths, fs->delete_attempts);
+    ASSERT_EQ((std::vector<std::string>{fs->created[1]}), fs->delete_attempts);
     fs->fail_delete = false;
     AssertRemoved({fs->created[0]});
-    for (const auto& path : cleanup_paths) {
+    for (const auto& path : {fs->published[0], fs->created[1]}) {
         ASSERT_OK_AND_ASSIGN(bool exists, fs_->Exists(path));
         ASSERT_TRUE(exists);
         ASSERT_OK(fs->Delete(path, false));

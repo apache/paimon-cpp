@@ -36,7 +36,8 @@ Status FileIndexFormatUtils::WritePadding(int32_t padding, OutputStream* output)
         int32_t size = std::min<int32_t>(padding, sizeof(zeros));
         PAIMON_ASSIGN_OR_RAISE(int64_t written, output->Write(zeros, size));
         if (written != size) {
-            return Status::IOError("Could not write file index padding");
+            return Status::IOError(fmt::format(
+                "Short write for file index padding: expected {} bytes, wrote {}", size, written));
         }
         padding -= size;
     }

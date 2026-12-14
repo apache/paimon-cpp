@@ -73,7 +73,8 @@ class PAIMON_EXPORT AppendFileIndexWrite {
     /// Empty index lists leave the corresponding files unchanged.
     /// @return Messages in input order with updated file metadata; inputs are not modified.
     /// Commit the returned messages instead of the originals. Other increments are preserved.
-    /// New index files are cleaned up best-effort on failure; callers handle commit recovery.
+    /// Temporary files are cleaned up best-effort on failure. Published index files remain
+    /// available for concurrent commits and retries. Callers handle commit recovery.
     static Result<std::vector<std::shared_ptr<CommitMessage>>> AttachIndexes(
         const std::string& table_path, const std::string& branch,
         const std::map<std::string, std::string>& options,
