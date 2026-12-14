@@ -92,18 +92,18 @@ Result<std::unique_ptr<DataFileIndexWriter>> DataFileIndexWriter::Create(
             {definition.column_name, definition.index_type, field_index, field, std::move(writer)});
     }
     return std::unique_ptr<DataFileIndexWriter>(
-        new DataFileIndexWriter(std::move(writers), options.InManifestThreshold(),
-                                options.FormatVersion(), file_system, path_factory, pool));
+        new DataFileIndexWriter(std::move(writers), options, file_system, path_factory, pool));
 }
 
 DataFileIndexWriter::DataFileIndexWriter(std::vector<IndexWriterEntry>&& writers,
-                                         int64_t in_manifest_threshold, int32_t format_version,
+                                         const FileIndexOptions& options,
                                          const std::shared_ptr<FileSystem>& file_system,
                                          const std::shared_ptr<DataFilePathFactory>& path_factory,
                                          const std::shared_ptr<MemoryPool>& pool)
     : writers_(std::move(writers)),
-      in_manifest_threshold_(in_manifest_threshold),
-      format_version_(format_version),
+      in_manifest_threshold_(options.InManifestThreshold()),
+      format_version_(options.FormatVersion()),
+      payload_alignment_(options.PayloadAlignment()),
       file_system_(file_system),
       path_factory_(path_factory),
       pool_(pool) {}
@@ -159,8 +159,9 @@ Result<FileIndexWriteResult> DataFileIndexWriter::Finish(const std::string& data
     auto output = std::make_shared<SpillableIndexOutputStream>(file_system_, index_path,
                                                                in_manifest_threshold_, pool_);
     ScopeGuard guard([&output]() { [[maybe_unused]] Status ignored = output->Abort(); });
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileIndexFormat::Writer> writer,
-                           FileIndexFormat::CreateWriter(output, format_version_, pool_));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FileIndexFormat::Writer> writer,
+        FileIndexFormat::CreateWriter(output, format_version_, payload_alignment_, pool_));
     for (const IndexWriterEntry& entry : writers_) {
         FileIndexFormat::Writer::PayloadWriter payload =
             [index_writer = entry.writer](OutputStream* destination) {

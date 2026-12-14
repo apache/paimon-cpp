@@ -60,7 +60,8 @@ class PAIMON_EXPORT AppendFileIndexWrite {
     /// Ignores the embedding threshold; preserves other extra files and historical index files.
     /// Reuses existing targets without reading or writing index payloads; still prepares messages.
     /// Otherwise publishes UUID temporary files via Rename. If the target appears meanwhile,
-    /// reuses it and cleans up the temporary file best-effort. Existing contents are not validated.
+    /// reuses it and cleans up the temporary file best-effort. With file-index.payload-alignment
+    /// configured, reuse requires the existing payload offsets to satisfy the requested alignment.
     /// Concurrent publication requires atomic rename without overwrite from the file system.
     /// Payloads must use physical row positions, including DV-deleted rows. Do not use input
     /// streams concurrently. Null file system or pool uses the corresponding default.

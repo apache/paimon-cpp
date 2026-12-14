@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,12 @@ class PAIMON_EXPORT FileIndexFormat {
     static Result<std::unique_ptr<Writer>> CreateWriter(
         const std::shared_ptr<OutputStream>& output_stream, int32_t version,
         const std::shared_ptr<MemoryPool>& pool);
+
+    /// Aligns payload start offsets within the container to a multiple of payload_alignment
+    /// bytes when supplied. Payload lengths exclude padding. The alignment must be positive.
+    static Result<std::unique_ptr<Writer>> CreateWriter(
+        const std::shared_ptr<OutputStream>& output_stream, int32_t version,
+        std::optional<int32_t> payload_alignment, const std::shared_ptr<MemoryPool>& pool);
 
  public:
     static const int64_t MAGIC;
