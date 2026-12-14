@@ -86,10 +86,12 @@ const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
 /// materializing string/binary data. `batch_size` must be positive. Consumes `partition` on both
 /// success and error; do not free or reuse it afterwards. Returns 0 on success, or 1 and sets
-/// `err`.
-int vx_partition_scan_arrow_with_batch_size(const vx_session* session, vx_partition* partition,
-                                            size_t batch_size, FFI_ArrowArrayStream* stream,
-                                            vx_error** err);
+/// `err`. The stream keeps at most one converted batch ahead.
+/// Vortex readers and writers share one worker pool. If it has fewer than `prefetch_workers`
+/// threads, Vortex grows it to that size. Passing zero uses any workers already in the pool.
+int vx_paimon_partition_scan_arrow(const vx_session* session, vx_partition* partition,
+                                   size_t batch_size, uint32_t prefetch_workers,
+                                   FFI_ArrowArrayStream* stream, vx_error** err);
 
 /// Append `length` bytes from `src` to the host sink. Returns 0 on success and non-zero on failure;
 /// a partial write must be reported as a failure. Writes for one sink are sequential, never
@@ -116,8 +118,10 @@ struct vx_callback_sink;
 
 /// Open a sink writing through `callbacks`. Returns null and sets `err` on failure. Write errors
 /// are reported by `vx_callback_sink_close`, since the bytes are produced by a background task.
+/// Opening the sink grows the shared worker pool to `worker_threads` if needed.
 vx_callback_sink* vx_callback_sink_open(const vx_session* session, vx_output_callbacks callbacks,
-                                        const vx_dtype* dtype, vx_error** err);
+                                        const vx_dtype* dtype, uint32_t worker_threads,
+                                        vx_error** err);
 
 /// Push an array into the sink. Does not take ownership of `array`.
 void vx_callback_sink_push(vx_callback_sink* sink, const vx_array* array, vx_error** error_out);

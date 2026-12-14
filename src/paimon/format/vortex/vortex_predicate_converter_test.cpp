@@ -147,7 +147,8 @@ void AssertNativeRows(
         VxDtypePtr dtype(vx_array_dtype(array.get()));
         ASSERT_NE(dtype, nullptr);
         sink = vx_callback_sink_open(
-            session.get(), VortexOutputContext::MakeCallbacks(output_context), dtype.get(), &error);
+            session.get(), VortexOutputContext::MakeCallbacks(output_context), dtype.get(),
+            /*worker_threads=*/0, &error);
         ASSERT_OK(VortexFfiError("open Vortex callback sink", error));
         ASSERT_NE(sink, nullptr);
         vx_callback_sink_push(sink, array.get(), &error);
@@ -202,7 +203,8 @@ void AssertNativeRows(
         });
         // The scan consumes the partition even when it fails.
         const int32_t result =
-            vx_partition_scan_arrow(session.get(), partition.release(), &stream, &error);
+            vx_paimon_partition_scan_arrow(session.get(), partition.release(), /*batch_size=*/2,
+                                           /*prefetch_workers=*/0, &stream, &error);
         ASSERT_OK(VortexFfiError("scan Vortex partition to Arrow", error));
         ASSERT_EQ(result, 0);
         auto reader_result = arrow::ImportRecordBatchReader(&stream);

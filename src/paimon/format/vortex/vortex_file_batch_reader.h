@@ -55,7 +55,7 @@ class VortexFileBatchReader : public FileBatchReader {
     static Result<std::unique_ptr<VortexFileBatchReader>> Create(
         const std::shared_ptr<InputStream>& input, int32_t batch_size,
         const VortexPredicateOptions& predicate_options,
-        const VortexIoCoalesceOptions& coalesce_options,
+        const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     ~VortexFileBatchReader() override;
@@ -126,6 +126,7 @@ class VortexFileBatchReader : public FileBatchReader {
     };
 
     VortexFileBatchReader(const std::shared_ptr<InputStream>& input, int32_t batch_size,
+                          uint32_t prefetch_workers,
                           std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
                           VxDataSourcePtr data_source, VxScanPtr scan,
                           const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
@@ -151,6 +152,7 @@ class VortexFileBatchReader : public FileBatchReader {
     // through input_context_, and the Arrow stream must be released while session_ is alive.
     std::shared_ptr<InputStream> input_;
     int32_t batch_size_;
+    uint32_t prefetch_workers_;
     std::shared_ptr<VortexInputContext> input_context_;
     VxSessionPtr session_;
     VxDataSourcePtr data_source_;

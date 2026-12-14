@@ -39,7 +39,11 @@ Result<std::unique_ptr<FormatWriter>> VortexWriterBuilder::Build(
     PAIMON_ASSIGN_OR_RAISE(std::string edition,
                            OptionsUtils::GetValueFromMap<std::string>(options_, kVortexWriteEdition,
                                                                       kDefaultVortexWriteEdition));
-    return VortexFormatWriter::Create(output, schema_, edition, GetArrowPool(pool_));
+    PAIMON_ASSIGN_OR_RAISE(uint32_t worker_threads,
+                           OptionsUtils::GetValueFromMap<uint32_t>(options_, kVortexWorkerThreads,
+                                                                   kDefaultVortexWorkerThreads));
+    return VortexFormatWriter::Create(output, schema_, edition, worker_threads,
+                                      GetArrowPool(pool_));
 }
 
 }  // namespace paimon::vortex

@@ -108,6 +108,11 @@ Status VortexInputContext::GetCallbackStatus() const {
     return callback_status_;
 }
 
+void VortexInputContext::ClearCallbackStatus() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    callback_status_ = Status::OK();
+}
+
 int32_t VortexInputContext::ReadAt(void* ctx, uint64_t offset, uint8_t* dst,
                                    size_t length) noexcept {
     auto* context = ContextFrom<VortexInputContext>(ctx);

@@ -148,19 +148,18 @@ Result<std::shared_ptr<arrow::ArrayData>> NormalizeVectorNullElements(
 VortexFormatWriter::VortexFormatWriter(std::shared_ptr<OutputStream> output,
                                        std::shared_ptr<arrow::Schema> schema, VxSessionPtr session,
                                        std::shared_ptr<VortexOutputContext> output_context,
-                                       vx_callback_sink* sink,
                                        std::shared_ptr<arrow::MemoryPool> arrow_pool)
     : output_(std::move(output)),
       schema_(std::move(schema)),
       arrow_pool_(std::move(arrow_pool)),
       session_(std::move(session)),
       output_context_(std::move(output_context)),
-      sink_(sink),
       metrics_(std::make_shared<MetricsImpl>()) {}
 
 Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     const std::shared_ptr<OutputStream>& output, const std::shared_ptr<arrow::Schema>& schema,
-    const std::string& edition, const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    const std::string& edition, uint32_t worker_threads,
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
     if (output == nullptr || schema == nullptr || arrow_pool == nullptr) {
         return Status::Invalid("Vortex writer requires non-null output, schema and arrow pool");
     }
@@ -181,13 +180,15 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     // vx_dtype_from_arrow_schema consumes ffi_schema on both success and failure.
     VxDtypePtr dtype(vx_dtype_from_arrow_schema(session.get(), &ffi_schema, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("convert Arrow schema to Vortex dtype", error));
-    auto output_context = std::make_shared<VortexOutputContext>(output);
-    vx_callback_sink* sink = vx_callback_sink_open(
-        session.get(), VortexOutputContext::MakeCallbacks(output_context), dtype.get(), &error);
+    auto writer = std::unique_ptr<VortexFormatWriter>(
+        new VortexFormatWriter(output, write_schema, std::move(session),
+                               std::make_shared<VortexOutputContext>(output), arrow_pool));
+    writer->sink_.reset(vx_callback_sink_open(
+        writer->session_.get(), VortexOutputContext::MakeCallbacks(writer->output_context_),
+        dtype.get(), worker_threads, &error));
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
-                                             output_context->GetCallbackStatus()));
-    return std::unique_ptr<VortexFormatWriter>(new VortexFormatWriter(
-        output, write_schema, std::move(session), std::move(output_context), sink, arrow_pool));
+                                             writer->output_context_->GetCallbackStatus()));
+    return writer;
 }
 
 VortexFormatWriter::~VortexFormatWriter() {
@@ -195,8 +196,7 @@ VortexFormatWriter::~VortexFormatWriter() {
         // Not finished: abort so Vortex drops the sink without a footer; the caller discards the
         // partial output.
         output_context_->MarkAborted();
-        vx_callback_sink_abort(sink_);
-        sink_ = nullptr;
+        sink_.reset();
         output_context_->WaitForIdleCallbacks();
     }
 }
@@ -233,7 +233,7 @@ Status VortexFormatWriter::AddBatch(::ArrowArray* batch) {
     VxArrayPtr array(vx_array_from_arrow(session_.get(), &rebased_batch, &ffi_schema,
                                          /*nullable=*/false, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("convert Arrow batch to Vortex array", error));
-    vx_callback_sink_push(sink_, array.get(), &error);
+    vx_callback_sink_push(sink_.get(), array.get(), &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("push batch to Vortex sink", error,
                                              output_context_->GetCallbackStatus()));
     ffi_bytes_ += batch_bytes;
@@ -253,9 +253,7 @@ Status VortexFormatWriter::Finish() {
         return Status::Invalid("Vortex writer sink is not open");
     }
     vx_error* error = nullptr;
-    vx_callback_sink_close(sink_, &error);
-    // close consumes the sink even when it reports an error
-    sink_ = nullptr;
+    vx_callback_sink_close(sink_.release(), &error);
     PAIMON_RETURN_NOT_OK(
         VortexCallbackError("close Vortex writer", error, output_context_->GetCallbackStatus()));
     finished_ = true;

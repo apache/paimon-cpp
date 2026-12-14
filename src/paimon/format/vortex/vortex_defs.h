@@ -31,6 +31,9 @@ inline constexpr char kDefaultVortexWriteEdition[] = VX_EDITION_CORE_2025_10_0;
 inline constexpr char kVortexReadInPushdownMaxValues[] = "vortex.read.in-pushdown.max-values";
 inline constexpr uint32_t kDefaultVortexReadInPushdownMaxValues = 32;
 
+inline constexpr char kVortexWorkerThreads[] = "vortex.worker-threads";
+inline constexpr uint32_t kDefaultVortexWorkerThreads = 4;
+
 /// Limits applied independently to each IN or NOT IN predicate.
 struct VortexPredicateOptions {
     /// Maximum number of input literals, including duplicates; zero disables membership pushdown.

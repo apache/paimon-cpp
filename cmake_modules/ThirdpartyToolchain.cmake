@@ -1565,9 +1565,7 @@ macro(build_vortex)
     # neither of which can go through paimon's filesystem. `callback_io.rs` adds an entry point
     # backed by host callbacks; it is maintained in this repository and injected into the Vortex
     # source tree. The patch declares the module.
-    # The edition API must be available before applying the Paimon integration patch.
-    set(VORTEX_PATCH_FILES "${CMAKE_CURRENT_LIST_DIR}/vortex-0.93.0-enable-edition.diff"
-                           "${CMAKE_CURRENT_LIST_DIR}/vortex.diff")
+    set(VORTEX_PATCH_FILE "${CMAKE_CURRENT_LIST_DIR}/vortex.diff")
     paimon_patch_command(vortex_ep PATCH_COMMAND)
     set(VORTEX_CALLBACK_IO_SRC
         "${CMAKE_SOURCE_DIR}/crates/vortex_callback_io/callback_io.rs")
@@ -1605,7 +1603,7 @@ macro(build_vortex)
                                     VERSION
                                     "${PAIMON_VORTEX_BUILD_VERSION}"
                                     PATCHES
-                                    ${VORTEX_PATCH_FILES}
+                                    "${VORTEX_PATCH_FILE}"
                                     INPUTS
                                     "${VORTEX_CALLBACK_IO_SRC}"
                                     INSTALL_DIR
