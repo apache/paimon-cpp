@@ -125,6 +125,14 @@ class PAIMON_EXPORT PredicateUtils {
                 assert(predicate->Literals().size() == 1);
                 return visitor->VisitLike(predicate->Literals()[0]);
             }
+            case Function::Type::ARRAY_CONTAINS: {
+                assert(predicate->Literals().size() == 1);
+                return visitor->VisitArrayContains(predicate->Literals()[0]);
+            }
+            case Function::Type::ARRAYS_OVERLAP:
+                return visitor->VisitArraysOverlap(predicate->Literals());
+            case Function::Type::ARRAY_CONTAINS_ALL:
+                return visitor->VisitArrayContainsAll(predicate->Literals());
             default:
                 return Status::Invalid("invalid " + predicate->GetFunction().ToString() +
                                        " function in leaf predicate");

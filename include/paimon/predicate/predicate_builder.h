@@ -181,5 +181,46 @@ class PAIMON_EXPORT PredicateBuilder {
                                                    const std::string& field_name,
                                                    const FieldType& field_type,
                                                    const Literal& literal);
+
+    /// Create an array-contains predicate testing whether an ARRAY column contains an element.
+    static std::shared_ptr<Predicate> ArrayContains(int32_t field_index,
+                                                    const std::string& field_name,
+                                                    const FieldType& element_type,
+                                                    const Literal& literal);
+
+    /// Create an arrays-overlap predicate testing whether an ARRAY column contains any literal.
+    static std::shared_ptr<Predicate> ArraysOverlap(int32_t field_index,
+                                                    const std::string& field_name,
+                                                    const FieldType& element_type,
+                                                    const std::vector<Literal>& literals);
+
+    /// Create an array-contains-all predicate testing whether an ARRAY column contains all
+    /// literals.
+    static std::shared_ptr<Predicate> ArrayContainsAll(int32_t field_index,
+                                                       const std::string& field_name,
+                                                       const FieldType& element_type,
+                                                       const std::vector<Literal>& literals);
+
+    /// Create an array-field contains predicate on a direct child field of an ARRAY<ROW> column.
+    static std::shared_ptr<Predicate> ArrayFieldContains(int32_t field_index,
+                                                         const std::string& field_name,
+                                                         const std::string& child_field_name,
+                                                         const FieldType& child_field_type,
+                                                         const Literal& literal);
+
+    /// Create an array-field overlap predicate on a direct child field of an ARRAY<ROW> column.
+    static std::shared_ptr<Predicate> ArrayFieldOverlap(int32_t field_index,
+                                                        const std::string& field_name,
+                                                        const std::string& child_field_name,
+                                                        const FieldType& child_field_type,
+                                                        const std::vector<Literal>& literals);
+
+    /// Create an array-field contains-all predicate on a direct child field of an ARRAY<ROW>
+    /// column.
+    static std::shared_ptr<Predicate> ArrayFieldContainsAll(int32_t field_index,
+                                                            const std::string& field_name,
+                                                            const std::string& child_field_name,
+                                                            const FieldType& child_field_type,
+                                                            const std::vector<Literal>& literals);
 };
 }  // namespace paimon

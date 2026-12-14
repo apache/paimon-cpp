@@ -76,5 +76,20 @@ class PAIMON_EXPORT FunctionVisitor {
 
     /// Evaluates whether string values like the given string.
     virtual Result<T> VisitLike(const Literal& literal) = 0;
+
+    /// Evaluates whether array values contain the given element literal.
+    virtual Result<T> VisitArrayContains(const Literal& /*literal*/) {
+        return Status::NotImplemented("VisitArrayContains is not supported");
+    }
+
+    /// Evaluates whether array values overlap any of the given element literals.
+    virtual Result<T> VisitArraysOverlap(const std::vector<Literal>& /*literals*/) {
+        return Status::NotImplemented("VisitArraysOverlap is not supported");
+    }
+
+    /// Evaluates whether array values contain all of the given element literals.
+    virtual Result<T> VisitArrayContainsAll(const std::vector<Literal>& /*literals*/) {
+        return Status::NotImplemented("VisitArrayContainsAll is not supported");
+    }
 };
 }  // namespace paimon

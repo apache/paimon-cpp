@@ -27,8 +27,11 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "paimon/common/global_index/multivalue/multi_value_index_file_meta.h"
+#include "paimon/common/types/data_field.h"
 #include "paimon/core/index/global_index_meta.h"
 #include "paimon/core/index/index_file_meta.h"
+#include "paimon/predicate/predicate_builder.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/utils/range.h"
 
@@ -156,6 +159,65 @@ TEST(DataEvolutionGlobalIndexCoverageTest, TestSkipUnindexedRanges) {
             ASSERT_TRUE(ranges.empty());
         }
     }
+}
+
+TEST(DataEvolutionGlobalIndexCoverageTest, TestArrayRowChildCoveragePerShard) {
+    auto pool = GetDefaultPool();
+    std::shared_ptr<Bytes> dummy_bounds = Bytes::AllocateBytes("bounds", pool.get());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> meta_both,
+                         MultiValueIndexFileMeta({11, 12}, dummy_bounds).Serialize(pool.get()));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> meta_key_only,
+                         MultiValueIndexFileMeta({12}, dummy_bounds).Serialize(pool.get()));
+
+    auto make_mv_file = [](const std::string& name, const Range& range, int32_t field_id,
+                           const std::shared_ptr<Bytes>& index_meta) {
+        GlobalIndexMeta meta(range.from, range.to, field_id, std::nullopt, index_meta);
+        return std::make_shared<IndexFileMeta>("multivalue", name, 128, range.Count(), std::nullopt,
+                                               std::nullopt, meta);
+    };
+
+    // Shard [0, 9] indexes {11, 12}; shard [10, 19] indexes {12} only; [20, 29] has no index.
+    std::vector<std::shared_ptr<IndexFileMeta>> files = {
+        make_mv_file("s0", Range(0, 9), 0, meta_both),
+        make_mv_file("s1", Range(10, 19), 0, meta_key_only),
+    };
+
+    auto child_struct = DataField::ConvertDataFieldsToArrowStructType(
+        {DataField(11, arrow::field("tag_id", arrow::int64())),
+         DataField(12, arrow::field("tag_key", arrow::utf8()))});
+    auto schema = std::make_shared<TableSchema>(
+        /*version=*/1, /*id=*/0,
+        std::vector<DataField>{DataField(0, arrow::field("tags", arrow::list(child_struct)))},
+        /*highest_field_id=*/12, /*partition_keys=*/std::vector<std::string>(),
+        /*primary_keys=*/std::vector<std::string>(), std::map<std::string, std::string>(),
+        std::nullopt, 0);
+
+    auto p_id = PredicateBuilder::ArrayFieldContains(0, "tags", "tag_id", FieldType::BIGINT,
+                                                     Literal(static_cast<int64_t>(10)));
+    auto p_key = PredicateBuilder::ArrayFieldContains(0, "tags", "tag_key", FieldType::STRING,
+                                                      Literal(FieldType::STRING, "room", 4));
+    ASSERT_OK_AND_ASSIGN(auto p_both, PredicateBuilder::And({p_id, p_key}));
+
+    ASSERT_OK_AND_ASSIGN(auto targets_id,
+                         DataEvolutionGlobalIndexCoverage::CollectFieldTargets(*schema, p_id));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<Range> covered_id,
+        DataEvolutionGlobalIndexCoverage::IndexedRangesForTargets(files, targets_id));
+    ASSERT_EQ(covered_id, std::vector<Range>({Range(0, 9)}));
+
+    ASSERT_OK_AND_ASSIGN(auto targets_key,
+                         DataEvolutionGlobalIndexCoverage::CollectFieldTargets(*schema, p_key));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<Range> covered_key,
+        DataEvolutionGlobalIndexCoverage::IndexedRangesForTargets(files, targets_key));
+    ASSERT_EQ(covered_key, std::vector<Range>({Range(0, 19)}));
+
+    ASSERT_OK_AND_ASSIGN(auto targets_both,
+                         DataEvolutionGlobalIndexCoverage::CollectFieldTargets(*schema, p_both));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<Range> covered_both,
+        DataEvolutionGlobalIndexCoverage::IndexedRangesForTargets(files, targets_both));
+    ASSERT_EQ(covered_both, std::vector<Range>({Range(0, 9)}));
 }
 
 }  // namespace paimon::test

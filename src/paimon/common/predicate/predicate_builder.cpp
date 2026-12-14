@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "paimon/common/predicate/and.h"
+#include "paimon/common/predicate/array_leaf_function.h"
 #include "paimon/common/predicate/compound_predicate_impl.h"
 #include "paimon/common/predicate/contains.h"
 #include "paimon/common/predicate/ends_with.h"
@@ -233,5 +234,53 @@ Result<std::shared_ptr<Predicate>> PredicateBuilder::Like(int32_t field_index,
     }
     return std::make_shared<LeafPredicateImpl>(Like::Instance(), field_index, field_name,
                                                field_type, std::vector<Literal>({literal}));
+}
+
+std::shared_ptr<Predicate> PredicateBuilder::ArrayContains(int32_t field_index,
+                                                           const std::string& field_name,
+                                                           const FieldType& element_type,
+                                                           const Literal& literal) {
+    return std::make_shared<LeafPredicateImpl>(ArrayContains::Instance(), field_index, field_name,
+                                               element_type, std::vector<Literal>({literal}));
+}
+
+std::shared_ptr<Predicate> PredicateBuilder::ArraysOverlap(int32_t field_index,
+                                                           const std::string& field_name,
+                                                           const FieldType& element_type,
+                                                           const std::vector<Literal>& literals) {
+    return std::make_shared<LeafPredicateImpl>(ArraysOverlap::Instance(), field_index, field_name,
+                                               element_type, literals);
+}
+
+std::shared_ptr<Predicate> PredicateBuilder::ArrayContainsAll(
+    int32_t field_index, const std::string& field_name, const FieldType& element_type,
+    const std::vector<Literal>& literals) {
+    return std::make_shared<LeafPredicateImpl>(ArrayContainsAll::Instance(), field_index,
+                                               field_name, element_type, literals);
+}
+
+std::shared_ptr<Predicate> PredicateBuilder::ArrayFieldContains(int32_t field_index,
+                                                                const std::string& field_name,
+                                                                const std::string& child_field_name,
+                                                                const FieldType& child_field_type,
+                                                                const Literal& literal) {
+    return std::make_shared<LeafPredicateImpl>(ArrayContains::Instance(), field_index, field_name,
+                                               child_field_name, child_field_type,
+                                               std::vector<Literal>({literal}));
+}
+
+std::shared_ptr<Predicate> PredicateBuilder::ArrayFieldOverlap(
+    int32_t field_index, const std::string& field_name, const std::string& child_field_name,
+    const FieldType& child_field_type, const std::vector<Literal>& literals) {
+    return std::make_shared<LeafPredicateImpl>(ArraysOverlap::Instance(), field_index, field_name,
+                                               child_field_name, child_field_type, literals);
+}
+
+std::shared_ptr<Predicate> PredicateBuilder::ArrayFieldContainsAll(
+    int32_t field_index, const std::string& field_name, const std::string& child_field_name,
+    const FieldType& child_field_type, const std::vector<Literal>& literals) {
+    return std::make_shared<LeafPredicateImpl>(ArrayContainsAll::Instance(), field_index,
+                                               field_name, child_field_name, child_field_type,
+                                               literals);
 }
 }  // namespace paimon

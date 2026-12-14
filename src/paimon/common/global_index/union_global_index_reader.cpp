@@ -144,6 +144,35 @@ Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::VisitLike(
     });
 }
 
+Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::VisitArrayContains(
+    const Literal& literal) {
+    return Union([literal](const std::shared_ptr<GlobalIndexReader>& reader) {
+        return reader->VisitArrayContains(literal);
+    });
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::VisitArraysOverlap(
+    const std::vector<Literal>& literals) {
+    return Union([literals](const std::shared_ptr<GlobalIndexReader>& reader) {
+        return reader->VisitArraysOverlap(literals);
+    });
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::VisitArrayContainsAll(
+    const std::vector<Literal>& literals) {
+    return Union([literals](const std::shared_ptr<GlobalIndexReader>& reader) {
+        return reader->VisitArrayContainsAll(literals);
+    });
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::VisitArrayField(
+    int32_t field_id, Function::Type function_type, const std::vector<Literal>& literals) {
+    return Union(
+        [field_id, function_type, literals](const std::shared_ptr<GlobalIndexReader>& reader) {
+            return reader->VisitArrayField(field_id, function_type, literals);
+        });
+}
+
 Result<std::shared_ptr<ScoredGlobalIndexResult>> UnionGlobalIndexReader::VisitVectorSearch(
     const std::shared_ptr<VectorSearch>& vector_search) {
     return UnionScored([vector_search](const std::shared_ptr<GlobalIndexReader>& reader) {

@@ -116,6 +116,24 @@ class PredicateValidator {
             auto field_type = leaf_predicate->GetFieldType();
             const auto& literals = leaf_predicate->Literals();
             const Function& function = leaf_predicate->GetFunction();
+            const bool is_array_func = function.GetType() == Function::Type::ARRAY_CONTAINS ||
+                                       function.GetType() == Function::Type::ARRAYS_OVERLAP ||
+                                       function.GetType() == Function::Type::ARRAY_CONTAINS_ALL;
+            if (leaf_predicate->ChildFieldName().has_value() && !is_array_func) {
+                return Status::Invalid(
+                    fmt::format("child field '{}' is only supported by array predicates",
+                                leaf_predicate->ChildFieldName().value()));
+            }
+            if (leaf_predicate->ChildFieldName().has_value() &&
+                leaf_predicate->ChildFieldName()->empty()) {
+                return Status::Invalid(
+                    fmt::format("child field name cannot be empty for field {}", field_name));
+            }
+            if (function.GetType() == Function::Type::ARRAY_CONTAINS && literals.size() != 1) {
+                return Status::Invalid(fmt::format(
+                    "ARRAY_CONTAINS predicate requires exactly 1 literal, field name {}",
+                    field_name));
+            }
             if ((function.GetType() == Function::Type::IN ||
                  function.GetType() == Function::Type::NOT_IN) &&
                 literals.empty()) {
@@ -124,7 +142,7 @@ class PredicateValidator {
                                 function.ToString(), field_name));
             }
             for (const auto& literal : literals) {
-                if (literal.IsNull()) {
+                if (literal.IsNull() && !is_array_func) {
                     return Status::Invalid(fmt::format(
                         "literal cannot be null in predicate, field name {}", field_name));
                 }
@@ -157,8 +175,39 @@ class PredicateValidator {
                     fmt::format("field {} does not exist in schema", field_name));
             }
             // check field type (schema vs. predicate)
-            const std::shared_ptr<arrow::DataType>& schema_type =
-                schema.field(schema_field_idx)->type();
+            std::shared_ptr<arrow::DataType> schema_type = schema.field(schema_field_idx)->type();
+            const Function::Type func_type = leaf_predicate->GetFunction().GetType();
+            const bool is_array_func = func_type == Function::Type::ARRAY_CONTAINS ||
+                                       func_type == Function::Type::ARRAYS_OVERLAP ||
+                                       func_type == Function::Type::ARRAY_CONTAINS_ALL;
+            if (is_array_func) {
+                if (schema_type->id() != arrow::Type::LIST) {
+                    return Status::Invalid(
+                        fmt::format("array predicate on field {} requires LIST type, got {}",
+                                    field_name, schema_type->ToString()));
+                }
+                const auto& list_type = checked_cast<const arrow::ListType&>(*schema_type);
+                std::shared_ptr<arrow::DataType> element_type = list_type.value_type();
+                if (leaf_predicate->ChildFieldName().has_value()) {
+                    if (element_type->id() != arrow::Type::STRUCT) {
+                        return Status::Invalid(fmt::format(
+                            "array field predicate on {}.{} requires ARRAY<STRUCT>, got {}",
+                            field_name, leaf_predicate->ChildFieldName().value(),
+                            schema_type->ToString()));
+                    }
+                    const auto& struct_type = checked_cast<const arrow::StructType&>(*element_type);
+                    std::shared_ptr<arrow::Field> child_field =
+                        struct_type.GetFieldByName(leaf_predicate->ChildFieldName().value());
+                    if (child_field == nullptr) {
+                        return Status::Invalid(
+                            fmt::format("child field '{}' does not exist in array column '{}'",
+                                        leaf_predicate->ChildFieldName().value(), field_name));
+                    }
+                    schema_type = child_field->type();
+                } else {
+                    schema_type = element_type;
+                }
+            }
             PAIMON_RETURN_NOT_OK(ValidateDataTypeWithSchemaAndPredicate(
                 *schema_type, leaf_predicate->GetFieldType()));
             if (schema_type->id() == arrow::Type::DECIMAL128) {
@@ -184,6 +233,9 @@ class PredicateValidator {
                                           const LeafPredicate& predicate) {
         const std::string& field_name = predicate.FieldName();
         for (const Literal& literal : predicate.Literals()) {
+            if (literal.IsNull()) {
+                continue;
+            }
             const auto decimal = literal.GetValue<Decimal>();
             if (decimal.Scale() != field_type.scale()) {
                 return Status::Invalid(fmt::format(

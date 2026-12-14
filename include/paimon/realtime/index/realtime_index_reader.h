@@ -82,6 +82,12 @@ class PAIMON_EXPORT RealtimeIndexReader
     Result<std::shared_ptr<RealtimeIndexResult>> VisitEndsWith(const Literal& literal) override;
     Result<std::shared_ptr<RealtimeIndexResult>> VisitContains(const Literal& literal) override;
     Result<std::shared_ptr<RealtimeIndexResult>> VisitLike(const Literal& literal) override;
+    Result<std::shared_ptr<RealtimeIndexResult>> VisitArrayContains(
+        const Literal& literal) override;
+    Result<std::shared_ptr<RealtimeIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& literals) override;
+    Result<std::shared_ptr<RealtimeIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& literals) override;
 };
 
 }  // namespace paimon

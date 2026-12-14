@@ -778,4 +778,45 @@ TEST_F(FieldMappingTest, TestTimeCast) {
     ASSERT_TRUE(to_time[0]);
 }
 
+TEST_F(FieldMappingTest, TestArrayAndArrayRowPredicateReconstruction) {
+    auto tag_struct = arrow::struct_({
+        DataField::ConvertDataFieldToArrowField(
+            DataField(10, arrow::field("tag_id", arrow::int64()))),
+        DataField::ConvertDataFieldToArrowField(
+            DataField(11, arrow::field("tag_key", arrow::utf8()))),
+    });
+
+    std::vector<DataField> read_fields = {
+        DataField(0, arrow::field("id", arrow::int32())),
+        DataField(1, arrow::field("tags", arrow::list(tag_struct))),
+        DataField(2, arrow::field("labels", arrow::list(arrow::utf8()))),
+    };
+    // Top-level columns reordered and renamed in data file schema.
+    std::vector<DataField> data_fields = {
+        DataField(2, arrow::field("old_labels", arrow::list(arrow::utf8()))),
+        DataField(1, arrow::field("old_tags", arrow::list(tag_struct))),
+        DataField(0, arrow::field("id", arrow::int32())),
+    };
+    auto read_schema = DataField::ConvertDataFieldsToArrowSchema(read_fields);
+
+    auto p_child = PredicateBuilder::ArrayFieldContains(1, "tags", "tag_id", FieldType::BIGINT,
+                                                        Literal(static_cast<int64_t>(42)));
+    auto p_scalar = PredicateBuilder::ArrayContains(2, "labels", FieldType::STRING,
+                                                    Literal(FieldType::STRING, "hot", 3));
+    ASSERT_OK_AND_ASSIGN(auto combined, PredicateBuilder::And({p_child, p_scalar}));
+
+    ASSERT_OK_AND_ASSIGN(auto builder,
+                         FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{}, combined));
+    ASSERT_OK_AND_ASSIGN(auto mapping, builder->CreateFieldMapping(data_fields));
+
+    auto expected_child = PredicateBuilder::ArrayFieldContains(
+        1, "old_tags", "tag_id", FieldType::BIGINT, Literal(static_cast<int64_t>(42)));
+    auto expected_scalar = PredicateBuilder::ArrayContains(0, "old_labels", FieldType::STRING,
+                                                           Literal(FieldType::STRING, "hot", 3));
+    ASSERT_OK_AND_ASSIGN(auto expected_combined,
+                         PredicateBuilder::And({expected_child, expected_scalar}));
+    ASSERT_NE(mapping->non_partition_info.non_partition_filter, nullptr);
+    ASSERT_EQ(*mapping->non_partition_info.non_partition_filter, *expected_combined);
+}
+
 }  // namespace paimon::test

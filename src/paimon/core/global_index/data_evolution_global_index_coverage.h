@@ -28,6 +28,8 @@
 
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/options/global_index_search_mode.h"
+#include "paimon/core/schema/table_schema.h"
+#include "paimon/predicate/predicate.h"
 #include "paimon/result.h"
 #include "paimon/utils/range.h"
 #include "paimon/utils/row_range_index.h"
@@ -37,6 +39,20 @@ class DataEvolutionGlobalIndexCoverage {
  public:
     using DataRangesSupplier = std::function<Result<std::vector<Range>>()>;
 
+    /// Identifies either a top-level field (`child_field_id == nullopt`) or a direct child field
+    /// inside an ARRAY<ROW> column.
+    struct FieldTarget {
+        int32_t field_id;
+        std::optional<int32_t> child_field_id;
+
+        bool operator<(const FieldTarget& other) const {
+            if (field_id != other.field_id) {
+                return field_id < other.field_id;
+            }
+            return child_field_id < other.child_field_id;
+        }
+    };
+
     DataEvolutionGlobalIndexCoverage() = delete;
     ~DataEvolutionGlobalIndexCoverage() = delete;
 
@@ -45,6 +61,15 @@ class DataEvolutionGlobalIndexCoverage {
     static std::vector<Range> IndexedRanges(
         const std::vector<std::shared_ptr<IndexFileMeta>>& index_files,
         const std::set<int32_t>& field_ids);
+
+    /// Returns the ranges where every requested field/child target has an index covering it.
+    static Result<std::vector<Range>> IndexedRangesForTargets(
+        const std::vector<std::shared_ptr<IndexFileMeta>>& index_files,
+        const std::set<FieldTarget>& targets);
+
+    /// Collects all top-level and ARRAY<ROW> child field targets referenced by `predicate`.
+    static Result<std::set<FieldTarget>> CollectFieldTargets(
+        const TableSchema& table_schema, const std::shared_ptr<Predicate>& predicate);
 
     /// Subtracts covered rows from sorted, disjoint ranges.
     static std::vector<Range> ExcludeRanges(const std::vector<Range>& ranges,

@@ -98,6 +98,14 @@ class PAIMON_EXPORT FileIndexReader : public IndexReaderCapabilities,
 
     Result<std::shared_ptr<FileIndexResult>> VisitLike(const Literal& literal) override;
 
+    Result<std::shared_ptr<FileIndexResult>> VisitArrayContains(const Literal& literal) override;
+
+    Result<std::shared_ptr<FileIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& literals) override;
+
+    Result<std::shared_ptr<FileIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& literals) override;
+
     /// Execute vector search and return scored file-local physical row positions.
     virtual Result<std::shared_ptr<ScoredFileIndexResult>> VisitVectorSearch(
         const std::shared_ptr<VectorSearch>& vector_search);

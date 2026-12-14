@@ -56,6 +56,29 @@ class PAIMON_EXPORT GlobalIndexReader : public FunctionVisitor<std::shared_ptr<G
     virtual Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitFullTextSearch(
         const std::shared_ptr<FullTextSearch>& full_text_search) = 0;
 
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContains(
+        const Literal& /*literal*/) override {
+        return std::shared_ptr<GlobalIndexResult>(nullptr);
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& /*literals*/) override {
+        return std::shared_ptr<GlobalIndexResult>(nullptr);
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& /*literals*/) override {
+        return std::shared_ptr<GlobalIndexResult>(nullptr);
+    }
+
+    /// Evaluates an array membership predicate on one direct child field of an ARRAY<ROW> column.
+    /// Returns nullptr when this reader does not support or does not index the requested child.
+    virtual Result<std::shared_ptr<GlobalIndexResult>> VisitArrayField(
+        int32_t /*field_id*/, Function::Type /*function_type*/,
+        const std::vector<Literal>& /*literals*/) {
+        return std::shared_ptr<GlobalIndexResult>(nullptr);
+    }
+
     /// @return true if the same reader supports concurrent Visit* calls from multiple threads;
     /// false otherwise.
     /// Query arguments must not be modified during a call. User callbacks, memory pools and
