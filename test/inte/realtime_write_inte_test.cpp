@@ -55,6 +55,7 @@
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
@@ -2481,8 +2482,7 @@ TEST_F(RealtimeWriteInteTest, TestCompactionRollsAndRemapsMultipleOutputs) {
         bool has_offset_sidecar = false;
         for (const auto& extra : output->extra_files) {
             ASSERT_TRUE(extra);
-            has_offset_sidecar |=
-                extra->size() >= 7 && extra->compare(extra->size() - 7, 7, ".offset") == 0;
+            has_offset_sidecar |= StringUtils::EndsWith(*extra, ".offset");
             ASSERT_OK_AND_ASSIGN(bool exists,
                                  dir_->GetFileSystem()->Exists(PathUtil::JoinPath(
                                      PathUtil::JoinPath(table_path_, "bucket-0"), *extra)));

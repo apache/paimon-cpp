@@ -290,9 +290,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
 
     const std::string auth_suffix = "/auth";
     if (tables_pos != std::string::npos && request.method == "POST" &&
-        remainder.size() > auth_suffix.size() &&
-        remainder.compare(remainder.size() - auth_suffix.size(), auth_suffix.size(), auth_suffix) ==
-            0) {
+        remainder.size() > auth_suffix.size() && StringUtils::EndsWith(remainder, auth_suffix)) {
         state->auth_requests.push_back(request.path);
         state->auth_request_bodies.push_back(request.body);
         if (!state->auth_error_codes.empty()) {
@@ -329,8 +327,7 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
 
     const std::string token_suffix = "/token";
     if (tables_pos != std::string::npos && remainder.size() > token_suffix.size() &&
-        remainder.compare(remainder.size() - token_suffix.size(), token_suffix.size(),
-                          token_suffix) == 0) {
+        StringUtils::EndsWith(remainder, token_suffix)) {
         // The mock issues credentials for any table, so that a test can ask for the token
         // of a branch or of a table it did not seed.
         state->token_requests.push_back(request.path);
@@ -423,28 +420,23 @@ MockRestServer::Response HandleCatalogRequest(MockCatalogState* state,
     const std::string acquire_lock_suffix = "/commit-lock";
     const std::string renew_lock_suffix = "/commit-lock/renew";
     if (table_name.size() > renew_lock_suffix.size() &&
-        table_name.compare(table_name.size() - renew_lock_suffix.size(), renew_lock_suffix.size(),
-                           renew_lock_suffix) == 0) {
+        StringUtils::EndsWith(table_name, renew_lock_suffix)) {
         table_name = table_name.substr(0, table_name.size() - renew_lock_suffix.size());
         renew_lock = true;
     } else if (table_name.size() > acquire_lock_suffix.size() &&
-               table_name.compare(table_name.size() - acquire_lock_suffix.size(),
-                                  acquire_lock_suffix.size(), acquire_lock_suffix) == 0) {
+               StringUtils::EndsWith(table_name, acquire_lock_suffix)) {
         table_name = table_name.substr(0, table_name.size() - acquire_lock_suffix.size());
         acquire_lock = true;
     } else if (table_name.size() > snapshots_suffix.size() &&
-               table_name.compare(table_name.size() - snapshots_suffix.size(),
-                                  snapshots_suffix.size(), snapshots_suffix) == 0) {
+               StringUtils::EndsWith(table_name, snapshots_suffix)) {
         table_name = table_name.substr(0, table_name.size() - snapshots_suffix.size());
         list_snapshots = true;
     } else if (table_name.size() > commit_suffix.size() &&
-               table_name.compare(table_name.size() - commit_suffix.size(), commit_suffix.size(),
-                                  commit_suffix) == 0) {
+               StringUtils::EndsWith(table_name, commit_suffix)) {
         table_name = table_name.substr(0, table_name.size() - commit_suffix.size());
         commit_table = true;
     } else if (table_name.size() > snapshot_suffix.size() &&
-               table_name.compare(table_name.size() - snapshot_suffix.size(),
-                                  snapshot_suffix.size(), snapshot_suffix) == 0) {
+               StringUtils::EndsWith(table_name, snapshot_suffix)) {
         table_name = table_name.substr(0, table_name.size() - snapshot_suffix.size());
         load_snapshot = true;
     }
