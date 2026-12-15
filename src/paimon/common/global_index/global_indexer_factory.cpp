@@ -39,8 +39,9 @@ Result<std::unique_ptr<GlobalIndexer>> GlobalIndexerFactory::Get(
         assert(false);
         return Status::Invalid("factory creator is null pointer");
     }
-    auto global_indexer_factory =
-        dynamic_cast<GlobalIndexerFactory*>(factory_creator->Create(global_index_identifier));
+    PAIMON_ASSIGN_OR_RAISE(Factory* factory,
+                           factory_creator->Resolve("global-index", global_index_identifier));
+    auto global_indexer_factory = dynamic_cast<GlobalIndexerFactory*>(factory);
     if (global_indexer_factory == nullptr) {
         // if an index type is not found, return nullptr to skip this index instead of return error
         return std::unique_ptr<GlobalIndexer>();

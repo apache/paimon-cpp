@@ -33,8 +33,8 @@ Result<std::unique_ptr<FileFormat>> FileFormatFactory::Get(
     if (factory_creator == nullptr) {
         return Status::Invalid("factory creator is null pointer");
     }
-    auto file_format_factory =
-        dynamic_cast<FileFormatFactory*>(factory_creator->Create(identifier));
+    PAIMON_ASSIGN_OR_RAISE(Factory* factory, factory_creator->Resolve("format", identifier));
+    auto file_format_factory = dynamic_cast<FileFormatFactory*>(factory);
     if (file_format_factory == nullptr) {
         return Status::Invalid(fmt::format(
             "Could not find a FileFormatFactory implementation class for format '{}'", identifier));
