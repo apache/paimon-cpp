@@ -16,8 +16,6 @@
  * limitations under the License.
  */
 
-#include "paimon/rest/auth_provider.h"
-
 #include <map>
 #include <memory>
 #include <string>
@@ -27,6 +25,7 @@
 #include "paimon/catalog_options.h"
 #include "paimon/factories/factory.h"
 #include "paimon/factories/factory_creator.h"
+#include "paimon/rest/auth_provider.h"
 #include "paimon/status.h"
 #include "paimon/testing/utils/testharness.h"
 
