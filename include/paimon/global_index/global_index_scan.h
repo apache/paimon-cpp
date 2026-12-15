@@ -149,8 +149,9 @@ class PAIMON_EXPORT GlobalIndexScan {
     virtual Result<std::vector<CentroidIndexFields>> GetCentroidIndexFields(
         const std::string& field_name) const = 0;
 
-    /// Selects up to nprobe nearest centroids and returns only IDs with a shard file.
-    /// The result may be empty.
+    /// Returns the selected centroid IDs that have a shard file. The result may be empty.
+    /// @param nprobe Positive number of nearest centroids to probe, capped at the router's
+    ///        centroid count. Empty centroids count toward this limit.
     /// TODO(xinyu.lxy): Infer nprobe automatically when the query omits it.
     virtual Result<std::vector<int32_t>> RouteCentroids(const CentroidIndexFields& index,
                                                         const VectorSearch& search,

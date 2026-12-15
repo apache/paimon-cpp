@@ -345,7 +345,7 @@ Result<std::shared_ptr<CommitMessage>> ToCommitMessage(
     const std::vector<GlobalIndexIOMeta>& global_index_io_metas, const BinaryRow& partition,
     int32_t bucket, const std::shared_ptr<GlobalIndexFileManager>& file_manager,
     const std::optional<std::vector<int32_t>>& extra_field_ids,
-    const std::shared_ptr<Bytes>& source_meta, std::optional<int64_t> check_from_snapshot) {
+    const std::shared_ptr<Bytes>& source_meta, const std::optional<int64_t>& check_from_snapshot) {
     std::vector<std::shared_ptr<IndexFileMeta>> index_file_metas;
     index_file_metas.reserve(global_index_io_metas.size());
     bool is_external_path = file_manager->IsExternalPath();
@@ -396,7 +396,7 @@ class VectorShardWriter final : public GlobalIndexWriteTask::VectorIndexWriter {
         }
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
                                           arrow::ImportArray(batch, input_type_));
-        PAIMON_RETURN_NOT_OK(AddIndexBatch(array, context_.row_range, {context_.field_name},
+        PAIMON_RETURN_NOT_OK(AddIndexBatch(array, context_.source_row_range, {context_.field_name},
                                            writer.get(), arrow_pool_.get()));
         writer_ = std::move(writer);
         return Status::OK();
@@ -413,11 +413,11 @@ class VectorShardWriter final : public GlobalIndexWriteTask::VectorIndexWriter {
         }
         auto& shard = entries.front();
         const Range& index_range =
-            context_.index_range ? *context_.index_range : context_.row_range;
-        PAIMON_ASSIGN_OR_RAISE(shard,
-                               CentroidIndexMeta::Shard(std::move(shard), centroid_id_,
-                                                        context_.row_range.from - index_range.from,
-                                                        context_.row_range.Count(), pool_));
+            context_.row_range ? *context_.row_range : context_.source_row_range;
+        PAIMON_ASSIGN_OR_RAISE(
+            shard, CentroidIndexMeta::Shard(std::move(shard), centroid_id_,
+                                            context_.source_row_range.from - index_range.from,
+                                            context_.source_row_range.Count(), pool_));
         return ToCommitMessage(context_.index_type, field_id_, index_range, entries, partition_,
                                BucketModeDefine::UNAWARE_BUCKET, files_, std::nullopt,
                                std::make_shared<Bytes>(context_.source_meta, pool_.get()),
@@ -447,16 +447,17 @@ GlobalIndexWriteTask::CreateVectorIndexWriter(const VectorShardWriteContext& con
     if (!context.extra_field_names.empty()) {
         return Status::NotImplemented("Centroid extra fields are not supported");
     }
-    if (centroid_id < 0 || !arrow_schema || !arrow_schema->release || context.row_range.from < 0 ||
-        context.row_range.to < context.row_range.from ||
-        context.row_range.to - context.row_range.from == std::numeric_limits<int64_t>::max()) {
+    if (centroid_id < 0 || !arrow_schema || !arrow_schema->release ||
+        context.source_row_range.from < 0 ||
+        context.source_row_range.to < context.source_row_range.from ||
+        context.source_row_range.to - context.source_row_range.from ==
+            std::numeric_limits<int64_t>::max()) {
         return Status::Invalid("Invalid centroid ID, input schema or build range");
     }
-    if (context.index_range &&
-        (context.index_range->from < 0 || context.index_range->from > context.row_range.from ||
-         context.index_range->to < context.row_range.to ||
-         context.index_range->to - context.index_range->from ==
-             std::numeric_limits<int64_t>::max())) {
+    if (context.row_range &&
+        (context.row_range->from < 0 || context.row_range->from > context.source_row_range.from ||
+         context.row_range->to < context.source_row_range.to ||
+         context.row_range->to - context.row_range->from == std::numeric_limits<int64_t>::max())) {
         return Status::Invalid("Centroid build range must fit inside its enclosing index range");
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> input_schema,
@@ -507,7 +508,7 @@ GlobalIndexWriteTask::CreateVectorIndexWriter(const VectorShardWriteContext& con
     if (context.checkpoint_task_id && indexer->SupportsCheckpoint()) {
         PAIMON_ASSIGN_OR_RAISE(checkpoint_paths,
                                paths->CreateGlobalIndexCheckpointPathFactory(
-                                   context.index_type, context.field_name, context.row_range,
+                                   context.index_type, context.field_name, context.source_row_range,
                                    centroid_id, *context.checkpoint_task_id));
     }
     auto files = std::make_shared<GlobalIndexFileManager>(

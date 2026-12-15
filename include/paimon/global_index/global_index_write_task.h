@@ -49,7 +49,8 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
     struct PAIMON_EXPORT VectorShardWriteContext {
         std::string table_path;
         std::map<std::string, std::string> partition;
-        Range row_range;  // Inclusive source range. File-local row ID zero maps to row_range.from.
+        /// Inclusive source range for this build. Its first row maps to file-local row ID zero.
+        Range source_row_range;
         std::string field_name;
         std::vector<std::string> extra_field_names;  // Reserved. Currently must be empty.
         std::string index_type;
@@ -61,10 +62,10 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
         /// shard must use separate IDs.
         std::optional<std::string> checkpoint_task_id;
         /// Inclusive row ID range recorded in the manifest for the whole index group.
-        /// Leave unset to use this batch's row_range. For example, when appending rows
-        /// [1100, 1149] to an index covering [1000, 1099], set row_range to [1100, 1149]
-        /// and index_range to [1000, 1149]. The new shard's row_id_offset is 1100 - 1000 = 100.
-        std::optional<Range> index_range = std::nullopt;
+        /// Leave unset to use source_row_range. For example, when appending rows
+        /// [1100, 1149] to an index covering [1000, 1099], set source_row_range to [1100, 1149]
+        /// and row_range to [1000, 1149]. The new shard's row_id_offset is 1100 - 1000 = 100.
+        std::optional<Range> row_range = std::nullopt;
     };
 
     class PAIMON_EXPORT VectorIndexWriter {
@@ -72,8 +73,9 @@ class PAIMON_EXPORT GlobalIndexWriteTask {
         virtual ~VectorIndexWriter() = default;
 
         /// Consumes an Arrow struct array matching the input schema. Each _ROW_ID must be a
-        /// non-null global row ID in context.row_range. The writer converts it to a shard-local
-        /// ID. Buffers may be retained until Finish(). A failed batch closes the writer.
+        /// non-null global row ID in context.source_row_range. The writer converts it to a
+        /// shard-local ID. Buffers may be retained until Finish(). A failed batch closes the
+        /// writer.
         virtual Status AddBatch(::ArrowArray* batch) = 0;
 
         /// Closes the writer and returns the index increment for the Spark driver.

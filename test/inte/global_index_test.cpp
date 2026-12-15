@@ -1968,7 +1968,7 @@ void GlobalIndexTest::ReadCentroidRows(CentroidBuild* build) const {
     const auto& path = build->context.table_path;
     ScanContextBuilder scan_builder(path);
     scan_builder.WithFileSystem(fs_).SetGlobalIndexResult(
-        BitmapGlobalIndexResult::FromRanges({build->context.row_range}));
+        BitmapGlobalIndexResult::FromRanges({build->context.source_row_range}));
     ASSERT_OK_AND_ASSIGN(auto scan_context, scan_builder.Finish());
     ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(scan_context)));
     ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
@@ -1979,7 +1979,7 @@ void GlobalIndexTest::ReadCentroidRows(CentroidBuild* build) const {
     ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(plan->Splits()));
     ASSERT_OK_AND_ASSIGN(auto data, ReadResultCollector::CollectResult(std::move(reader)));
     ASSERT_TRUE(data);
-    ASSERT_EQ(data->length(), build->context.row_range.Count());
+    ASSERT_EQ(data->length(), build->context.source_row_range.Count());
     auto combined = arrow::Concatenate(data->chunks());
     ASSERT_TRUE(combined.ok()) << combined.status().ToString();
     auto rows = std::dynamic_pointer_cast<arrow::StructArray>(*combined);
@@ -2032,7 +2032,7 @@ void GlobalIndexTest::PrepareJavaCentroidIndex(
     ASSERT_FALSE(files.empty());
     const auto& meta = files.front()->GetGlobalIndexMeta();
     ASSERT_TRUE(meta && meta->source_meta);
-    build->context.row_range = Range(meta->row_range_start, meta->row_range_end);
+    build->context.source_row_range = Range(meta->row_range_start, meta->row_range_end);
     build->context.source_meta.assign(meta->source_meta->data(), meta->source_meta->size());
     ASSERT_NO_FATAL_FAILURE(ReadCentroidRows(build));
     ASSERT_EQ(build->rows->length(), 8);
@@ -2084,7 +2084,7 @@ TEST_P(GlobalIndexTest, TestJavaCentroidRouterWithLuminaShards) {
     const auto& index = indexes.front();
     ASSERT_EQ(index.field_name, "embedding");
     ASSERT_EQ(index.index_type, "lumina");
-    ASSERT_EQ(index.row_range, build.context.row_range);
+    ASSERT_EQ(index.row_range, build.context.source_row_range);
     ASSERT_TRUE(index.extra_field_names.empty());
     ASSERT_TRUE(index.partition.empty());
 
@@ -2180,7 +2180,7 @@ TEST_P(GlobalIndexTest, TestCentroidCommitAfterConcurrentColumnUpdate) {
         ASSERT_TRUE(update);
         const auto& files = update->GetNewFilesIncrement().NewFiles();
         ASSERT_EQ(files.size(), 1u);
-        files.front()->AssignFirstRowId(build.context.row_range.from);
+        files.front()->AssignFirstRowId(build.context.source_row_range.from);
         ASSERT_OK(Commit(path, updates));
 
         if (update_embedding) {
@@ -2255,8 +2255,8 @@ void GlobalIndexTest::AppendCentroidShards(
     ASSERT_OK_AND_ASSIGN(
         auto source, DataEvolutionIndexSourceMeta::Create(snapshot->Id(), snapshot->SchemaId()));
     ASSERT_OK_AND_ASSIGN(auto bytes, source.Serialize(pool_));
-    build.context.row_range = source_range;
-    build.context.index_range = index_range;
+    build.context.source_row_range = source_range;
+    build.context.row_range = index_range;
     build.context.source_meta.assign(bytes->data(), bytes->size());
     ASSERT_NO_FATAL_FAILURE(ReadCentroidRows(&build));
 

@@ -51,25 +51,28 @@ Status GlobalIndexScanImpl::AddCentroidFile(const std::shared_ptr<IndexFileMeta>
         return Status::Invalid("Inconsistent extra fields in centroid group");
     }
     switch (descriptor.role) {
-        case CentroidIndexMeta::kRouter:
+        case CentroidIndexMeta::kRouter: {
             if (group->router || (descriptor.count_or_id == 0) != (file->FileSize() == 0)) {
                 return Status::Invalid("Duplicate or invalid centroid router");
             }
             group->router = file;
             group->nlist = descriptor.count_or_id;
             break;
-        case CentroidIndexMeta::kShard:
+        }
+        case CentroidIndexMeta::kShard: {
             if (file->RowCount() <= 0 || !group->shards[descriptor.count_or_id]
                                               .emplace(descriptor.row_id_offset, file)
                                               .second) {
                 return Status::Invalid("Empty or duplicate centroid shard");
             }
             break;
-        case CentroidIndexMeta::kBitmap:
+        }
+        case CentroidIndexMeta::kBitmap: {
             if (std::find(extras.begin(), extras.end(), descriptor.count_or_id) == extras.end()) {
                 return Status::Invalid("Undeclared centroid Bitmap field");
             }
             break;
+        }
     }
     return Status::OK();
 }

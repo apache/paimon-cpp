@@ -40,7 +40,7 @@ class CommitMessageImpl : public CommitMessage {
                       const std::optional<int32_t>& total_buckets,
                       const DataIncrement& data_increment,
                       const CompactIncrement& compact_increment,
-                      std::optional<int64_t> check_from_snapshot);
+                      const std::optional<int64_t>& check_from_snapshot);
 
     std::optional<int64_t> CheckFromSnapshot() const {
         return check_from_snapshot_;
