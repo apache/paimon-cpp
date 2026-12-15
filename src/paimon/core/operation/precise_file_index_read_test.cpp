@@ -1214,39 +1214,7 @@ TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithLimitWithDvWithInexactRes
     ASSERT_EQ(reader->starts, (std::vector<uint64_t>{0, 2}));
 }
 
-TEST_F(PreciseFileIndexReadTest, TestFullTextSearchWithLimit) {
-    MockSearchFileIndex::ScoredRows matches{{2, 0.9f}, {0, 0.5f}, {1, 0.1f}};
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Bytes> index,
-        MockSearchFileIndex::MakeQueryIndex("f0", statistics_index_type_,
-                                            {{"ranked", {matches, std::nullopt}}}, pool_));
-    for (uint64_t limit : {0, 1, 2, 4}) {
-        statistics_->executions.clear();
-        ASSERT_OK_AND_ASSIGN(
-            std::shared_ptr<ReadContext> context,
-            ReadContextBuilder(SearchTablePath())
-                .EnablePreciseFileIndexEvaluate(true)
-                .SetReadFieldNames({"f0", "_f0_INDEX_SCORE"})
-                .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, std::to_string(limit))
-                .SetFullTextSearch(std::make_shared<FullTextSearch>("f0", "ranked", 2))
-                .Finish());
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
-                             ReadWithFileIndex(context, index));
-        if (limit == 0) {
-            ASSERT_FALSE(result);
-            ASSERT_TRUE(statistics_->executions.empty());
-            continue;
-        }
-        CheckSearchResult(
-            result,
-            {arrow::field("f0", arrow::utf8()), arrow::field("_f0_INDEX_SCORE", arrow::float32())},
-            limit == 1 ? R"([["Bob",0.5]])" : R"([["Bob",0.5],["Tony",0.9]])");
-        ASSERT_EQ(statistics_->executions.size(), 1u);
-        ASSERT_FALSE(statistics_->executions.front().window);
-    }
-}
-
-TEST_F(PreciseFileIndexReadTest, TestFullTextSearchDoNotTruncate) {
+TEST_F(PreciseFileIndexReadTest, TestFullTextSearchPreservesRootScoresAfterFiltering) {
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> text,
         PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", "eligible")));
@@ -1265,8 +1233,6 @@ TEST_F(PreciseFileIndexReadTest, TestFullTextSearchDoNotTruncate) {
                              .EnablePreciseFileIndexEvaluate(true)
                              .SetReadFieldNames({"f0", "f3"})
                              .SetPredicate(predicate)
-                             .AddOption(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1")
-                             .AddOption(Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "1")
                              .SetFullTextSearch(std::make_shared<FullTextSearch>("f0", "ranked", 2))
                              .Finish());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
@@ -1275,11 +1241,8 @@ TEST_F(PreciseFileIndexReadTest, TestFullTextSearchDoNotTruncate) {
     CheckSearchResult(result,
                       {arrow::field("f0", arrow::utf8()), arrow::field("f3", arrow::float64()),
                        arrow::field("_f0_INDEX_SCORE", arrow::float32())},
-                      R"([["Emily",13.1,0.7]])");
+                      R"([["Emily",13.1,0.7],["Tony",14.1,0.8]])");
     ASSERT_EQ(statistics_->executions.size(), 2u);
-    for (const auto& execution : statistics_->executions) {
-        ASSERT_FALSE(execution.window);
-    }
     ASSERT_EQ(statistics_->executions.back().include_row_ids, RoaringBitmap64::From({1, 2}));
 }
 

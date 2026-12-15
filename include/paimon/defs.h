@@ -526,7 +526,8 @@ struct PAIMON_EXPORT Options {
     static const char FILE_INDEX_PAYLOAD_ALIGNMENT[];
 
     /// "precise-file-index.limit-per-file" - Optional maximum number of exact output rows per
-    /// data file. Unset means no additional limit.
+    /// data file. Incompatible with VectorSearch and FullTextSearch. Unset means no additional
+    /// limit.
     static const char PRECISE_FILE_INDEX_LIMIT_PER_FILE[];
 
     /// "precise-file-index.window-size" - Optional positive number of physical rows per file-index

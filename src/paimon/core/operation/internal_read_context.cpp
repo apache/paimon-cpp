@@ -323,6 +323,11 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
                 "Precise real-time evaluation does not support primary-key tables");
         }
         auto limit = core_options.GetPreciseFileIndexLimitPerFile();
+        if (limit && context->HasVectorOrFullTextSearch()) {
+            return Status::Invalid(
+                "precise-file-index.limit-per-file cannot be combined with VectorSearch or "
+                "FullTextSearch");
+        }
         auto window_size = core_options.GetPreciseFileIndexWindowSize();
         if (context->GetRealtimeContext() && (limit || window_size)) {
             return Status::NotImplemented(

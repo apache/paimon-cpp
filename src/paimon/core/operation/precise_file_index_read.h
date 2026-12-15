@@ -41,6 +41,7 @@ class CompoundPredicate;
 class DataFilePathFactory;
 class FieldMappingBuilder;
 class FileIndexEvaluator;
+class FileIndexReader;
 class LeafPredicate;
 class Predicate;
 class RawFileSplitRead;
@@ -83,11 +84,9 @@ class PreciseFileIndexRead {
                          const std::map<std::string, std::string>& extra_format_options,
                          std::unique_ptr<FileIndexEvaluator> indexes,
                          const std::map<std::shared_ptr<LeafPredicate>,
-                                        std::shared_ptr<LeafPredicate>>& mapped_leaves,
-                         const std::shared_ptr<VectorSearch>& vector_search,
-                         const std::shared_ptr<FullTextSearch>& full_text_search,
-                         const std::optional<std::string>& root_search_field_name);
+                                        std::shared_ptr<LeafPredicate>>& mapped_leaves);
 
+    Status PrepareSearch(const std::map<std::string, std::string>& field_names);
     Result<RoaringBitmap32> CreateCandidates(
         const DeletionVector::Factory& dv_factory,
         const std::optional<std::vector<Range>>& row_ranges) const;
@@ -107,7 +106,6 @@ class PreciseFileIndexRead {
     Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<LeafPredicate>& predicate,
                                        const RoaringBitmap32& candidates,
                                        ScalarReaders* scalar_readers) const;
-    Status ApplyRootSearch(Evaluation* evaluated) const;
     static void ApplyLimit(uint64_t limit, Evaluation* evaluated);
 
  private:
@@ -123,6 +121,7 @@ class PreciseFileIndexRead {
     std::map<std::shared_ptr<LeafPredicate>, std::shared_ptr<LeafPredicate>> mapped_leaves_;
     std::shared_ptr<VectorSearch> vector_search_;
     std::shared_ptr<FullTextSearch> full_text_search_;
+    std::shared_ptr<FileIndexReader> root_search_reader_;
     std::optional<std::string> root_search_field_name_;
 };
 

@@ -102,6 +102,19 @@ class IndexResultUtils {
         return Status::Invalid("Scalar evaluation requires a bitmap, Skip or Remain");
     }
 
+    /// Keep eligible hits and bind their scores to the logical search field.
+    template <typename Bitmap>
+    static Status ApplySearchResult(
+        const std::string& field_name, std::shared_ptr<ScoredIndexResult<Bitmap>> scored,
+        Bitmap* rows, std::map<std::string, std::shared_ptr<ScoredIndexResult<Bitmap>>>* scores) {
+        if (!scored) {
+            return Status::Invalid("Root search returned a null result");
+        }
+        *rows &= scored->GetRowPositions();
+        scores->emplace(field_name, std::move(scored));
+        return Status::OK();
+    }
+
     template <typename Bitmap>
     static Result<std::vector<float>> AlignScores(
         const std::shared_ptr<ScoredIndexResult<Bitmap>>& source, const Bitmap& rows) {

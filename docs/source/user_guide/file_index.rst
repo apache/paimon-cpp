@@ -169,6 +169,7 @@ Configure ``precise-file-index.limit-per-file`` and ``precise-file-index.window-
 to evaluate index predicates in physical-row windows and stop when the configured
 number of exact matching rows has been collected from a data file. These settings
 apply only with ``EnablePreciseFileIndexEvaluate(true)``.
+
 .. code-block:: cpp
 
    ReadContextBuilder builder(table_path);
@@ -181,9 +182,8 @@ When only a limit is configured, the window size defaults to that limit. Configu
 a window without a limit returns an error. An explicitly configured window must be
 positive. A zero limit returns no rows before evaluating any windows.
 
-With a root ``VectorSearch`` or ``FullTextSearch``, Paimon evaluates all predicate
-candidates and performs the existing TopK search first. If the per-file limit is
-smaller than K, the first limit rows in physical file order are retained from the
-TopK results without selecting by score again; otherwise the TopK results are unchanged.
-
-The limit is per data file, with no shared budget across files or splits.
+The limit applies independently to each data file. A single file can contain all
+of the global TopK matches, so limiting it before ranking can discard valid results.
+Configuring ``precise-file-index.limit-per-file`` with ``VectorSearch`` or
+``FullTextSearch`` returns an error regardless of the limit or K.
+The ``FullTextMatch`` predicate still supports windowed reads with a per-file limit.

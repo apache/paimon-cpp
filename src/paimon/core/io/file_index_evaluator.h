@@ -46,11 +46,9 @@ class MemoryPool;
 class Predicate;
 class RoaringBitmap32;
 struct DataFileMeta;
-struct FullTextSearch;
-struct VectorSearch;
 
 /// Evaluates indexes for one data file, sharing its container and field readers across operations.
-/// Predicates, search requests and backend options use file field names.
+/// Predicates, reader lookups and backend options use file field names.
 class FileIndexEvaluator {
  public:
     /// Open one index container and reuse its field readers throughout a single file read.
@@ -85,12 +83,6 @@ class FileIndexEvaluator {
 
     Result<std::optional<double>> EstimateSelectivity(
         const std::shared_ptr<LeafPredicate>& predicate);
-
-    Result<std::shared_ptr<ScoredFileIndexResult>> SearchVector(
-        const std::shared_ptr<VectorSearch>& search);
-
-    Result<std::shared_ptr<ScoredFileIndexResult>> SearchFullText(
-        const std::shared_ptr<FullTextSearch>& search);
 
  private:
     FileIndexEvaluator(std::shared_ptr<arrow::Schema> data_schema,

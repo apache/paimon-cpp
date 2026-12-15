@@ -108,34 +108,6 @@ Status PreparePredicate(
         });
 }
 
-Status PrepareSearch(const std::shared_ptr<InternalReadContext>& context,
-                     const std::map<std::string, std::string>& field_names,
-                     const std::string& file_name, FileIndexEvaluator* indexes,
-                     std::shared_ptr<VectorSearch>* vector_search,
-                     std::shared_ptr<FullTextSearch>* full_text_search) {
-    if (context->GetVectorSearch()) {
-        *vector_search = std::make_shared<VectorSearch>(*context->GetVectorSearch());
-        PAIMON_ASSIGN_OR_RAISE(
-            (*vector_search)->field_name,
-            ResolveSearchFieldName((*vector_search)->field_name, field_names, file_name));
-        PAIMON_ASSIGN_OR_RAISE(
-            [[maybe_unused]] std::shared_ptr<FileIndexReader> reader,
-            indexes->GetSearchReader((*vector_search)->field_name,
-                                     FileIndexReader::SearchType::VECTOR_SEARCH));
-    }
-    if (context->GetFullTextSearch()) {
-        *full_text_search = std::make_shared<FullTextSearch>(*context->GetFullTextSearch());
-        PAIMON_ASSIGN_OR_RAISE(
-            (*full_text_search)->field_name,
-            ResolveSearchFieldName((*full_text_search)->field_name, field_names, file_name));
-        PAIMON_ASSIGN_OR_RAISE(
-            [[maybe_unused]] std::shared_ptr<FileIndexReader> reader,
-            indexes->GetSearchReader((*full_text_search)->field_name,
-                                     FileIndexReader::SearchType::FULL_TEXT_SEARCH));
-    }
-    return Status::OK();
-}
-
 }  // namespace
 
 struct PreciseFileIndexRead::ScalarReader {
@@ -189,20 +161,11 @@ Result<std::unique_ptr<PreciseFileIndexRead>> PreciseFileIndexRead::Create(
     PAIMON_RETURN_NOT_OK(PreparePredicate(predicate, read_by_name, data_by_id,
                                           split_read.context_->GetPartitionKeys(), indexes.get(),
                                           &mapped_leaves));
-    std::shared_ptr<VectorSearch> vector_search;
-    std::shared_ptr<FullTextSearch> full_text_search;
-    PAIMON_RETURN_NOT_OK(PrepareSearch(split_read.context_, field_names, file->file_name,
-                                       indexes.get(), &vector_search, &full_text_search));
-    std::optional<std::string> root_search_field_name;
-    if (vector_search) {
-        root_search_field_name = split_read.context_->GetVectorSearch()->field_name;
-    } else if (full_text_search) {
-        root_search_field_name = split_read.context_->GetFullTextSearch()->field_name;
-    }
-    return std::unique_ptr<PreciseFileIndexRead>(new PreciseFileIndexRead(
+    auto read = std::unique_ptr<PreciseFileIndexRead>(new PreciseFileIndexRead(
         split_read, partition, file, read_schema, predicate, field_mapping_builder, path_factory,
-        extra_format_options, std::move(indexes), mapped_leaves, vector_search, full_text_search,
-        root_search_field_name));
+        extra_format_options, std::move(indexes), mapped_leaves));
+    PAIMON_RETURN_NOT_OK(read->PrepareSearch(field_names));
+    return read;
 }
 
 PreciseFileIndexRead::PreciseFileIndexRead(
@@ -212,10 +175,7 @@ PreciseFileIndexRead::PreciseFileIndexRead(
     const std::shared_ptr<DataFilePathFactory>& path_factory,
     const std::map<std::string, std::string>& extra_format_options,
     std::unique_ptr<FileIndexEvaluator> indexes,
-    const std::map<std::shared_ptr<LeafPredicate>, std::shared_ptr<LeafPredicate>>& mapped_leaves,
-    const std::shared_ptr<VectorSearch>& vector_search,
-    const std::shared_ptr<FullTextSearch>& full_text_search,
-    const std::optional<std::string>& root_search_field_name)
+    const std::map<std::shared_ptr<LeafPredicate>, std::shared_ptr<LeafPredicate>>& mapped_leaves)
     : split_read_(split_read),
       partition_(partition),
       file_(file),
@@ -225,10 +185,33 @@ PreciseFileIndexRead::PreciseFileIndexRead(
       path_factory_(path_factory),
       extra_format_options_(extra_format_options),
       indexes_(std::move(indexes)),
-      mapped_leaves_(mapped_leaves),
-      vector_search_(vector_search),
-      full_text_search_(full_text_search),
-      root_search_field_name_(root_search_field_name) {}
+      mapped_leaves_(mapped_leaves) {}
+
+Status PreciseFileIndexRead::PrepareSearch(const std::map<std::string, std::string>& field_names) {
+    const auto& context = split_read_.context_;
+    if (const auto& vector = context->GetVectorSearch()) {
+        root_search_field_name_ = vector->field_name;
+        vector_search_ = std::make_shared<VectorSearch>(*vector);
+        PAIMON_ASSIGN_OR_RAISE(
+            vector_search_->field_name,
+            ResolveSearchFieldName(vector->field_name, field_names, file_->file_name));
+        PAIMON_ASSIGN_OR_RAISE(
+            root_search_reader_,
+            indexes_->GetSearchReader(vector_search_->field_name,
+                                      FileIndexReader::SearchType::VECTOR_SEARCH));
+    } else if (const auto& text = context->GetFullTextSearch()) {
+        root_search_field_name_ = text->field_name;
+        full_text_search_ = std::make_shared<FullTextSearch>(*text);
+        PAIMON_ASSIGN_OR_RAISE(
+            full_text_search_->field_name,
+            ResolveSearchFieldName(text->field_name, field_names, file_->file_name));
+        PAIMON_ASSIGN_OR_RAISE(
+            root_search_reader_,
+            indexes_->GetSearchReader(full_text_search_->field_name,
+                                      FileIndexReader::SearchType::FULL_TEXT_SEARCH));
+    }
+    return Status::OK();
+}
 
 Result<RoaringBitmap32> PreciseFileIndexRead::CreateCandidates(
     const DeletionVector::Factory& dv_factory,
@@ -401,32 +384,6 @@ void PreciseFileIndexRead::ApplyLimit(uint64_t limit, Evaluation* evaluated) {
     evaluated->rows = std::move(selected);
 }
 
-Status PreciseFileIndexRead::ApplyRootSearch(Evaluation* evaluated) const {
-    if (!vector_search_ && !full_text_search_) {
-        return Status::OK();
-    }
-    std::shared_ptr<ScoredFileIndexResult> scored;
-    if (vector_search_) {
-        PAIMON_ASSIGN_OR_RAISE(scored, indexes_->SearchVector(IndexReaderUtils::RewriteVectorSearch(
-                                           vector_search_, evaluated->rows)));
-    } else {
-        PAIMON_ASSIGN_OR_RAISE(scored,
-                               indexes_->SearchFullText(IndexReaderUtils::RewriteFullTextSearch(
-                                   full_text_search_, evaluated->rows)));
-    }
-    if (!scored) {
-        return Status::Invalid("Root search returned a null result");
-    }
-    evaluated->rows &= scored->GetRowPositions();
-    auto limit = split_read_.context_->GetCoreOptions().GetPreciseFileIndexLimitPerFile();
-    int32_t top_k = vector_search_ ? vector_search_->limit : full_text_search_->limit;
-    if (limit && *limit < static_cast<uint64_t>(top_k)) {
-        ApplyLimit(*limit, evaluated);
-    }
-    evaluated->scores.emplace(*root_search_field_name_, std::move(scored));
-    return Status::OK();
-}
-
 Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateSelectedFileReader(
     const RoaringBitmap32& selection, const FieldMappingBuilder* field_mapping_builder) const {
     PAIMON_ASSIGN_OR_RAISE(std::string format, file_->FileFormat());
@@ -440,8 +397,8 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateSelectedFil
 Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
     const DeletionVector::Factory& dv_factory,
     const std::optional<std::vector<Range>>& row_ranges) const {
-    auto limit = split_read_.context_->GetCoreOptions().GetPreciseFileIndexLimitPerFile();
-    auto window_size = split_read_.context_->GetCoreOptions().GetPreciseFileIndexWindowSize();
+    const auto& options = split_read_.context_->GetCoreOptions();
+    auto limit = options.GetPreciseFileIndexLimitPerFile();
     if (limit == 0) {
         return std::unique_ptr<FileBatchReader>();
     }
@@ -464,19 +421,20 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
             return EstimateLeafSelectivity(leaf);
         });
     Evaluation evaluated;
-    bool has_root_search = vector_search_ || full_text_search_;
-    if (limit && !has_root_search) {
+    if (limit) {
+        auto window_size = options.GetPreciseFileIndexWindowSize();
         PAIMON_ASSIGN_OR_RAISE(
             evaluated, CollectMatchesInWindows(evaluator, candidates, *window_size, *limit));
     } else {
-        // TopK must see every eligible match; a physical-window LIMIT could discard the
-        // highest-ranked rows. Apply its per-file LIMIT only after the root search.
         PAIMON_ASSIGN_OR_RAISE(evaluated, evaluator.Evaluate(predicate_, candidates));
+        if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ScoredFileIndexResult> scored,
+                                   IndexReaderUtils::Search(root_search_reader_, vector_search_,
+                                                            full_text_search_, evaluated.rows));
+            PAIMON_RETURN_NOT_OK(IndexResultUtils::ApplySearchResult(
+                *root_search_field_name_, std::move(scored), &evaluated.rows, &evaluated.scores));
+        }
     }
-    if (evaluated.rows.IsEmpty()) {
-        return std::unique_ptr<FileBatchReader>();
-    }
-    PAIMON_RETURN_NOT_OK(ApplyRootSearch(&evaluated));
     if (evaluated.rows.IsEmpty()) {
         return std::unique_ptr<FileBatchReader>();
     }

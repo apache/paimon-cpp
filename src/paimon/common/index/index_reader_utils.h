@@ -149,6 +149,18 @@ class IndexReaderUtils {
         return result;
     }
 
+    /// Execute the configured root TopK request on the reader selected during preparation.
+    template <typename Reader, typename Bitmap>
+    static Result<std::shared_ptr<ScoredIndexResult<Bitmap>>> Search(
+        const std::shared_ptr<Reader>& reader, const std::shared_ptr<VectorSearch>& vector_search,
+        const std::shared_ptr<FullTextSearch>& full_text_search, const Bitmap& candidates) {
+        if (vector_search) {
+            return reader->VisitVectorSearch(RewriteVectorSearch(vector_search, candidates));
+        }
+        return reader->VisitFullTextSearch(RewriteFullTextSearch(full_text_search, candidates));
+    }
+
+ private:
     template <typename Bitmap>
     static std::shared_ptr<VectorSearch> RewriteVectorSearch(
         const std::shared_ptr<VectorSearch>& search, const Bitmap& rows) {

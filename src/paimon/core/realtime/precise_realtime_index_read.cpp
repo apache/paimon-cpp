@@ -148,15 +148,16 @@ class RealtimeSourceRead {
     }
 
     Status PrepareSearch() {
-        if (context_->GetVectorSearch()) {
-            PAIMON_ASSIGN_OR_RAISE([[maybe_unused]] std::shared_ptr<RealtimeIndexReader> reader,
-                                   GetSearchReader(context_->GetVectorSearch()->field_name,
+        if (const auto& vector = context_->GetVectorSearch()) {
+            root_search_field_name_ = vector->field_name;
+            PAIMON_ASSIGN_OR_RAISE(root_search_reader_,
+                                   GetSearchReader(vector->field_name,
                                                    RealtimeIndexReader::SearchType::VECTOR_SEARCH));
-        }
-        if (context_->GetFullTextSearch()) {
+        } else if (const auto& text = context_->GetFullTextSearch()) {
+            root_search_field_name_ = text->field_name;
             PAIMON_ASSIGN_OR_RAISE(
-                [[maybe_unused]] std::shared_ptr<RealtimeIndexReader> reader,
-                GetSearchReader(context_->GetFullTextSearch()->field_name,
+                root_search_reader_,
+                GetSearchReader(text->field_name,
                                 RealtimeIndexReader::SearchType::FULL_TEXT_SEARCH));
         }
         return Status::OK();
@@ -176,24 +177,21 @@ class RealtimeSourceRead {
             });
         PAIMON_ASSIGN_OR_RAISE(Evaluation evaluated,
                                evaluator.Evaluate(context_->GetPredicate(), candidates));
-        if (evaluated.rows.IsEmpty()) {
-            return std::unique_ptr<BatchReader>();
+        if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<ScoredRealtimeIndexResult> scored,
+                IndexReaderUtils::Search(root_search_reader_, context_->GetVectorSearch(),
+                                         context_->GetFullTextSearch(), evaluated.rows));
+            PAIMON_RETURN_NOT_OK(IndexResultUtils::ApplySearchResult(
+                *root_search_field_name_, std::move(scored), &evaluated.rows, &evaluated.scores));
         }
-        PAIMON_RETURN_NOT_OK(ApplyRootSearch(&evaluated));
         if (evaluated.rows.IsEmpty()) {
             return std::unique_ptr<BatchReader>();
         }
 
-        std::optional<std::string> root_search_field_name;
-        if (context_->GetVectorSearch()) {
-            root_search_field_name = context_->GetVectorSearch()->field_name;
-        } else if (context_->GetFullTextSearch()) {
-            root_search_field_name = context_->GetFullTextSearch()->field_name;
-        }
         auto output_schema = context_->GetReadSchemaPlan()->GetOutputSchema();
-        if (root_search_field_name) {
-            std::string score_name =
-                SpecialFields::IndexScoreFieldName(root_search_field_name.value());
+        if (root_search_field_name_) {
+            std::string score_name = SpecialFields::IndexScoreFieldName(*root_search_field_name_);
             if (output_schema->GetAllFieldIndices(score_name).empty()) {
                 PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
                     output_schema,
@@ -206,7 +204,7 @@ class RealtimeSourceRead {
             AlignedScores aligned_scores,
             IndexResultUtils::CreateOutputScores(evaluated.rows, evaluated.scores,
                                                  context_->GetIndexScoreBindings(), output_schema,
-                                                 root_search_field_name));
+                                                 root_search_field_name_));
         OutputScores scores;
         for (const auto& [field, aligned] : aligned_scores) {
             auto& output = scores[field];
@@ -326,43 +324,6 @@ class RealtimeSourceRead {
         return CollectOffsets(std::move(filtered));
     }
 
-    Status ApplyRootSearch(Evaluation* evaluated) {
-        const auto& vector = context_->GetVectorSearch();
-        const auto& text = context_->GetFullTextSearch();
-        std::optional<std::string> field;
-        if (vector) {
-            field = vector->field_name;
-        } else if (text) {
-            field = text->field_name;
-        }
-        if (!field) {
-            return Status::OK();
-        }
-        std::shared_ptr<ScoredRealtimeIndexResult> scored;
-        if (vector) {
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexReader> reader,
-                                   GetSearchReader(vector->field_name,
-                                                   RealtimeIndexReader::SearchType::VECTOR_SEARCH));
-            PAIMON_ASSIGN_OR_RAISE(
-                scored, reader->VisitVectorSearch(
-                            IndexReaderUtils::RewriteVectorSearch(vector, evaluated->rows)));
-        } else {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<RealtimeIndexReader> reader,
-                GetSearchReader(text->field_name,
-                                RealtimeIndexReader::SearchType::FULL_TEXT_SEARCH));
-            PAIMON_ASSIGN_OR_RAISE(
-                scored, reader->VisitFullTextSearch(
-                            IndexReaderUtils::RewriteFullTextSearch(text, evaluated->rows)));
-        }
-        if (!scored) {
-            return Status::Invalid("Root search returned a null result");
-        }
-        evaluated->rows &= scored->GetRowPositions();
-        evaluated->scores.emplace(*field, std::move(scored));
-        return Status::OK();
-    }
-
     Result<std::unique_ptr<BatchReader>> ReadLogical(
         const std::shared_ptr<arrow::Schema>& schema,
         const std::shared_ptr<LeafPredicate>& predicate,
@@ -466,6 +427,8 @@ class RealtimeSourceRead {
     std::shared_ptr<RealtimeIndexReadSource> source_;
     const RealtimeSchemaLayout& layout_;
     std::map<std::string, std::vector<std::shared_ptr<RealtimeIndexReader>>> readers_;
+    std::shared_ptr<RealtimeIndexReader> root_search_reader_;
+    std::optional<std::string> root_search_field_name_;
 };
 
 }  // namespace

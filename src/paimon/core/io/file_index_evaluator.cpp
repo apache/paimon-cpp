@@ -44,12 +44,10 @@
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match.h"
-#include "paimon/predicate/full_text_search.h"
 #include "paimon/predicate/function.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate.h"
 #include "paimon/predicate/predicate_utils.h"
-#include "paimon/predicate/vector_search.h"
 #include "paimon/status.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "paimon/utils/roaring_bitmap64.h"
@@ -296,22 +294,6 @@ Result<std::optional<double>> FileIndexEvaluator::EstimateSelectivity(
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<FileIndexReader>> readers,
                            GetReaders(predicate->FieldName()));
     return IndexReaderUtils::EstimateSelectivity(predicate, readers);
-}
-
-Result<std::shared_ptr<ScoredFileIndexResult>> FileIndexEvaluator::SearchVector(
-    const std::shared_ptr<VectorSearch>& search) {
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<FileIndexReader> reader,
-        GetSearchReader(search->field_name, FileIndexReader::SearchType::VECTOR_SEARCH));
-    return reader->VisitVectorSearch(search);
-}
-
-Result<std::shared_ptr<ScoredFileIndexResult>> FileIndexEvaluator::SearchFullText(
-    const std::shared_ptr<FullTextSearch>& search) {
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<FileIndexReader> reader,
-        GetSearchReader(search->field_name, FileIndexReader::SearchType::FULL_TEXT_SEARCH));
-    return reader->VisitFullTextSearch(search);
 }
 
 Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::Evaluate(

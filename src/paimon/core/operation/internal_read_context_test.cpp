@@ -177,6 +177,33 @@ TEST(InternalReadContext, PreciseWindowRequiresLimit) {
         "precise-file-index.window-size requires precise-file-index.limit-per-file");
 }
 
+TEST(InternalReadContext, PreciseLimitRejectsRootTopK) {
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema,
+        TableSchema::Create(0,
+                            arrow::schema({arrow::field("text", arrow::utf8()),
+                                           arrow::field("vec", arrow::list(arrow::float32()))}),
+                            {}, {}, {}));
+    const std::string message =
+        "precise-file-index.limit-per-file cannot be combined with VectorSearch or FullTextSearch";
+    ReadContextBuilder builder("unused-table-path");
+    builder.EnablePreciseFileIndexEvaluate(true).SetFullTextSearch(
+        std::make_shared<FullTextSearch>("text", "apple", /*limit=*/2));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+    std::map<std::string, std::string> options = {
+        {Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1"}};
+    ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options), message);
+    options[Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE] = "0";
+    ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options), message);
+
+    builder.EnablePreciseFileIndexEvaluate(true).SetVectorSearch(std::make_shared<VectorSearch>(
+        "vec", /*limit=*/2, std::vector<float>{1.0f}, nullptr, nullptr,
+        VectorSearch::DistanceType::EUCLIDEAN, std::map<std::string, std::string>{}));
+    ASSERT_OK_AND_ASSIGN(context, builder.Finish());
+    options[Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE] = "2";
+    ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options), message);
+}
+
 TEST(InternalReadContext, PreciseLimitAndWindowRejectRealtimeReads) {
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<TableSchema> table_schema,

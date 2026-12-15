@@ -558,16 +558,34 @@ class FileIndexSearchEvaluatorTest : public FileIndexEvaluatorTest,
                                                 /*limit=*/2);
     }
 
+    Result<std::shared_ptr<ScoredFileIndexResult>> SearchEmbedding(
+        FileIndexEvaluator* evaluator) const {
+        auto search = MakeVectorSearch("embedding");
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexReader> reader,
+                               evaluator->GetSearchReader(
+                                   search->field_name, FileIndexReader::SearchType::VECTOR_SEARCH));
+        return reader->VisitVectorSearch(search);
+    }
+
+    Result<std::shared_ptr<ScoredFileIndexResult>> SearchTitle(
+        FileIndexEvaluator* evaluator) const {
+        auto search = MakeFullTextSearch("title");
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<FileIndexReader> reader,
+            evaluator->GetSearchReader(search->field_name,
+                                       FileIndexReader::SearchType::FULL_TEXT_SEARCH));
+        return reader->VisitFullTextSearch(search);
+    }
+
     void CheckSearchError(SearchIndexType index_type, const std::shared_ptr<DataFileMeta>& meta,
                           const std::string& field, const std::string& message) const {
         ASSERT_OK_AND_ASSIGN(auto evaluator, FileIndexEvaluator::Create(
                                                  data_schema_, core_options_.ToMap(), path_factory_,
                                                  meta, fs_, /*cache=*/nullptr, pool_));
-        if (index_type == SearchIndexType::VECTOR) {
-            ASSERT_NOK_WITH_MSG(evaluator->SearchVector(MakeVectorSearch(field)), message);
-        } else {
-            ASSERT_NOK_WITH_MSG(evaluator->SearchFullText(MakeFullTextSearch(field)), message);
-        }
+        auto type = index_type == SearchIndexType::VECTOR
+                        ? FileIndexReader::SearchType::VECTOR_SEARCH
+                        : FileIndexReader::SearchType::FULL_TEXT_SEARCH;
+        ASSERT_NOK_WITH_MSG(evaluator->GetSearchReader(field, type), message);
     }
 
     void CheckInvalidSearchIndexes(SearchIndexType index_type) const {
@@ -640,8 +658,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestVectorSearchReadsIndexWithScores) {
     ASSERT_OK_AND_ASSIGN(auto evaluator, FileIndexEvaluator::Create(
                                              data_schema_, core_options_.ToMap(), path_factory_,
                                              meta, fs_, /*cache=*/nullptr, pool_));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
-                         evaluator->SearchVector(MakeVectorSearch("embedding")));
+    ASSERT_OK_AND_ASSIGN(auto result, SearchEmbedding(evaluator.get()));
     ASSERT_TRUE(result);
     EXPECT_EQ(RoaringBitmap32::From({1, 3}), result->GetRowPositions());
     EXPECT_EQ(std::vector<float>({0.25f, 0.75f}), result->GetScores());
@@ -659,8 +676,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestFullTextSearchReadsIndexWithScores) {
     ASSERT_OK_AND_ASSIGN(auto evaluator, FileIndexEvaluator::Create(
                                              data_schema_, core_options_.ToMap(), path_factory_,
                                              meta, fs_, /*cache=*/nullptr, pool_));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
-                         evaluator->SearchFullText(MakeFullTextSearch("title")));
+    ASSERT_OK_AND_ASSIGN(auto result, SearchTitle(evaluator.get()));
     ASSERT_TRUE(result);
     ASSERT_EQ(result->GetRowPositions(), RoaringBitmap32::From({1, 3}));
     ASSERT_EQ(result->GetScores(), std::vector<float>({0.25f, 0.75f}));
@@ -675,8 +691,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptyVectorSearchIndex) {
     ASSERT_OK_AND_ASSIGN(auto evaluator, FileIndexEvaluator::Create(
                                              data_schema_, core_options_.ToMap(), path_factory_,
                                              meta, fs_, /*cache=*/nullptr, pool_));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> vector_result,
-                         evaluator->SearchVector(MakeVectorSearch("embedding")));
+    ASSERT_OK_AND_ASSIGN(auto vector_result, SearchEmbedding(evaluator.get()));
     ASSERT_TRUE(vector_result);
     EXPECT_TRUE(vector_result->IsEmpty());
     EXPECT_TRUE(vector_result->GetScores().empty());
@@ -691,8 +706,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptyFullTextSearchIndex) {
     ASSERT_OK_AND_ASSIGN(auto evaluator, FileIndexEvaluator::Create(
                                              data_schema_, core_options_.ToMap(), path_factory_,
                                              meta, fs_, /*cache=*/nullptr, pool_));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> text_result,
-                         evaluator->SearchFullText(MakeFullTextSearch("title")));
+    ASSERT_OK_AND_ASSIGN(auto text_result, SearchTitle(evaluator.get()));
     ASSERT_TRUE(text_result);
     ASSERT_TRUE(text_result->IsEmpty());
     ASSERT_TRUE(text_result->GetScores().empty());
@@ -758,7 +772,9 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
                                              data_schema_, core_options_.ToMap(), path_factory_,
                                              meta, fs_, /*cache=*/nullptr, pool_));
     ASSERT_OK(evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_MATCH));
-    ASSERT_OK(evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_SEARCH));
+    ASSERT_OK_AND_ASSIGN(
+        auto search_reader,
+        evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_SEARCH));
     ASSERT_TRUE(statistics_->executions.empty());
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(
                                              1, std::make_shared<FullTextMatch>("title", "apple")));
@@ -781,7 +797,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
 
     auto include = RoaringBitmap64::From({0, 2});
     auto search = std::make_shared<FullTextSearch>("title", "pear", 1, include);
-    ASSERT_OK_AND_ASSIGN(scored, evaluator->SearchFullText(search));
+    ASSERT_OK_AND_ASSIGN(scored, search_reader->VisitFullTextSearch(search));
     ASSERT_TRUE(scored);
     ASSERT_EQ(scored->GetRowPositions(), RoaringBitmap32::From({0}));
     ASSERT_EQ(scored->GetScores(), std::vector<float>({0.8f}));
@@ -898,8 +914,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionScalarAndSearchReadersCanCoexist
         ASSERT_EQ(result, FileIndexResult::Remain());
         ASSERT_FALSE(result->IsExact());
     }
-    ASSERT_OK_AND_ASSIGN(auto search_result,
-                         evaluator->SearchFullText(MakeFullTextSearch("title")));
+    ASSERT_OK_AND_ASSIGN(auto search_result, SearchTitle(evaluator.get()));
     ASSERT_EQ(search_result->GetRowPositions(), RoaringBitmap32::From({1, 3}));
     ASSERT_EQ(search_result->GetScores(), std::vector<float>({0.5f, 0.9f}));
     ASSERT_EQ(statistics_->executions.size(), 1);
@@ -1159,7 +1174,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptyScalarIndexDoesNotProvideSearchCap
         evaluator, FileIndexEvaluator::Create(data_schema_, core_options_.ToMap(), path_factory_,
                                               meta, fs_, /*cache=*/nullptr, pool_));
     ASSERT_OK(evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_MATCH));
-    ASSERT_OK_AND_ASSIGN(auto result, evaluator->SearchFullText(MakeFullTextSearch("title")));
+    ASSERT_OK_AND_ASSIGN(auto result, SearchTitle(evaluator.get()));
     ASSERT_EQ(result->GetRowPositions(), RoaringBitmap32::From({1}));
     ASSERT_EQ(result->GetScores(), std::vector<float>({0.5f}));
 }
@@ -1174,7 +1189,9 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptySearchIndexPreservesCapabilityAndS
                                              data_schema_, core_options_.ToMap(), path_factory_,
                                              meta, fs_, /*cache=*/nullptr, pool_));
     ASSERT_OK(evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_MATCH));
-    ASSERT_OK(evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_SEARCH));
+    ASSERT_OK_AND_ASSIGN(
+        auto search_reader,
+        evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_SEARCH));
     ASSERT_NOK_WITH_MSG(
         evaluator->GetSearchReader("title", FileIndexReader::SearchType::VECTOR_SEARCH),
         "No File Index reader supports");
@@ -1191,7 +1208,7 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptySearchIndexPreservesCapabilityAndS
     ASSERT_TRUE(scored);
     ASSERT_TRUE(scored->IsEmpty());
     ASSERT_TRUE(scored->GetScores().empty());
-    ASSERT_OK_AND_ASSIGN(scored, evaluator->SearchFullText(MakeFullTextSearch("title")));
+    ASSERT_OK_AND_ASSIGN(scored, search_reader->VisitFullTextSearch(MakeFullTextSearch("title")));
     ASSERT_TRUE(scored);
     ASSERT_TRUE(scored->IsExact());
     ASSERT_TRUE(scored->IsEmpty());
@@ -1328,7 +1345,10 @@ class FileIndexCacheEvaluatorTest : public FileIndexSearchEvaluatorTest {
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileIndexEvaluator> evaluator,
                                FileIndexEvaluator::Create(data_schema_, core_options_.ToMap(),
                                                           path_factory_, meta, fs_, cache_, pool_));
-        return evaluator->SearchVector(search);
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexReader> reader,
+                               evaluator->GetSearchReader(
+                                   search->field_name, FileIndexReader::SearchType::VECTOR_SEARCH));
+        return reader->VisitVectorSearch(search);
     }
 
     Status PopulateCache(const std::shared_ptr<DataFileMeta>& meta, const std::string& field) {
@@ -1390,7 +1410,7 @@ TEST_P(FileIndexCacheEvaluatorTest, DisablesCache) {
             std::unique_ptr<FileIndexEvaluator> evaluator,
             FileIndexEvaluator::Create(data_schema_, core_options_.ToMap(), path_factory_, meta,
                                        fs_, /*cache=*/nullptr, pool_));
-        ASSERT_OK_AND_ASSIGN(auto result, evaluator->SearchVector(MakeVectorSearch("embedding")));
+        ASSERT_OK_AND_ASSIGN(auto result, SearchEmbedding(evaluator.get()));
         evaluator.reset();
         ASSERT_EQ(result->GetRowPositions(), RoaringBitmap32::From({1, 3}));
     }
@@ -1407,8 +1427,7 @@ TEST_P(FileIndexCacheEvaluatorTest, CacheMissUsesSuppliedPoolWithoutPopulatingCa
             std::unique_ptr<FileIndexEvaluator> evaluator,
             FileIndexEvaluator::Create(data_schema_, core_options_.ToMap(), path_factory_, meta,
                                        fs_, cache_, query_pool));
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
-                             evaluator->SearchVector(MakeVectorSearch("embedding")));
+        ASSERT_OK_AND_ASSIGN(auto result, SearchEmbedding(evaluator.get()));
         ASSERT_EQ(query_pool, open_state_->pool.lock());
         ASSERT_GE(query_pool->CurrentUsage(), CacheableSearchReader::kMemoryUsage);
         evaluator.reset();
@@ -1476,8 +1495,7 @@ TEST_P(FileIndexCacheEvaluatorTest, LoadsReaderAfterExternalEntryIsEvicted) {
     ASSERT_OK(evaluator->GetSearchReader("embedding", FileIndexReader::SearchType::VECTOR_SEARCH));
     cache_->InvalidateAll();
     for (int32_t i = 0; i < 2; ++i) {
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
-                             evaluator->SearchVector(MakeVectorSearch("embedding")));
+        ASSERT_OK_AND_ASSIGN(auto result, SearchEmbedding(evaluator.get()));
         ASSERT_EQ(RoaringBitmap32::From({1, 3}), result->GetRowPositions());
         ASSERT_EQ(std::vector<float>({0.25f, 0.75f}), result->GetScores());
     }
@@ -1534,14 +1552,16 @@ TEST_P(FileIndexCacheEvaluatorTest, KeysReadersByFileAndField) {
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<FileIndexEvaluator> options_evaluator,
         FileIndexEvaluator::Create(data_schema_, options, path_factory_, meta, fs_, cache_, pool_));
-    ASSERT_OK(options_evaluator->SearchVector(MakeVectorSearch("embedding")));
+    ASSERT_OK(options_evaluator->GetSearchReader("embedding",
+                                                 FileIndexReader::SearchType::VECTOR_SEARCH));
     options_evaluator.reset();
     ASSERT_EQ(open_state_->count, GetParam() ? 3 : 2);
     auto schema = arrow::schema({arrow::field("embedding", arrow::list(arrow::float64()))});
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileIndexEvaluator> schema_evaluator,
                          FileIndexEvaluator::Create(schema, core_options_.ToMap(), path_factory_,
                                                     meta, fs_, cache_, pool_));
-    ASSERT_OK(schema_evaluator->SearchVector(MakeVectorSearch("embedding")));
+    ASSERT_OK(
+        schema_evaluator->GetSearchReader("embedding", FileIndexReader::SearchType::VECTOR_SEARCH));
     schema_evaluator.reset();
     ASSERT_EQ(open_state_->count, GetParam() ? 4 : 2);
     if (!GetParam()) {
