@@ -44,6 +44,14 @@ struct GlobalIndexMeta {
 
     bool operator==(const GlobalIndexMeta& other) const;
 
+    std::vector<int32_t> IndexedFieldIds() const {
+        std::vector<int32_t> ids{index_field_id};
+        if (extra_field_ids) {
+            ids.insert(ids.end(), extra_field_ids->begin(), extra_field_ids->end());
+        }
+        return ids;
+    }
+
     std::string ToString() const;
 
     BinaryRow ToRow(MemoryPool* pool) const;

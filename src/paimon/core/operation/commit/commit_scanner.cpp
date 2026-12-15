@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "fmt/format.h"
 #include "paimon/common/utils/binary_row_partition_computer.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/manifest/file_kind.h"
@@ -37,6 +38,8 @@
 #include "paimon/core/manifest/manifest_file_meta.h"
 #include "paimon/core/operation/commit/overwrite_changes_provider.h"
 #include "paimon/core/operation/file_store_scan.h"
+#include "paimon/core/schema/schema_manager.h"
+#include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/utils/partition_utils.h"
 #include "paimon/scan_context.h"
@@ -102,6 +105,16 @@ Result<std::vector<ManifestEntry>> CommitScanner::ReadAllEntriesFromChangedParti
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStoreScan::RawPlan> plan,
                            scan->WithSnapshot(snapshot)->WithKind(ScanMode::ALL)->CreatePlan());
     return plan->Files();
+}
+
+Result<std::shared_ptr<TableSchema>> CommitScanner::ReadSchema(int64_t schema_id) const {
+    if (table_schema_ && table_schema_->Id() == schema_id) {
+        return table_schema_;
+    }
+    if (!schema_manager_) {
+        return Status::Invalid(fmt::format("Cannot load source file schema {}.", schema_id));
+    }
+    return schema_manager_->ReadSchema(schema_id);
 }
 
 Result<std::vector<ManifestEntry>> CommitScanner::ReadIncrementalEntries(

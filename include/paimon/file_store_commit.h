@@ -236,17 +236,6 @@ class PAIMON_EXPORT FileStoreCommit {
     ///     files cannot be deleted while the rollback is being prepared or committed.
     virtual Result<bool> RollbackToAsLatest(int64_t target_snapshot_id) = 0;
 
-    /// Configure row-id conflict checking from a specific snapshot id.
-    ///
-    /// If set to a snapshot id, commit conflict detection will additionally validate row-id
-    /// conflicts against snapshots after that id. Passing std::nullopt disables this behavior.
-    ///
-    /// @param row_id_check_from_snapshot Snapshot id to start row-id conflict checks from, or
-    ///     std::nullopt to disable.
-    /// @return Current commit object for chaining.
-    virtual FileStoreCommit& RowIdCheckConflict(
-        std::optional<int64_t> row_id_check_from_snapshot) = 0;
-
     /// Retrieve metrics related to commit operations.
     ///
     /// @return A shared pointer to a `Metrics` object containing commit metrics.

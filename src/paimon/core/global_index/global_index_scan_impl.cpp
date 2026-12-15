@@ -32,6 +32,7 @@
 #include "paimon/common/global_index/union_global_index_reader.h"
 #include "paimon/common/predicate/predicate_validator.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/core/global_index/centroid_index_meta.h"
 #include "paimon/core/global_index/global_index_evaluator_impl.h"
 #include "paimon/core/global_index/global_index_live_row_filter.h"
 #include "paimon/core/index/index_file_handler.h"
@@ -42,18 +43,18 @@
 #include "paimon/predicate/predicate_utils.h"
 
 namespace paimon {
-GlobalIndexScanImpl::GlobalIndexScanImpl(const std::shared_ptr<TableSchema>& table_schema,
-                                         const CoreOptions& options,
-                                         const std::shared_ptr<IndexPathFactory>& path_factory,
-                                         IndexMetaMap&& index_metas, LiveRowsLoader load_live_rows,
-                                         const std::shared_ptr<Executor>& executor,
-                                         const std::shared_ptr<MemoryPool>& pool)
+GlobalIndexScanImpl::GlobalIndexScanImpl(
+    const std::shared_ptr<TableSchema>& table_schema, const CoreOptions& options,
+    const std::shared_ptr<IndexPathFactory>& path_factory, IndexMetaMap&& index_metas,
+    CentroidGroups&& centroid_groups, LiveRowsLoader load_live_rows,
+    const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool)
     : pool_(pool),
       table_schema_(table_schema),
       options_(options),
       index_file_manager_(std::make_shared<GlobalIndexFileManager>(
           options.GetFileSystem(), path_factory, /*checkpoint_path_factory=*/nullptr)),
       index_metas_(std::move(index_metas)),
+      centroid_groups_(std::move(centroid_groups)),
       load_live_rows_(std::move(load_live_rows)),
       executor_(executor) {}
 
@@ -131,10 +132,28 @@ Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
     PAIMON_ASSIGN_OR_RAISE(std::vector<IndexManifestEntry> entries,
                            index_file_handler->Scan(snapshot, filter));
     IndexMetaMap index_metas;
+    CentroidGroups centroid_groups;
     for (const auto& entry : entries) {
         auto index_file_meta = entry.index_file;
         const auto& index_meta = index_file_meta->GetGlobalIndexMeta();
         assert(index_meta);
+        if (CentroidIndexMeta::IsWrapped(index_meta->index_meta)) {
+            if (index_meta->row_range_start < 0 ||
+                index_meta->row_range_end < index_meta->row_range_start ||
+                index_meta->row_range_end - index_meta->row_range_start ==
+                    std::numeric_limits<int64_t>::max()) {
+                return Status::Invalid("Invalid centroid index row range");
+            }
+            Range range(index_meta->row_range_start, index_meta->row_range_end);
+            std::vector<std::pair<std::string, std::string>> partition;
+            PAIMON_ASSIGN_OR_RAISE(
+                partition, file_store_path_factory->GeneratePartitionVector(entry.partition));
+            CentroidKey key{index_meta->index_field_id, index_file_meta->IndexType(),
+                            std::map<std::string, std::string>(partition.begin(), partition.end()),
+                            range};
+            PAIMON_RETURN_NOT_OK(AddCentroidFile(index_file_meta, key, &centroid_groups));
+            continue;
+        }
         Range range(index_meta->row_range_start, index_meta->row_range_end);
         index_metas[index_meta->index_field_id][index_file_meta->IndexType()][range].push_back(
             index_file_meta);
@@ -149,9 +168,22 @@ Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
                                                       pool);
         };
     }
-    return std::unique_ptr<GlobalIndexScanImpl>(
-        new GlobalIndexScanImpl(table_schema, options, path_factory, std::move(index_metas),
-                                std::move(load_live_rows), final_executor, pool));
+    for (const auto& [key, group] : centroid_groups) {
+        if (!group->router ||
+            (!group->shards.empty() && group->shards.rbegin()->first >= group->nlist)) {
+            return Status::Invalid(
+                "Missing centroid router or shard outside router's center range");
+        }
+        if (load_live_rows) {
+            PAIMON_ASSIGN_OR_RAISE(RowRangeIndex ranges,
+                                   RowRangeIndex::Create({std::get<Range>(key)}));
+            group->live_rows = LiveRowGlobalIndexReader::CacheLiveRows(
+                [load_live_rows, ranges = std::move(ranges)]() { return load_live_rows(ranges); });
+        }
+    }
+    return std::unique_ptr<GlobalIndexScanImpl>(new GlobalIndexScanImpl(
+        table_schema, options, path_factory, std::move(index_metas), std::move(centroid_groups),
+        std::move(load_live_rows), final_executor, pool));
 }
 
 std::unique_ptr<GlobalIndexScanImpl> GlobalIndexScanImpl::CreateForScalarFilters(
@@ -163,7 +195,8 @@ std::unique_ptr<GlobalIndexScanImpl> GlobalIndexScanImpl::CreateForScalarFilters
     for (const auto& index_file : index_files) {
         const auto& index_meta = index_file->GetGlobalIndexMeta();
         assert(index_meta);
-        if (index_meta->extra_field_ids && !index_meta->extra_field_ids->empty()) {
+        if (CentroidIndexMeta::IsWrapped(index_meta->index_meta) ||
+            (index_meta->extra_field_ids && !index_meta->extra_field_ids->empty())) {
             continue;
         }
         Range range(index_meta->row_range_start, index_meta->row_range_end);
@@ -172,7 +205,7 @@ std::unique_ptr<GlobalIndexScanImpl> GlobalIndexScanImpl::CreateForScalarFilters
     }
     return std::unique_ptr<GlobalIndexScanImpl>(
         new GlobalIndexScanImpl(table_schema, options, path_factory, std::move(index_metas),
-                                LiveRowsLoader(), executor, pool));
+                                CentroidGroups{}, LiveRowsLoader(), executor, pool));
 }
 
 Result<std::shared_ptr<GlobalIndexEvaluator>> GlobalIndexScanImpl::GetOrCreateIndexEvaluator() {
@@ -219,6 +252,14 @@ Result<std::shared_ptr<GlobalIndexReader>> GlobalIndexScanImpl::CreateReader(
 Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexScanImpl::CreateReaders(
     const DataField& field, const std::optional<std::string>& index_type,
     const std::optional<RowRangeIndex>& row_range_index) const {
+    // A flat reader would silently omit rows covered by routed shards.
+    for (const auto& [key, group] : centroid_groups_) {
+        const auto& [field_id, type, partition, range] = key;
+        if (field_id == field.Id() && (!index_type || *index_type == type) &&
+            (!row_range_index || row_range_index->Intersects(range.from, range.to))) {
+            return Status::NotImplemented("Use centroid routing to open this index");
+        }
+    }
     auto field_iter = index_metas_.find(field.Id());
     if (field_iter == index_metas_.end()) {
         return std::vector<std::shared_ptr<GlobalIndexReader>>();

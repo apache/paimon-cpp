@@ -412,19 +412,6 @@ class DataEvolutionTableTest : public ::testing::Test,
         return cardinality_by_file;
     }
 
-    Status CommitWithRowIdCheckFromSnapshot(
-        const std::string& table_path,
-        const std::vector<std::shared_ptr<CommitMessage>>& commit_msgs,
-        std::optional<int64_t> row_id_check_from_snapshot) const {
-        CommitContextBuilder commit_builder(table_path, "commit_user_1");
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<CommitContext> commit_context,
-                               commit_builder.Finish());
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileStoreCommit> file_store_commit,
-                               FileStoreCommit::Create(std::move(commit_context)));
-        file_store_commit->RowIdCheckConflict(row_id_check_from_snapshot);
-        return file_store_commit->Commit(commit_msgs);
-    }
-
     void CheckGlobalIndexScoresWithFiltering(bool merge_files) const {
         CreateDataEvolutionTable(/*deletion_vectors_enabled=*/true,
                                  {{Options::READ_BATCH_SIZE, "4"}});
@@ -803,9 +790,11 @@ TEST_P(DataEvolutionTableTest, TestCommitConflictOnOverlappedRowIdAndWriteColumn
             .ValueOrDie());
     ASSERT_OK_AND_ASSIGN(auto commit_msgs_2, WriteArray(table_path, write_cols, src_array_2));
     SetFirstRowId(/*reset_first_row_id=*/0, commit_msgs_2);
+    for (auto& message : commit_msgs_2) {
+        ASSERT_OK_AND_ASSIGN(message, message->WithCheckFromSnapshot(1));
+    }
     ASSERT_NOK_WITH_MSG(
-        CommitWithRowIdCheckFromSnapshot(table_path, commit_msgs_2,
-                                         /*row_id_check_from_snapshot=*/1),
+        Commit(table_path, commit_msgs_2),
         "multiple 'MERGE INTO' operations have encountered conflicts, updating the same file");
 }
 

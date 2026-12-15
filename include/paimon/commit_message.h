@@ -52,6 +52,10 @@ class PAIMON_EXPORT CommitMessage {
 
     virtual ~CommitMessage();
 
+    /// Returns a copy of this file-store message with the snapshot used to plan the write.
+    /// Data evolution commits check for row-id conflicts after that snapshot.
+    Result<std::shared_ptr<CommitMessage>> WithCheckFromSnapshot(int64_t snapshot_id) const;
+
     /// Serializes a single commit message to a binary string format.
     /// The serialized format is compatible with Java Paimon.
     /// The serialization version is not included in the returned payload.

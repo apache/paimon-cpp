@@ -196,10 +196,14 @@ index shard, the engine ranks matching rows by BM25 score and returns at most ``
 the highest scores. ``include_row_ids`` holds global row ids and restricts the rows that are
 ranked; an empty set matches no rows.
 
-For both ``full-text`` and ``lucene-fts``, a search across multiple index shards keeps the
+Build ``full-text`` and ``lucene-fts`` shards over disjoint global row ID ranges for each
+partition, index type and set of indexed fields. A commit rejects a new shard whose range
+overlaps a retained shard of the same index. When replacing a shard, remove the old shard
+in the same commit.
+
+For both index types, a search across multiple index shards keeps the
 ``limit`` highest-scoring rows returned by the shards, breaking ties by ascending row id. Which rows
-tied at a shard's cutoff score the shard returns is up to its engine. A row in overlapping index
-ranges is ranked only by the range that starts first, or ends first if both start at the same row.
+tied at a shard's cutoff score the shard returns is up to its engine.
 A shard ignores the ``include_row_ids`` outside the rows it ranks and is not searched if none
 remain. The result iterates rows by ascending row id, not by score.
 
@@ -348,9 +352,9 @@ at its cutoff. The merge breaks ties among the returned candidates by ascending 
 - Tables with ``query-auth.enabled=true`` require catalog row filters and column masks. Full-text
   search rejects these tables, including for historical queries.
 - A shard whose indexed field is the column or that carries it as an extra field is searched.
-  When shards overlap, each row is ranked by one of them: an index whose indexed field is the
-  column comes first, then the order of the index type and fields, then the start and end of the
-  shard.
+  When different eligible indexes cover the same row, the planner assigns it to one index for
+  ranking. It prefers an index whose primary indexed field is the search column, then orders
+  candidates by index type, fields and shard range.
 - With deletion vectors, only the rows live in that snapshot are ranked, as described for
   ``GlobalIndexScan`` above.
 - After split filtering, a single eligible index search runs on the calling thread. Multiple
