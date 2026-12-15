@@ -73,7 +73,8 @@ class VortexReaderBuilder : public ReaderBuilder {
                                OptionsUtils::GetValueFromMap<uint32_t>(
                                    options_, kVortexWorkerThreads, kDefaultVortexWorkerThreads));
         return VortexFileBatchReader::Create(input, batch_size_, predicate_options,
-                                             coalesce_options, worker_threads, arrow_pool_);
+                                             coalesce_options, worker_threads, pool_,
+                                             arrow_pool_);
     }
 
  private:

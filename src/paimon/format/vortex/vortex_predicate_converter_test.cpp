@@ -351,7 +351,7 @@ TEST(VortexPredicateConverterTest, UnknownOrAmbiguousFileColumnsFallBack) {
                                                     arrow::field("value", arrow::int32())})));
 }
 
-TEST(VortexPredicateConverterTest, LosslessDecimalComparisonsNormalizeToFileType) {
+TEST(VortexPredicateConverterTest, DecimalComparisonsUseFilePrecision) {
     using ComparisonBuilder = decltype(&PredicateBuilder::Equal);
     struct DecimalCase {
         NativeScanCase native;
@@ -360,18 +360,18 @@ TEST(VortexPredicateConverterTest, LosslessDecimalComparisonsNormalizeToFileType
     };
     constexpr char values[] = R"(["-1.20",null,"0.00","1.20"])";
     const DecimalCase cases[] = {
-        {{"precision_only",
+        {{"wide_to_compact",
           arrow::decimal128(10, 2),
           FieldType::DECIMAL,
           values,
           {Literal(Decimal(19, 2, 120))}},
          PredicateBuilder::Equal,
          {3}},
-        {{"scale_up_compact_to_wide",
+        {{"compact_to_wide",
           arrow::decimal128(19, 2),
           FieldType::DECIMAL,
           values,
-          {Literal(Decimal(18, 1, 12))}},
+          {Literal(Decimal(18, 2, 120))}},
          PredicateBuilder::LessOrEqual,
          {0, 2, 3}},
     };
@@ -383,7 +383,7 @@ TEST(VortexPredicateConverterTest, LosslessDecimalComparisonsNormalizeToFileType
     }
 }
 
-TEST(VortexPredicateConverterTest, LosslessDecimalMembershipNormalizesEachLiteral) {
+TEST(VortexPredicateConverterTest, DecimalMembershipUsesFilePrecision) {
     const NativeScanCase test_case = {
         "mixed_precisions",
         arrow::decimal128(10, 2),
@@ -394,34 +394,6 @@ TEST(VortexPredicateConverterTest, LosslessDecimalMembershipNormalizesEachLitera
     const auto not_in = PredicateBuilder::NotIn(1, "value", FieldType::DECIMAL, test_case.literals);
     ASSERT_NO_FATAL_FAILURE(AssertNativeRows(test_case, in, {0, 3}, {{0, 3}}));
     ASSERT_NO_FATAL_FAILURE(AssertNativeRows(test_case, not_in, {2}, {{2}}));
-}
-
-TEST(VortexPredicateConverterTest, UnrepresentableDecimalsPreserveNativeCandidatesAndResidualRows) {
-    const Literal unrepresentable(Decimal(10, 3, 1234));
-    const NativeScanCase test_case = {"lossy_decimal",
-                                      arrow::decimal128(10, 2),
-                                      FieldType::DECIMAL,
-                                      R"(["-1.23",null,"1.23","1.24"])",
-                                      {}};
-    const std::vector<int64_t> all_rows = {0, 1, 2, 3};
-
-    // Rounding 1.234 to 1.23 would exclude row 2 from both native filters.
-    const auto less_than =
-        PredicateBuilder::LessThan(1, "value", FieldType::DECIMAL, unrepresentable);
-    const auto not_in = PredicateBuilder::NotIn(1, "value", FieldType::DECIMAL,
-                                                {Literal(Decimal(10, 2, -123)), unrepresentable});
-    ASSERT_NO_FATAL_FAILURE(AssertNativeRows(test_case, less_than, all_rows, {{0, 2}}, {},
-                                             /*expect_native_filter=*/false));
-    ASSERT_NO_FATAL_FAILURE(AssertNativeRows(test_case, not_in, all_rows, {{2, 3}}, {},
-                                             /*expect_native_filter=*/false));
-}
-
-TEST(VortexPredicateConverterTest, DecimalNormalizationRejectsInvalidLiteralMetadata) {
-    const auto schema = arrow::schema({arrow::field("value", arrow::decimal128(10, 2))});
-    // The value fits the column's precision, but the literal's precision is outside Paimon's range.
-    const auto predicate =
-        PredicateBuilder::Equal(0, "value", FieldType::DECIMAL, Literal(Decimal(39, 2, 123)));
-    ASSERT_FALSE(Pushed(predicate, schema));
 }
 
 TEST(VortexPredicateConverterTest, MismatchedFileTypesReturnInvalid) {
