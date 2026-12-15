@@ -20,19 +20,16 @@
 
 #include <cstdint>
 #include <cstring>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "arrow/c/bridge.h"
 #include "arrow/type.h"
-#include "arrow/util/decimal.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/field_type_utils.h"
-#include "paimon/core/casting/decimal_to_decimal_cast_executor.h"
 #include "paimon/data/decimal.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
@@ -66,38 +63,6 @@ bool GetTimestampValue(const Literal& literal, const std::shared_ptr<arrow::Data
     }
     *result = value;
     return true;
-}
-
-// Normalize constants only; shared CAST may round, so accept it only if the value is unchanged.
-Result<std::optional<Decimal>> NormalizeDecimalLiteral(
-    const Literal& literal, const std::shared_ptr<arrow::DataType>& arrow_type) {
-    const auto decimal = literal.GetValue<Decimal>();
-    const auto& target_type = checked_cast<const arrow::Decimal128Type&>(*arrow_type);
-    // Keep literals within Paimon's decimal range and the shared scale table.
-    if (decimal.Precision() < Decimal::MIN_PRECISION ||
-        decimal.Precision() > Decimal::MAX_PRECISION || decimal.Scale() < 0 ||
-        decimal.Scale() > decimal.Precision() || target_type.precision() < Decimal::MIN_PRECISION ||
-        target_type.precision() > Decimal::MAX_PRECISION || target_type.scale() < 0 ||
-        target_type.scale() > target_type.precision()) {
-        return std::optional<Decimal>();
-    }
-    if (!arrow::Decimal128(decimal.HighBits(), decimal.LowBits())
-             .FitsInPrecision(decimal.Precision())) {
-        return std::optional<Decimal>();
-    }
-    if (decimal.Precision() == target_type.precision() && decimal.Scale() == target_type.scale()) {
-        return std::make_optional(decimal);
-    }
-    const DecimalToDecimalCastExecutor cast_executor;
-    PAIMON_ASSIGN_OR_RAISE(Literal converted, cast_executor.Cast(literal, arrow_type));
-    if (converted.IsNull()) {
-        return std::optional<Decimal>();
-    }
-    const auto normalized = converted.GetValue<Decimal>();
-    if (decimal.CompareTo(normalized) != 0) {
-        return std::optional<Decimal>();
-    }
-    return std::make_optional(normalized);
 }
 
 // Import the actual Arrow type so Vortex owns the extension metadata encoding. Cache the
@@ -164,16 +129,14 @@ Result<VxScalarPtr> MakeLiteralScalar(const Literal& literal,
             break;
         }
         case FieldType::DECIMAL: {
-            PAIMON_ASSIGN_OR_RAISE(std::optional<Decimal> normalized,
-                                   NormalizeDecimalLiteral(literal, arrow_type));
-            if (!normalized.has_value()) {
-                return scalar;
-            }
-            // Cast validated the full source value before selecting a narrower representation.
-            const Decimal& decimal = normalized.value();
-            const auto precision = static_cast<uint8_t>(decimal.Precision());
-            const auto scale = static_cast<int8_t>(decimal.Scale());
-            if (decimal.IsCompact()) {
+            // PredicateValidator checks that the literal matches the table column's scale and
+            // fits its precision. FieldMappingBuilder skips pushdown if the file's decimal type
+            // differs, so we can reuse the unscaled value with the file's precision and scale.
+            const auto decimal = literal.GetValue<Decimal>();
+            const auto& type = checked_cast<const arrow::Decimal128Type&>(*arrow_type);
+            const auto precision = static_cast<uint8_t>(type.precision());
+            const auto scale = static_cast<int8_t>(type.scale());
+            if (Decimal::IsCompact(precision)) {
                 scalar.reset(vx_scalar_new_decimal_i64(decimal.ToUnscaledLong(), precision, scale,
                                                        false, &error));
             } else {

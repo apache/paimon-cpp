@@ -26,43 +26,6 @@ diff --git a/vortex-ffi/src/lib.rs b/vortex-ffi/src/lib.rs
  mod data_source;
  mod dtype;
  mod error;
-diff --git a/vortex-ffi/src/scan.rs b/vortex-ffi/src/scan.rs
---- a/vortex-ffi/src/scan.rs
-+++ b/vortex-ffi/src/scan.rs
-@@ -22,7 +22,8 @@
- use vortex::error::VortexResult;
- use vortex::error::vortex_bail;
- use vortex::error::vortex_ensure;
--use vortex::expr::root;
-+use vortex::expr::{merge, pack, root};
-+use vortex::layout::layouts::row_idx::row_idx;
- use vortex::io::runtime::BlockingRuntime;
- use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
- use vortex::scan::DataSource;
-@@ -134,6 +135,10 @@
-     pub limit: u64,
-     /// If true, return in storage order.
-     pub ordered: bool,
-+    /// Append a UInt64 `_row_idx` column containing each returned row's original
-+    /// physical row index, preserved across filtering and selection.
-+    /// Paimon consumes this column as metadata and removes it from the returned data.
-+    pub include_row_idx: bool,
- }
-
- #[repr(C)]
-@@ -205,7 +210,11 @@
-     let limit = (opts.limit != 0).then_some(opts.limit);
-
-     Ok(ScanRequest {
--        projection,
-+        projection: if opts.include_row_idx {
-+            merge([projection, pack([("_row_idx", row_idx())], false.into())])
-+        } else {
-+            projection
-+        },
-         filter,
-         row_range,
-         selection,
 diff --git a/vortex-ffi/src/dtype.rs b/vortex-ffi/src/dtype.rs
 --- a/vortex-ffi/src/dtype.rs
 +++ b/vortex-ffi/src/dtype.rs
@@ -79,22 +42,6 @@ diff --git a/vortex-ffi/src/dtype.rs b/vortex-ffi/src/dtype.rs
          let arrow_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
          unsafe { ptr::write(schema, arrow_schema) };
          Ok(0)
-diff --git a/vortex-ffi/cinclude/vortex.h b/vortex-ffi/cinclude/vortex.h
---- a/vortex-ffi/cinclude/vortex.h
-+++ b/vortex-ffi/cinclude/vortex.h
-@@ -581,6 +581,12 @@
-      * If true, return in storage order.
-      */
-     bool ordered;
-+    /**
-+     * Append a UInt64 `_row_idx` column containing each returned row's original
-+     * physical row index, preserved across filtering and selection.
-+     * Paimon consumes this column as metadata and removes it from the returned data.
-+     */
-+    bool include_row_idx;
- } vx_scan_options;
-
- #ifdef __cplusplus
 diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.rs
 --- a/vortex-arrow/src/executor/list.rs
 +++ b/vortex-arrow/src/executor/list.rs
