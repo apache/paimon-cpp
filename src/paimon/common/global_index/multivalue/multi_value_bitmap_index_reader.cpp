@@ -341,7 +341,7 @@ Result<std::optional<Literal>> MultiValueBitmapIndexReader::EncodeChildQueryKey(
             return std::optional<Literal>();
         }
         const auto& decimal_type = checked_cast<const arrow::Decimal128Type&>(*child_type);
-        const Decimal input_decimal = literal.GetValue<Decimal>();
+        const auto input_decimal = literal.GetValue<Decimal>();
         arrow::Decimal128 input_value(input_decimal.HighBits(), input_decimal.LowBits());
         auto rescaled = input_value.Rescale(input_decimal.Scale(), decimal_type.scale());
         if (!rescaled.ok() || !rescaled.ValueUnsafe().FitsInPrecision(decimal_type.precision())) {
@@ -415,7 +415,7 @@ Result<std::shared_ptr<GlobalIndexResult>> MultiValueBitmapIndexReader::VisitArr
         if (!encoded.has_value()) {
             return UnsupportedResult();
         }
-        std::string key = encoded->GetValue<std::string>();
+        auto key = encoded->GetValue<std::string>();
         if (seen.insert(std::move(key)).second) {
             encoded_keys.push_back(std::move(encoded.value()));
         }

@@ -129,8 +129,7 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
                         const CoreOptions& options,
                         const std::shared_ptr<IndexPathFactory>& path_factory,
                         IndexMetaMap&& index_metas, CentroidGroups&& centroid_groups,
-                        LiveRowsLoader load_live_rows,
-                        std::optional<int64_t> snapshot_next_row_id,
+                        LiveRowsLoader load_live_rows, std::optional<int64_t> snapshot_next_row_id,
                         const std::shared_ptr<Executor>& executor,
                         const std::shared_ptr<MemoryPool>& pool);
 

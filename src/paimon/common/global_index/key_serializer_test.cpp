@@ -20,6 +20,7 @@
 #include "paimon/common/global_index/key_serializer.h"
 
 #include <cstdint>
+#include <numbers>
 #include <string>
 
 #include "gtest/gtest.h"
@@ -135,11 +136,11 @@ TEST_F(KeySerializerTest, SerializeAndDeserializeAllTypes) {
 
     // DOUBLE
     {
-        Literal literal(2.718281828);
+        Literal literal(std::numbers::e);
         ASSERT_OK_AND_ASSIGN(auto bytes, Serialize(literal, arrow::float64(), pool_.get()));
         auto slice = MemorySlice::Wrap(MemorySegment::Wrap(bytes));
         ASSERT_OK_AND_ASSIGN(auto result, Deserialize(slice, arrow::float64(), pool_.get()));
-        ASSERT_DOUBLE_EQ(result.GetValue<double>(), 2.718281828);
+        ASSERT_DOUBLE_EQ(result.GetValue<double>(), std::numbers::e);
     }
 
     // STRING

@@ -286,10 +286,10 @@ TEST_F(MultiValueGlobalIndexTest, TestArrayOfRowQueriesAllTypesAndGuards) {
     ASSERT_OK_AND_ASSIGN(
         auto bin_ser, MultiValueBitmapIndexReader::CreateChildSerializer(arrow::binary(), pool_));
 
-    auto k = [&](int32_t fid, const KeySerializer& ser, const Literal& lit) {
+    auto k = [&](int32_t fid, const KeySerializer& serializer, const Literal& lit) {
         EXPECT_OK_AND_ASSIGN(
             std::shared_ptr<Bytes> bytes,
-            MultiValueBitmapIndexReader::EncodeFieldKey(fid, ser, lit, pool_.get()));
+            MultiValueBitmapIndexReader::EncodeFieldKey(fid, serializer, lit, pool_.get()));
         return bytes;
     };
 
