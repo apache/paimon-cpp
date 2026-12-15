@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "paimon/common/utils/path_util.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/fs/file_system_factory.h"
 
 namespace paimon {
@@ -30,9 +31,10 @@ namespace paimon {
 ResolvingFileSystem::ResolvingFileSystem(
     const std::map<std::string, std::string>& scheme_to_fs_identifier,
     const std::string& default_fs_identifier, const std::map<std::string, std::string>& options)
-    : scheme_to_fs_identifier_(scheme_to_fs_identifier),
-      default_fs_identifier_(default_fs_identifier),
-      options_(options) {
+    : default_fs_identifier_(default_fs_identifier), options_(options) {
+    for (const auto& [scheme, identifier] : scheme_to_fs_identifier) {
+        scheme_to_fs_identifier_[StringUtils::ToLowerCase(scheme)] = identifier;
+    }
     // local file's scheme may be 'file' or empty
     auto identifier_iter = scheme_to_fs_identifier_.find("file");
     if (identifier_iter != scheme_to_fs_identifier_.end()) {
@@ -43,6 +45,7 @@ ResolvingFileSystem::ResolvingFileSystem(
 Result<std::shared_ptr<FileSystem>> ResolvingFileSystem::GetRealFileSystem(
     const std::string& uri) const {
     PAIMON_ASSIGN_OR_RAISE(Path path, PathUtil::ToPath(uri));
+    path.scheme = StringUtils::ToLowerCase(path.scheme);
 
     // Try to get file system from cache with shared lock (read lock)
     {

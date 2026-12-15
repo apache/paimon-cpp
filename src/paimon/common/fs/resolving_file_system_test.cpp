@@ -155,6 +155,33 @@ TEST_F(ResolvingFileSystemTest, FileSystemCaching) {
     ASSERT_EQ(fs1, fs2);
 }
 
+TEST_F(ResolvingFileSystemTest, CaseInsensitiveSchemeResolutionAndCaching) {
+    std::map<std::string, std::string> scheme_mapping = {
+        {"FILE", "mock_local"}, {"Hdfs", "mock_hdfs"}, {"OSS", "mock_oss"}};
+    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> fs1,
+                         resolving_fs.GetRealFileSystem("file:///tmp/test1.txt"));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> fs2,
+                         resolving_fs.GetRealFileSystem("FiLe:///tmp/test2.txt"));
+    ASSERT_EQ(fs1, fs2);
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> oss1,
+                         resolving_fs.GetRealFileSystem("OSS://bucket/a"));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> oss2,
+                         resolving_fs.GetRealFileSystem("oss://bucket/b"));
+    ASSERT_EQ(oss1, oss2);
+    auto* oss_mock = dynamic_cast<GmockFileSystem*>(oss1.get());
+    ASSERT_NE(oss_mock, nullptr);
+    ASSERT_EQ(oss_mock->GetIdentifier(), "mock_oss");
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> hdfs,
+                         resolving_fs.GetRealFileSystem("HDFS://node:9000/dir/file"));
+    auto* hdfs_mock = dynamic_cast<GmockFileSystem*>(hdfs.get());
+    ASSERT_NE(hdfs_mock, nullptr);
+    ASSERT_EQ(hdfs_mock->GetIdentifier(), "mock_hdfs");
+}
+
 TEST_F(ResolvingFileSystemTest, DifferentAuthoritiesCacheSeparately) {
     std::map<std::string, std::string> scheme_mapping = {{"hdfs", "mock_hdfs"}};
     ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
