@@ -66,6 +66,10 @@ class VortexReaderBuilder : public ReaderBuilder {
             predicate_options.max_in_values,
             OptionsUtils::GetValueFromMap<uint32_t>(options_, kVortexReadInPushdownMaxValues,
                                                     kDefaultVortexReadInPushdownMaxValues));
+        PAIMON_ASSIGN_OR_RAISE(
+            predicate_options.row_filter_enabled,
+            OptionsUtils::GetValueFromMap<bool>(options_, kVortexReadRowFilterEnabled,
+                                                kDefaultVortexReadRowFilterEnabled));
         VortexIoCoalesceOptions coalesce_options;
         PAIMON_ASSIGN_OR_RAISE(coalesce_options.max_gap, OptionsUtils::GetValueFromMap<uint64_t>(
                                                              options_, kVortexReadIoCoalesceMaxGap,

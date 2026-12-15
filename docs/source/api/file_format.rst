@@ -127,6 +127,10 @@ Use the following setting to allow up to 128 entries per list.
 Residual Filtering
 ~~~~~~~~~~~~~~~~~~
 
+``vortex.read.row-filter-enabled`` defaults to ``true``. Set it to ``false`` to
+use pushed predicates only for statistics pruning. The reader applies bitmap
+selection and returns candidate rows from the remaining blocks.
+
 A pushed-down filter can return rows that satisfy only part of the predicate.
 For exact results, call ``read_context_builder.EnablePredicateFilter(true)``
 before creating the ``TableRead``, or evaluate the full predicate in the caller.
@@ -178,13 +182,16 @@ used in earlier Paimon releases. Upgrade all readers before selecting a newer
 edition such as ``core2026.08.3``.
 
 Replace ``<field>`` with the exact top-level field name, including any dots.
+The writer skips options for fields absent from the file schema.
 
-* ``vortex.write.column.compression.<field>`` accepts ``zstd`` or ``none``
-  (alias ``uncompressed``). Omit it for adaptive encoding. Zstd uses
+* ``vortex.write.column.<field>.compression`` accepts ``zstd`` or ``none``
+  (case-insensitive). Omit it for adaptive encoding. Zstd uses
   ``file.compression.zstd-level`` (default 1).
-* ``vortex.write.column.row-block-size.<field>`` sets the number of rows per
+* ``vortex.write.column.<field>.row-block-size`` sets the number of rows per
   block for zone statistics (positive integer, default 8192).
-* ``vortex.write.column.data-block-target-bytes.<field>`` sets the target
+* ``vortex.write.column.<field>.zone-statistics-enabled`` defaults to ``true``.
+  Set it to ``false`` to omit the column's zone statistics used for block pruning.
+* ``vortex.write.column.<field>.data-block-target-bytes`` sets the target
   uncompressed block size (positive byte count or size such as ``64 kb``, default 1 MiB).
 
 Vortex Timestamp Storage

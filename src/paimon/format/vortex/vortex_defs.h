@@ -33,26 +33,33 @@ inline constexpr char kDefaultVortexWriteEdition[] = VX_EDITION_CORE_2025_10_0;
 inline constexpr char kVortexReadInPushdownMaxValues[] = "vortex.read.in-pushdown.max-values";
 inline constexpr uint32_t kDefaultVortexReadInPushdownMaxValues = 32;
 
+inline constexpr char kVortexReadRowFilterEnabled[] = "vortex.read.row-filter-enabled";
+inline constexpr bool kDefaultVortexReadRowFilterEnabled = true;
+
 inline constexpr char kVortexWorkerThreads[] = "vortex.worker-threads";
 inline constexpr uint32_t kDefaultVortexWorkerThreads = 4;
 
-// Append the exact top-level field name to each prefix, e.g. vortex.write.column.compression.id.
-/// Selects the column's compression codec: zstd or none (uncompressed).
+/// Column options use vortex.write.column.<field>.<option>. Field names may contain dots.
+inline constexpr char kVortexColumnPrefix[] = "vortex.write.column.";
+
+/// Selects the column's compression codec: zstd or none.
 /// Omit the option to let Vortex choose encodings adaptively.
-inline constexpr char kVortexColumnCompressionPrefix[] = "vortex.write.column.compression.";
+inline constexpr char kVortexColumnCompression[] = "compression";
 
 /// Sets the number of rows per block for repartitioning this column and computing zone statistics.
-inline constexpr char kVortexColumnRowBlockSizePrefix[] = "vortex.write.column.row-block-size.";
+inline constexpr char kVortexColumnRowBlockSize[] = "row-block-size";
 inline constexpr uint32_t kDefaultVortexRowBlockSize = 8192;
+
+/// Set to false to omit this column's per-block statistics used for predicate pruning.
+inline constexpr char kVortexColumnZoneStatisticsEnabled[] = "zone-statistics-enabled";
 
 /// Sets the target uncompressed size when coalescing this column's data into blocks.
 /// Accepts bytes or a memory size such as "64 kb". Compressed segments can differ in size.
-inline constexpr char kVortexColumnDataBlockTargetBytesPrefix[] =
-    "vortex.write.column.data-block-target-bytes.";
+inline constexpr char kVortexColumnDataBlockTargetBytes[] = "data-block-target-bytes";
 inline constexpr uint64_t kDefaultVortexDataBlockTargetBytes = 1024 * 1024;
 
 /// Compression level for zstd columns when file.compression.zstd-level is omitted.
-inline constexpr int32_t kDefaultVortexZstdLevel = 1;
+inline constexpr int32_t kDefaultVortexCompressionLevel = 1;
 
 // Keep the numeric values and field layout in sync with the Rust callback sink ABI.
 enum class VortexColumnCompression : uint8_t { ADAPTIVE = 0, NONE = 1, ZSTD = 2 };
@@ -60,10 +67,11 @@ enum class VortexColumnCompression : uint8_t { ADAPTIVE = 0, NONE = 1, ZSTD = 2 
 struct VortexColumnWriteOptions {
     uint64_t data_block_target_bytes = kDefaultVortexDataBlockTargetBytes;
     uint32_t row_block_size = kDefaultVortexRowBlockSize;
-    int32_t zstd_level = kDefaultVortexZstdLevel;
+    int32_t compression_level = kDefaultVortexCompressionLevel;
     VortexColumnCompression compression = VortexColumnCompression::ADAPTIVE;
     /// Set when any field option requests a dedicated column writer.
     bool has_override = false;
+    bool zone_statistics_enabled = true;
 };
 
 struct VortexWriteOptions {
@@ -73,10 +81,12 @@ struct VortexWriteOptions {
     std::vector<VortexColumnWriteOptions> columns;
 };
 
-/// Limits applied independently to each IN or NOT IN predicate.
+/// Predicate settings for an individual reader sharing a file source.
 struct VortexPredicateOptions {
     /// Maximum number of input literals, including duplicates; zero disables membership pushdown.
     uint32_t max_in_values = kDefaultVortexReadInPushdownMaxValues;
+    /// When false, return candidate rows after statistics pruning and bitmap selection.
+    bool row_filter_enabled = kDefaultVortexReadRowFilterEnabled;
 };
 
 inline constexpr char kVortexReadIoCoalesceMaxGap[] = "vortex.read.io-coalesce.max-gap";

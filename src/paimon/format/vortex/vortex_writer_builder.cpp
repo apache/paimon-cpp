@@ -23,9 +23,9 @@
 
 #include "arrow/type.h"
 #include "paimon/common/options/memory_size.h"
-#include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/options_utils.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/defs.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_format_writer.h"
@@ -50,54 +50,59 @@ Result<std::unique_ptr<FormatWriter>> VortexWriterBuilder::Build(
     if (schema_ == nullptr) {
         return Status::Invalid("Vortex writer schema is nullptr");
     }
-    for (const std::string prefix :
-         {kVortexColumnCompressionPrefix, kVortexColumnRowBlockSizePrefix,
-          kVortexColumnDataBlockTargetBytesPrefix}) {
-        if (options_.count(prefix)) {
-            return Status::Invalid("Missing column name for ", prefix);
+    for (const auto& [field_option, value] :
+         OptionsUtils::FetchOptionsWithPrefix(kVortexColumnPrefix, options_)) {
+        const std::string key = kVortexColumnPrefix + field_option;
+        // Only the last dot separates the option from the top-level field name.
+        const auto separator = field_option.rfind('.');
+        if (separator == std::string::npos || separator == 0) {
+            return Status::Invalid("Missing column name for ", key);
         }
-        for (const auto& [name, value] : OptionsUtils::FetchOptionsWithPrefix(prefix, options_)) {
-            const std::string key = prefix + name;
-            const int32_t index = schema_->GetFieldIndex(name);
-            if (index < 0) {
-                return Status::Invalid("Unknown or ambiguous column in ", key);
-            }
-            if (write_options.columns.empty()) {
-                write_options.columns.resize(schema_->num_fields());
-            }
-            auto& column = write_options.columns[index];
-            column.has_override = true;
-            if (prefix == kVortexColumnCompressionPrefix) {
-                auto codec = ArrowUtils::GetCompressionType(value);
-                if (!codec.ok() || (codec.value() != arrow::Compression::ZSTD &&
-                                    codec.value() != arrow::Compression::UNCOMPRESSED)) {
-                    return Status::Invalid("Expected zstd or none for ", key, ", got '", value,
-                                           "'");
-                }
-                if (codec.value() == arrow::Compression::ZSTD) {
-                    column.compression = VortexColumnCompression::ZSTD;
-                    PAIMON_ASSIGN_OR_RAISE(column.zstd_level,
-                                           OptionsUtils::GetValueFromMap<int32_t>(
-                                               options_, Options::FILE_COMPRESSION_ZSTD_LEVEL,
-                                               kDefaultVortexZstdLevel));
-                } else {
-                    column.compression = VortexColumnCompression::NONE;
-                }
-            } else if (prefix == kVortexColumnRowBlockSizePrefix) {
-                PAIMON_ASSIGN_OR_RAISE(column.row_block_size,
-                                       OptionsUtils::GetValueFromMap<uint32_t>(options_, key));
-                if (column.row_block_size == 0) {
-                    return Status::Invalid(key, " must be positive");
-                }
+        const auto indices = schema_->GetAllFieldIndices(field_option.substr(0, separator));
+        if (indices.empty()) {
+            continue;
+        }
+        if (indices.size() > 1) {
+            return Status::Invalid("Ambiguous column in ", key);
+        }
+        if (write_options.columns.empty()) {
+            write_options.columns.resize(schema_->num_fields());
+        }
+        auto& column = write_options.columns[indices.front()];
+        const std::string option = field_option.substr(separator + 1);
+        if (option == kVortexColumnCompression) {
+            const std::string codec = StringUtils::ToLowerCase(value);
+            if (codec == "zstd") {
+                column.compression = VortexColumnCompression::ZSTD;
+                PAIMON_ASSIGN_OR_RAISE(column.compression_level,
+                                       OptionsUtils::GetValueFromMap<int32_t>(
+                                           options_, Options::FILE_COMPRESSION_ZSTD_LEVEL,
+                                           kDefaultVortexCompressionLevel));
+            } else if (codec == "none") {
+                column.compression = VortexColumnCompression::NONE;
             } else {
-                auto bytes = MemorySize::ParseBytes(value);
-                if (!bytes.ok() || bytes.value() == 0) {
-                    return Status::Invalid("Expected a positive byte size for ", key, ", got '",
-                                           value, "'");
-                }
-                column.data_block_target_bytes = bytes.value();
+                return Status::Invalid("Expected zstd or none for ", key, ", got '", value, "'");
             }
+        } else if (option == kVortexColumnRowBlockSize) {
+            PAIMON_ASSIGN_OR_RAISE(column.row_block_size,
+                                   OptionsUtils::GetValueFromMap<uint32_t>(options_, key));
+            if (column.row_block_size == 0) {
+                return Status::Invalid(key, " must be positive");
+            }
+        } else if (option == kVortexColumnZoneStatisticsEnabled) {
+            PAIMON_ASSIGN_OR_RAISE(column.zone_statistics_enabled,
+                                   OptionsUtils::GetValueFromMap<bool>(options_, key));
+        } else if (option == kVortexColumnDataBlockTargetBytes) {
+            auto bytes = MemorySize::ParseBytes(value);
+            if (!bytes.ok() || bytes.value() == 0) {
+                return Status::Invalid("Expected a positive byte size for ", key, ", got '", value,
+                                       "'");
+            }
+            column.data_block_target_bytes = bytes.value();
+        } else {
+            continue;
         }
+        column.has_override = true;
     }
     return VortexFormatWriter::Create(output, schema_, write_options, GetArrowPool(pool_));
 }

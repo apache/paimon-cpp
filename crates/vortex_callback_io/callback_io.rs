@@ -418,9 +418,10 @@ pub enum ColumnCompression {
 pub struct vx_column_write_options {
     data_block_target_bytes: u64,
     row_block_size: u32,
-    zstd_level: i32,
+    compression_level: i32,
     compression: ColumnCompression,
     has_override: bool,
+    zone_statistics_enabled: bool,
 }
 
 fn uncompressed(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -495,7 +496,7 @@ fn write_strategy(
                 ColumnCompression::Adaptive => field,
                 ColumnCompression::None => field.with_compressor(uncompressed),
                 ColumnCompression::Zstd => {
-                    let level = column.zstd_level;
+                    let level = column.compression_level;
                     field.with_probe_compressor(uncompressed).with_compressor(
                         move |chunk: &ArrayRef, ctx: &mut ExecutionCtx| {
                             let canonical = uncompressed(chunk, ctx)?;
@@ -504,7 +505,10 @@ fn write_strategy(
                     )
                 }
             };
-            builder = builder.with_field_writer(FieldPath::from_name(name.clone()), field.build());
+            builder = builder.with_field_writer(
+                FieldPath::from_name(name.clone()),
+                field.build_with_zone_statistics(column.zone_statistics_enabled),
+            );
         }
     }
     Ok(builder.build())
@@ -891,16 +895,18 @@ mod tests {
             vx_column_write_options {
                 row_block_size: 16,
                 data_block_target_bytes: 128,
-                zstd_level: 1,
+                compression_level: 1,
                 compression: ColumnCompression::None,
                 has_override: true,
+                zone_statistics_enabled: true,
             },
             vx_column_write_options {
                 row_block_size: 64,
                 data_block_target_bytes: 65536,
-                zstd_level: 1,
+                compression_level: 1,
                 compression: ColumnCompression::Zstd,
                 has_override: true,
+                zone_statistics_enabled: true,
             },
         ];
         let strategy = write_strategy(&session, rows.dtype(), &columns)?;
@@ -932,6 +938,72 @@ mod tests {
         assert!(!has_zstd_frame(&small_data.slot(0)?.unwrap()));
         assert!(has_zstd_frame(&large_data));
         Ok(())
+    }
+
+    #[test]
+    fn zone_statistics_control_predicate_pruning() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::StructArray;
+        use vortex::expr::{col, eq, lit};
+        use vortex::layout::scan::metrics::ScanUsage;
+        use vortex::layout::scan::split_by::SplitBy;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default().with_handle(ffi_runtime().handle());
+        // Two default-sized zones. Only the first contains 123, so the footer cannot prune.
+        let values = PrimitiveArray::from_iter(0..16384i32).into_array();
+        let rows = StructArray::from_fields(&[
+            ("default", values.clone()),
+            ("enabled", values.clone()),
+            ("disabled", values),
+        ])?
+        .into_array();
+        let column = |has_override, zone_statistics_enabled| vx_column_write_options {
+            row_block_size: 8192,
+            data_block_target_bytes: 1024 * 1024,
+            compression_level: 1,
+            compression: ColumnCompression::Adaptive,
+            has_override,
+            zone_statistics_enabled,
+        };
+        let columns = [column(false, true), column(true, true), column(true, false)];
+        let strategy = write_strategy(&session, rows.dtype(), &columns)?;
+        ffi_runtime().block_on(async {
+            let mut bytes = ByteBufferMut::empty();
+            session
+                .write_options()
+                .with_strategy(strategy)
+                .write(&mut bytes, rows.to_array_stream())
+                .await?;
+            let file = session.open_options().open_buffer(bytes)?;
+            for (field, pruned) in [("default", 1), ("enabled", 1), ("disabled", 0)] {
+                let predicate = eq(col(field), lit(123i32));
+                assert!(!file.can_prune(&predicate)?);
+                for pruning_only in [false, true] {
+                    let usage = Arc::new(ScanUsage::default());
+                    let rows = file
+                        .scan()?
+                        .with_split_by(SplitBy::RowCount(8192))
+                        .with_filter(predicate.bind(file.dtype())?)
+                        .with_pruning_only(pruning_only)
+                        .with_usage(Arc::clone(&usage))
+                        .into_stream()?
+                        .try_fold(0, |rows, batch| async move { Ok(rows + batch.len()) })
+                        .await?;
+                    let counts = usage.snapshot();
+                    assert_eq!(counts.splits_attempted, 2, "{field}");
+                    assert_eq!(counts.splits_pruned, pruned, "{field}");
+                    if pruning_only {
+                        assert_eq!(rows as u64, (2 - pruned) * 8192, "{field}");
+                        assert_eq!(counts.splits_empty_after_predicate, 0, "{field}");
+                    } else {
+                        assert_eq!(rows, 1, "{field}");
+                        assert_eq!(counts.splits_empty_after_predicate, 1 - pruned, "{field}");
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]
