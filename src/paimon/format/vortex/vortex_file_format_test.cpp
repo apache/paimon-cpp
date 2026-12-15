@@ -62,7 +62,6 @@
 #include "paimon/format/format_stats_extractor.h"
 #include "paimon/format/format_writer.h"
 #include "paimon/format/reader_builder.h"
-#include "paimon/format/vortex/reader_cache.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_file_batch_reader.h"
 #include "paimon/format/vortex/vortex_io_callbacks.h"
@@ -2392,14 +2391,14 @@ TEST_F(VortexFileFormatTest, CachedSourceCreatesIndependentReaders) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> warm_input, file_system_->Open(path));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> warm, builder->Build(warm_input));
     ASSERT_EQ(cache->Size(), 0u);
-    ASSERT_OK_AND_ASSIGN(ReaderCacheEntry entry, GetReaderCacheEntry(*warm));
+    ASSERT_OK_AND_ASSIGN(ReaderCacheEntry entry, warm->GetReaderCacheEntry());
     ASSERT_EQ(entry.key->GetKind(), CacheKind::DATA_FILE_SOURCE);
     ASSERT_GT(entry.value->GetMemoryUsage(), 0);
     ASSERT_OK(cache->Put(entry.key, entry.value));
     std::weak_ptr<CacheValue> source = entry.value;
     entry.value.reset();
     warm->Close();
-    ASSERT_NOK_WITH_MSG(GetReaderCacheEntry(*warm), "requires an open Vortex reader");
+    ASSERT_NOK_WITH_MSG(warm->GetReaderCacheEntry(), "requires an open Vortex reader");
     warm.reset();
     warm_input.reset();
 
@@ -2464,7 +2463,7 @@ TEST_F(VortexFileFormatTest, InputReportsErrorsPerRead) {
 TEST_F(VortexFileFormatTest, ReaderCacheKeySeparatesOpenOptionsAndRejectsWrongValue) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> warm, CreateReader(path));
-    ASSERT_OK_AND_ASSIGN(ReaderCacheEntry entry, GetReaderCacheEntry(*warm));
+    ASSERT_OK_AND_ASSIGN(ReaderCacheEntry entry, warm->GetReaderCacheEntry());
     auto cache = std::make_shared<LruCache>(std::numeric_limits<int64_t>::max());
     ASSERT_OK(cache->Put(entry.key, entry.value));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileFormat> format,
@@ -2475,7 +2474,7 @@ TEST_F(VortexFileFormatTest, ReaderCacheKeySeparatesOpenOptionsAndRejectsWrongVa
     auto tracked = std::make_shared<ReadAtTrackingInputStream>(std::move(input));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder->Build(tracked));
     ASSERT_FALSE(tracked->GetReadAtRanges().empty());
-    ASSERT_OK_AND_ASSIGN(ReaderCacheEntry different, GetReaderCacheEntry(*reader));
+    ASSERT_OK_AND_ASSIGN(ReaderCacheEntry different, reader->GetReaderCacheEntry());
     ASSERT_FALSE(entry.key->Equals(*different.key));
     ASSERT_EQ(cache->Size(), 1u);
 

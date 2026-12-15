@@ -28,6 +28,7 @@
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
+#include "paimon/cache/cache.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
@@ -241,15 +242,13 @@ Result<std::shared_ptr<VortexFileSource>> GetOrOpenSource(const std::shared_ptr<
 
 }  // namespace
 
-Result<ReaderCacheEntry> GetReaderCacheEntry(const FileBatchReader& reader) {
-    const auto* vortex = dynamic_cast<const VortexFileBatchReader*>(&reader);
-    if (!vortex || !vortex->source_) {
+Result<ReaderCacheEntry> VortexFileBatchReader::GetReaderCacheEntry() const {
+    if (!source_) {
         return Status::Invalid("GetReaderCacheEntry requires an open Vortex reader");
     }
-    const auto& source = vortex->source_;
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheKey> key,
-                           MakeSourceCacheKey(*source->input, source->coalesce_options));
-    return ReaderCacheEntry{std::move(key), source};
+                           MakeSourceCacheKey(*source_->input, source_->coalesce_options));
+    return ReaderCacheEntry{std::move(key), source_};
 }
 
 VortexFileBatchReader::VortexFileBatchReader(std::shared_ptr<VortexFileSource> source,

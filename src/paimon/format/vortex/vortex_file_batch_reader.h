@@ -25,7 +25,6 @@
 #include <string>
 
 #include "arrow/type_fwd.h"
-#include "paimon/format/vortex/reader_cache.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_ffi.h"
 #include "paimon/format/vortex/vortex_ffi_util.h"
@@ -45,6 +44,7 @@ class Schema;
 }  // namespace arrow
 
 namespace paimon {
+class Cache;
 class InputStream;
 class Metrics;
 class PredicateFilter;
@@ -68,6 +68,8 @@ class VortexFileBatchReader : public FileBatchReader {
 
     Result<ReadBatch> NextBatch() override;
     Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const override;
+    /// The cache key uses the immutable input URI and the I/O coalescing options.
+    Result<ReaderCacheEntry> GetReaderCacheEntry() const override;
     /// Read fields must be unique and present in the file, including nested projections.
     /// Schema validation failures leave the active scan and row positions unchanged.
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
@@ -103,8 +105,6 @@ class VortexFileBatchReader : public FileBatchReader {
         std::string row_idx_name_;
         std::shared_ptr<arrow::Array> previous_batch_row_idx_;
     };
-
-    friend Result<ReaderCacheEntry> GetReaderCacheEntry(const FileBatchReader& reader);
 
     VortexFileBatchReader(std::shared_ptr<VortexFileSource> source, int32_t batch_size,
                           uint32_t prefetch_workers,

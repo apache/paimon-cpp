@@ -26,7 +26,16 @@
 #include "paimon/predicate/predicate.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
+
 namespace paimon {
+class CacheKey;
+class CacheValue;
+
+struct PAIMON_EXPORT ReaderCacheEntry {
+    std::shared_ptr<CacheKey> key;
+    std::shared_ptr<CacheValue> value;
+};
+
 /// The batch reader for a single file supports returning the line number of the last batch read for
 /// deletion vector judgment.
 class PAIMON_EXPORT FileBatchReader : public BatchReader {
@@ -83,6 +92,14 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
     /// @warning Whatever it starts, the call itself is not thread-safe: make it from the same
     /// thread that reads this reader, and not concurrently with any other call on it.
     virtual void Warmup() {}
+
+    /// Returns a reusable file source and its key for an external Cache::Put.
+    /// The format plugin can cast the cached value to its file source type and create session
+    /// readers from it concurrently. Each query scans independently using its own reader and
+    /// reuses the file metadata parsed when the source was opened.
+    virtual Result<ReaderCacheEntry> GetReaderCacheEntry() const {
+        return Status::NotImplemented("This reader does not support exporting a cache entry");
+    }
 };
 
 }  // namespace paimon
