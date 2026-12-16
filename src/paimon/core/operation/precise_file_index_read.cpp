@@ -351,7 +351,7 @@ Result<PreciseFileIndexRead::Evaluation> PreciseFileIndexRead::CollectMatchesInW
     Evaluation result;
     // Each window contributes disjoint ascending positions and correspondingly aligned scores.
     std::map<std::string, std::pair<RoaringBitmap32, std::vector<float>>> scores;
-    int32_t row_count = static_cast<int32_t>(file_->row_count);
+    auto row_count = static_cast<int32_t>(file_->row_count);
     int32_t start = 0;
     while (start < row_count && result.rows.Cardinality() < limit) {
         auto eligible = candidates.NextValue(start);
