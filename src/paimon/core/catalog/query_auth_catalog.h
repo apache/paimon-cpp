@@ -29,6 +29,7 @@
 #include "paimon/result.h"
 
 namespace paimon {
+class FileSystem;
 
 /// Serves the row filters and column masks of tables with `query-auth.enabled=true`, mirroring
 /// Java `Catalog.authTableQuery`.
@@ -53,8 +54,11 @@ class QueryAuthCatalog {
     ///
     /// @param identifier The table, a branch of it included.
     /// @param location Set to the location the catalog keeps the table at.
+    /// @param file_system Optional context-provided file system used when a catalog falls back to
+    ///        reading a branch schema from the table directory; null uses the catalog's own.
     virtual Result<std::shared_ptr<Schema>> LoadTableSchemaAndLocation(
-        const Identifier& identifier, std::string* location) const = 0;
+        const Identifier& identifier, std::string* location,
+        const std::shared_ptr<FileSystem>& file_system = nullptr) const = 0;
 };
 
 /// Returns the catalog as a `QueryAuthCatalog`, or null when it does not support the interface.

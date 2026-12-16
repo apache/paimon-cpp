@@ -75,18 +75,18 @@ Result<std::shared_ptr<FileStorePathFactory>> FileStore::NewPathFactory(
 }
 
 Result<std::shared_ptr<SnapshotManager>> FileStore::NewSnapshotManager(
-    const std::shared_ptr<Catalog>& catalog,
+    const std::shared_ptr<Catalog>& catalog, VersionManagedCatalog* snapshot_catalog,
     const std::optional<Identifier>& catalog_identifier) const {
     auto snapshot_manager = std::make_shared<SnapshotManager>(
         options_.GetFileSystem(), root_path_, BranchManager::NormalizeBranch(options_.GetBranch()));
-    if (VersionManagedCatalog* versioned = AsVersionManaged(catalog)) {
+    if (snapshot_catalog != nullptr) {
         if (!catalog_identifier) {
             return Status::Invalid("a version-managed catalog requires a table identifier");
         }
         Identifier identifier = catalog_identifier.value();
         snapshot_manager->SetSnapshotLoader(
-            [catalog, versioned, identifier]() -> Result<std::optional<Snapshot>> {
-                return versioned->LoadSnapshot(identifier);
+            [catalog, snapshot_catalog, identifier]() -> Result<std::optional<Snapshot>> {
+                return snapshot_catalog->LoadSnapshot(identifier);
             });
     }
     return snapshot_manager;

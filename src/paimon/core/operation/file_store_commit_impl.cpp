@@ -138,7 +138,8 @@ FileStoreCommitImpl::FileStoreCommitImpl(
     const std::shared_ptr<ManifestList>& manifest_list,
     const std::shared_ptr<IndexManifestFile>& index_manifest_file,
     const std::shared_ptr<ExpireSnapshots>& expire_snapshots,
-    const std::shared_ptr<SchemaManager>& schema_manager, CommitScanner::ScanSupplier scan_supplier)
+    const std::shared_ptr<SchemaManager>& schema_manager, CommitScanner::ScanSupplier scan_supplier,
+    bool require_published_schemas)
     : memory_pool_(pool),
       executor_(executor),
       schema_(schema),
@@ -158,6 +159,7 @@ FileStoreCommitImpl::FileStoreCommitImpl(
       bucket_mode_(ResolveBucketMode(options.GetBucket(), table_schema)),
       table_schema_(table_schema),
       schema_id_loader_(std::move(schema_id_loader)),
+      require_published_schemas_(require_published_schemas),
       commit_scanner_(std::make_shared<CommitScanner>(
           snapshot_manager, schema_manager, manifest_list, manifest_file, index_manifest_file,
           table_schema, schema, options, executor, pool, partition_computer_.get(),
@@ -1355,6 +1357,10 @@ Result<bool> FileStoreCommitImpl::TryCommitOnce(
         PAIMON_LOG_DEBUG(logger_, "  * %s", entry.ToString().c_str());
     }
 
+    if (require_published_schemas_) {
+        PAIMON_RETURN_NOT_OK(CheckReferencedSchemasArePublished(delta_files, changelog_entries));
+    }
+
     bool discard_duplicate =
         options_.CommitDiscardDuplicateFiles() && commit_kind == Snapshot::CommitKind::Append();
     bool check_conflicts = latest_snapshot.has_value() && (discard_duplicate || detect_conflicts);
@@ -1535,6 +1541,10 @@ Result<bool> FileStoreCommitImpl::TryCommitOnce(
                                schema_manager_->Latest());
         if (latest_schema) {
             schema_id = latest_schema.value()->Id();
+        } else if (require_published_schemas_) {
+            return Status::Invalid(fmt::format(
+                "Cannot commit snapshot to '{}': no schema exists in the table directory '{}'",
+                root_path_, schema_manager_->SchemaDirectory()));
         }
     }
 
@@ -1622,6 +1632,32 @@ Status FileStoreCommitImpl::CheckRowIdSchemasArePublished(
                 "but schema {} is not there; the catalog supplies only the current schema. "
                 "Publish the required schema before checking conflicts",
                 schema_id));
+        }
+    }
+    return Status::OK();
+}
+
+Status FileStoreCommitImpl::CheckReferencedSchemasArePublished(
+    const std::vector<ManifestEntry>& delta_files,
+    const std::vector<ManifestEntry>& changelog_files) const {
+    std::set<int64_t> referenced_schema_ids;
+    for (const ManifestEntry& entry : delta_files) {
+        if (entry.Kind() == FileKind::Add() && entry.File() != nullptr) {
+            referenced_schema_ids.insert(entry.File()->schema_id);
+        }
+    }
+    for (const ManifestEntry& entry : changelog_files) {
+        if (entry.Kind() == FileKind::Add() && entry.File() != nullptr) {
+            referenced_schema_ids.insert(entry.File()->schema_id);
+        }
+    }
+    for (int64_t schema_id : referenced_schema_ids) {
+        PAIMON_ASSIGN_OR_RAISE(bool published, schema_manager_->SchemaExists(schema_id));
+        if (!published) {
+            return Status::Invalid(fmt::format(
+                "Cannot commit data files referencing schema {} to '{}': schema {} does not "
+                "exist in the table directory '{}'",
+                schema_id, root_path_, schema_id, schema_manager_->SchemaDirectory()));
         }
     }
     return Status::OK();

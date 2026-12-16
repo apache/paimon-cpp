@@ -23,16 +23,56 @@
 #include <string>
 #include <vector>
 
+#include "fmt/format.h"
 #include "paimon/catalog/catalog.h"
 #include "paimon/catalog/identifier.h"
+#include "paimon/core/catalog/catalog_utils.h"
 #include "paimon/core/catalog/commit_lock.h"
 #include "paimon/core/partition/partition_statistics.h"
 #include "paimon/core/snapshot.h"
+#include "paimon/fs/file_system.h"
 #include "paimon/result.h"
+#include "paimon/schema/schema.h"
 #include "paimon/status.h"
 
 namespace paimon {
 class CoreOptions;
+
+/// Table metadata loaded in one catalog round trip when constructing a writer or committer.
+struct TableRegistrationMetadata {
+    std::shared_ptr<FileSystem> file_system;
+    std::shared_ptr<Schema> schema;
+    std::string location;
+    std::string uuid;
+    bool manages_snapshots = true;
+};
+
+/// Validates a writer or commit context's table UUID and root path against an external table's
+/// current catalog registration before using file-system snapshots.
+inline Status CheckExternalTableRegistration(const Identifier& identifier,
+                                             const std::string& registered_uuid,
+                                             const std::string& registered_path,
+                                             const std::optional<std::string>& context_uuid,
+                                             const std::optional<std::string>& context_path) {
+    if (context_uuid && registered_uuid != context_uuid.value()) {
+        return Status::Invalid(
+            fmt::format("table id '{}' for table '{}' does not match the catalog's registered "
+                        "table id '{}'",
+                        context_uuid.value(), identifier.GetFullName(),
+                        registered_uuid.empty() ? "none" : registered_uuid));
+    }
+    if (context_path && !registered_path.empty()) {
+        PAIMON_ASSIGN_OR_RAISE(bool same_location, CatalogUtils::SameTableLocation(
+                                                       context_path.value(), registered_path));
+        if (!same_location) {
+            return Status::Invalid(
+                fmt::format("root path '{}' for table '{}' does not match the catalog's registered "
+                            "location '{}'",
+                            context_path.value(), identifier.GetFullName(), registered_path));
+        }
+    }
+    return Status::OK();
+}
 
 /// Snapshot publication interface for catalogs returning true from `SupportsVersionManagement()`.
 ///
@@ -75,6 +115,25 @@ class VersionManagedCatalog {
         const std::string& commit_user, const CoreOptions& options) {
         return std::unique_ptr<CommitLock>();
     }
+
+    /// Returns whether this catalog manages snapshots for `identifier`; external tables whose
+    /// snapshots live in the table directory return false. When `table_uuid` or `root_path` is
+    /// supplied for a table whose snapshots are not catalog-managed, implementations may verify
+    /// them against the catalog's current registration.
+    virtual Result<bool> ManagesTableSnapshots(
+        const Identifier& identifier, const std::optional<std::string>& table_uuid = std::nullopt,
+        const std::optional<std::string>& root_path = std::nullopt) const {
+        return true;
+    }
+
+    /// Optionally loads a table's schema, file system, registration identity, and snapshot
+    /// ownership in one metadata lookup. When `need_file_system` is false, `file_system` is left
+    /// null in the returned metadata and the caller keeps its already-selected file system.
+    /// Returning nullopt falls back to separate catalog calls.
+    virtual Result<std::optional<TableRegistrationMetadata>> LoadTableRegistrationMetadata(
+        const Identifier& identifier, bool need_file_system) const {
+        return std::optional<TableRegistrationMetadata>();
+    }
 };
 
 /// Returns version management only when the catalog both advertises and implements it.
@@ -83,6 +142,27 @@ inline VersionManagedCatalog* AsVersionManaged(const std::shared_ptr<Catalog>& c
         return nullptr;
     }
     return dynamic_cast<VersionManagedCatalog*>(catalog.get());
+}
+
+/// Returns the version-managed catalog interface when `catalog` manages snapshots for `identifier`,
+/// or null when snapshots live in the table directory.
+inline Result<VersionManagedCatalog*> ResolveTableSnapshotCatalog(
+    const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
+    const std::optional<std::string>& table_uuid = std::nullopt,
+    const std::optional<std::string>& root_path = std::nullopt) {
+    VersionManagedCatalog* versioned = AsVersionManaged(catalog);
+    if (versioned == nullptr) {
+        return static_cast<VersionManagedCatalog*>(nullptr);
+    }
+    if (!identifier) {
+        return Status::Invalid("a version-managed catalog requires a table identifier");
+    }
+    PAIMON_ASSIGN_OR_RAISE(bool manages_snapshots, versioned->ManagesTableSnapshots(
+                                                       identifier.value(), table_uuid, root_path));
+    if (!manages_snapshots) {
+        return static_cast<VersionManagedCatalog*>(nullptr);
+    }
+    return versioned;
 }
 
 /// Prevents file-system fallback when a catalog advertises version management without implementing

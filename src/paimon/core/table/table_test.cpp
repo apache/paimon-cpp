@@ -414,7 +414,8 @@ class MockQueryAuthCatalog : public MockVersionManagedCatalog, public QueryAuthC
     }
 
     Result<std::shared_ptr<Schema>> LoadTableSchemaAndLocation(
-        const Identifier& identifier, std::string* location) const override {
+        const Identifier& identifier, std::string* location,
+        const std::shared_ptr<FileSystem>& /*file_system*/ = nullptr) const override {
         *location = table_location;
         return LoadTableSchema(identifier);
     }
