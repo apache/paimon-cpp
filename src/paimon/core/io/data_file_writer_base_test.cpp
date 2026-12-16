@@ -35,6 +35,7 @@
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/long_counter.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/append_data_file_writer_factory.h"
 #include "paimon/core/io/data_file_index_writer.h"
@@ -75,8 +76,7 @@ class FailingOffsetFileSystem : public LocalFileSystem {
  public:
     Result<std::unique_ptr<OutputStream>> Create(const std::string& path,
                                                  bool overwrite) const override {
-        if (path.size() >= 7 && path.compare(path.size() - 7, 7, ".offset") == 0 &&
-            ++offset_files == 2) {
+        if (StringUtils::EndsWith(path, ".offset") && ++offset_files == 2) {
             return Status::IOError("injected offset index create failure");
         }
         return LocalFileSystem::Create(path, overwrite);

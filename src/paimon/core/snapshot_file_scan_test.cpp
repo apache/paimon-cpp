@@ -537,7 +537,7 @@ TEST(SnapshotFileScanTest, TestListFilesOpensManifestsWithKnownLength) {
     int manifest_opens = 0;
     for (const auto& [path, length] : file_system->opens) {
         const std::string name = PathUtil::GetName(path);
-        if (name.rfind("manifest-list-", 0) == 0) {
+        if (StringUtils::StartsWith(name, "manifest-list-")) {
             continue;
         }
         if (path.find("/manifest/") == std::string::npos) {

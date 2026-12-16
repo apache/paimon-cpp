@@ -45,6 +45,7 @@
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/format/parquet/parquet_field_id_converter.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/format/parquet/parquet_format_writer.h"
@@ -1579,7 +1580,7 @@ TEST_F(FileReaderWrapperTest, RejectsInvalidPrefetchRangesWhenNeeded) {
 
     // Footer layout: [thrift FileMetaData][footer length (4-byte LE)]["PAR1"].
     size_t tail = content.size();
-    ASSERT_EQ("PAR1", content.substr(tail - 4));
+    ASSERT_TRUE(StringUtils::EndsWith(content, "PAR1"));
     uint32_t footer_length = static_cast<uint8_t>(content[tail - 8]) |
                              (static_cast<uint8_t>(content[tail - 7]) << 8) |
                              (static_cast<uint8_t>(content[tail - 6]) << 16) |

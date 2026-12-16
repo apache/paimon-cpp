@@ -40,6 +40,7 @@
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/deletion_vector.h"
 #include "paimon/core/global_index/global_index_scan_impl.h"
@@ -2363,7 +2364,7 @@ TEST_P(GlobalIndexTest, TestLuminaCheckpointPerCentroid) {
         Result<std::unique_ptr<OutputStream>> Create(const std::string& path,
                                                      bool overwrite) const override {
             auto stream = LocalFileSystem::Create(path, overwrite);
-            if (stream.ok() && path.ends_with(".index.ckpt")) {
+            if (stream.ok() && StringUtils::EndsWith(path, ".index.ckpt")) {
                 checkpoints.insert(path);
             }
             return stream;

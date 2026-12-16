@@ -323,7 +323,7 @@ class FullTextGlobalIndexTest : public ::testing::Test {
     Result<std::unique_ptr<rapidjson::Document>> ReadHeader(const std::string& path) const {
         std::string content;
         PAIMON_RETURN_NOT_OK(fs_->ReadFile(path, &content));
-        if (content.size() < 16 || content.compare(0, 8, "PFTIDX01") != 0) {
+        if (content.size() < 16 || !StringUtils::StartsWith(content, "PFTIDX01")) {
             return Status::Invalid("missing PFTIDX01 magic in ", path);
         }
         auto read_be_u32 = [&content](size_t pos) {
