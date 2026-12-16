@@ -167,8 +167,9 @@ Windowed precise reads and per-file limits
 
 Configure ``precise-file-index.limit-per-file`` and ``precise-file-index.window-size``
 to evaluate index predicates in physical-row windows and stop when the configured
-number of exact matching rows has been collected from a data file. These settings
-apply only with ``EnablePreciseFileIndexEvaluate(true)``.
+number of exact matching rows has been collected from a data file. These C++-only
+settings apply to file reads with ``EnablePreciseFileIndexEvaluate(true)``.
+Precise real-time reads reject both settings.
 
 .. code-block:: cpp
 
@@ -181,6 +182,10 @@ With neither setting, predicate evaluation completes without a per-file row limi
 When only a limit is configured, the window size defaults to that limit. Configuring
 a window without a limit returns an error. An explicitly configured window must be
 positive. A zero limit returns no rows before evaluating any windows.
+
+Reducing index I/O requires native window support. If no reader supports a leaf
+predicate in a window, Paimon discards the partial results, evaluates the entire
+predicate once over the file's eligible rows, and then applies the limit.
 
 The limit applies independently to each data file. A single file can contain all
 of the global TopK matches, so limiting it before ranking can discard valid results.

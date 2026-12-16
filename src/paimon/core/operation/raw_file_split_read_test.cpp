@@ -939,7 +939,7 @@ TEST_F(RawFileSplitReadTest, TestVectorSearchScoreProjection) {
     ASSERT_OK_AND_ASSIGN(result, ReadResultCollector::CollectResult(std::move(reader)));
     ASSERT_TRUE(result->Equals(expected));
     ASSERT_EQ(*open_count, 1);
-    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 4);
+    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 2);
     ASSERT_EQ(cache->SupplierCallCount(CacheKind::INDEX_READER), 0);
 
     ReadContextBuilder without_score_builder(path);
@@ -965,7 +965,7 @@ TEST_F(RawFileSplitReadTest, TestVectorSearchScoreProjection) {
                     .ok());
     ASSERT_TRUE(without_score_result->Equals(without_score_expected));
     ASSERT_EQ(*open_count, 2);
-    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 4);
+    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 2);
 }
 
 TEST_F(RawFileSplitReadTest, TestVectorSearchFiltersDeletionVectorBeforeTopK) {

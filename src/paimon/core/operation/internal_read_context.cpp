@@ -33,7 +33,6 @@
 #include "paimon/common/catalog/catalog_context.h"
 #include "paimon/common/data/variant/variant_access_utils.h"
 #include "paimon/common/data/variant/variant_type_utils.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/common/predicate/predicate_validator.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
@@ -50,6 +49,7 @@
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/predicate/compound_predicate.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/full_text_search.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/predicate/vector_search.h"
@@ -323,6 +323,9 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
                 "Precise real-time evaluation does not support primary-key tables");
         }
         auto limit = core_options.GetPreciseFileIndexLimitPerFile();
+        if (limit && *limit < 0) {
+            return Status::Invalid("precise-file-index.limit-per-file must be non-negative");
+        }
         if (limit && context->HasVectorOrFullTextSearch()) {
             return Status::Invalid(
                 "precise-file-index.limit-per-file cannot be combined with VectorSearch or "
@@ -332,6 +335,9 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
         if (context->GetRealtimeContext() && (limit || window_size)) {
             return Status::NotImplemented(
                 "Precise file-index limit and window do not support real-time reads");
+        }
+        if (window_size && *window_size <= 0) {
+            return Status::Invalid("precise-file-index.window-size must be positive");
         }
         if (window_size && !limit) {
             return Status::Invalid(

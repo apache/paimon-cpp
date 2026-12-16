@@ -94,9 +94,9 @@ class PreciseFileIndexRead {
                                              const RoaringBitmap32& candidates,
                                              std::optional<uint64_t> start,
                                              std::optional<uint64_t> end) const;
-    Result<Evaluation> CollectMatchesInWindows(const Evaluator& evaluator,
-                                               const RoaringBitmap32& candidates,
-                                               uint64_t window_size, uint64_t limit) const;
+    Evaluator CreateEvaluator(ScalarReaders* scalar_readers) const;
+    Result<Evaluation> CollectMatchesInWindows(const RoaringBitmap32& candidates,
+                                               int32_t window_size, int32_t limit) const;
     Result<std::optional<double>> EstimateLeafSelectivity(
         const std::shared_ptr<LeafPredicate>& predicate) const;
     /// Opens a fresh mapped reader for selected physical rows without re-evaluating indexes,
@@ -106,7 +106,7 @@ class PreciseFileIndexRead {
     Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<LeafPredicate>& predicate,
                                        const RoaringBitmap32& candidates,
                                        ScalarReaders* scalar_readers) const;
-    static void ApplyLimit(uint64_t limit, Evaluation* evaluated);
+    static void ApplyLimit(int32_t limit, Evaluation* evaluated);
 
  private:
     const RawFileSplitRead& split_read_;

@@ -241,8 +241,8 @@ class PAIMON_EXPORT CoreOptions {
     bool NeedLookup() const;
     bool PrepareCommitWaitCompaction() const;
     bool FileIndexReadEnabled() const;
-    std::optional<uint64_t> GetPreciseFileIndexLimitPerFile() const;
-    std::optional<uint64_t> GetPreciseFileIndexWindowSize() const;
+    std::optional<int32_t> GetPreciseFileIndexLimitPerFile() const;
+    std::optional<int32_t> GetPreciseFileIndexWindowSize() const;
     bool FileIndexWriteEnabled() const;
     int64_t FileIndexInManifestThreshold() const;
     int32_t FileIndexFormatVersion() const;

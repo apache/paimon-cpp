@@ -27,8 +27,8 @@
 
 namespace paimon {
 Result<FileIndexWindowResult> FileIndexReader::EvaluateWindow(const std::shared_ptr<LeafPredicate>&,
-                                                              const RoaringBitmap32*, uint64_t,
-                                                              uint64_t, bool) {
+                                                              const RoaringBitmap32*, int32_t,
+                                                              int32_t, bool) {
     return Status::NotImplemented("File index reader does not support window evaluation");
 }
 

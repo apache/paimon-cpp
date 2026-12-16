@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -75,11 +76,11 @@ class FileIndexEvaluator {
         const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
         const RoaringBitmap32* candidates);
 
-    /// Query one window, falling back to the legacy index API when no native reader supports it.
+    /// Query one window. If no reader supports it, the caller can retry the entire predicate.
     Result<FileIndexWindowResult> QueryLeafWindow(const std::shared_ptr<LeafPredicate>& predicate,
                                                   bool needs_scores,
-                                                  const RoaringBitmap32* candidates, uint64_t start,
-                                                  uint64_t end);
+                                                  const RoaringBitmap32* candidates, int32_t start,
+                                                  int32_t end);
 
     Result<std::optional<double>> EstimateSelectivity(
         const std::shared_ptr<LeafPredicate>& predicate);

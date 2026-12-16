@@ -595,7 +595,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(MapSharedShreddingColumnPlacementPolicy::LRU,
               core_options.GetMapSharedShreddingColumnPlacementPolicy("metrics").value());
 
-    for (uint64_t limit : {uint64_t{0}, uint64_t{100}, std::numeric_limits<uint64_t>::max()}) {
+    for (int32_t limit : {0, 100, std::numeric_limits<int32_t>::max()}) {
         ASSERT_OK_AND_ASSIGN(CoreOptions options,
                              CoreOptions::FromMap({{Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE,
                                                     std::to_string(limit)}}));

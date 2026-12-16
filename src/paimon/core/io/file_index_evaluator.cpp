@@ -18,6 +18,7 @@
 
 #include "paimon/core/io/file_index_evaluator.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <optional>
@@ -33,7 +34,6 @@
 #include "paimon/cache/cache.h"
 #include "paimon/common/index/index_reader_utils.h"
 #include "paimon/common/index/index_result_utils.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/io/data_file_meta.h"
@@ -44,6 +44,7 @@
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/function.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate.h"
@@ -207,8 +208,8 @@ Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::QueryLeaf(
 
 Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
     const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
-    const RoaringBitmap32* candidates, uint64_t start, uint64_t end) {
-    if (start >= end || end > static_cast<uint64_t>(file_meta_->row_count)) {
+    const RoaringBitmap32* candidates, int32_t start, int32_t end) {
+    if (start < 0 || start >= end || end > file_meta_->row_count) {
         return Status::Invalid(fmt::format("Invalid file index window bounds [{}, {})", start, end));
     }
     bool full_text = predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH;
@@ -232,7 +233,7 @@ Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
             return Status::Invalid("File index window returned a null result");
         }
         if (current.next_start &&
-            (*current.next_start < end ||
+            (*current.next_start < static_cast<uint64_t>(end) ||
              *current.next_start >= static_cast<uint64_t>(file_meta_->row_count))) {
             return Status::Invalid("File index window returned an invalid next_start");
         }
@@ -250,7 +251,7 @@ Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
         }
         if (rows) {
             RoaringBitmap32 allowed;
-            allowed.AddRange(static_cast<int32_t>(start), static_cast<int32_t>(end));
+            allowed.AddRange(start, end);
             if (candidates) {
                 allowed &= *candidates;
             }
@@ -258,29 +259,26 @@ Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
                 return Status::Invalid("File index window returned rows outside its candidates");
             }
         }
-        if (full_text || current.result->IsExact()) {
+        if (current.result->IsExact()) {
             return current;
         }
         if (!combined) {
             combined = std::move(current);
         } else {
-            // Scalar indexes do not omit matches; intersect their inexact candidates as in
-            // EvaluateScalar. Keep the first next_start: all readers evaluate the same predicate
-            // and report the same next actual match (or exhaustion).
+            // Each reader can rule out a different prefix of the remaining rows.
             PAIMON_ASSIGN_OR_RAISE(combined->result, combined->result->And(current.result));
+            if (!combined->next_start || !current.next_start) {
+                combined->next_start.reset();
+            } else {
+                combined->next_start = std::max(*combined->next_start, *current.next_start);
+            }
         }
     }
     if (combined) {
         return std::move(*combined);
     }
-    RoaringBitmap32 window_rows;
-    window_rows.AddRange(static_cast<int32_t>(start), static_cast<int32_t>(end));
-    if (candidates) {
-        window_rows &= *candidates;
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> result,
-                           QueryLeaf(predicate, needs_scores, &window_rows));
-    return FileIndexWindowResult{std::move(result), end};
+    return Status::NotImplemented(fmt::format("No index reader supports windows for field {}",
+                                  predicate->FieldName()));
 }
 
 Result<std::optional<double>> FileIndexEvaluator::EstimateSelectivity(

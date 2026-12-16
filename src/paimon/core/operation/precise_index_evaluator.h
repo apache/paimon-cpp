@@ -31,9 +31,9 @@
 
 #include "fmt/format.h"
 #include "paimon/common/index/index_result_utils.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/macros.h"
 #include "paimon/predicate/compound_predicate.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/leaf_predicate.h"
 
 namespace paimon {
@@ -252,7 +252,9 @@ class PreciseIndexEvaluator {
             return Status::Invalid("Index query returned a non-advancing window position");
         }
         Evaluation evaluated{candidates, {}};
-        if (predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
+        bool full_text =
+            predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH;
+        if (full_text) {
             // The source adapter validates requested scores. Preserve any returned score source
             // under the logical field name, independently of storage field mapping.
             PAIMON_ASSIGN_OR_RAISE(std::optional<Bitmap> rows,
@@ -271,9 +273,12 @@ class PreciseIndexEvaluator {
             if (rows) {
                 evaluated.rows &= *rows;
             }
-            if (!indexed.result->IsExact() && !evaluated.rows.IsEmpty()) {
-                PAIMON_ASSIGN_OR_RAISE(evaluated.rows, scan_scalar_(predicate, evaluated.rows));
+        }
+        if (!indexed.result->IsExact() && !evaluated.rows.IsEmpty()) {
+            if (full_text) {
+                return Status::Invalid("Precise evaluation requires exact full-text index results");
             }
+            PAIMON_ASSIGN_OR_RAISE(evaluated.rows, scan_scalar_(predicate, evaluated.rows));
         }
         return WindowEvaluation{std::move(evaluated), indexed.next_start};
     }
