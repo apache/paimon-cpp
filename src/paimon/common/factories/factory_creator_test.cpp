@@ -104,10 +104,10 @@ TEST_F(FactoryCreatorTest, ResolveFallsBackToLinkedFactoriesWithoutLoader) {
     auto* linked = new MockFactory("Linked", "linked");
     factory_creator_->Register("linked", linked);
 
-    ASSERT_OK_AND_ASSIGN(Factory* resolved, factory_creator_->Resolve("catalog", "linked"));
+    ASSERT_OK_AND_ASSIGN(Factory * resolved, factory_creator_->Resolve("catalog", "linked"));
     EXPECT_EQ(resolved, linked);
 
-    ASSERT_OK_AND_ASSIGN(Factory* missing, factory_creator_->Resolve("catalog", "missing"));
+    ASSERT_OK_AND_ASSIGN(Factory * missing, factory_creator_->Resolve("catalog", "missing"));
     EXPECT_EQ(missing, nullptr);
 }
 
@@ -153,19 +153,19 @@ TEST_F(FactoryCreatorTest, ResolvesByKindOutsideRegistryLockAndSupportsMultiKind
     ASSERT_NOK_WITH_MSG(factory_creator_->Resolve("catalog", "mock").status(),
                         "invalid or duplicate provider factory");
 
-    ASSERT_OK_AND_ASSIGN(Factory* catalog_mock, factory_creator_->Resolve("catalog", "mock"));
-    ASSERT_OK_AND_ASSIGN(Factory* catalog_mock_cached,
+    ASSERT_OK_AND_ASSIGN(Factory * catalog_mock, factory_creator_->Resolve("catalog", "mock"));
+    ASSERT_OK_AND_ASSIGN(Factory * catalog_mock_cached,
                          factory_creator_->Resolve("catalog", "mock"));
     EXPECT_EQ(catalog_mock, catalog_mock_cached);
 
-    ASSERT_OK_AND_ASSIGN(Factory* format_mock, factory_creator_->Resolve("format", "mock"));
+    ASSERT_OK_AND_ASSIGN(Factory * format_mock, factory_creator_->Resolve("format", "mock"));
     EXPECT_NE(catalog_mock, format_mock);
     EXPECT_EQ(checked_cast<MockFactory*>(catalog_mock)->GetName(), "catalog");
     EXPECT_EQ(checked_cast<MockFactory*>(format_mock)->GetName(), "format");
 
-    ASSERT_OK_AND_ASSIGN(Factory* file_idx, factory_creator_->Resolve("file-index", "multi"));
-    ASSERT_OK_AND_ASSIGN(Factory* global_idx, factory_creator_->Resolve("global-index", "multi"));
-    ASSERT_OK_AND_ASSIGN(Factory* rt_idx, factory_creator_->Resolve("realtime-index", "multi"));
+    ASSERT_OK_AND_ASSIGN(Factory * file_idx, factory_creator_->Resolve("file-index", "multi"));
+    ASSERT_OK_AND_ASSIGN(Factory * global_idx, factory_creator_->Resolve("global-index", "multi"));
+    ASSERT_OK_AND_ASSIGN(Factory * rt_idx, factory_creator_->Resolve("realtime-index", "multi"));
     EXPECT_EQ(checked_cast<MockFactory*>(file_idx)->GetName(), "file-idx");
     EXPECT_EQ(checked_cast<MockFactory*>(global_idx)->GetName(), "global-idx");
     EXPECT_EQ(checked_cast<MockFactory*>(rt_idx)->GetName(), "rt-idx");

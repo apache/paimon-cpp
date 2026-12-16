@@ -81,7 +81,7 @@ Result<std::unique_ptr<Catalog>> CatalogFactory::Get(
     const std::shared_ptr<FileSystem>& file_system,
     const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
     FactoryCreator* factory_creator = FactoryCreator::GetInstance();
-    PAIMON_ASSIGN_OR_RAISE(Factory* factory, factory_creator->Resolve("catalog", identifier));
+    PAIMON_ASSIGN_OR_RAISE(Factory * factory, factory_creator->Resolve("catalog", identifier));
     if (factory == nullptr) {
 #ifndef PAIMON_ENABLE_REST
         if (identifier == "rest") {

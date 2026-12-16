@@ -28,7 +28,7 @@ Result<std::shared_ptr<CredentialProvider>> CredentialProviderFactory::Get(
     const std::string& identifier, const std::string& path,
     const std::map<std::string, std::string>& fs_options) {
     auto factory_creator = FactoryCreator::GetInstance();
-    PAIMON_ASSIGN_OR_RAISE(Factory* factory, factory_creator->Resolve("credential", identifier));
+    PAIMON_ASSIGN_OR_RAISE(Factory * factory, factory_creator->Resolve("credential", identifier));
     if (factory == nullptr) {
         return Status::Invalid(
             fmt::format("Create factory failed with identifier '{}'.", identifier));

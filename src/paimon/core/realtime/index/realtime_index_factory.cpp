@@ -35,7 +35,7 @@ Result<std::shared_ptr<RealtimeIndex>> RealtimeIndexFactory::Get(
         return Status::Invalid("factory creator is null pointer");
     }
     PAIMON_ASSIGN_OR_RAISE(
-        Factory* raw_factory,
+        Factory * raw_factory,
         creator->Resolve("realtime-index", identifier + REALTIME_INDEX_IDENTIFIER_SUFFIX));
     auto* factory = dynamic_cast<RealtimeIndexFactory*>(raw_factory);
     if (!factory) {

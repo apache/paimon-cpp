@@ -35,7 +35,7 @@ Result<std::unique_ptr<FileIndexer>> FileIndexerFactory::Get(
         assert(false);
         return Status::Invalid("factory creator is null pointer");
     }
-    PAIMON_ASSIGN_OR_RAISE(Factory* factory, factory_creator->Resolve("file-index", identifier));
+    PAIMON_ASSIGN_OR_RAISE(Factory * factory, factory_creator->Resolve("file-index", identifier));
     auto file_indexer_factory = dynamic_cast<FileIndexerFactory*>(factory);
     if (file_indexer_factory == nullptr) {
         // if an index type is not found, return nullptr to skip this index instead of return error
