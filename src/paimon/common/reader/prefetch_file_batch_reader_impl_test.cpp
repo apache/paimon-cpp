@@ -756,12 +756,11 @@ TEST_F(PrefetchFileBatchReaderImplTest, RefreshReadRanges) {
     ASSERT_EQ(mock_reader_2->GetReadRanges(), read_ranges_2);
 }
 
-TEST_F(PrefetchFileBatchReaderImplTest, RefreshReadRangesDisablePrefetchByAdaptiveStrategy) {
-    auto data_array = PrepareArray(200);
+TEST_F(PrefetchFileBatchReaderImplTest, AdaptivePrefetchDisablesMultipleReadersForOversizedRange) {
+    auto data_array = PrepareArray(60);
     int32_t batch_size = 10;
-    int32_t prefetch_max_parallel_num = 1;
     ControlledMockFormatReaderBuilder reader_builder(data_array, data_type_, batch_size,
-                                                     /*read_ranges=*/{{0, 100}},
+                                                     /*read_ranges=*/{{0, 30}, {30, 60}},
                                                      /*need_prefetch=*/true,
                                                      /*set_read_ranges_statuses=*/{});
 
@@ -769,8 +768,7 @@ TEST_F(PrefetchFileBatchReaderImplTest, RefreshReadRangesDisablePrefetchByAdapti
         auto reader,
         PrefetchFileBatchReaderImpl::Create(
             /*data_file_path=*/"", /*data_file_size=*/0, &reader_builder, mock_fs_,
-            prefetch_max_parallel_num, batch_size,
-            /*prefetch_batch_count=*/2,
+            /*prefetch_max_parallel_num=*/2, batch_size, /*prefetch_batch_count=*/4,
             /*enable_adaptive_prefetch_strategy=*/true, executor_,
             /*initialize_read_ranges=*/true, /*read_ahead_cache_enabled=*/true, CacheConfig(),
             /*enable_io_metrics=*/false, WarmupLevel::DECODED, pool_, GetArrowPool(pool_)));
@@ -790,21 +788,27 @@ TEST_F(PrefetchFileBatchReaderImplTest, RefreshReadRangesDisablePrefetchByAdapti
 // machinery or straight to the first inner reader, so its Warmup() has to follow the same decision.
 // With prefetching on it must forward, otherwise a DECODED warmup silently degrades to a cold
 // read.
-TEST_F(PrefetchFileBatchReaderImplTest, DelegatingPrefetchReaderWarmupForwardsWhenPrefetchEnabled) {
-    auto data_array = PrepareArray(100);
+TEST_F(PrefetchFileBatchReaderImplTest, AdaptivePrefetchKeepsSingleReaderForOversizedRange) {
+    auto data_array = PrepareArray(60);
     int32_t batch_size = 10;
-    int32_t prefetch_max_parallel_num = 1;
-    MockFormatReaderBuilder reader_builder(data_array, data_type_, batch_size);
+    ControlledMockFormatReaderBuilder reader_builder(data_array, data_type_, batch_size,
+                                                     /*read_ranges=*/{{0, 30}, {30, 60}},
+                                                     /*need_prefetch=*/true,
+                                                     /*set_read_ranges_statuses=*/{});
     ASSERT_OK_AND_ASSIGN(
         auto reader,
         PrefetchFileBatchReaderImpl::Create(
             /*data_file_path=*/"", /*data_file_size=*/0, &reader_builder, mock_fs_,
-            prefetch_max_parallel_num, batch_size, prefetch_max_parallel_num * 2,
-            /*enable_adaptive_prefetch_strategy=*/false, executor_,
+            /*prefetch_max_parallel_num=*/1, batch_size, /*prefetch_batch_count=*/2,
+            /*enable_adaptive_prefetch_strategy=*/true, executor_,
             /*initialize_read_ranges=*/true, /*read_ahead_cache_enabled=*/true, CacheConfig(),
             /*enable_io_metrics=*/false, WarmupLevel::DECODED, pool_, GetArrowPool(pool_)));
     auto* prefetch_reader = reader.get();
     ASSERT_TRUE(prefetch_reader->NeedPrefetch());
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t adaptive_disabled_count,
+        prefetch_reader->GetReaderMetrics()->GetCounter(PrefetchMetrics::ADAPTIVE_DISABLED_COUNT));
+    ASSERT_EQ(adaptive_disabled_count, 0);
 
     DelegatingPrefetchReader delegating_reader(std::move(reader));
     delegating_reader.Warmup();
@@ -824,8 +828,8 @@ TEST_F(PrefetchFileBatchReaderImplTest, DelegatingPrefetchReaderWarmupSkippedWhe
     int32_t batch_size = 10;
     int32_t prefetch_max_parallel_num = 1;
     ControlledMockFormatReaderBuilder reader_builder(data_array, data_type_, batch_size,
-                                                     /*read_ranges=*/{{0, 100}},
-                                                     /*need_prefetch=*/true,
+                                                     /*read_ranges=*/{{0, 100}, {100, 200}},
+                                                     /*need_prefetch=*/false,
                                                      /*set_read_ranges_statuses=*/{});
     ASSERT_OK_AND_ASSIGN(
         auto reader,
