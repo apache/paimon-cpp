@@ -702,10 +702,9 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
                 return table->NewRead(std::shared_ptr<ReadContext>(std::move(inner_context)), true);
             });
     }
-    auto fs_scheme_map = fs_scheme_map_;
-    for (const auto& [scheme, identifier] : read_context->GetFileSystemSchemeToIdentifierMap()) {
-        fs_scheme_map[scheme] = identifier;
-    }
+    const auto& read_scheme_map = read_context->GetFileSystemSchemeToIdentifierMap();
+    PAIMON_ASSIGN_OR_RAISE(auto fs_scheme_map,
+                           ResolvingFileSystem::MergeSchemeMaps(fs_scheme_map_, read_scheme_map));
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<InternalReadContext> internal_context,
         InternalReadContext::CreateForTable(read_context, loaded_schema, std::move(options),

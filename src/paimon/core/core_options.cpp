@@ -165,8 +165,11 @@ class ConfigParser {
             std::string default_fs_identifier,
             OptionsUtils::GetValueFromMap<std::string>(config_map_, Options::FILE_SYSTEM, "local"));
         default_fs_identifier = StringUtils::ToLowerCase(default_fs_identifier);
-        *value = std::make_shared<ResolvingFileSystem>(fs_scheme_to_identifier_map,
-                                                       default_fs_identifier, config_map_);
+        PAIMON_ASSIGN_OR_RAISE(
+            auto normalized_scheme_map,
+            ResolvingFileSystem::NormalizeSchemeMap(fs_scheme_to_identifier_map));
+        *value = std::make_shared<ResolvingFileSystem>(normalized_scheme_map, default_fs_identifier,
+                                                       config_map_);
         return Status::OK();
     }
 

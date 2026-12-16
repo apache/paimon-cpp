@@ -301,7 +301,7 @@ ObjectStoreFileSystem::ObjectStoreFileSystem(std::string scheme,
 
 Result<ObjectStorePath> ObjectStoreFileSystem::ParsePath(const std::string& path) const {
     PAIMON_ASSIGN_OR_RAISE(Path parsed, PathUtil::ToPath(path));
-    if (StringUtils::ToLowerCase(parsed.scheme) != scheme_) {
+    if (parsed.scheme != scheme_) {
         return Status::Invalid(fmt::format("path must use {} scheme: {}", scheme_, path));
     }
     if (parsed.authority.empty()) {

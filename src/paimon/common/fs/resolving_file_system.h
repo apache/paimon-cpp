@@ -40,6 +40,16 @@ class ResolvingFileSystem : public FileSystem {
                         const std::map<std::string, std::string>& options);
     ~ResolvingFileSystem() override = default;
 
+    /// Normalizes URI scheme keys to lowercase and rejects conflicting case-variant mappings.
+    static Result<std::map<std::string, std::string>> NormalizeSchemeMap(
+        const std::map<std::string, std::string>& scheme_to_fs_identifier);
+
+    /// Normalizes both layers and merges `overrides` on top of `base` so overrides win
+    /// regardless of scheme casing.
+    static Result<std::map<std::string, std::string>> MergeSchemeMaps(
+        const std::map<std::string, std::string>& base,
+        const std::map<std::string, std::string>& overrides);
+
     Result<std::unique_ptr<InputStream>> Open(const std::string& path) const override;
     Result<std::unique_ptr<InputStream>> Open(const FileStatus& file_status) const override;
     Result<std::unique_ptr<OutputStream>> Create(const std::string& path,

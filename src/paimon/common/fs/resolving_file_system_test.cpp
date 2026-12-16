@@ -182,6 +182,34 @@ TEST_F(ResolvingFileSystemTest, CaseInsensitiveSchemeResolutionAndCaching) {
     ASSERT_EQ(hdfs_mock->GetIdentifier(), "mock_hdfs");
 }
 
+TEST_F(ResolvingFileSystemTest, NormalizeAndMergeSchemeMaps) {
+    // Identical case-variant mappings in a single map deduplicate cleanly.
+    const std::map<std::string, std::string> same_aliases = {{"oss", "mock_oss"},
+                                                             {"OSS", "mock_oss"}};
+    ASSERT_OK_AND_ASSIGN(auto deduped, ResolvingFileSystem::NormalizeSchemeMap(same_aliases));
+    ASSERT_EQ(deduped, (std::map<std::string, std::string>{{"oss", "mock_oss"}}));
+
+    // Conflicting case-variant mappings in a single map fail fast.
+    const std::map<std::string, std::string> conflicting = {{"oss", "mock_oss"},
+                                                            {"OSS", "mock_hdfs"}};
+    ASSERT_NOK_WITH_MSG(ResolvingFileSystem::NormalizeSchemeMap(conflicting),
+                        "conflicting file system identifiers");
+
+    // Merging normalizes each layer first so overrides win regardless of scheme casing.
+    const std::map<std::string, std::string> table_map = {{"oss", "mock_oss"}};
+    const std::map<std::string, std::string> read_map = {{"OSS", "mock_hdfs"}};
+    ASSERT_OK_AND_ASSIGN(auto merged, ResolvingFileSystem::MergeSchemeMaps(table_map, read_map));
+    ASSERT_EQ(merged, (std::map<std::string, std::string>{{"oss", "mock_hdfs"}}));
+
+    ResolvingFileSystem resolving_fs(merged, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto fs_upper, resolving_fs.GetRealFileSystem("OSS://bucket/Dir/Key"));
+    ASSERT_OK_AND_ASSIGN(auto fs_lower, resolving_fs.GetRealFileSystem("oss://bucket/Dir/Key"));
+    ASSERT_EQ(fs_upper, fs_lower);
+    auto* mock = dynamic_cast<GmockFileSystem*>(fs_upper.get());
+    ASSERT_NE(mock, nullptr);
+    ASSERT_EQ(mock->GetIdentifier(), "mock_hdfs");
+}
+
 TEST_F(ResolvingFileSystemTest, DifferentAuthoritiesCacheSeparately) {
     std::map<std::string, std::string> scheme_mapping = {{"hdfs", "mock_hdfs"}};
     ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
