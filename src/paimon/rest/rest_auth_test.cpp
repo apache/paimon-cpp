@@ -95,7 +95,7 @@ TEST(RestAuthFactoryTest, BuiltinBearProviderDispatchesViaFactory) {
     ASSERT_TRUE(provider->AllowsRedirects());
 
     RestAuthParameter param = RestAuthParameter::Create("GET", "/v1/config", {}, "");
-    ASSERT_OK_AND_ASSIGN(std::map<std::string, std::string> headers,
+    ASSERT_OK_AND_ASSIGN(auto headers,
                          provider->MergeAuthHeader({{"Accept", "application/json"}}, param));
     ASSERT_EQ("Bearer my-token", headers.at("Authorization"));
     ASSERT_EQ("application/json", headers.at("Accept"));
@@ -113,14 +113,12 @@ TEST(RestAuthFactoryTest, CustomAuthFactoryDispatchesThroughCreateAndGet) {
     ASSERT_FALSE(by_create->AllowsRedirects());
 
     RestAuthParameter param = RestAuthParameter::Create("POST", "/v1/tables", {}, "{}");
-    ASSERT_OK_AND_ASSIGN(std::map<std::string, std::string> headers,
-                         by_create->MergeAuthHeader({}, param));
+    ASSERT_OK_AND_ASSIGN(auto headers, by_create->MergeAuthHeader({}, param));
     ASSERT_EQ("custom-value", headers.at("X-Custom-Auth"));
 
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<AuthProvider> by_get,
                          RestAuthFactory::Get(TestCustomAuthFactory::kIdentifier, {}));
-    ASSERT_OK_AND_ASSIGN(std::map<std::string, std::string> default_headers,
-                         by_get->MergeAuthHeader({}, param));
+    ASSERT_OK_AND_ASSIGN(auto default_headers, by_get->MergeAuthHeader({}, param));
     ASSERT_EQ("default-secret", default_headers.at("X-Custom-Auth"));
 }
 
