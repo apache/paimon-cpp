@@ -31,6 +31,7 @@
 #include "arrow/api.h"
 #include "gtest/gtest.h"
 #include "paimon/common/utils/fields_comparator.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/compact/compact_deletion_file.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
@@ -443,7 +444,7 @@ TEST_F(MergeTreeCompactManagerTest, TestFullCompactionRewritesEachMaxLevelFile) 
     ASSERT_EQ(compact_result.value()->Before(), files);
     ASSERT_EQ(compact_result.value()->After().size(), 2);
     for (const auto& file : compact_result.value()->After()) {
-        ASSERT_EQ(file->file_name.rfind("rewrite-", /*pos=*/0), 0);
+        ASSERT_TRUE(StringUtils::StartsWith(file->file_name, "rewrite-"));
     }
 }
 

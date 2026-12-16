@@ -36,6 +36,7 @@
 #include "paimon/common/factories/io_hook.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/defs.h"
 #include "paimon/fs/credential_provider.h"
 #include "paimon/fs/local/local_file_system.h"
@@ -445,7 +446,7 @@ TEST(CredentialProviderMergeOptionsWithCredentials, OverrideCanReshapeTheMergedO
             const std::map<std::string, std::string>& credentials) const override {
             std::map<std::string, std::string> merged;
             for (const auto& [key, value] : base_options) {
-                if (key.starts_with("fs.oss.bucket.")) {
+                if (StringUtils::StartsWith(key, "fs.oss.bucket.")) {
                     continue;
                 }
                 merged[key] = value;

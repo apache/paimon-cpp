@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {
@@ -73,7 +74,7 @@ class MockObjectStoreClient : public ObjectStoreClient {
         }
         ListObjectsResult result;
         for (const auto& [key, value] : objects_) {
-            if (key.rfind(path.key, 0) == 0) {
+            if (StringUtils::StartsWith(key, path.key)) {
                 result.objects.push_back(
                     ObjectMetadata{key, static_cast<int64_t>(value.size()), 1});
             }

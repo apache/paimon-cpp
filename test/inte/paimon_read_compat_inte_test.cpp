@@ -30,6 +30,7 @@
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
 #include "paimon/common/data/variant/generic_variant.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/data/blob_descriptor.h"
 #include "paimon/defs.h"
 #include "paimon/read_context.h"
@@ -457,7 +458,7 @@ TEST_P(PaimonReadCompatInteTest, ReadsBlobValues) {
     ASSERT_EQ(first_descriptor->Version(), 2);
     ASSERT_EQ(first_descriptor->Offset(), 4);
     ASSERT_EQ(first_descriptor->Length(), 41);
-    ASSERT_EQ(first_descriptor->Uri().substr(first_descriptor->Uri().size() - 5), ".blob");
+    ASSERT_TRUE(StringUtils::EndsWith(first_descriptor->Uri(), ".blob"));
     std::string_view empty = blobs->GetView(2);
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<BlobDescriptor> empty_descriptor,
                          BlobDescriptor::Deserialize(empty.data(), empty.size()));
