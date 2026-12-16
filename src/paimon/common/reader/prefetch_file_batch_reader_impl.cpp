@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <future>
 #include <limits>
 #include <thread>
@@ -38,6 +39,7 @@
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/format/reader_builder.h"
 #include "paimon/fs/file_system.h"
+#include "paimon/logging.h"
 #include "paimon/memory/memory_pool.h"
 
 namespace arrow {
@@ -408,11 +410,18 @@ Status PrefetchFileBatchReaderImpl::RefreshReadRangesAfterCleanUp() {
 
     if (!enable_adaptive_prefetch_strategy_) {
         need_prefetch = true;
-    } else if (need_prefetch && enable_adaptive_prefetch_strategy_ && !read_ranges.empty()) {
-        uint64_t batch_count_in_range =
-            (read_ranges[0].second - read_ranges[0].first) / batch_size_;
-        if (batch_count_in_range > static_cast<uint64_t>(prefetch_queue_capacity_)) {
+    } else if (need_prefetch && readers_.size() > 1 && !read_ranges.empty()) {
+        const auto& [begin, end] = read_ranges.front();
+        const uint64_t batch_count_in_range = (end - begin) / batch_size_;
+        if (batch_count_in_range > prefetch_queue_capacity_) {
             need_prefetch = false;
+            static const std::unique_ptr<Logger> logger =
+                Logger::GetLogger("PrefetchFileBatchReaderImpl");
+            PAIMON_LOG_DEBUG(logger,
+                             "Adaptive prefetch disabled for %zu readers: first read range has "
+                             "%" PRIu64
+                             " full batches, exceeding the per-reader queue capacity of %u",
+                             readers_.size(), batch_count_in_range, prefetch_queue_capacity_);
         }
     }
 
