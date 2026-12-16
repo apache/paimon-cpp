@@ -156,7 +156,8 @@ class PreciseIndexEvaluator {
         }
         auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate);
         if (!compound) {
-            return Status::Invalid(fmt::format("Unsupported predicate {} in EvaluateWindow", predicate->ToString()));
+            return Status::Invalid(
+                fmt::format("Unsupported predicate {} in EvaluateWindow", predicate->ToString()));
         }
         Function::Type type = compound->GetFunction().GetType();
         if (type == Function::Type::OR) {
@@ -252,8 +253,7 @@ class PreciseIndexEvaluator {
             return Status::Invalid("Index query returned a non-advancing window position");
         }
         Evaluation evaluated{candidates, {}};
-        bool full_text =
-            predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH;
+        bool full_text = predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH;
         if (full_text) {
             // The source adapter validates requested scores. Preserve any returned score source
             // under the logical field name, independently of storage field mapping.

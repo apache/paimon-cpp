@@ -210,7 +210,8 @@ Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
     const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
     const RoaringBitmap32* candidates, int32_t start, int32_t end) {
     if (start < 0 || start >= end || end > file_meta_->row_count) {
-        return Status::Invalid(fmt::format("Invalid file index window bounds [{}, {})", start, end));
+        return Status::Invalid(
+            fmt::format("Invalid file index window bounds [{}, {})", start, end));
     }
     bool full_text = predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH;
     std::vector<std::shared_ptr<FileIndexReader>> readers;
@@ -277,8 +278,8 @@ Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
     if (combined) {
         return std::move(*combined);
     }
-    return Status::NotImplemented(fmt::format("No index reader supports windows for field {}",
-                                  predicate->FieldName()));
+    return Status::NotImplemented(
+        fmt::format("No index reader supports windows for field {}", predicate->FieldName()));
 }
 
 Result<std::optional<double>> FileIndexEvaluator::EstimateSelectivity(

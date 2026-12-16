@@ -193,7 +193,8 @@ class PreciseFileIndexReadTest : public ::testing::Test {
                 table_schema->PartitionKeys(), core_options.GetPartitionDefaultName(), "orc",
                 core_options.DataFilePrefix(), core_options.LegacyPartitionNameEnabled(), {}, {},
                 core_options.IndexFileInDataFileDir(), {}, pool_));
-        return std::make_unique<RawFileSplitRead>(paths, context, pool_, read_context->GetExecutor());
+        return std::make_unique<RawFileSplitRead>(paths, context, pool_,
+                                                  read_context->GetExecutor());
     }
 
     Result<std::shared_ptr<arrow::ChunkedArray>> ReadWithFileIndex(
@@ -1115,8 +1116,8 @@ TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithLimit) {
                 continue;
             }
             std::string json = limit == 1   ? R"([["Bob",0.2]])"
-                                     : limit == 2 ? R"([["Bob",0.2],["Emily",0.5]])"
-                                                  : R"([["Bob",0.2],["Emily",0.5],["Tony",0.9]])";
+                               : limit == 2 ? R"([["Bob",0.2],["Emily",0.5]])"
+                                            : R"([["Bob",0.2],["Emily",0.5],["Tony",0.9]])";
             CheckSearchResult(result,
                               {arrow::field("f0", arrow::utf8()),
                                arrow::field("_f0_INDEX_SCORE", arrow::float32())},
