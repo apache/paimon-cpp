@@ -240,9 +240,8 @@ Result<std::shared_ptr<FileStoreTable>> SystemTable::CreateDataTable(
     const std::shared_ptr<TableSchema>& table_schema,
     const std::map<std::string, std::string>& options,
     const std::map<std::string, std::string>& fs_scheme_map_overrides) const {
-    PAIMON_ASSIGN_OR_RAISE(
-        auto fs_scheme_map,
-        ResolvingFileSystem::MergeSchemeMaps(fs_scheme_map_, fs_scheme_map_overrides));
+    PAIMON_ASSIGN_OR_RAISE(auto fs_scheme_map, ResolvingFileSystem::MergeSchemeMaps(
+                                                   fs_scheme_map_, fs_scheme_map_overrides));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> merged_schema,
                            table_schema->MergeOptions(options));
     const std::string branch = BranchManager::NormalizeBranch(LoadBranch(merged_schema->Options()));
