@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
 
@@ -34,7 +35,7 @@ using ParsedOptions = std::vector<std::pair<std::string, std::string>>;
 inline bool ConsumeCliOption(const std::string& arg, const std::string& option_name,
                              std::string* value_out) {
     const std::string prefix = option_name + "=";
-    if (arg.rfind(prefix, 0) != 0) {
+    if (!StringUtils::StartsWith(arg, prefix)) {
         return false;
     }
     *value_out = arg.substr(prefix.size());

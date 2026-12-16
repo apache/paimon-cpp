@@ -51,6 +51,7 @@
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/read_ahead_cache.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/catalog/file_system_catalog.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/manifest/file_source.h"
@@ -1041,7 +1042,7 @@ TEST(SystemTableReadInteTest, TestReadMetadataSystemTables) {
     ASSERT_TRUE(manifest_file_size_array);
     ASSERT_TRUE(manifest_num_added_files_array);
     ASSERT_TRUE(manifest_schema_id_array);
-    ASSERT_EQ(manifest_file_name_array->GetString(0).find("manifest-"), 0);
+    ASSERT_TRUE(StringUtils::StartsWith(manifest_file_name_array->GetString(0), "manifest-"));
     ASSERT_GT(manifest_file_size_array->Value(0), 0);
     ASSERT_GE(manifest_num_added_files_array->Value(0), 1);
     ASSERT_EQ(manifest_schema_id_array->Value(0), 0);

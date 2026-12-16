@@ -37,6 +37,7 @@
 
 #include "gtest/gtest.h"
 #include "paimon/catalog_options.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/rest/resource_paths.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/testing/utils/timezone_guard.h"
@@ -671,7 +672,8 @@ TEST(DlfOpenApiV4SignerTest, SignsUtcDateInNonUtcTimezone) {
 
     ASSERT_OK_AND_ASSIGN(std::string authorization,
                          signer.Authorization(parameter, token, "host", &headers));
-    ASSERT_EQ(0, authorization.find("ACS4-HMAC-SHA256 Credential=TestAKId/20250415/cn-beijing/"));
+    ASSERT_TRUE(StringUtils::StartsWith(
+        authorization, "ACS4-HMAC-SHA256 Credential=TestAKId/20250415/cn-beijing/"));
 }
 
 TEST(DlfOpenApiV4SignerTest, MatchesJavaGoldenSignatureForEncodedQueryValues) {
@@ -811,7 +813,7 @@ TEST(DlfAuthProviderTest, SignsWithOpenApiV4OnlyWhenConfigured) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<AuthProvider> provider, AuthProvider::Create(options));
     ASSERT_OK_AND_ASSIGN(StringMap headers, provider->MergeAuthHeader(base_headers, parameter));
     const std::string& authorization = headers.at("Authorization");
-    ASSERT_EQ(0, authorization.find("ACS4-HMAC-SHA256 Credential=ak/"));
+    ASSERT_TRUE(StringUtils::StartsWith(authorization, "ACS4-HMAC-SHA256 Credential=ak/"));
     ASSERT_NE(std::string::npos,
               authorization.find("/cn-hangzhou/DlfNext/aliyun_v4_request,SignedHeaders="
                                  "content-type;host;x-acs-action;x-acs-content-sha256;x-acs-date;"

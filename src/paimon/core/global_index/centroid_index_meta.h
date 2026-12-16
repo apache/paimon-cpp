@@ -59,7 +59,7 @@ struct CentroidIndexMeta {
     /// Reads the role, count or ID, and original payload of a wrapped file.
     static Result<CentroidIndexMeta> File(const Bytes& meta) {
         std::string_view bytes(meta.data(), meta.size());
-        if (bytes.size() < kHeaderSize || bytes.substr(0, kMagic.size()) != kMagic) {
+        if (bytes.size() < kHeaderSize || !bytes.starts_with(kMagic)) {
             return Status::Invalid("Invalid centroid descriptor header");
         }
         DataInputStream input(std::make_shared<ByteArrayInputStream>(bytes.data() + kMagic.size(),

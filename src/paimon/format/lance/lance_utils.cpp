@@ -139,7 +139,7 @@ LanceStorageOptions GetLanceStorageOptions(const std::map<std::string, std::stri
         AddOssOptions(options, parsed_path.value().authority, &storage_options);
     }
     for (const auto& [key, value] : options) {
-        if (key.rfind(kLanceStorageOptionPrefix, 0) == 0) {
+        if (StringUtils::StartsWith(key, kLanceStorageOptionPrefix)) {
             storage_options.insert_or_assign(key.substr(sizeof(kLanceStorageOptionPrefix) - 1),
                                              value);
         }

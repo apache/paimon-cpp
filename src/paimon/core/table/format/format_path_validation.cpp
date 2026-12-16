@@ -142,7 +142,7 @@ bool IsUnderPrefix(const Path& candidate, const LocationPrefix& prefix) {
         return false;
     }
     if (candidate.path.size() <= prefix.components_at ||
-        candidate.path.compare(0, prefix.inner_root.size(), prefix.inner_root) != 0) {
+        !StringUtils::StartsWith(candidate.path, prefix.inner_root)) {
         return false;
     }
     // The file system root is its own separator; every other location is followed by one.

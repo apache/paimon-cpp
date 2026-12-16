@@ -26,6 +26,7 @@
 
 #include "arrow/vendored/datetime.h"
 #include "fmt/format.h"
+#include "paimon/common/utils/string_utils.h"
 
 namespace paimon {
 
@@ -256,9 +257,11 @@ Result<int32_t> VariantJsonUtils::GetZoneOffsetSeconds(const std::string& zone_i
         return 0;
     }
     // `UTC+08:00` style ids: strip the prefix and parse the remaining fixed offset.
-    if (id.size() > 3 && (id.substr(0, 3) == "UTC" || id.substr(0, 3) == "GMT")) {
+    if (id.size() > 3 &&
+        (StringUtils::StartsWith(zone_id, "UTC") || StringUtils::StartsWith(zone_id, "GMT"))) {
         id.remove_prefix(3);
-    } else if (id.size() > 2 && id.substr(0, 2) == "UT" && (id[2] == '+' || id[2] == '-')) {
+    } else if (id.size() > 2 && StringUtils::StartsWith(zone_id, "UT") &&
+               (id[2] == '+' || id[2] == '-')) {
         id.remove_prefix(2);
     }
     if (!id.empty() && (id[0] == '+' || id[0] == '-')) {
