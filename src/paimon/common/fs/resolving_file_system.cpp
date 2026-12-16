@@ -55,13 +55,20 @@ Result<std::map<std::string, std::string>> ResolvingFileSystem::MergeSchemeMaps(
     return merged;
 }
 
-ResolvingFileSystem::ResolvingFileSystem(
+Result<std::shared_ptr<ResolvingFileSystem>> ResolvingFileSystem::Create(
     const std::map<std::string, std::string>& scheme_to_fs_identifier,
+    const std::string& default_fs_identifier, const std::map<std::string, std::string>& options) {
+    PAIMON_ASSIGN_OR_RAISE(auto normalized_scheme_map, NormalizeSchemeMap(scheme_to_fs_identifier));
+    return std::shared_ptr<ResolvingFileSystem>(
+        new ResolvingFileSystem(std::move(normalized_scheme_map), default_fs_identifier, options));
+}
+
+ResolvingFileSystem::ResolvingFileSystem(
+    std::map<std::string, std::string> normalized_scheme_to_fs_identifier,
     const std::string& default_fs_identifier, const std::map<std::string, std::string>& options)
-    : default_fs_identifier_(default_fs_identifier), options_(options) {
-    for (const auto& [scheme, identifier] : scheme_to_fs_identifier) {
-        scheme_to_fs_identifier_[StringUtils::ToLowerCase(scheme)] = identifier;
-    }
+    : scheme_to_fs_identifier_(std::move(normalized_scheme_to_fs_identifier)),
+      default_fs_identifier_(default_fs_identifier),
+      options_(options) {
     // local file's scheme may be 'file' or empty
     auto identifier_iter = scheme_to_fs_identifier_.find("file");
     if (identifier_iter != scheme_to_fs_identifier_.end()) {

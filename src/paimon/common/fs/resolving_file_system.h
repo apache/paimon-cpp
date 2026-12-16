@@ -35,9 +35,11 @@ namespace paimon {
 /// dynamically selects the appropriate `FileSystem` based on the URI scheme of the given path.
 class ResolvingFileSystem : public FileSystem {
  public:
-    ResolvingFileSystem(const std::map<std::string, std::string>& scheme_to_fs_identifier,
-                        const std::string& default_fs_identifier,
-                        const std::map<std::string, std::string>& options);
+    static Result<std::shared_ptr<ResolvingFileSystem>> Create(
+        const std::map<std::string, std::string>& scheme_to_fs_identifier,
+        const std::string& default_fs_identifier,
+        const std::map<std::string, std::string>& options);
+
     ~ResolvingFileSystem() override = default;
 
     /// Normalizes URI scheme keys to lowercase and rejects conflicting case-variant mappings.
@@ -67,6 +69,10 @@ class ResolvingFileSystem : public FileSystem {
     Status OverwriteHintFile(const std::string& path, const std::string& content) override;
 
  private:
+    ResolvingFileSystem(std::map<std::string, std::string> normalized_scheme_to_fs_identifier,
+                        const std::string& default_fs_identifier,
+                        const std::map<std::string, std::string>& options);
+
     Result<std::shared_ptr<FileSystem>> GetRealFileSystem(const std::string& uri) const;
 
  private:

@@ -768,9 +768,10 @@ TEST(SnapshotManagerTest, TestCommitHintsDispatchThroughResolvingFileSystem) {
     ScopeGuard unregister_guard(
         [factory_creator, &identifier]() { factory_creator->TEST_Unregister(identifier); });
 
-    auto resolving_fs = std::make_shared<ResolvingFileSystem>(
-        std::map<std::string, std::string>{{"hintfs", identifier}}, "local",
-        std::map<std::string, std::string>{});
+    ASSERT_OK_AND_ASSIGN(
+        auto resolving_fs,
+        ResolvingFileSystem::Create(std::map<std::string, std::string>{{"hintfs", identifier}},
+                                    "local", std::map<std::string, std::string>{}));
     SnapshotManager mgr(resolving_fs, "hintfs://warehouse/db/tbl");
 
     ASSERT_OK(mgr.CommitLatestHint(10));

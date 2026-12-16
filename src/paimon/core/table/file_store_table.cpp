@@ -275,8 +275,9 @@ Result<std::shared_ptr<FileStoreTable>> FileStoreTable::CreateWithOptions(
     if (!file_system) {
         PAIMON_ASSIGN_OR_RAISE(std::string default_fs, OptionsUtils::GetValueFromMap<std::string>(
                                                            options, Options::FILE_SYSTEM, "local"));
-        file_system = std::make_shared<ResolvingFileSystem>(
-            fs_scheme_map, StringUtils::ToLowerCase(default_fs), options);
+        PAIMON_ASSIGN_OR_RAISE(file_system,
+                               ResolvingFileSystem::Create(
+                                   fs_scheme_map, StringUtils::ToLowerCase(default_fs), options));
     }
     std::shared_ptr<FileStoreTable> table;
     if (!schema->PrimaryKeys().empty()) {
