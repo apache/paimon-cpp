@@ -22,8 +22,9 @@
 #include <optional>
 #include <utility>
 
-#include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/macros.h"
+#include "paimon/predicate/predicate_utils.h"
 
 namespace paimon {
 
@@ -32,7 +33,7 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::Evaluate(
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<RealtimeIndexResult> result,
         PredicateUtils::VisitPredicate<std::shared_ptr<RealtimeIndexResult>>(predicate, this));
-    return IndexReaderUtils::RestrictScalarResult(result, candidates);
+    return IndexResultUtils::FilterScalarResult(result, candidates);
 }
 
 Result<std::shared_ptr<ScoredRealtimeIndexResult>> RealtimeIndexReader::VisitVectorSearch(
@@ -90,7 +91,7 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitIn(
     for (const Literal& literal : literals) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> child, VisitEqual(literal));
         PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
-                               IndexReaderUtils::GetScalarRows(child));
+                               IndexResultUtils::GetUnscoredRows(child));
         if (!child_rows) {
             return RealtimeIndexResult::Remain();
         }
@@ -110,7 +111,7 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitNotIn(
     for (const Literal& literal : literals) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> child, VisitNotEqual(literal));
         PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
-                               IndexReaderUtils::GetScalarRows(child));
+                               IndexResultUtils::GetUnscoredRows(child));
         is_exact = is_exact && child->IsExact();
         if (!child_rows) {
             continue;

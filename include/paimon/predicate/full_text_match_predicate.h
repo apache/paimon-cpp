@@ -22,18 +22,19 @@
 #include <memory>
 #include <string>
 
+#include "paimon/predicate/full_text_match.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/visibility.h"
 
 namespace paimon {
-struct FullTextMatch;
 
-/// A full-text leaf evaluated by an index, rather than scalar PredicateFilter::Test.
+/// A full-text leaf evaluated by an index.
 /// Use PredicateBuilder::FullTextMatch to construct it.
 class PAIMON_EXPORT FullTextMatchPredicate : public LeafPredicate {
  public:
     FullTextMatchPredicate(int32_t field_index, const std::shared_ptr<FullTextMatch>& match);
 
+    /// Returns the full-text query and optional row selection for this predicate.
     const std::shared_ptr<FullTextMatch>& GetFullTextMatch() const {
         return full_text_match_;
     }

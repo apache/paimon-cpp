@@ -378,7 +378,10 @@ class LuminaFileIndexCacheTest : public ::testing::Test {
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileIndexEvaluator> evaluator,
                                FileIndexEvaluator::Create(schema_, options_, path_factory_, meta_,
                                                           dir_->GetFileSystem(), cache_, pool_));
-        return evaluator->SearchVector(query);
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexReader> reader,
+                               evaluator->GetSearchReader(
+                                   query->field_name, FileIndexReader::SearchType::VECTOR_SEARCH));
+        return reader->VisitVectorSearch(query);
     }
 
     Result<std::shared_ptr<FileIndexReader>> OpenReader(

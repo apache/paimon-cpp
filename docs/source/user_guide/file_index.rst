@@ -161,3 +161,34 @@ projecting the score of ``match``, ``match AND (p OR q)`` is valid, while
 ``match OR p`` is rejected. Without that score projection, both OR branches and
 repeated full-text search fields are allowed. These checks use the effective
 read projection, after resolving the read schema.
+
+Windowed precise reads and per-file limits
+-----------------------------------------
+
+Configure ``precise-file-index.limit-per-file`` and ``precise-file-index.window-size``
+to evaluate index predicates in physical-row windows and stop when the configured
+number of exact matching rows has been collected from a data file. These C++-only
+settings apply to file reads with ``EnablePreciseFileIndexEvaluate(true)``.
+Precise real-time reads reject both settings.
+
+.. code-block:: cpp
+
+   ReadContextBuilder builder(table_path);
+   builder.EnablePreciseFileIndexEvaluate(true)
+       .AddOption("precise-file-index.limit-per-file", "100")
+       .AddOption("precise-file-index.window-size", "4096");
+
+With neither setting, predicate evaluation completes without a per-file row limit.
+When only a limit is configured, the window size defaults to that limit. Configuring
+a window without a limit returns an error. An explicitly configured window must be
+positive. A zero limit returns no rows before evaluating any windows.
+
+Reducing index I/O requires native window support. If no reader supports a leaf
+predicate in a window, Paimon discards the partial results, evaluates the entire
+predicate once over the file's eligible rows, and then applies the limit.
+
+The limit applies independently to each data file. A single file can contain all
+of the global TopK matches, so limiting it before ranking can discard valid results.
+Configuring ``precise-file-index.limit-per-file`` with ``VectorSearch`` or
+``FullTextSearch`` returns an error regardless of the limit or K.
+The ``FullTextMatch`` predicate still supports windowed reads with a per-file limit.

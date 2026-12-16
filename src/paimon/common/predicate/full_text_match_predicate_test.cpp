@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-#include "paimon/common/predicate/full_text_match_predicate.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 
 #include "arrow/api.h"
 #include "gtest/gtest.h"
