@@ -730,6 +730,7 @@ TEST_F(VortexFileFormatTest, WriteColumnOptions) {
         {kVortexWriteEdition, "core2026.08.3"},
         {Options::FILE_COMPRESSION_ZSTD_LEVEL, "3"},
         {"vortex.write.column.message.body.compression", "ZSTD"},
+        {"vortex.write.column.message.body.file-statistics-enabled", "false"},
         {"vortex.write.column.message.body.zone-statistics-enabled", "false"},
         {"vortex.write.column.message.body.row-block-size", "1"},
         {"vortex.write.column.message.body.data-block-target-bytes", "64 kb"},
@@ -875,6 +876,34 @@ TEST_F(VortexFileFormatTest, RowFilteringIsIndependentOfZonePruningAndCachedSour
     ASSERT_NOK_WITH_MSG(CreateReader(path), kVortexReadRowFilterEnabled);
 }
 
+TEST_F(VortexFileFormatTest, FileStatisticsControlFilePruningPerColumn) {
+    const auto schema = arrow::schema({arrow::field("with_stats", arrow::int32(), false),
+                                       arrow::field("without_stats", arrow::int32(), false)});
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
+                                                                R"([[0,0],[1,1],[2,2],[3,3]])")
+                          .ValueOrDie();
+    // Disable zone pruning and row filtering so only the footer can rule out the file.
+    const std::map<std::string, std::string> options = {
+        {kVortexReadRowFilterEnabled, "false"},
+        {"vortex.write.column.with_stats.zone-statistics-enabled", "false"},
+        {"vortex.write.column.with_stats.file-statistics-enabled", "true"},
+        {"vortex.write.column.without_stats.zone-statistics-enabled", "false"},
+        {"vortex.write.column.without_stats.file-statistics-enabled", "false"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "file-stats.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    auto check = [&](const std::string& name, const std::vector<uint64_t>& candidates) {
+        SCOPED_TRACE(name);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+        const auto predicate = PredicateBuilder::Equal(schema->GetFieldIndex(name), name,
+                                                       FieldType::INT, Literal(int32_t{4}));
+        ASSERT_OK(ConfigureReader(reader.get(), schema, predicate));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, candidates, {});
+    };
+    check("with_stats", {});
+    check("without_stats", {0, 1, 2, 3});
+}
+
 TEST_F(VortexFileFormatTest, RejectInvalidWriteColumnOptions) {
     const auto schema = arrow::schema(
         {arrow::field("id", arrow::int32()), arrow::field("message.body", arrow::utf8())});
@@ -886,6 +915,7 @@ TEST_F(VortexFileFormatTest, RejectInvalidWriteColumnOptions) {
         {"id.compression", "uncompress"},
         {"message.body.compression", "uncompressed"},
         {"id.zone-statistics-enabled", "invalid"},
+        {"id.file-statistics-enabled", "invalid"},
         {"id.row-block-size", "0"},
         {"id.row-block-size", "4294967296"},
         {"id.data-block-target-bytes", "-1"},

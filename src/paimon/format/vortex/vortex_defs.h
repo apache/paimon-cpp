@@ -53,6 +53,9 @@ inline constexpr uint32_t kDefaultVortexRowBlockSize = 8192;
 /// Set to false to omit this column's per-block statistics used for predicate pruning.
 inline constexpr char kVortexColumnZoneStatisticsEnabled[] = "zone-statistics-enabled";
 
+/// Set to false to skip computing this column's file-level statistics for the footer.
+inline constexpr char kVortexColumnFileStatisticsEnabled[] = "file-statistics-enabled";
+
 /// Sets the target uncompressed size when coalescing this column's data into blocks.
 /// Accepts bytes or a memory size such as "64 kb". Compressed segments can differ in size.
 inline constexpr char kVortexColumnDataBlockTargetBytes[] = "data-block-target-bytes";
@@ -72,6 +75,7 @@ struct VortexColumnWriteOptions {
     /// Set when any field option requests a dedicated column writer.
     bool has_override = false;
     bool zone_statistics_enabled = true;
+    bool file_statistics_enabled = true;
 };
 
 struct VortexWriteOptions {

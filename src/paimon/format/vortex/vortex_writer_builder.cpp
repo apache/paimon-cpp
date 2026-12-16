@@ -70,6 +70,12 @@ Result<std::unique_ptr<FormatWriter>> VortexWriterBuilder::Build(
         }
         auto& column = write_options.columns[indices.front()];
         const std::string option = field_option.substr(separator + 1);
+        if (option == kVortexColumnFileStatisticsEnabled) {
+            PAIMON_ASSIGN_OR_RAISE(column.file_statistics_enabled,
+                                   OptionsUtils::GetValueFromMap<bool>(options_, key));
+            // File statistics are independent of the column layout.
+            continue;
+        }
         if (option == kVortexColumnCompression) {
             const std::string codec = StringUtils::ToLowerCase(value);
             if (codec == "zstd") {

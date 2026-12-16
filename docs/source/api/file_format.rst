@@ -191,6 +191,9 @@ The writer skips options for fields absent from the file schema.
   block for zone statistics (positive integer, default 8192).
 * ``vortex.write.column.<field>.zone-statistics-enabled`` defaults to ``true``.
   Set it to ``false`` to omit the column's zone statistics used for block pruning.
+* ``vortex.write.column.<field>.file-statistics-enabled`` defaults to ``true``.
+  Set it to ``false`` to skip computing the column's footer statistics for
+  file pruning. This setting leaves zone statistics unchanged.
 * ``vortex.write.column.<field>.data-block-target-bytes`` sets the target
   uncompressed block size (positive byte count or size such as ``64 kb``, default 1 MiB).
 

@@ -64,6 +64,7 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::file::OpenOptionsSessionExt;
+use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::WriteSummary;
@@ -422,6 +423,7 @@ pub struct vx_column_write_options {
     compression: ColumnCompression,
     has_override: bool,
     zone_statistics_enabled: bool,
+    file_statistics_enabled: bool,
 }
 
 fn uncompressed(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -461,17 +463,18 @@ fn zstd_buffers(
     .into_array())
 }
 
-fn write_strategy(
+fn build_write_options(
     session: &vortex::session::VortexSession,
     dtype: &DType,
     columns: &[vx_column_write_options],
-) -> VortexResult<Arc<dyn vortex::layout::LayoutStrategy>> {
+) -> VortexResult<VortexWriteOptions> {
     if columns
         .iter()
         .any(|c| c.compression == ColumnCompression::Zstd)
     {
         session.enable_edition(ZSTD_2026_02)?;
     }
+    let mut options = session.write_options();
     let mut builder = WriteStrategyBuilder::from_session(session);
     if !columns.is_empty() {
         let fields = dtype
@@ -482,6 +485,10 @@ fn write_strategy(
             "column option count mismatch"
         );
         for (name, column) in fields.names().iter().zip(columns) {
+            if !column.file_statistics_enabled {
+                options =
+                    options.with_field_file_statistics(FieldPath::from_name(name.clone()), vec![]);
+            }
             if !column.has_override {
                 continue;
             }
@@ -511,7 +518,7 @@ fn write_strategy(
             );
         }
     }
-    Ok(builder.build())
+    Ok(options.with_strategy(builder.build()))
 }
 
 unsafe fn callback_sink_open(
@@ -552,16 +559,11 @@ unsafe fn callback_sink_open(
         // SAFETY: the caller keeps this array valid for the duration of sink open.
         unsafe { std::slice::from_raw_parts(columns, column_count) }
     };
-    let strategy = write_strategy(session, &dtype, columns)?;
-    let writer_session = session.clone();
+    let options = build_write_options(session, &dtype, columns)?;
     ensure_runtime_workers(worker_threads as usize);
-    let writer = session.handle().spawn(async move {
-        writer_session
-            .write_options()
-            .with_strategy(strategy)
-            .write(write, array_stream)
-            .await
-    });
+    let writer = session
+        .handle()
+        .spawn(async move { options.write(write, array_stream).await });
 
     Ok(Box::into_raw(Box::new(vx_callback_sink {
         sink,
@@ -899,6 +901,7 @@ mod tests {
                 compression: ColumnCompression::None,
                 has_override: true,
                 zone_statistics_enabled: true,
+                file_statistics_enabled: true,
             },
             vx_column_write_options {
                 row_block_size: 64,
@@ -907,16 +910,12 @@ mod tests {
                 compression: ColumnCompression::Zstd,
                 has_override: true,
                 zone_statistics_enabled: true,
+                file_statistics_enabled: true,
             },
         ];
-        let strategy = write_strategy(&session, rows.dtype(), &columns)?;
+        let options = build_write_options(&session, rows.dtype(), &columns)?;
         let mut bytes = ByteBufferMut::empty();
-        let summary = ffi_runtime().block_on(
-            session
-                .write_options()
-                .with_strategy(strategy)
-                .write(&mut bytes, rows.to_array_stream()),
-        )?;
+        let summary = ffi_runtime().block_on(options.write(&mut bytes, rows.to_array_stream()))?;
         let root = summary.footer().layout();
         let small = root.slot(1)?.unwrap();
         let large = root.slot(2)?.unwrap();
@@ -941,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn zone_statistics_control_predicate_pruning() -> VortexResult<()> {
+    fn file_and_zone_statistics_control_predicate_pruning_independently() -> VortexResult<()> {
         use vortex::VortexSessionDefault;
         use vortex::array::arrays::StructArray;
         use vortex::expr::{col, eq, lit};
@@ -955,28 +954,47 @@ mod tests {
         let rows = StructArray::from_fields(&[
             ("default", values.clone()),
             ("enabled", values.clone()),
-            ("disabled", values),
+            ("no_zone", values.clone()),
+            ("no_file", values.clone()),
+            ("neither", values),
         ])?
         .into_array();
-        let column = |has_override, zone_statistics_enabled| vx_column_write_options {
-            row_block_size: 8192,
-            data_block_target_bytes: 1024 * 1024,
-            compression_level: 1,
-            compression: ColumnCompression::Adaptive,
-            has_override,
-            zone_statistics_enabled,
+        let column = |has_override, zone_statistics_enabled, file_statistics_enabled| {
+            vx_column_write_options {
+                row_block_size: 8192,
+                data_block_target_bytes: 1024 * 1024,
+                compression_level: 1,
+                compression: ColumnCompression::Adaptive,
+                has_override,
+                zone_statistics_enabled,
+                file_statistics_enabled,
+            }
         };
-        let columns = [column(false, true), column(true, true), column(true, false)];
-        let strategy = write_strategy(&session, rows.dtype(), &columns)?;
+        let columns = [
+            column(false, true, true),
+            column(true, true, true),
+            column(true, false, true),
+            column(false, true, false),
+            column(true, false, false),
+        ];
+        let options = build_write_options(&session, rows.dtype(), &columns)?;
         ffi_runtime().block_on(async {
             let mut bytes = ByteBufferMut::empty();
-            session
-                .write_options()
-                .with_strategy(strategy)
-                .write(&mut bytes, rows.to_array_stream())
-                .await?;
+            options.write(&mut bytes, rows.to_array_stream()).await?;
             let file = session.open_options().open_buffer(bytes)?;
-            for (field, pruned) in [("default", 1), ("enabled", 1), ("disabled", 0)] {
+            let stats = file.file_stats().unwrap();
+            for (field, has_file_stats, pruned) in [
+                ("default", true, 1),
+                ("enabled", true, 1),
+                ("no_zone", true, 0),
+                ("no_file", false, 1),
+                ("neither", false, 0),
+            ] {
+                let (entry, _) = stats.get_by_path(&FieldPath::from_name(field)).unwrap();
+                assert_eq!(!entry.is_empty(), has_file_stats, "{field}");
+                let outside = eq(col(field), lit(16384i32));
+                assert_eq!(file.can_prune(&outside)?, has_file_stats, "{field}");
+
                 let predicate = eq(col(field), lit(123i32));
                 assert!(!file.can_prune(&predicate)?);
                 for pruning_only in [false, true] {
