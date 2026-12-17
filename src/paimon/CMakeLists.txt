@@ -552,8 +552,7 @@ set(PAIMON_CORE_SRCS
     core/utils/partition_path_utils.cpp
     core/utils/primary_key_table_utils.cpp
     core/utils/snapshot_manager.cpp
-    core/utils/tag_manager.cpp
-    rest/rest_auth.cpp)
+    core/utils/tag_manager.cpp)
 
 if(PAIMON_ENABLE_REST)
     list(APPEND
@@ -561,6 +560,7 @@ if(PAIMON_ENABLE_REST)
          rest/rest_http_client.cpp
          rest/resource_paths.cpp
          rest/rest_api.cpp
+         rest/rest_auth.cpp
          rest/dlf_auth.cpp
          rest/rest_catalog.cpp
          rest/rest_commit_lock.cpp
@@ -896,7 +896,6 @@ if(PAIMON_BUILD_TESTS)
                     core/catalog/file_system_catalog_test.cpp
                     core/catalog/catalog_factory_test.cpp
                     core/catalog/catalog_test.cpp
-                    rest/rest_auth_test.cpp
                     core/catalog/identifier_test.cpp
                     core/catalog/table_query_auth_result_test.cpp
                     core/compact/compact_deletion_file_test.cpp
@@ -1185,6 +1184,7 @@ if(PAIMON_BUILD_TESTS)
                         rest/rest_http_client_test.cpp
                         rest/mock_rest_server.cpp
                         rest/resource_paths_test.cpp
+                        rest/rest_auth_test.cpp
                         rest/dlf_auth_test.cpp
                         rest/rest_catalog_test.cpp
                         rest/rest_commit_lock_test.cpp
