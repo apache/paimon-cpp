@@ -23,9 +23,48 @@
 #include "paimon/common/utils/options_utils.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/common/utils/url_utils.h"
+#include "paimon/factories/factory_creator.h"
 #include "paimon/rest/dlf_auth.h"
 
 namespace paimon {
+namespace {
+
+class BearTokenAuthFactory : public RestAuthFactory {
+ public:
+    static constexpr const char kIdentifier[] = "bear";
+
+    const char* Identifier() const override {
+        return kIdentifier;
+    }
+
+    Result<std::unique_ptr<AuthProvider>> Create(
+        const std::map<std::string, std::string>& options) const override {
+        Result<std::string> token =
+            OptionsUtils::GetNonEmptyValueFromMap(options, CatalogOptions::TOKEN);
+        if (!token.ok()) {
+            return Status::Invalid(
+                fmt::format("option '{}' must be configured for the bear token provider",
+                            CatalogOptions::TOKEN));
+        }
+        return std::make_unique<BearTokenAuthProvider>(token.value());
+    }
+};
+
+class DlfAuthFactory : public RestAuthFactory {
+ public:
+    static constexpr const char kIdentifier[] = "dlf";
+
+    const char* Identifier() const override {
+        return kIdentifier;
+    }
+
+    Result<std::unique_ptr<AuthProvider>> Create(
+        const std::map<std::string, std::string>& options) const override {
+        return DlfAuthProvider::Create(options);
+    }
+};
+
+}  // namespace
 
 RestAuthParameter RestAuthParameter::Create(const std::string& method,
                                             const std::string& resource_path,
@@ -49,6 +88,31 @@ Result<std::map<std::string, std::string>> BearTokenAuthProvider::MergeAuthHeade
     return headers;
 }
 
+Result<std::unique_ptr<AuthProvider>> RestAuthFactory::Get(
+    const std::string& identifier, const std::map<std::string, std::string>& options) {
+    FactoryCreator* factory_creator = FactoryCreator::GetInstance();
+    if (factory_creator == nullptr) {
+        return Status::Invalid("factory creator is null pointer");
+    }
+    Factory* factory = factory_creator->Create(identifier);
+    if (factory == nullptr) {
+        return Status::NotImplemented(fmt::format(
+            "unsupported token provider: {}, supported built-in providers are 'bear' and 'dlf'",
+            identifier));
+    }
+    auto* auth_factory = dynamic_cast<RestAuthFactory*>(factory);
+    if (auth_factory == nullptr) {
+        return Status::Invalid(
+            fmt::format("Failed to cast REST auth factory with identifier '{}'.", identifier));
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<AuthProvider> provider, auth_factory->Create(options));
+    if (provider == nullptr) {
+        return Status::Invalid(
+            fmt::format("REST auth factory '{}' created a null auth provider.", identifier));
+    }
+    return provider;
+}
+
 Result<std::unique_ptr<AuthProvider>> AuthProvider::Create(
     const std::map<std::string, std::string>& options) {
     Result<std::string> provider_value =
@@ -60,21 +124,11 @@ Result<std::unique_ptr<AuthProvider>> AuthProvider::Create(
     // Matched leniently in lower case; other clients may match provider names
     // case-sensitively, so the exact "bear" and "dlf" spellings are portable.
     std::string provider = StringUtils::ToLowerCase(provider_value.value());
-    if (provider == "bear") {
-        Result<std::string> token =
-            OptionsUtils::GetNonEmptyValueFromMap(options, CatalogOptions::TOKEN);
-        if (!token.ok()) {
-            return Status::Invalid(
-                fmt::format("option '{}' must be configured for the bear token provider",
-                            CatalogOptions::TOKEN));
-        }
-        return std::make_unique<BearTokenAuthProvider>(token.value());
-    }
-    if (provider == "dlf") {
-        return DlfAuthProvider::Create(options);
-    }
-    return Status::NotImplemented(fmt::format(
-        "unsupported token provider: {}, supported providers are 'bear' and 'dlf'", provider));
+    return RestAuthFactory::Get(provider, options);
 }
+
+// Keep built-in registration with the lookup entry point for static linking.
+REGISTER_PAIMON_FACTORY(BearTokenAuthFactory);
+REGISTER_PAIMON_FACTORY(DlfAuthFactory);
 
 }  // namespace paimon
