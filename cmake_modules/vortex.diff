@@ -104,56 +104,7 @@ diff --git a/vortex-ffi/cinclude/vortex.h b/vortex-ffi/cinclude/vortex.h
 diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.rs
 --- a/vortex-arrow/src/executor/list.rs
 +++ b/vortex-arrow/src/executor/list.rs
-@@ -11,6 +11,12 @@
- use vortex_array::ArrayRef;
- use vortex_array::Canonical;
- use vortex_array::ExecutionCtx;
-+use vortex_array::IntoArray;
-+use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
-+use vortex_array::arrays::listview::list_view_from_list;
-+use vortex_array::dtype::PType;
-+use vortex_array::validity::Validity;
-+use vortex_error::vortex_err;
- use vortex_array::arrays::List;
- use vortex_array::arrays::ListArray;
- use vortex_array::arrays::ListView;
-@@ -63,7 +69,14 @@
-
-     // If the Vortex array is already in List format, we can directly convert it.
-     if let Some(list) = array.as_opt::<List>() {
--        return list_to_list::<O>(&list.into_owned(), elements_field, options, ctx);
-+        let list = list.into_owned();
-+        // Null lists may retain child ranges that are never logically referenced.
-+        let list = if list.validity()?.execute_no_nulls(list.len(), ctx)? {
-+            list
-+        } else {
-+            compact_list_view_elements(&list_view_from_list(list, ctx)?, ctx)?
-+        };
-+        return list_to_list::<O>(&list, elements_field, options, ctx);
-     }
-
-     // Otherwise the array is canonical: a ListViewArray, which we rebuild to ZCTL if needed.
-@@ -77,12 +90,13 @@
-         .vortex_expect("Must be ListView from Matcher")
-         .into_owned();
-
--    let zctl = if list_view.is_zero_copy_to_list() {
--        list_view
--    } else {
--        list_view.rebuild(ListViewRebuildMode::MakeZeroCopyToList, ctx)?
--    };
--    list_view_zctl::<O>(zctl, elements_field, options, ctx)
-+    if !list_view.is_zero_copy_to_list()
-+        || !list_view.validity()?.execute_no_nulls(list_view.len(), ctx)?
-+    {
-+        let list = compact_list_view_elements(&list_view, ctx)?;
-+        return list_to_list::<O>(&list, elements_field, options, ctx);
-+    }
-+    list_view_zctl::<O>(list_view, elements_field, options, ctx)
- }
-
- #[allow(rustdoc::broken_intra_doc_links)]
-@@ -139,7 +153,7 @@
+@@ -139,7 +139,7 @@
      assert!(array.is_zero_copy_to_list());
 
      if array.is_empty() {
@@ -162,67 +113,6 @@ diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.
              Some(elements_field.as_ref()),
              options,
              ctx,
-@@ -214,6 +228,60 @@
-         elements,
-         null_buffer,
-     )))
-+}
-+
-+// Assemble only referenced slices in output order. In particular, a take of arbitrary encoded
-+// children may execute the entire values array before selecting indices; a ListView rebuild may
-+// do the same. Keeping the ranges as chunks lets recursive Arrow export materialize each slice.
-+fn compact_list_view_elements(
-+    array: &ListViewArray,
-+    ctx: &mut ExecutionCtx,
-+) -> VortexResult<ListArray> {
-+    let validity = array.validity()?;
-+    let valid = validity.execute_mask(array.len(), ctx)?;
-+    let offsets = array
-+        .offsets()
-+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-+        .execute::<PrimitiveArray>(ctx)?
-+        .to_buffer::<u64>();
-+    let sizes = array
-+        .sizes()
-+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-+        .execute::<PrimitiveArray>(ctx)?
-+        .to_buffer::<u64>();
-+
-+    let mut chunks = Vec::with_capacity(array.len());
-+    let mut list_offsets = BufferMut::<u64>::with_capacity(array.len() + 1);
-+    let mut n_elements = 0u64;
-+    list_offsets.push(n_elements);
-+    for index in 0..array.len() {
-+        if valid.value(index) && sizes[index] != 0 {
-+            let start = usize::try_from(offsets[index])
-+                .map_err(|error| vortex_err!("List offset out of range: {error}"))?;
-+            let size = usize::try_from(sizes[index])
-+                .map_err(|error| vortex_err!("List size out of range: {error}"))?;
-+            let end = start
-+                .checked_add(size)
-+                .ok_or_else(|| vortex_err!("List element range overflow"))?;
-+            n_elements = n_elements
-+                .checked_add(sizes[index])
-+                .ok_or_else(|| vortex_err!("List output element count overflow"))?;
-+            chunks.push(array.elements().slice(start..end)?);
-+        }
-+        list_offsets.push(n_elements);
-+    }
-+
-+    let elements = if chunks.is_empty() {
-+        Canonical::empty(array.elements().dtype()).into_array()
-+    } else {
-+        ChunkedArray::try_new(chunks, array.elements().dtype().clone())?.into_array()
-+    };
-+    ListArray::try_new(
-+        elements,
-+        PrimitiveArray::new(list_offsets.freeze(), Validity::NonNullable).into_array(),
-+        validity,
-+        ctx,
-+    )
- }
-
- #[cfg(test)]
 diff --git a/vortex-layout/src/layouts/dict/reader.rs b/vortex-layout/src/layouts/dict/reader.rs
 --- a/vortex-layout/src/layouts/dict/reader.rs
 +++ b/vortex-layout/src/layouts/dict/reader.rs

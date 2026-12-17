@@ -986,6 +986,33 @@ TEST_F(VortexFileFormatTest, WriteThenReadListOfString) {
     AssertReadWithBatchSizes(path, schema, expected, {1, 2, 3, 5});
 }
 
+TEST_F(VortexFileFormatTest, ZstdListOfFloatRoundTrip) {
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {"vortex.write.column.embedding.compression", "zstd"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+
+    auto values = std::make_shared<arrow::FloatBuilder>(arrow_pool_.get());
+    arrow::ListBuilder lists(arrow_pool_.get(), values);
+    // Keep the first 32 vectors contiguous, then check offsets across null and empty lists.
+    for (int32_t row = 0; row < 33; ++row) {
+        if (row == 32) {
+            ASSERT_TRUE(lists.AppendNull().ok());
+            ASSERT_TRUE(lists.Append().ok());
+        }
+        ASSERT_TRUE(lists.Append().ok());
+        for (int32_t i = 0; i < 512; ++i) {
+            ASSERT_TRUE(values->Append(static_cast<float>(row * 512 + i)).ok());
+        }
+    }
+    const auto embeddings = lists.Finish().ValueOrDie();
+    const auto schema = arrow::schema({arrow::field("embedding", embeddings->type())});
+    const auto data = arrow::StructArray::Make({embeddings}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "zstd-list-float.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/35));
+    AssertReadWithBatchSizes(path, schema, data, {32, 35});
+}
+
 // NULL parent lists must export correctly even when a bounded batch has no child ranges.
 TEST_F(VortexFileFormatTest, NestedListNullAndEmptyBatchesRoundTrip) {
     struct NestedListCase {
