@@ -216,6 +216,40 @@ TEST_F(ResolvingFileSystemTest, NormalizeAndMergeSchemeMaps) {
     auto* mock = dynamic_cast<GmockFileSystem*>(fs_upper.get());
     ASSERT_NE(mock, nullptr);
     ASSERT_EQ(mock->GetIdentifier(), "mock_hdfs");
+
+    // Direction 1: table maps FILE -> mock_oss and read overrides "" -> mock_local.
+    // The explicit empty-scheme override must win for plain paths without breaking FILE URIs.
+    ASSERT_OK_AND_ASSIGN(
+        auto plain_override_merged,
+        ResolvingFileSystem::MergeSchemeMaps({{"FILE", "mock_oss"}}, {{"", "mock_local"}}));
+    ASSERT_OK_AND_ASSIGN(
+        auto plain_override_fs,
+        ResolvingFileSystem::Create(plain_override_merged, "mock_hdfs", /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(auto plain_fs1, plain_override_fs->GetRealFileSystem("/tmp/plain"));
+    auto* plain_mock1 = dynamic_cast<GmockFileSystem*>(plain_fs1.get());
+    ASSERT_NE(plain_mock1, nullptr);
+    ASSERT_EQ(plain_mock1->GetIdentifier(), "mock_local");
+    ASSERT_OK_AND_ASSIGN(auto file_fs1, plain_override_fs->GetRealFileSystem("FILE:///tmp/plain"));
+    auto* file_mock1 = dynamic_cast<GmockFileSystem*>(file_fs1.get());
+    ASSERT_NE(file_mock1, nullptr);
+    ASSERT_EQ(file_mock1->GetIdentifier(), "mock_oss");
+
+    // Direction 2: table maps "" -> mock_oss and read overrides FILE -> mock_local.
+    // The read layer's implicit file -> "" fallback must override the table's "" entry.
+    ASSERT_OK_AND_ASSIGN(
+        auto file_override_merged,
+        ResolvingFileSystem::MergeSchemeMaps({{"", "mock_oss"}}, {{"FILE", "mock_local"}}));
+    ASSERT_OK_AND_ASSIGN(
+        auto file_override_fs,
+        ResolvingFileSystem::Create(file_override_merged, "mock_hdfs", /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(auto plain_fs2, file_override_fs->GetRealFileSystem("/tmp/plain"));
+    auto* plain_mock2 = dynamic_cast<GmockFileSystem*>(plain_fs2.get());
+    ASSERT_NE(plain_mock2, nullptr);
+    ASSERT_EQ(plain_mock2->GetIdentifier(), "mock_local");
+    ASSERT_OK_AND_ASSIGN(auto file_fs2, file_override_fs->GetRealFileSystem("FILE:///tmp/plain"));
+    auto* file_mock2 = dynamic_cast<GmockFileSystem*>(file_fs2.get());
+    ASSERT_NE(file_mock2, nullptr);
+    ASSERT_EQ(file_mock2->GetIdentifier(), "mock_local");
 }
 
 TEST_F(ResolvingFileSystemTest, DifferentAuthoritiesCacheSeparately) {

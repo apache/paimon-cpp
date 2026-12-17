@@ -49,6 +49,12 @@ Result<std::map<std::string, std::string>> ResolvingFileSystem::MergeSchemeMaps(
     const std::map<std::string, std::string>& overrides) {
     PAIMON_ASSIGN_OR_RAISE(auto merged, NormalizeSchemeMap(base));
     PAIMON_ASSIGN_OR_RAISE(auto normalized_overrides, NormalizeSchemeMap(overrides));
+    // A layer that maps "file" without an explicit "" key also implicitly overrides plain
+    // (scheme-less) paths; drop any inherited "" entry so the override's "file" fallback wins.
+    if (normalized_overrides.find("file") != normalized_overrides.end() &&
+        normalized_overrides.find("") == normalized_overrides.end()) {
+        merged.erase("");
+    }
     for (auto& [scheme, identifier] : normalized_overrides) {
         merged[scheme] = std::move(identifier);
     }
@@ -69,10 +75,10 @@ ResolvingFileSystem::ResolvingFileSystem(
     : scheme_to_fs_identifier_(std::move(normalized_scheme_to_fs_identifier)),
       default_fs_identifier_(default_fs_identifier),
       options_(options) {
-    // local file's scheme may be 'file' or empty
+    // Local file's scheme may be 'file' or empty; preserve an explicit empty-scheme mapping.
     auto identifier_iter = scheme_to_fs_identifier_.find("file");
     if (identifier_iter != scheme_to_fs_identifier_.end()) {
-        scheme_to_fs_identifier_[""] = identifier_iter->second;
+        scheme_to_fs_identifier_.emplace("", identifier_iter->second);
     }
 }
 
