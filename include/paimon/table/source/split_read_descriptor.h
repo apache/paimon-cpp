@@ -56,6 +56,7 @@ class PAIMON_EXPORT SplitReadDescriptor final {
     /// Borrow a plan from TableScan::CreateForExternalRead() and the original read request.
     /// RAW requires a pinned, unfiltered batch scan of managed, unpartitioned append data.
     /// Supply the same authorized table schema, options and file system to both builders.
+    /// SetTableSchema() is trusted input. Matching requests do not validate its origin.
     /// This call performs no file I/O. Verify the file, row count and physical fields before
     /// decoding. An unsupported request returns an SDK route. Propagate failed results.
     static Result<std::unique_ptr<SplitReadDescriptor>> Describe(const Plan& plan,

@@ -56,9 +56,13 @@ apply deletion vectors or convert fields. To request that information, use
 extra validation of the live files during planning. The ordinary scan does not
 retain this information.
 
-Use the same authorized schema JSON, file system, absolute path and options for
-both contexts. Pin the snapshot on the main branch. Keep the original filters
-and projection even when they require the Paimon reader.
+Include ``paimon/api.h``. Pin a main-branch snapshot and obtain its authorized schema
+from the same table root and file system. Supply that JSON through ``SetTableSchema()``
+on both builders, with identical options and absolute paths. Refresh it after schema or
+permission changes. Paimon trusts this input without rereading it. Two equal requests
+cannot establish that the supplied schema came from this table.
+
+Keep the original projection and filters, even when they require the Paimon reader.
 
 .. code-block:: cpp
 
@@ -75,17 +79,20 @@ and projection even when they require the Paimon reader.
 
 Inspect all routes before reading. ``SDK_PLAN`` keeps the entire plan in Paimon.
 ``SDK_SPLIT`` requires Paimon for that split. A reader that cannot mix routes
-can use Paimon for the whole plan. Propagate errors. Do not treat errors as empty results.
+can use Paimon for the whole plan. Use the original, matching request for fallback.
+An SDK route does not make a mismatched request valid. Propagate errors.
 
 ``RAW`` currently covers unfiltered, unpartitioned append snapshots with managed
 Parquet files and a single flat writer schema. Preserve all rows, including duplicates.
 For each entry of ``Files()``, resolve ``WriterSchema(file.schema_id)`` and match requested
 field IDs to the ``paimon.id`` metadata in its Arrow schema. Preserve the projection order.
-Check the actual file size, row count, types and nullability. For files without field IDs,
+Check the actual file size, row count, types and nullability. Reject conflicting,
+duplicate or partially missing field IDs. For files with no field IDs,
 require an unambiguous match to the writer's column names and layout. Never use the
 projection index as a file column index.
 
-The descriptor owns the returned views. It does not pin the underlying files, read
+The descriptor owns the returned views. Release each exported Arrow schema once
+according to the Arrow C Data Interface. The descriptor does not pin the files, read
 Parquet footers or reauthorize the supplied schema. Keep the snapshot and storage
 binding valid for the duration of the read.
 

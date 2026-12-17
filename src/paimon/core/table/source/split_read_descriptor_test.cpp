@@ -111,7 +111,24 @@ TEST_F(SplitReadDescriptorTest, ManagedAppend) {
     ASSERT_TRUE(descriptor->WriterSchema(file.schema_id));
     ASSERT_EQ(0, descriptor->WriterSchema(file.schema_id)->Id());
     ASSERT_FALSE(descriptor->WriterSchema(1));
-    ASSERT_OK_AND_ASSIGN(auto exported, descriptor->WriterSchema(file.schema_id)->GetArrowSchema());
+}
+
+TEST_F(SplitReadDescriptorTest, WriterIdsAreNotOrdinals) {
+    // Model a preloaded schema with a gap in its field IDs. This is a metadata-only check.
+    const auto id = schema_.find("\"id\" : 1");
+    const auto highest = schema_.find("\"highestFieldId\" : 7");
+    ASSERT_NE(std::string::npos, id);
+    ASSERT_NE(std::string::npos, highest);
+    schema_.replace(id, 8, "\"id\" : 9");
+    schema_.replace(highest, 20, "\"highestFieldId\" : 9");
+    ASSERT_OK_AND_ASSIGN(auto plan, Scan(/*limited=*/false));
+    ReadContextBuilder reader(root_);
+    reader.SetTableSchema(schema_).SetOptions(options_).WithFileSystem(fs_).SetReadFieldIds({9, 0});
+    ASSERT_OK_AND_ASSIGN(auto read, reader.Finish());
+    ASSERT_OK_AND_ASSIGN(auto descriptor, SplitReadDescriptor::Describe(*plan, 0, *read));
+    ASSERT_EQ(Route::RAW, descriptor->GetRoute());
+    ASSERT_TRUE(descriptor->WriterSchema(0));
+    ASSERT_OK_AND_ASSIGN(auto exported, descriptor->WriterSchema(0)->GetArrowSchema());
     auto imported = arrow::ImportSchema(exported.get());
     ASSERT_TRUE(imported.ok()) << imported.status().ToString();
     const auto& fields = imported.ValueOrDie();
@@ -121,7 +138,7 @@ TEST_F(SplitReadDescriptorTest, ManagedAppend) {
         ASSERT_TRUE(field->metadata());
         auto id = field->metadata()->Get("paimon.id");
         ASSERT_TRUE(id.ok());
-        ASSERT_EQ(std::to_string(i), id.ValueOrDie());
+        ASSERT_EQ(i == 0 ? "0" : "9", id.ValueOrDie());
         ASSERT_EQ(i == 0 ? "ts_sec" : "ts_milli", field->name());
     }
 }
@@ -205,6 +222,51 @@ TEST_F(SplitReadDescriptorTest, LoadedTableKeepsItsOwnStorageAndSchema) {
     ASSERT_NE(std::string::npos, pos);
     renamed.replace(pos, 6, "other_name");
     check(fs_, renamed);
+}
+
+TEST_F(SplitReadDescriptorTest, UnsupportedPhysicalFields) {
+    const auto original = schema_;
+    auto check = [&](const std::string& token, const std::string& replacement) {
+        schema_ = original;
+        const auto position = schema_.find(token);
+        ASSERT_NE(std::string::npos, position);
+        schema_.replace(position, token.size(), replacement);
+        ASSERT_OK_AND_ASSIGN(auto plan, Scan(/*limited=*/false));
+        ReadContextBuilder reader(root_);
+        reader.SetTableSchema(schema_).SetOptions(options_).WithFileSystem(fs_);
+        ASSERT_OK_AND_ASSIGN(auto read, reader.Finish());
+        ASSERT_OK_AND_ASSIGN(auto descriptor, SplitReadDescriptor::Describe(*plan, 0, *read));
+        EXPECT_EQ(Route::SDK_PLAN, descriptor->GetRoute());
+        EXPECT_TRUE(descriptor->Files().empty());
+    };
+    check("ts_sec", R"(ts_sec\u0000suffix)");
+    check("\"TIMESTAMP(0)\"", R"({"type":"ROW","fields":[]})");
+}
+
+TEST_F(SplitReadDescriptorTest, IncompatibleFileRequiresReader) {
+    ASSERT_OK_AND_ASSIGN(auto plan, Scan(/*limited=*/false));
+    ASSERT_EQ(1u, plan->Splits().size());
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits().front());
+    ASSERT_TRUE(split && split->DataFiles().size() == 1u);
+    const auto& file = split->DataFiles().front();
+    ReadContextBuilder reader(root_);
+    reader.SetTableSchema(schema_).SetOptions(options_).WithFileSystem(fs_);
+    ASSERT_OK_AND_ASSIGN(auto read, reader.Finish());
+    auto check = [&](Route expected) {
+        ASSERT_OK_AND_ASSIGN(auto descriptor, SplitReadDescriptor::Describe(*plan, 0, *read));
+        EXPECT_EQ(expected, descriptor->GetRoute());
+        EXPECT_EQ(expected == Route::RAW, !descriptor->Files().empty());
+        EXPECT_EQ(expected == Route::RAW, descriptor->WriterSchema(0) != nullptr);
+    };
+    file->schema_id = 1;
+    check(Route::SDK_SPLIT);
+    file->schema_id = 0;
+    file->delete_row_count.reset();
+    check(Route::SDK_SPLIT);
+    file->delete_row_count = 1;
+    check(Route::SDK_SPLIT);
+    file->delete_row_count = 0;
+    check(Route::RAW);
 }
 
 TEST_F(SplitReadDescriptorTest, BranchMismatch) {

@@ -32,6 +32,7 @@
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/manifest/manifest_entry.h"
+#include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/data_split_impl.h"
@@ -73,7 +74,8 @@ bool SupportsScan(const ScanContext& scan, const CoreOptions& options) {
 }
 
 bool SupportsTable(const TableSchema& schema) {
-    if (!schema.PrimaryKeys().empty() || !schema.PartitionKeys().empty()) {
+    if (schema.Fields().empty() || !schema.PrimaryKeys().empty() ||
+        !schema.PartitionKeys().empty()) {
         return false;
     }
     for (const auto& [key, value] : schema.Options()) {
@@ -110,14 +112,16 @@ std::shared_ptr<const PhysicalReadBinding> PhysicalReadBinding::Bind(
         return nullptr;
     }
     std::unordered_set<int32_t> ids;
-    std::unordered_set<std::string> names;
+    // TableSchema already validates unique names and IDs. Arrow C names cannot
+    // represent embedded NULs, and this route has no nested projection mapping.
     for (const auto& field : schema->Fields()) {
         if (field.Id() < 0 || field.Id() >= SpecialFieldIds::SYSTEM_FIELD_ID_START ||
-            field.Name().empty() || !ids.insert(field.Id()).second ||
-            !names.insert(field.Name()).second || SpecialFields::IsSystemField(field.Name()) ||
-            field.Type()->num_fields() != 0) {
+            field.Name().find('\0') != std::string::npos ||
+            SpecialFields::IsSystemField(field.Name()) ||
+            ArrowSchemaValidator::IsNestedType(field.Type())) {
             return nullptr;
         }
+        ids.insert(field.Id());
     }
     return std::make_shared<PhysicalReadBinding>(
         PhysicalReadBinding{root, json, schema, scan.GetOptions(), scan.GetSpecificFileSystem(),

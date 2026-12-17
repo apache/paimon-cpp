@@ -23,6 +23,7 @@
 #include <list>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/utils/linked_hash_map.h"
@@ -45,21 +46,18 @@ Result<std::shared_ptr<Plan>> SnapshotReader::Read() const {
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStoreScan::RawPlan> raw_plan,
                            scan_->CreatePlan(/*require_complete=*/bound));
     const std::optional<Snapshot>& snapshot = raw_plan->GetSnapshot();
-    FileStoreScan::RawPlan::GroupFiles files;
-    {
-        auto entries = raw_plan->Files(FileKind::Add());
-        // An empty result leaves no split on which to detect missing live rows.
-        if (bound && snapshot) {
-            const Status status =
-                read_binding_->Validate(*snapshot, entries, scan_->GetCoreOptions().GetBucket());
-            if (status.IsNotImplemented()) {
-                bound = false;
-            } else {
-                PAIMON_RETURN_NOT_OK(status);
-            }
+    auto entries = raw_plan->Files(FileKind::Add());
+    // An empty result leaves no split on which to detect missing live rows.
+    if (bound && snapshot) {
+        const Status status =
+            read_binding_->Validate(*snapshot, entries, scan_->GetCoreOptions().GetBucket());
+        if (status.IsNotImplemented()) {
+            bound = false;
+        } else {
+            PAIMON_RETURN_NOT_OK(status);
         }
-        files = FileStoreScan::RawPlan::GroupByPartFiles(std::move(entries));
     }
+    auto files = FileStoreScan::RawPlan::GroupByPartFiles(std::exchange(entries, {}));
     PAIMON_ASSIGN_OR_RAISE(
         std::vector<std::shared_ptr<Split>> data_splits,
         GenerateSplits(snapshot, scan_mode_ != ScanMode::ALL, split_generator_, std::move(files)));

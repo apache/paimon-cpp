@@ -50,6 +50,7 @@
 #include "paimon/realtime/realtime_context.h"
 #include "paimon/realtime/realtime_snapshot_offsets.h"
 #include "paimon/realtime/realtime_store.h"
+#include "paimon/table/source/split_read_descriptor.h"
 // IWYU pragma: end_exports
 
 /// Top-level namespace for Paimon C++ API.

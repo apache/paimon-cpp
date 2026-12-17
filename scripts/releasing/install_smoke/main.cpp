@@ -18,7 +18,10 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "paimon/api.h"
 #include "paimon/data/shredding/map_shared_shredding_schema_utils.h"
@@ -33,6 +36,21 @@ static_assert(__cplusplus == 201703L, "The installed public API must compile as 
 
 bool CheckArrowSchemaExchange();
 
+namespace {
+class EmptyPlan final : public paimon::Plan {
+ public:
+    const std::vector<std::shared_ptr<paimon::Split>>& Splits() const override {
+        return splits_;
+    }
+    std::optional<int64_t> SnapshotId() const override {
+        return std::nullopt;
+    }
+
+ private:
+    std::vector<std::shared_ptr<paimon::Split>> splits_;
+};
+}  // namespace
+
 int main() {
     const paimon::Status status = paimon::Status::Invalid("install smoke test");
     const int32_t* row_id = &paimon::SpecialFieldIds::ROW_ID;
@@ -43,5 +61,13 @@ int main() {
     paimon::ReadContextBuilder builder("install-smoke-table");
     auto context = builder.Finish();
     const bool valid_context = context.ok() && !context.value()->HasReadSchema();
-    return valid_status && valid_row_id && valid_context && CheckArrowSchemaExchange() ? 0 : 1;
+    if (!valid_context) {
+        return 1;
+    }
+    const auto scan = paimon::TableScan::CreateForExternalRead(nullptr);
+    const auto split = paimon::SplitReadDescriptor::Describe(EmptyPlan(), 0, *context.value());
+    return valid_status && valid_row_id && scan.status().IsInvalid() &&
+                   split.status().IsIndexError() && CheckArrowSchemaExchange()
+               ? 0
+               : 1;
 }
