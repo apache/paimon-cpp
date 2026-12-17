@@ -71,17 +71,29 @@ option(PAIMON_ENABLE_FULL_TEXT
        "Whether to enable full-text global index (Rust FFI, experimental)" OFF)
 option(PAIMON_ENABLE_REST
        "Whether to enable the rest catalog (requires libcurl and OpenSSL)" OFF)
+option(PAIMON_USE_STATIC_CURL_OPENSSL
+       "Statically link libcurl and OpenSSL into shared libraries with hidden symbols"
+       OFF)
 if(PAIMON_ENABLE_ORC)
     add_definitions(-DPAIMON_ENABLE_ORC)
 endif()
 if(PAIMON_ENABLE_REST)
     add_definitions(-DPAIMON_ENABLE_REST)
 endif()
+if(PAIMON_USE_STATIC_CURL_OPENSSL)
+    set(OPENSSL_USE_STATIC_LIBS ON)
+endif()
 # libcurl supports the REST and S3 HTTP clients, the OSS SDK transport, and object store timestamps.
 if(PAIMON_ENABLE_OSS
    OR PAIMON_ENABLE_S3
    OR PAIMON_ENABLE_REST)
     find_package(CURL REQUIRED)
+    if(PAIMON_USE_STATIC_CURL_OPENSSL)
+        find_package(OpenSSL 1.1.0 REQUIRED)
+        find_package(Threads REQUIRED)
+        include(StaticCurlOpenSSL)
+        paimon_configure_static_curl_target()
+    endif()
 endif()
 if(PAIMON_ENABLE_REST)
     find_package(OpenSSL 1.1.0 REQUIRED)
