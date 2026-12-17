@@ -46,6 +46,9 @@ jobs:
       - name: Test release asset downloads
         shell: bash
         run: bash ci/scripts/test_download_release_asset.sh
+      - name: Test git-diff clang-tidy file selection
+        shell: bash
+        run: bash ci/scripts/test_git_diff_files.sh
       - name: Run packaging argument tests
         shell: bash
         run: ci/scripts/test_packaging_args.sh
