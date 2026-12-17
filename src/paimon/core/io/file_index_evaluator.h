@@ -76,7 +76,8 @@ class FileIndexEvaluator {
         const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
         const RoaringBitmap32* candidates);
 
-    /// Query one window. If no reader supports it, the caller can retry the entire predicate.
+    /// Unindexed scalar fields return Remain for verification within the window.
+    /// If readers exist but none support windows, return NotImplemented for a full-file retry.
     Result<FileIndexWindowResult> QueryLeafWindow(const std::shared_ptr<LeafPredicate>& predicate,
                                                   bool needs_scores,
                                                   const RoaringBitmap32* candidates, int32_t start,
