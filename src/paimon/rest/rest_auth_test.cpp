@@ -100,7 +100,7 @@ TEST(RestAuthFactoryTest, BuiltinBearProviderDispatchesViaFactory) {
     ASSERT_EQ("Bearer my-token", headers.at("Authorization"));
     ASSERT_EQ("application/json", headers.at("Accept"));
 
-    ASSERT_NOK_WITH_MSG(RestAuthFactory::Get("bear", {}).status(),
+    ASSERT_NOK_WITH_MSG(RestAuthFactory::Get("bear", {}),
                         "option 'token' must be configured for the bear token provider");
 }
 
@@ -123,27 +123,25 @@ TEST(RestAuthFactoryTest, CustomAuthFactoryDispatchesThroughCreateAndGet) {
 }
 
 TEST(RestAuthFactoryTest, ErrorHandling) {
-    ASSERT_NOK_WITH_MSG(AuthProvider::Create({}).status(),
+    ASSERT_NOK_WITH_MSG(AuthProvider::Create({}),
                         "'token.provider' must be configured for the rest catalog");
 
-    Status unknown = RestAuthFactory::Get("nonexistent-auth-provider", {}).status();
-    ASSERT_TRUE(unknown.IsNotImplemented());
-    ASSERT_NE(std::string::npos, unknown.ToString().find("unsupported token provider"));
+    ASSERT_NOK_WITH_MSG(RestAuthFactory::Get("nonexistent-auth-provider", {}),
+                        "unsupported token provider");
 
     FactoryCreator* creator = FactoryCreator::GetInstance();
     creator->Register("test-non-auth-factory", new NonAuthFactory());
     ASSERT_NOK_WITH_MSG(
-        RestAuthFactory::Get("test-non-auth-factory", {}).status(),
+        RestAuthFactory::Get("test-non-auth-factory", {}),
         "Failed to cast REST auth factory with identifier 'test-non-auth-factory'.");
     creator->TEST_Unregister("test-non-auth-factory");
 
     ASSERT_NOK_WITH_MSG(
-        RestAuthFactory::Get(TestCustomAuthFactory::kIdentifier, {{"test.fail", "bad-config"}})
-            .status(),
+        RestAuthFactory::Get(TestCustomAuthFactory::kIdentifier, {{"test.fail", "bad-config"}}),
         "custom auth failure: bad-config");
 
     ASSERT_NOK_WITH_MSG(
-        RestAuthFactory::Get(TestCustomAuthFactory::kIdentifier, {{"test.null", "1"}}).status(),
+        RestAuthFactory::Get(TestCustomAuthFactory::kIdentifier, {{"test.null", "1"}}),
         "created a null auth provider");
 }
 

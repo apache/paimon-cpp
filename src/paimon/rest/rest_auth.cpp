@@ -24,7 +24,9 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/common/utils/url_utils.h"
 #include "paimon/factories/factory_creator.h"
+#ifdef PAIMON_ENABLE_REST
 #include "paimon/rest/dlf_auth.h"
+#endif
 
 namespace paimon {
 namespace {
@@ -50,6 +52,7 @@ class BearTokenAuthFactory : public RestAuthFactory {
     }
 };
 
+#ifdef PAIMON_ENABLE_REST
 class DlfAuthFactory : public RestAuthFactory {
  public:
     static constexpr const char kIdentifier[] = "dlf";
@@ -63,6 +66,7 @@ class DlfAuthFactory : public RestAuthFactory {
         return DlfAuthProvider::Create(options);
     }
 };
+#endif
 
 }  // namespace
 
@@ -96,9 +100,16 @@ Result<std::unique_ptr<AuthProvider>> RestAuthFactory::Get(
     }
     Factory* factory = factory_creator->Create(identifier);
     if (factory == nullptr) {
+#ifdef PAIMON_ENABLE_REST
         return Status::NotImplemented(fmt::format(
             "unsupported token provider: {}, supported built-in providers are 'bear' and 'dlf'",
             identifier));
+#else
+        return Status::NotImplemented(
+            fmt::format("unsupported token provider: {}, supported built-in provider is 'bear' "
+                        "(build with PAIMON_ENABLE_REST=ON for 'dlf')",
+                        identifier));
+#endif
     }
     auto* auth_factory = dynamic_cast<RestAuthFactory*>(factory);
     if (auth_factory == nullptr) {
@@ -129,6 +140,8 @@ Result<std::unique_ptr<AuthProvider>> AuthProvider::Create(
 
 // Keep built-in registration with the lookup entry point for static linking.
 REGISTER_PAIMON_FACTORY(BearTokenAuthFactory);
+#ifdef PAIMON_ENABLE_REST
 REGISTER_PAIMON_FACTORY(DlfAuthFactory);
+#endif
 
 }  // namespace paimon
