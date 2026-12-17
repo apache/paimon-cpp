@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "fmt/format.h"
@@ -37,6 +38,27 @@
 
 namespace paimon {
 namespace {
+
+bool IsValidUriScheme(std::string_view scheme) noexcept {
+    if (scheme.empty()) {
+        return false;
+    }
+    auto is_alpha = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    auto is_scheme_char = [&](unsigned char c) {
+        return is_alpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+    };
+    if (!is_alpha(static_cast<unsigned char>(scheme.front()))) {
+        return false;
+    }
+    for (size_t i = 1; i < scheme.size(); ++i) {
+        if (!is_scheme_char(static_cast<unsigned char>(scheme[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /// Escapes the control characters of `name`, so that a rejected name cannot inject a line into
 /// the log the error is written to nor truncate the C string it is copied into. Bytes of a
@@ -135,10 +157,11 @@ Result<Path> PathUtil::ToPath(const std::string& path) noexcept {
     std::string authority;
     int32_t start = 0;
 
-    // parse scheme
+    // parse scheme (RFC 3986 Section 3.1: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ))
     auto colon = path.find(':');
     auto slash = path.find('/');
-    if ((colon != std::string::npos) && (slash == std::string::npos || colon < slash)) {
+    if ((colon != std::string::npos) && (slash == std::string::npos || colon < slash) &&
+        IsValidUriScheme(std::string_view(path.data(), colon))) {
         // has a scheme
         scheme = StringUtils::ToLowerCase(path.substr(0, colon));
         start = colon + 1;

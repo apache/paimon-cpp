@@ -122,6 +122,30 @@ TEST(PathUtilsTest, TestToPath) {
         ASSERT_EQ(path.ToString(), "oss://MyBucket/Dir/Key");
     }
     {
+        std::string test_path = "S3+Custom-1.0://MyBucket/Dir/Key";
+        ASSERT_OK_AND_ASSIGN(Path path, PathUtil::ToPath(test_path));
+        ASSERT_EQ(path.scheme, "s3+custom-1.0");
+        ASSERT_EQ(path.authority, "MyBucket");
+        ASSERT_EQ(path.path, "/Dir/Key");
+        ASSERT_EQ(path.ToString(), "s3+custom-1.0://MyBucket/Dir/Key");
+    }
+    {
+        std::string test_path = "Report?version=AbC:1";
+        ASSERT_OK_AND_ASSIGN(Path path, PathUtil::ToPath(test_path));
+        ASSERT_EQ(path.scheme, "");
+        ASSERT_EQ(path.authority, "");
+        ASSERT_EQ(path.path, "Report?version=AbC:1");
+        ASSERT_EQ(path.ToString(), "Report?version=AbC:1");
+    }
+    {
+        std::string test_path = "Report#Row:42";
+        ASSERT_OK_AND_ASSIGN(Path path, PathUtil::ToPath(test_path));
+        ASSERT_EQ(path.scheme, "");
+        ASSERT_EQ(path.authority, "");
+        ASSERT_EQ(path.path, "Report#Row:42");
+        ASSERT_EQ(path.ToString(), "Report#Row:42");
+    }
+    {
         std::string test_path = "dfs://tmp/index";
         ASSERT_OK_AND_ASSIGN(Path path, PathUtil::ToPath(test_path));
         ASSERT_EQ(path.scheme, "dfs");
