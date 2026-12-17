@@ -21,10 +21,10 @@
 #include <utility>
 
 #include "gtest/gtest.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/defs.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/testing/utils/testharness.h"

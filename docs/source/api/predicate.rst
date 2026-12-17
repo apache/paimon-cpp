@@ -31,6 +31,10 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenclass:: paimon::FullTextMatchPredicate
+   :members:
+   :undoc-members:
+
 .. doxygenclass:: paimon::CompoundPredicate
    :members:
    :undoc-members:

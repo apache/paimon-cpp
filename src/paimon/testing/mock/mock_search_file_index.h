@@ -59,10 +59,13 @@ class MockSearchFileIndex {
         std::string query;
         bool needs_scores;
         std::optional<RoaringBitmap64> include_row_ids = std::nullopt;
+        std::optional<std::pair<int32_t, int32_t>> window = std::nullopt;
     };
 
     struct Statistics {
         std::vector<Execution> executions;
+        bool supports_windows = true;
+        bool is_exact = true;
     };
 
     static Result<std::shared_ptr<Bytes>> MakeQueryPayload(const QueryMatches& queries,
@@ -133,6 +136,10 @@ class MockSearchFileIndexReader final : public FileIndexReader {
 
     std::optional<double> EstimateSelectivity(
         const std::shared_ptr<LeafPredicate>& predicate) const override;
+
+    Result<FileIndexWindowResult> EvaluateWindow(const std::shared_ptr<LeafPredicate>& predicate,
+                                                 const RoaringBitmap32* candidates, int32_t start,
+                                                 int32_t end, bool needs_scores) override;
 
     Result<std::shared_ptr<FileIndexResult>> VisitFullTextMatch(
         const std::shared_ptr<FullTextMatch>& match, bool needs_scores = false) override;

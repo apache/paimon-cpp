@@ -107,4 +107,14 @@ TEST(FileIndexReaderTest, TestScalarVisitorAndUnknownSelectivity) {
     ASSERT_FALSE(reader->SupportsSearch(FileIndexReader::SearchType::FULL_TEXT_SEARCH));
     ASSERT_FALSE(reader->SupportsSearch(FileIndexReader::SearchType::VECTOR_SEARCH));
 }
+
+TEST(FileIndexReaderTest, WindowEvaluationDefaultsToNotImplemented) {
+    FileIndexReader reader;
+    auto predicate = std::dynamic_pointer_cast<LeafPredicate>(
+        PredicateBuilder::Equal(0, "value", FieldType::INT, Literal(1)));
+    auto result = reader.EvaluateWindow(predicate, nullptr, 0, 4096, /*needs_scores=*/false);
+    ASSERT_FALSE(result.ok());
+    ASSERT_TRUE(result.status().IsNotImplemented());
+}
+
 }  // namespace paimon::test
