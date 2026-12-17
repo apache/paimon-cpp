@@ -108,10 +108,18 @@ TEST(PathUtilsTest, TestToPath) {
     {
         std::string test_path = "FILE:///tmp";
         ASSERT_OK_AND_ASSIGN(Path path, PathUtil::ToPath(test_path));
-        ASSERT_EQ(path.scheme, "FILE");
+        ASSERT_EQ(path.scheme, "file");
         ASSERT_EQ(path.authority, "");
         ASSERT_EQ(path.path, "/tmp");
-        ASSERT_EQ(path.ToString(), "FILE:/tmp");
+        ASSERT_EQ(path.ToString(), "file:/tmp");
+    }
+    {
+        std::string test_path = "OSS://MyBucket/Dir/Key";
+        ASSERT_OK_AND_ASSIGN(Path path, PathUtil::ToPath(test_path));
+        ASSERT_EQ(path.scheme, "oss");
+        ASSERT_EQ(path.authority, "MyBucket");
+        ASSERT_EQ(path.path, "/Dir/Key");
+        ASSERT_EQ(path.ToString(), "oss://MyBucket/Dir/Key");
     }
     {
         std::string test_path = "dfs://tmp/index";

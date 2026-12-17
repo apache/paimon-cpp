@@ -115,10 +115,11 @@ class ResolvingFileSystemTest : public testing::Test {
 TEST_F(ResolvingFileSystemTest, GetRealFileSystemWithFileScheme) {
     std::map<std::string, std::string> scheme_mapping = {
         {"file", "mock_local"}, {"hdfs", "mock_hdfs"}, {"oss", "mock_oss"}};
-    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_local", /*options=*/{}));
 
     auto check_result = [&](const std::string& uri, const std::string& expected_identifier) {
-        ASSERT_OK_AND_ASSIGN(auto real_fs, resolving_fs.GetRealFileSystem(uri));
+        ASSERT_OK_AND_ASSIGN(auto real_fs, resolving_fs->GetRealFileSystem(uri));
         auto casted_fs = dynamic_cast<GmockFileSystem*>(real_fs.get());
         ASSERT_TRUE(casted_fs);
         ASSERT_EQ(casted_fs->GetIdentifier(), expected_identifier);
@@ -135,10 +136,12 @@ TEST_F(ResolvingFileSystemTest, GetRealFileSystemWithFileScheme) {
 
 TEST_F(ResolvingFileSystemTest, EmptySchemeMapping) {
     std::map<std::string, std::string> empty_scheme_mapping;
-    ResolvingFileSystem resolving_fs(empty_scheme_mapping, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(
+        auto resolving_fs,
+        ResolvingFileSystem::Create(empty_scheme_mapping, "mock_local", /*options=*/{}));
 
     // Should use default file system for all schemes
-    ASSERT_OK_AND_ASSIGN(auto real_fs, resolving_fs.GetRealFileSystem("any_scheme://path/test"));
+    ASSERT_OK_AND_ASSIGN(auto real_fs, resolving_fs->GetRealFileSystem("any_scheme://path/test"));
     auto casted_fs = dynamic_cast<GmockFileSystem*>(real_fs.get());
     ASSERT_TRUE(casted_fs);
     ASSERT_EQ(casted_fs->GetIdentifier(), "mock_local");
@@ -146,28 +149,124 @@ TEST_F(ResolvingFileSystemTest, EmptySchemeMapping) {
 
 TEST_F(ResolvingFileSystemTest, FileSystemCaching) {
     std::map<std::string, std::string> scheme_mapping = {{"file", "mock_local"}};
-    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_local", /*options=*/{}));
 
     // First call should create and cache the file system
-    ASSERT_OK_AND_ASSIGN(auto fs1, resolving_fs.GetRealFileSystem("file:///tmp/test1.txt"));
+    ASSERT_OK_AND_ASSIGN(auto fs1, resolving_fs->GetRealFileSystem("file:///tmp/test1.txt"));
     // Second call with same scheme should use cached file system
-    ASSERT_OK_AND_ASSIGN(auto fs2, resolving_fs.GetRealFileSystem("file:///tmp/test2.txt"));
+    ASSERT_OK_AND_ASSIGN(auto fs2, resolving_fs->GetRealFileSystem("file:///tmp/test2.txt"));
     ASSERT_EQ(fs1, fs2);
+}
+
+TEST_F(ResolvingFileSystemTest, CaseInsensitiveSchemeResolutionAndCaching) {
+    std::map<std::string, std::string> scheme_mapping = {
+        {"FILE", "mock_local"}, {"Hdfs", "mock_hdfs"}, {"OSS", "mock_oss"}};
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_local", /*options=*/{}));
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> fs1,
+                         resolving_fs->GetRealFileSystem("file:///tmp/test1.txt"));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> fs2,
+                         resolving_fs->GetRealFileSystem("FiLe:///tmp/test2.txt"));
+    ASSERT_EQ(fs1, fs2);
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> oss1,
+                         resolving_fs->GetRealFileSystem("OSS://bucket/a"));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> oss2,
+                         resolving_fs->GetRealFileSystem("oss://bucket/b"));
+    ASSERT_EQ(oss1, oss2);
+    auto* oss_mock = dynamic_cast<GmockFileSystem*>(oss1.get());
+    ASSERT_NE(oss_mock, nullptr);
+    ASSERT_EQ(oss_mock->GetIdentifier(), "mock_oss");
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> hdfs,
+                         resolving_fs->GetRealFileSystem("HDFS://node:9000/dir/file"));
+    auto* hdfs_mock = dynamic_cast<GmockFileSystem*>(hdfs.get());
+    ASSERT_NE(hdfs_mock, nullptr);
+    ASSERT_EQ(hdfs_mock->GetIdentifier(), "mock_hdfs");
+}
+
+TEST_F(ResolvingFileSystemTest, NormalizeAndMergeSchemeMaps) {
+    // Identical case-variant mappings in a single map deduplicate cleanly.
+    const std::map<std::string, std::string> same_aliases = {{"oss", "mock_oss"},
+                                                             {"OSS", "mock_oss"}};
+    ASSERT_OK_AND_ASSIGN(auto deduped, ResolvingFileSystem::NormalizeSchemeMap(same_aliases));
+    ASSERT_EQ(deduped, (std::map<std::string, std::string>{{"oss", "mock_oss"}}));
+
+    // Conflicting case-variant mappings in a single map fail fast.
+    const std::map<std::string, std::string> conflicting = {{"oss", "mock_oss"},
+                                                            {"OSS", "mock_hdfs"}};
+    ASSERT_NOK_WITH_MSG(ResolvingFileSystem::NormalizeSchemeMap(conflicting),
+                        "conflicting file system identifiers");
+    ASSERT_NOK_WITH_MSG(ResolvingFileSystem::Create(conflicting, "mock_local", /*options=*/{}),
+                        "conflicting file system identifiers");
+
+    // Merging normalizes each layer first so overrides win regardless of scheme casing.
+    const std::map<std::string, std::string> table_map = {{"oss", "mock_oss"}};
+    const std::map<std::string, std::string> read_map = {{"OSS", "mock_hdfs"}};
+    ASSERT_OK_AND_ASSIGN(auto merged, ResolvingFileSystem::MergeSchemeMaps(table_map, read_map));
+    ASSERT_EQ(merged, (std::map<std::string, std::string>{{"oss", "mock_hdfs"}}));
+
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(merged, "mock_local", /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(auto fs_upper, resolving_fs->GetRealFileSystem("OSS://bucket/Dir/Key"));
+    ASSERT_OK_AND_ASSIGN(auto fs_lower, resolving_fs->GetRealFileSystem("oss://bucket/Dir/Key"));
+    ASSERT_EQ(fs_upper, fs_lower);
+    auto* mock = dynamic_cast<GmockFileSystem*>(fs_upper.get());
+    ASSERT_NE(mock, nullptr);
+    ASSERT_EQ(mock->GetIdentifier(), "mock_hdfs");
+
+    // Direction 1: table maps FILE -> mock_oss and read overrides "" -> mock_local.
+    // The explicit empty-scheme override must win for plain paths without breaking FILE URIs.
+    ASSERT_OK_AND_ASSIGN(
+        auto plain_override_merged,
+        ResolvingFileSystem::MergeSchemeMaps({{"FILE", "mock_oss"}}, {{"", "mock_local"}}));
+    ASSERT_OK_AND_ASSIGN(
+        auto plain_override_fs,
+        ResolvingFileSystem::Create(plain_override_merged, "mock_hdfs", /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(auto plain_fs1, plain_override_fs->GetRealFileSystem("/tmp/plain"));
+    auto* plain_mock1 = dynamic_cast<GmockFileSystem*>(plain_fs1.get());
+    ASSERT_NE(plain_mock1, nullptr);
+    ASSERT_EQ(plain_mock1->GetIdentifier(), "mock_local");
+    ASSERT_OK_AND_ASSIGN(auto file_fs1, plain_override_fs->GetRealFileSystem("FILE:///tmp/plain"));
+    auto* file_mock1 = dynamic_cast<GmockFileSystem*>(file_fs1.get());
+    ASSERT_NE(file_mock1, nullptr);
+    ASSERT_EQ(file_mock1->GetIdentifier(), "mock_oss");
+
+    // Direction 2: table maps "" -> mock_oss and read overrides FILE -> mock_local.
+    // The read layer's implicit file -> "" fallback must override the table's "" entry.
+    ASSERT_OK_AND_ASSIGN(
+        auto file_override_merged,
+        ResolvingFileSystem::MergeSchemeMaps({{"", "mock_oss"}}, {{"FILE", "mock_local"}}));
+    ASSERT_OK_AND_ASSIGN(
+        auto file_override_fs,
+        ResolvingFileSystem::Create(file_override_merged, "mock_hdfs", /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(auto plain_fs2, file_override_fs->GetRealFileSystem("/tmp/plain"));
+    auto* plain_mock2 = dynamic_cast<GmockFileSystem*>(plain_fs2.get());
+    ASSERT_NE(plain_mock2, nullptr);
+    ASSERT_EQ(plain_mock2->GetIdentifier(), "mock_local");
+    ASSERT_OK_AND_ASSIGN(auto file_fs2, file_override_fs->GetRealFileSystem("FILE:///tmp/plain"));
+    auto* file_mock2 = dynamic_cast<GmockFileSystem*>(file_fs2.get());
+    ASSERT_NE(file_mock2, nullptr);
+    ASSERT_EQ(file_mock2->GetIdentifier(), "mock_local");
 }
 
 TEST_F(ResolvingFileSystemTest, DifferentAuthoritiesCacheSeparately) {
     std::map<std::string, std::string> scheme_mapping = {{"hdfs", "mock_hdfs"}};
-    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_local", /*options=*/{}));
 
     // Different authorities should create separate file system instances
-    ASSERT_OK_AND_ASSIGN(auto fs1, resolving_fs.GetRealFileSystem("hdfs://node1:9000/test.txt"));
-    ASSERT_OK_AND_ASSIGN(auto fs2, resolving_fs.GetRealFileSystem("hdfs://node2:9000/test.txt"));
+    ASSERT_OK_AND_ASSIGN(auto fs1, resolving_fs->GetRealFileSystem("hdfs://node1:9000/test.txt"));
+    ASSERT_OK_AND_ASSIGN(auto fs2, resolving_fs->GetRealFileSystem("hdfs://node2:9000/test.txt"));
     ASSERT_NE(fs1, fs2);
 }
 
 TEST_F(ResolvingFileSystemTest, ThreadSafety) {
     std::map<std::string, std::string> scheme_mapping = {{"file", "mock_local"}};
-    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_local", /*options=*/{}));
     const int32_t num_threads = 100;
     const int32_t operations_per_thread = 10;
 
@@ -180,7 +279,7 @@ TEST_F(ResolvingFileSystemTest, ThreadSafety) {
                 for (int32_t j = 0; j < operations_per_thread; ++j) {
                     std::string path = "file:///tmp/thread_" + std::to_string(i) + "_" +
                                        std::to_string(j) + ".txt";
-                    EXPECT_OK_AND_ASSIGN(auto fs, resolving_fs.GetRealFileSystem(path));
+                    EXPECT_OK_AND_ASSIGN(auto fs, resolving_fs->GetRealFileSystem(path));
                     EXPECT_TRUE(fs);
                     fs_list.push_back(fs);
                 }
@@ -200,7 +299,8 @@ TEST_F(ResolvingFileSystemTest, ThreadSafety) {
 
 TEST_F(ResolvingFileSystemTest, ThreadSafety2) {
     std::map<std::string, std::string> scheme_mapping = {{"oss", "mock_oss"}};
-    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_oss", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_oss", /*options=*/{}));
     const int32_t num_threads = 100;
     const int32_t operations_per_thread = 10;
 
@@ -213,7 +313,7 @@ TEST_F(ResolvingFileSystemTest, ThreadSafety2) {
                 for (int32_t j = 0; j < operations_per_thread; ++j) {
                     std::string path =
                         "oss://bucket_" + std::to_string(i) + "/" + std::to_string(j) + ".txt";
-                    EXPECT_OK_AND_ASSIGN(auto fs, resolving_fs.GetRealFileSystem(path));
+                    EXPECT_OK_AND_ASSIGN(auto fs, resolving_fs->GetRealFileSystem(path));
                     EXPECT_TRUE(fs);
                     fs_list.push_back(fs);
                 }
@@ -234,18 +334,19 @@ TEST_F(ResolvingFileSystemTest, ThreadSafety2) {
 TEST_F(ResolvingFileSystemTest, OverwriteHintFileForwardsToResolvedBackend) {
     std::map<std::string, std::string> scheme_mapping = {
         {"file", "mock_local"}, {"hdfs", "mock_hdfs"}, {"oss", "mock_oss"}};
-    ResolvingFileSystem resolving_fs(scheme_mapping, "mock_local", /*options=*/{});
+    ASSERT_OK_AND_ASSIGN(auto resolving_fs,
+                         ResolvingFileSystem::Create(scheme_mapping, "mock_local", /*options=*/{}));
 
     const std::string hdfs_latest = "hdfs://node:9000/table/snapshot/LATEST";
     const std::string oss_earliest = "oss://bucket/table/snapshot/EARLIEST";
     const std::string local_latest = "/tmp/table/snapshot/LATEST";
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> hdfs_real,
-                         resolving_fs.GetRealFileSystem(hdfs_latest));
+                         resolving_fs->GetRealFileSystem(hdfs_latest));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> oss_real,
-                         resolving_fs.GetRealFileSystem(oss_earliest));
+                         resolving_fs->GetRealFileSystem(oss_earliest));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileSystem> local_real,
-                         resolving_fs.GetRealFileSystem(local_latest));
+                         resolving_fs->GetRealFileSystem(local_latest));
 
     auto* hdfs_mock = dynamic_cast<GmockFileSystem*>(hdfs_real.get());
     auto* oss_mock = dynamic_cast<GmockFileSystem*>(oss_real.get());
@@ -261,12 +362,14 @@ TEST_F(ResolvingFileSystemTest, OverwriteHintFileForwardsToResolvedBackend) {
     EXPECT_CALL(*local_mock, OverwriteHintFile(local_latest, "9"))
         .WillOnce(testing::Return(Status::IOError("hint write failed")));
 
-    ASSERT_OK(resolving_fs.OverwriteHintFile(hdfs_latest, "12"));
-    ASSERT_OK(resolving_fs.OverwriteHintFile(oss_earliest, "3"));
-    ASSERT_NOK_WITH_MSG(resolving_fs.OverwriteHintFile(local_latest, "9"), "hint write failed");
+    ASSERT_OK(resolving_fs->OverwriteHintFile(hdfs_latest, "12"));
+    ASSERT_OK(resolving_fs->OverwriteHintFile(oss_earliest, "3"));
+    ASSERT_NOK_WITH_MSG(resolving_fs->OverwriteHintFile(local_latest, "9"), "hint write failed");
 
-    ResolvingFileSystem bad_fs({{"bad", "unregistered_fs"}}, "unregistered_fs", /*options=*/{});
-    ASSERT_NOK(bad_fs.OverwriteHintFile("bad://host/table/snapshot/LATEST", "1"));
+    ASSERT_OK_AND_ASSIGN(
+        auto bad_fs, ResolvingFileSystem::Create({{"bad", "unregistered_fs"}}, "unregistered_fs",
+                                                 /*options=*/{}));
+    ASSERT_NOK(bad_fs->OverwriteHintFile("bad://host/table/snapshot/LATEST", "1"));
 }
 
 }  // namespace paimon::test

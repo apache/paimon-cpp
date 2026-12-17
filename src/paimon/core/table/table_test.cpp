@@ -2518,7 +2518,7 @@ TEST(TableTest, TestReadMergesSchemeMapsForMainAndFallback) {
     ASSERT_OK_AND_ASSIGN([[maybe_unused]] std::shared_ptr<Table> dev,
                          CreateManagedTable(fs, dir->Str(), Identifier("db", "tbl", "dev"), "dev"));
     const std::map<std::string, std::string> table_map = {{"base", "local"}, {"shared", "mock_fs"}};
-    const std::map<std::string, std::string> read_map = {{"custom", "local"}, {"shared", "local"}};
+    const std::map<std::string, std::string> read_map = {{"CUSTOM", "local"}, {"SHARED", "local"}};
     const std::map<std::string, std::string> expected = {
         {"base", "local"}, {"custom", "local"}, {"shared", "local"}};
     ASSERT_OK_AND_ASSIGN(
@@ -2560,6 +2560,20 @@ TEST(TableTest, TestReadMergesSchemeMapsForMainAndFallback) {
     ASSERT_NE(nullptr, append_read);
     ASSERT_EQ(table_map,
               append_read->context_->CreateDependencyCatalogContext()->fs_scheme_to_identifier_map);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ReadContext> conflicting_context,
+        ReadContextBuilder("unused_path")
+            .WithFileSystemSchemeToIdentifierMap({{"oss", "mock_oss"}, {"OSS", "mock_hdfs"}})
+            .Finish());
+    ASSERT_NOK_WITH_MSG(table->NewRead(std::move(conflicting_context)),
+                        "conflicting file system identifiers");
+    ASSERT_NOK_WITH_MSG(
+        FileStoreTable::Create(/*specified_file_system=*/nullptr, dir->Str(),
+                               std::dynamic_pointer_cast<TableSchema>(main->GetSchema()),
+                               Identifier("db", "tbl"), "", "main",
+                               {{"oss", "mock_oss"}, {"OSS", "mock_hdfs"}}),
+        "conflicting file system identifiers");
 }
 
 TEST(TableTest, TestSystemTablePathRetainsSchemeMapForDependencyReads) {
@@ -2781,11 +2795,12 @@ TEST(TableTest, LoadedFallbackReadIgnoresForeignContextSchema) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> dev,
                          CreateManagedTable(fs, dir->Str(), Identifier("db", "tbl", "dev"), "dev"));
     for (const std::string& context_path : {dir->Str() + "/other", dir->Str()}) {
+        ASSERT_OK_AND_ASSIGN(auto resolving_fs, ResolvingFileSystem::Create(
+                                                    std::map<std::string, std::string>{}, "local",
+                                                    std::map<std::string, std::string>{}));
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> context,
                              ReadContextBuilder(context_path)
-                                 .WithFileSystem(std::make_shared<ResolvingFileSystem>(
-                                     std::map<std::string, std::string>{}, "local",
-                                     std::map<std::string, std::string>{}))
+                                 .WithFileSystem(resolving_fs)
                                  .WithBranch("dev")
                                  .AddOption(Options::SCAN_FALLBACK_BRANCH, "main")
                                  .SetTableSchema("invalid json")
