@@ -194,14 +194,13 @@ context and always uses the default level.
 - ``WarmupLevel::DECODED``: also start decoding the next file, which hides the
   most latency but uses the most memory.
 
-Warmup goes through the prefetch reader, so it only applies to Parquet and ORC
-files that are actually read with prefetching, and enabling prefetch alone does
-not guarantee that. With the adaptive strategy, a file whose first read range
-holds more batches than one prefetch queue can buffer is read without
-prefetching, and so without warmup; the ``prefetch.adaptive-disabled-count``
-metric counts how often this happens. Append compaction uses a prefetch queue
-of three batches, so it only warms files whose first read range spans no more
-than three full batches, such as files with small row groups.
+Warmup applies to Parquet and ORC files that are read with prefetching. With
+multiple readers per file, the adaptive strategy disables prefetch and warmup
+if the first read range contains more full batches than one reader's queue can
+buffer. The ``prefetch.adaptive-disabled-count`` metric counts these decisions,
+and the debug log reports the reader count, batch count and queue capacity.
+With one reader per file, as in the default append compaction configuration,
+the file format determines whether to prefetch.
 
 ``WarmupLevel::RAW`` issues its fetches from the reading thread through the
 file system's asynchronous read, so it only overlaps I/O when that read is
