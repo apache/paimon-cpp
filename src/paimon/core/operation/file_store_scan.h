@@ -234,7 +234,8 @@ class FileStoreScan {
     };
 
     /// Produce a `Plan` of FileStoreScan.
-    Result<std::shared_ptr<RawPlan>> CreatePlan() const;
+    /// A complete, unfiltered scan can reconcile the live file count with the manifest lists.
+    Result<std::shared_ptr<RawPlan>> CreatePlan(bool require_complete = false) const;
 
     Result<std::vector<PartitionEntry>> ReadPartitionEntries() const;
 

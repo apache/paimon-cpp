@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <future>
+#include <limits>
 #include <list>
 #include <numeric>
 #include <set>
@@ -178,7 +179,8 @@ Result<std::vector<PartitionEntry>> FileStoreScan::ReadPartitionEntries() const 
     return partition_entries;
 }
 
-Result<std::shared_ptr<FileStoreScan::RawPlan>> FileStoreScan::CreatePlan() const {
+Result<std::shared_ptr<FileStoreScan::RawPlan>> FileStoreScan::CreatePlan(
+    bool require_complete) const {
     Duration duration;
     Duration manifest_read_duration;
     metrics_->SetCounter(ScanMetrics::LAST_SNAPSHOT_CACHE_LOAD_DURATION, 0);
@@ -209,15 +211,23 @@ Result<std::shared_ptr<FileStoreScan::RawPlan>> FileStoreScan::CreatePlan() cons
     } else {
         PAIMON_RETURN_NOT_OK(
             ReadManifestLists(snapshot, &all_manifest_file_metas, &filtered_manifest_file_metas));
-        all_data_files =
-            std::accumulate(all_manifest_file_metas.begin(), all_manifest_file_metas.end(),
-                            int64_t{0}, [](int64_t sum, const ManifestFileMeta& meta) {
-                                return sum + meta.NumAddedFiles() - meta.NumDeletedFiles();
-                            });
+        int64_t additions = 0;
+        int64_t deletions = 0;
+        for (const auto& meta : all_manifest_file_metas) {
+            if (meta.NumAddedFiles() < 0 || meta.NumDeletedFiles() < 0 ||
+                meta.NumAddedFiles() > std::numeric_limits<int64_t>::max() - additions ||
+                meta.NumDeletedFiles() > std::numeric_limits<int64_t>::max() - deletions) {
+                return Status::Invalid("invalid manifest file counts");
+            }
+            additions += meta.NumAddedFiles();
+            deletions += meta.NumDeletedFiles();
+        }
+        all_data_files = additions - deletions;
         lazy_decode_scanned_rows = std::accumulate(
             filtered_manifest_file_metas.begin(), filtered_manifest_file_metas.end(), uint64_t{0},
             [](uint64_t sum, const ManifestFileMeta& meta) {
-                return sum + static_cast<uint64_t>(meta.NumAddedFiles() + meta.NumDeletedFiles());
+                return sum + static_cast<uint64_t>(meta.NumAddedFiles()) +
+                       static_cast<uint64_t>(meta.NumDeletedFiles());
             });
         PAIMON_RETURN_NOT_OK(ReadManifestEntries(filtered_manifest_file_metas, &manifest_entries));
     }
@@ -251,6 +261,10 @@ Result<std::shared_ptr<FileStoreScan::RawPlan>> FileStoreScan::CreatePlan() cons
         for (ManifestEntry& entry : manifest_entries) {
             entry = entry.CopyWithoutStats();
         }
+    }
+    if (require_complete &&
+        (all_data_files < 0 || static_cast<uint64_t>(all_data_files) != manifest_entries.size())) {
+        return Status::Invalid("live file count differs from the manifest lists");
     }
     const uint64_t scan_duration_ms = duration.Get();
     metrics_->SetCounter(ScanMetrics::LAST_SCAN_DURATION, scan_duration_ms);

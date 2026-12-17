@@ -40,9 +40,10 @@ class BinPacking {
         int64_t bin_weight = 0;
         for (auto& item : items) {
             int64_t weight = weight_func(item);
-            // when get a much big item or total weight enough, we check the binItems size. If
-            // greater than zero, we pack it
-            if (bin_weight + weight > target_weight && bin_items.size() > 0) {
+            // Nonnegative weights can exceed the target. Compare against remaining
+            // capacity before adding, so two large files cannot overflow the sum.
+            if (!bin_items.empty() &&
+                (bin_weight > target_weight || weight > target_weight - bin_weight)) {
                 packed.emplace_back(std::move(bin_items));
                 bin_items.clear();
                 bin_weight = 0;

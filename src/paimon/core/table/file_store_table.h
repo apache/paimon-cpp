@@ -105,6 +105,9 @@ class FileStoreTable : public Table {
 
  private:
     friend class TableFactory;
+    friend class TableScan;
+    // A preloaded Table can override the path, schema and storage in a ScanContext.
+    enum class ScanOrigin { TABLE, EXTERNAL_READ, AUTHORIZED };
     struct PrefetchedRegistrationMetadata {
         const Catalog* catalog = nullptr;
         Identifier identifier;
@@ -120,7 +123,7 @@ class FileStoreTable : public Table {
         const std::optional<std::string>& root_path) const;
 
     Result<std::unique_ptr<TableScan>> NewScan(const std::shared_ptr<ScanContext>& context,
-                                               bool query_auth_applied) const;
+                                               ScanOrigin origin) const;
 
     Result<std::unique_ptr<TableRead>> NewRead(const std::shared_ptr<ReadContext>& context,
                                                bool query_auth_applied) const;

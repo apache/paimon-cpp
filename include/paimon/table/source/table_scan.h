@@ -42,6 +42,12 @@ class PAIMON_EXPORT TableScan {
     /// @return A Result containing a unique pointer to the `TableScan` instance.
     static Result<std::unique_ptr<TableScan>> Create(std::unique_ptr<ScanContext> context);
 
+    /// Create a scan that can retain metadata for SplitReadDescriptor::Describe().
+    /// Call CreatePlan() once and keep the original request for any SDK reads.
+    /// Ordinary Create() does not opt into the additional validation or retained state.
+    static Result<std::unique_ptr<TableScan>> CreateForExternalRead(
+        std::unique_ptr<ScanContext> context);
+
     virtual ~TableScan() = default;
 
     /// Create a scan plan.

@@ -19,6 +19,7 @@
 
 #include "paimon/common/utils/bin_packing.h"
 
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -35,6 +36,15 @@ TEST(BinPackingTest, TestExactlyPack) {
     auto packed = BinPacking::PackForOrdered<std::string>(std::move(items), weight_func,
                                                           /*target_weight=*/800);
     ASSERT_EQ(packed, expect_packed);
+}
+
+TEST(BinPackingTest, LargeFileWeights) {
+    const int64_t max = std::numeric_limits<int64_t>::max();
+    auto identity = [](int64_t value) { return value; };
+    ASSERT_EQ((std::vector<std::vector<int64_t>>{{max}, {1, max - 1}}),
+              BinPacking::PackForOrdered<int64_t>({max, 1, max - 1}, identity, max));
+    ASSERT_EQ((std::vector<std::vector<int64_t>>{{max}, {max}}),
+              BinPacking::PackForOrdered<int64_t>({max, max}, identity, 1));
 }
 
 }  // namespace paimon::test

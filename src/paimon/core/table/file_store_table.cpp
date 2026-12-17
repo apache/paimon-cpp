@@ -82,6 +82,7 @@
 #include "paimon/core/table/source/read_optimized_scan_options.h"
 #include "paimon/core/table/source/realtime_table_scan.h"
 #include "paimon/core/table/source/snapshot/snapshot_reader.h"
+#include "paimon/core/table/source/split_read_descriptor_internal.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/context_utils.h"
 #include "paimon/core/utils/field_mapping.h"
@@ -522,12 +523,15 @@ Result<std::unique_ptr<FileStoreWrite>> FileStoreTable::NewWrite(
 
 Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
     std::unique_ptr<ScanContext> context) const {
-    return NewScan(std::shared_ptr<ScanContext>(std::move(context)), false);
+    return NewScan(std::shared_ptr<ScanContext>(std::move(context)), ScanOrigin::TABLE);
 }
 
 Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
-    const std::shared_ptr<ScanContext>& context, bool query_auth_applied) const {
+    const std::shared_ptr<ScanContext>& context, ScanOrigin origin) const {
     PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "scan"));
+    if (origin == ScanOrigin::EXTERNAL_READ && !context->GetScanFilters()) {
+        return Status::Invalid("missing scan filters");
+    }
     if (context->GetRealtimeContext()) {
         PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(CurrentBranch()));
     }
@@ -541,7 +545,7 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
         PAIMON_RETURN_NOT_OK(CheckContextNamesThisTable("scan", context->GetPath(),
                                                         context->GetIdentifier(), std::nullopt));
     }
-    if (query_auth && !query_auth_applied) {
+    if (query_auth && origin != ScanOrigin::AUTHORIZED) {
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<FileStoreTable> table,
             FileStoreTable::Create(std::make_unique<FileStore>(root_path_, std::move(options)),
@@ -550,7 +554,7 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
         return QueryAuthTableScan::Create(
             context, table_schema, file_system_, CurrentBranch(),
             [table](const std::shared_ptr<ScanContext>& inner_context) {
-                return table->NewScan(inner_context, true);
+                return table->NewScan(inner_context, ScanOrigin::AUTHORIZED);
             });
     }
     options.WithCache(context->GetCache());
@@ -643,6 +647,10 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
                                                     table_schema, path_factory, core_options,
                                                     context->GetMemoryPool());
         }
+    }
+    if (origin == ScanOrigin::EXTERNAL_READ && !query_auth && !read_optimized) {
+        snapshot_reader->SetPhysicalReadBinding(
+            PhysicalReadBinding::Bind(*context, root_path_, table_schema, core_options));
     }
     return batch_scan;
 }

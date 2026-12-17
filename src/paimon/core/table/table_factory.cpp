@@ -359,6 +359,18 @@ Result<std::unique_ptr<TableScan>> TableScan::Create(std::unique_ptr<ScanContext
     return table->NewScan(std::move(context));
 }
 
+Result<std::unique_ptr<TableScan>> TableScan::CreateForExternalRead(
+    std::unique_ptr<ScanContext> context) {
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Table> table, TableFactory::Create(context.get()));
+    if (context->GetSpecificTableSchema()) {
+        if (auto managed = std::dynamic_pointer_cast<FileStoreTable>(table)) {
+            return managed->NewScan(std::shared_ptr<ScanContext>(std::move(context)),
+                                    FileStoreTable::ScanOrigin::EXTERNAL_READ);
+        }
+    }
+    return table->NewScan(std::move(context));
+}
+
 Result<std::unique_ptr<TableRead>> TableRead::Create(std::unique_ptr<ReadContext> context) {
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Table> table, TableFactory::Create(context.get()));
     return table->NewRead(std::move(context));

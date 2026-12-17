@@ -47,12 +47,57 @@ Decimal literals are rescaled to the bucket field's type only when the conversio
 is exact. NaN literals and decimals that cannot be represented exactly disable
 inferred bucket pruning.
 
+External batch readers
+======================
+
+A list of file paths alone cannot tell a reader whether it needs to merge rows,
+apply deletion vectors or convert fields. To request that information, use
+``TableScan::CreateForExternalRead`` instead of ``TableScan::Create``. This opts into
+extra validation of the live files during planning. The ordinary scan does not
+retain this information.
+
+Use the same authorized schema JSON, file system, absolute path and options for
+both contexts. Pin the snapshot on the main branch. Keep the original filters
+and projection even when they require the Paimon reader.
+
+.. code-block:: cpp
+
+    // scan_context and read_context are the original requests.
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableScan> scan,
+                           TableScan::CreateForExternalRead(std::move(scan_context)));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Plan> plan, scan->CreatePlan());
+    std::vector<std::unique_ptr<SplitReadDescriptor>> descriptors;
+    for (std::size_t i = 0; i < plan->Splits().size(); ++i) {
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<SplitReadDescriptor> descriptor,
+                               SplitReadDescriptor::Describe(*plan, i, *read_context));
+        descriptors.push_back(std::move(descriptor));
+    }
+
+Inspect all routes before reading. ``SDK_PLAN`` keeps the entire plan in Paimon.
+``SDK_SPLIT`` requires Paimon for that split. A reader that cannot mix routes
+can use Paimon for the whole plan. Propagate errors. Do not treat errors as empty results.
+
+``RAW`` currently covers unfiltered, unpartitioned append snapshots with managed
+Parquet files and a single flat writer schema. Preserve all rows, including duplicates.
+For each entry of ``Files()``, resolve ``WriterSchema(file.schema_id)`` and match requested
+field IDs to the ``paimon.id`` metadata in its Arrow schema. Preserve the projection order.
+Check the actual file size, row count, types and nullability. For files without field IDs,
+require an unambiguous match to the writer's column names and layout. Never use the
+projection index as a file column index.
+
+The descriptor owns the returned views. It does not pin the underlying files, read
+Parquet footers or reauthorize the supplied schema. Keep the snapshot and storage
+binding valid for the duration of the read.
+
 Interface
 =========
 
 .. doxygenclass:: paimon::TableScan
    :members:
    :undoc-members:
+
+.. doxygenclass:: paimon::SplitReadDescriptor
+   :members:
 
 .. doxygenclass:: paimon::ScanContextBuilder
    :members:

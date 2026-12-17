@@ -36,17 +36,36 @@
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/table/source/plan_impl.h"
+#include "paimon/core/table/source/split_read_descriptor_internal.h"
 #include "paimon/core/utils/file_store_path_factory.h"
 
 namespace paimon {
 Result<std::shared_ptr<Plan>> SnapshotReader::Read() const {
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStoreScan::RawPlan> raw_plan, scan_->CreatePlan());
+    bool bound = read_binding_ && scan_mode_ == ScanMode::ALL && !scan_->GetRowRangeIndex();
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileStoreScan::RawPlan> raw_plan,
+                           scan_->CreatePlan(/*require_complete=*/bound));
     const std::optional<Snapshot>& snapshot = raw_plan->GetSnapshot();
-    FileStoreScan::RawPlan::GroupFiles files =
-        FileStoreScan::RawPlan::GroupByPartFiles(raw_plan->Files(FileKind::Add()));
+    FileStoreScan::RawPlan::GroupFiles files;
+    {
+        auto entries = raw_plan->Files(FileKind::Add());
+        // An empty result leaves no split on which to detect missing live rows.
+        if (bound && snapshot) {
+            const Status status =
+                read_binding_->Validate(*snapshot, entries, scan_->GetCoreOptions().GetBucket());
+            if (status.IsNotImplemented()) {
+                bound = false;
+            } else {
+                PAIMON_RETURN_NOT_OK(status);
+            }
+        }
+        files = FileStoreScan::RawPlan::GroupByPartFiles(std::move(entries));
+    }
     PAIMON_ASSIGN_OR_RAISE(
         std::vector<std::shared_ptr<Split>> data_splits,
         GenerateSplits(snapshot, scan_mode_ != ScanMode::ALL, split_generator_, std::move(files)));
+    if (bound && snapshot) {
+        return std::make_shared<PhysicalReadPlanImpl>(snapshot->Id(), data_splits, read_binding_);
+    }
     return std::make_shared<PlanImpl>(raw_plan->SnapshotId(), data_splits);
 }
 

@@ -40,6 +40,7 @@
 
 namespace paimon {
 class BinaryRow;
+struct PhysicalReadBinding;
 class FileStorePathFactory;
 class IndexFileMeta;
 class Snapshot;
@@ -56,6 +57,10 @@ class SnapshotReader {
           path_factory_(path_factory),
           split_generator_(std::move(split_generator)),
           index_file_handler_(std::move(index_file_handler)) {}
+
+    void SetPhysicalReadBinding(std::shared_ptr<const PhysicalReadBinding> binding) {
+        read_binding_ = std::move(binding);
+    }
 
     SnapshotReader* WithMode(const ScanMode& scan_mode) {
         scan_mode_ = scan_mode;
@@ -140,6 +145,7 @@ class SnapshotReader {
         const std::vector<std::shared_ptr<IndexFileMeta>>& index_file_metas) const;
 
  private:
+    std::shared_ptr<const PhysicalReadBinding> read_binding_;
     std::shared_ptr<FileStoreScan> scan_;
     std::shared_ptr<FileStorePathFactory> path_factory_;
     std::unique_ptr<SplitGenerator> split_generator_;
