@@ -44,8 +44,8 @@ case "$*" in
         count=$(cat "${count_file}" 2>/dev/null || echo 0)
         count=$((count + 1))
         echo "${count}" > "${count_file}"
-        if [[ "${count}" -eq 1 ]]; then
-            exit 28
+        if [[ "${count}" -le 2 ]]; then
+            exit 56
         fi
         printf '%s' "${ASSET_CONTENT:-abc}" > "${!#}" ;;
     *jindodata-binary.oss-cn-shanghai.aliyuncs.com/broken*)
@@ -85,24 +85,26 @@ bash "${script}" \
 grep -q "archive.apache.org/dist/paimon/paimon-mosaic-0.2.0/apache-paimon-mosaic-0.2.0-src.tgz" "${REQUEST_LOG}"
 ! grep -q "api.github.com" "${REQUEST_LOG}"
 
-# 3. Non-GitHub URLs retry transient failures and never invoke the GitHub Releases API.
+# 3. Non-GitHub URLs retry repeated connection resets (exit 56) and never invoke GitHub API.
 : > "${REQUEST_LOG}"
 export FLAKY_COUNT_FILE="${work}/flaky_count"
 bash "${script}" \
     "https://jindodata-binary.oss-cn-shanghai.aliyuncs.com/flaky.tar.gz" \
     "${work}/jindo.tar.gz" "${checksum}"
 [[ $(cat "${work}/jindo.tar.gz") == abc ]]
-[[ $(cat "${FLAKY_COUNT_FILE}") -eq 2 ]]
+[[ $(cat "${FLAKY_COUNT_FILE}") -eq 3 ]]
 ! grep -q "api.github.com" "${REQUEST_LOG}"
 
 : > "${REQUEST_LOG}"
+broken_stderr="${work}/broken.stderr"
 if bash "${script}" \
     "https://jindodata-binary.oss-cn-shanghai.aliyuncs.com/broken.tar.gz" \
-    "${work}/broken.tar.gz" "${checksum}"; then
+    "${work}/broken.tar.gz" "${checksum}" 2>"${broken_stderr}"; then
     echo "Permanent failure on non-GitHub URL should fail" >&2
     exit 1
 fi
 [[ ! -e "${work}/broken.tar.gz" ]]
+grep -q "jindodata-binary.oss-cn-shanghai.aliyuncs.com/broken.tar.gz" "${broken_stderr}"
 ! grep -q "api.github.com" "${REQUEST_LOG}"
 
 # 4. prepare_release_assets.sh filters host-specific archives and exports GITHUB_ENV.
