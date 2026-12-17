@@ -861,6 +861,38 @@ TEST_F(RestCatalogTest, TableFileSystemKeepsAnExplicitlySuppliedFileSystem) {
     ASSERT_NE(custom_fs, token_fs);
 }
 
+TEST_F(RestCatalogTest, SuppliedFileSystemIgnoresUnusedSchemeMapForReads) {
+    std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create();
+    ASSERT_NE(nullptr, dir);
+    std::shared_ptr<FileSystem> custom_fs = dir->GetFileSystem();
+    ASSERT_NE(nullptr, custom_fs);
+
+    MockCatalogState::TableData table_data;
+    table_data.schema_json =
+        R"({"fields": [{"id": 0, "name": "f0", "type": "INT NOT NULL"}],)"
+        R"( "partitionKeys": [], "primaryKeys": [],)"
+        R"( "options": {"file.format": "mock_format", "manifest.format": "avro"}})";
+    table_data.path = dir->Str();
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->databases["db1"]["t1"] = table_data;
+    }
+
+    const std::map<std::string, std::string> unused_conflicting_map = {{"oss", "oss"},
+                                                                       {"OSS", "jindo"}};
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Catalog> catalog,
+                         Catalog::Create(kWarehouse, options_, custom_fs, unused_conflicting_map));
+    for (const Identifier& id : {Identifier("db1", "t1"), Identifier("db1", "t1$ro")}) {
+        SCOPED_TRACE(id.ToString());
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Table> table, catalog->GetTable(id));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context,
+                             ReadContextBuilder(table->GetRootPath()).Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
+                             table->NewRead(std::move(read_context)));
+        ASSERT_NE(nullptr, read);
+    }
+}
+
 TEST_F(RestCatalogTest, TableFileSystemWithDataToken) {
     options_[CatalogOptions::DATA_TOKEN_ENABLED] = "true";
     SeedMinimalTable("db1", "t1");

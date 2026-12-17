@@ -36,6 +36,7 @@
 #include "alibabacloud/oss2/io/ByteWriter.h"
 #include "alibabacloud/oss2/transport/HttpTransport.h"
 #include "gtest/gtest.h"
+#include "paimon/fs/file_system_factory.h"
 #include "paimon/fs/oss/oss_file_system_factory.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -129,6 +130,18 @@ TEST(OssFileSystemFactoryTest, TestOptionValidation) {
     options[kOssEndpointOption] = "";
     options[kOssRegionOption] = "cn-hangzhou";
     ASSERT_OK(factory.Create("oss://bucket/key", options));
+}
+
+TEST(OssFileSystemFactoryTest, TestUppercaseSchemeFactoryResolution) {
+    OssFileSystemFactory factory;
+    std::map<std::string, std::string> options = {
+        {kOssAccessKeyIdOption, "access-key"},
+        {kOssAccessKeySecretOption, "secret-key"},
+        {kOssEndpointOption, "oss-cn-hangzhou.aliyuncs.com"},
+    };
+    ASSERT_OK(factory.Create("OSS://bucket/Dir/Key", options));
+    ASSERT_OK(factory.Create("OsS://bucket/Dir/Key", options));
+    ASSERT_OK(FileSystemFactory::Get("oss", "OSS://bucket/Dir/Key", options));
 }
 
 TEST(OssFileSystemFactoryTest, TestBucketOptionsOverrideGlobalOptions) {

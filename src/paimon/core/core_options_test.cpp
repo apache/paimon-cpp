@@ -549,7 +549,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(core_options.GetGlobalIndexThreadNum(), 4);
     ASSERT_OK_AND_ASSIGN(std::optional<std::string> global_index_path,
                          core_options.CreateGlobalIndexExternalPath());
-    ASSERT_EQ(global_index_path, "FILE:/tmp/global_index");
+    ASSERT_EQ(global_index_path, "file:/tmp/global_index");
     ASSERT_EQ("test-tag", core_options.GetScanTagName().value());
     ASSERT_EQ(StartupMode::FromSnapshotFull(), core_options.GetStartupMode());
     ASSERT_EQ(375809637, core_options.GetCompactionFileSize(/*has_primary_key=*/true));
@@ -943,9 +943,9 @@ TEST(CoreOptionsTest, TestCreateExternalPath) {
     ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap(options));
     ASSERT_OK_AND_ASSIGN(std::vector<std::string> external_paths,
                          core_options.CreateExternalPaths());
-    ASSERT_EQ("FILE:/tmp/index1", external_paths[0]);
-    ASSERT_EQ("FILE:/tmp/index2", external_paths[1]);
-    ASSERT_EQ("FILE:/tmp/index3", external_paths[2]);
+    ASSERT_EQ("file:/tmp/index1", external_paths[0]);
+    ASSERT_EQ("file:/tmp/index2", external_paths[1]);
+    ASSERT_EQ("file:/tmp/index3", external_paths[2]);
 }
 
 TEST(CoreOptionsTest, TestInvalidCreateExternalPath) {
@@ -985,7 +985,7 @@ TEST(CoreOptionsTest, TestCreateGlobalIndexExternalPaths) {
     ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap(options));
     ASSERT_OK_AND_ASSIGN(std::vector<std::string> external_paths,
                          core_options.CreateGlobalIndexExternalPaths());
-    ASSERT_EQ(std::vector<std::string>({"FILE:/tmp/index1"}), external_paths);
+    ASSERT_EQ(std::vector<std::string>({"file:/tmp/index1"}), external_paths);
 }
 
 TEST(CoreOptionsTest, GlobalIndexExternalPathsList) {
@@ -997,7 +997,7 @@ TEST(CoreOptionsTest, GlobalIndexExternalPathsList) {
                              CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, value}}));
         ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
                              options.CreateGlobalIndexExternalPaths());
-        ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a", "FILE:/b"}));
+        ASSERT_EQ(paths, std::vector<std::string>({"file:/a", "file:/b"}));
     }
     for (const std::string value :
          {"FILE:///a", " FILE:///a/ ", ",FILE:///a", "FILE:///a,", ",,FILE:///a,,"}) {
@@ -1005,7 +1005,7 @@ TEST(CoreOptionsTest, GlobalIndexExternalPathsList) {
                              CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATHS, value}}));
         ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
                              options.CreateGlobalIndexExternalPaths());
-        ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a"}));
+        ASSERT_EQ(paths, std::vector<std::string>({"file:/a"}));
     }
     for (const std::string value : {",", ",,", " ", "a", " ,FILE:///a", "FILE:///a, ",
                                     "FILE:///a,/b", "FILE:///a, ,FILE:///b"}) {
@@ -1024,11 +1024,11 @@ TEST(CoreOptionsTest, GlobalIndexExternalPathsList) {
 
 TEST(CoreOptionsTest, LegacyGlobalIndexExternalPath) {
     for (const auto& [value, expected] :
-         std::map<std::string, std::string>{{"FILE:///a", "FILE:/a"},
-                                            {" FILE:///a/ ", "FILE:/a"},
-                                            {"FILE:///index,archive", "FILE:/index,archive"},
-                                            {"FILE:///a,", "FILE:/a,"},
-                                            {"FILE:///a,,", "FILE:/a,,"}}) {
+         std::map<std::string, std::string>{{"FILE:///a", "file:/a"},
+                                            {" FILE:///a/ ", "file:/a"},
+                                            {"FILE:///index,archive", "file:/index,archive"},
+                                            {"FILE:///a,", "file:/a,"},
+                                            {"FILE:///a,,", "file:/a,,"}}) {
         ASSERT_OK_AND_ASSIGN(CoreOptions options,
                              CoreOptions::FromMap({{Options::GLOBAL_INDEX_EXTERNAL_PATH, value}}));
         ASSERT_OK_AND_ASSIGN(std::optional<std::string> path,
@@ -1056,7 +1056,7 @@ TEST(CoreOptionsTest, GlobalIndexExternalPathsPrecedence) {
         ASSERT_OK_AND_ASSIGN(CoreOptions options, CoreOptions::FromMap(raw_options));
         ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
                              options.CreateGlobalIndexExternalPaths());
-        ASSERT_EQ(paths, std::vector<std::string>({"FILE:/a", "FILE:/b"}));
+        ASSERT_EQ(paths, std::vector<std::string>({"file:/a", "file:/b"}));
         raw_options[Options::GLOBAL_INDEX_EXTERNAL_PATHS] = "";
         ASSERT_OK_AND_ASSIGN(options, CoreOptions::FromMap(raw_options));
         ASSERT_OK_AND_ASSIGN(paths, options.CreateGlobalIndexExternalPaths());

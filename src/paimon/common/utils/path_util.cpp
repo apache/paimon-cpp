@@ -140,7 +140,7 @@ Result<Path> PathUtil::ToPath(const std::string& path) noexcept {
     auto slash = path.find('/');
     if ((colon != std::string::npos) && (slash == std::string::npos || colon < slash)) {
         // has a scheme
-        scheme.append(path, 0, colon);
+        scheme = StringUtils::ToLowerCase(path.substr(0, colon));
         start = colon + 1;
     }
 

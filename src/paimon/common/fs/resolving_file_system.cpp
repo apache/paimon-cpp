@@ -22,21 +22,63 @@
 #include <shared_mutex>
 #include <utility>
 
+#include "fmt/format.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/fs/file_system_factory.h"
 
 namespace paimon {
 
-ResolvingFileSystem::ResolvingFileSystem(
+Result<std::map<std::string, std::string>> ResolvingFileSystem::NormalizeSchemeMap(
+    const std::map<std::string, std::string>& scheme_to_fs_identifier) {
+    std::map<std::string, std::string> normalized;
+    for (const auto& [scheme, identifier] : scheme_to_fs_identifier) {
+        std::string lower_scheme = StringUtils::ToLowerCase(scheme);
+        auto [iter, inserted] = normalized.emplace(std::move(lower_scheme), identifier);
+        if (!inserted && iter->second != identifier) {
+            return Status::Invalid(
+                fmt::format("conflicting file system identifiers '{}' and '{}' for scheme '{}'",
+                            iter->second, identifier, iter->first));
+        }
+    }
+    return normalized;
+}
+
+Result<std::map<std::string, std::string>> ResolvingFileSystem::MergeSchemeMaps(
+    const std::map<std::string, std::string>& base,
+    const std::map<std::string, std::string>& overrides) {
+    PAIMON_ASSIGN_OR_RAISE(auto merged, NormalizeSchemeMap(base));
+    PAIMON_ASSIGN_OR_RAISE(auto normalized_overrides, NormalizeSchemeMap(overrides));
+    // A layer that maps "file" without an explicit "" key also implicitly overrides plain
+    // (scheme-less) paths; drop any inherited "" entry so the override's "file" fallback wins.
+    if (normalized_overrides.find("file") != normalized_overrides.end() &&
+        normalized_overrides.find("") == normalized_overrides.end()) {
+        merged.erase("");
+    }
+    for (auto& [scheme, identifier] : normalized_overrides) {
+        merged[scheme] = std::move(identifier);
+    }
+    return merged;
+}
+
+Result<std::shared_ptr<ResolvingFileSystem>> ResolvingFileSystem::Create(
     const std::map<std::string, std::string>& scheme_to_fs_identifier,
+    const std::string& default_fs_identifier, const std::map<std::string, std::string>& options) {
+    PAIMON_ASSIGN_OR_RAISE(auto normalized_scheme_map, NormalizeSchemeMap(scheme_to_fs_identifier));
+    return std::shared_ptr<ResolvingFileSystem>(
+        new ResolvingFileSystem(std::move(normalized_scheme_map), default_fs_identifier, options));
+}
+
+ResolvingFileSystem::ResolvingFileSystem(
+    std::map<std::string, std::string> normalized_scheme_to_fs_identifier,
     const std::string& default_fs_identifier, const std::map<std::string, std::string>& options)
-    : scheme_to_fs_identifier_(scheme_to_fs_identifier),
+    : scheme_to_fs_identifier_(std::move(normalized_scheme_to_fs_identifier)),
       default_fs_identifier_(default_fs_identifier),
       options_(options) {
-    // local file's scheme may be 'file' or empty
+    // Local file's scheme may be 'file' or empty; preserve an explicit empty-scheme mapping.
     auto identifier_iter = scheme_to_fs_identifier_.find("file");
     if (identifier_iter != scheme_to_fs_identifier_.end()) {
-        scheme_to_fs_identifier_[""] = identifier_iter->second;
+        scheme_to_fs_identifier_.emplace("", identifier_iter->second);
     }
 }
 
