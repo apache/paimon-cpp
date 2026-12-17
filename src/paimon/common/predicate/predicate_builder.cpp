@@ -25,7 +25,6 @@
 #include "paimon/common/predicate/contains.h"
 #include "paimon/common/predicate/ends_with.h"
 #include "paimon/common/predicate/equal.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/common/predicate/greater_or_equal.h"
 #include "paimon/common/predicate/greater_than.h"
 #include "paimon/common/predicate/in.h"
@@ -40,6 +39,7 @@
 #include "paimon/common/predicate/or.h"
 #include "paimon/common/predicate/starts_with.h"
 #include "paimon/predicate/full_text_match.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/status.h"
 

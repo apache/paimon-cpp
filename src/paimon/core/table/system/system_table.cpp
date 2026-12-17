@@ -30,6 +30,7 @@
 #include "paimon/catalog/catalog.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/commit_context.h"
+#include "paimon/common/fs/resolving_file_system.h"
 #include "paimon/common/utils/options_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/string_utils.h"
@@ -239,10 +240,8 @@ Result<std::shared_ptr<FileStoreTable>> SystemTable::CreateDataTable(
     const std::shared_ptr<TableSchema>& table_schema,
     const std::map<std::string, std::string>& options,
     const std::map<std::string, std::string>& fs_scheme_map_overrides) const {
-    auto fs_scheme_map = fs_scheme_map_;
-    for (const auto& [scheme, identifier] : fs_scheme_map_overrides) {
-        fs_scheme_map[scheme] = identifier;
-    }
+    PAIMON_ASSIGN_OR_RAISE(auto fs_scheme_map, ResolvingFileSystem::MergeSchemeMaps(
+                                                   fs_scheme_map_, fs_scheme_map_overrides));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> merged_schema,
                            table_schema->MergeOptions(options));
     const std::string branch = BranchManager::NormalizeBranch(LoadBranch(merged_schema->Options()));

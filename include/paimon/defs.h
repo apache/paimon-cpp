@@ -525,6 +525,16 @@ struct PAIMON_EXPORT Options {
     /// When unset, payloads are packed. Java readers can read the aligned V1 and V2 containers.
     static const char FILE_INDEX_PAYLOAD_ALIGNMENT[];
 
+    /// "precise-file-index.limit-per-file" - C++ precise reads only. Optional maximum number of
+    /// exact matches returned per data file. Incompatible with VectorSearch and FullTextSearch.
+    /// Unset means no additional limit.
+    static const char PRECISE_FILE_INDEX_LIMIT_PER_FILE[];
+
+    /// "precise-file-index.window-size" - C++ precise reads only. Positive number of physical
+    /// rows per file-index query window. Requires "precise-file-index.limit-per-file" and defaults
+    /// to its value.
+    static const char PRECISE_FILE_INDEX_WINDOW_SIZE[];
+
     /// "data-file.external-paths" - The external paths where the data of this table will be
     /// written, multiple elements separated by commas.
     static const char DATA_FILE_EXTERNAL_PATHS[];

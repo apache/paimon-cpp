@@ -21,9 +21,9 @@
 #include <utility>
 
 #include "paimon/common/predicate/compound_predicate_impl.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/predicate/compound_predicate.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate_builder.h"
 

@@ -275,8 +275,9 @@ Result<std::shared_ptr<FileStoreTable>> FileStoreTable::CreateWithOptions(
     if (!file_system) {
         PAIMON_ASSIGN_OR_RAISE(std::string default_fs, OptionsUtils::GetValueFromMap<std::string>(
                                                            options, Options::FILE_SYSTEM, "local"));
-        file_system = std::make_shared<ResolvingFileSystem>(
-            fs_scheme_map, StringUtils::ToLowerCase(default_fs), options);
+        PAIMON_ASSIGN_OR_RAISE(file_system,
+                               ResolvingFileSystem::Create(
+                                   fs_scheme_map, StringUtils::ToLowerCase(default_fs), options));
     }
     std::shared_ptr<FileStoreTable> table;
     if (!schema->PrimaryKeys().empty()) {
@@ -702,10 +703,9 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
                 return table->NewRead(std::shared_ptr<ReadContext>(std::move(inner_context)), true);
             });
     }
-    auto fs_scheme_map = fs_scheme_map_;
-    for (const auto& [scheme, identifier] : read_context->GetFileSystemSchemeToIdentifierMap()) {
-        fs_scheme_map[scheme] = identifier;
-    }
+    const auto& read_scheme_map = read_context->GetFileSystemSchemeToIdentifierMap();
+    PAIMON_ASSIGN_OR_RAISE(auto fs_scheme_map,
+                           ResolvingFileSystem::MergeSchemeMaps(fs_scheme_map_, read_scheme_map));
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<InternalReadContext> internal_context,
         InternalReadContext::CreateForTable(read_context, loaded_schema, std::move(options),

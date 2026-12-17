@@ -42,6 +42,7 @@
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/predicate/vector_search.h"
+#include "paimon/realtime/realtime_context.h"
 #include "paimon/status.h"
 #include "paimon/testing/mock/mock_catalog.h"
 #include "paimon/testing/mock/mock_file_system.h"
@@ -158,6 +159,74 @@ TEST(InternalReadContext, TestPreciseScalarEvaluation) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
     ASSERT_TRUE(context->EnablePreciseFileIndexEvaluate());
     ASSERT_OK(InternalReadContext::Create(context, table_schema, table_schema->Options()));
+}
+
+TEST(InternalReadContext, PreciseWindowRequiresLimit) {
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema,
+        TableSchema::Create(0, arrow::schema({arrow::field("f0", arrow::int32())}), {}, {}, {}));
+    std::map<std::string, std::string> options = {{Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "8"}};
+    ReadContextBuilder builder("unused-table-path");
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+    ASSERT_OK(InternalReadContext::Create(context, table_schema, options));
+
+    builder.EnablePreciseFileIndexEvaluate(true);
+    ASSERT_OK_AND_ASSIGN(context, builder.Finish());
+    ASSERT_NOK_WITH_MSG(
+        InternalReadContext::Create(context, table_schema, options),
+        "precise-file-index.window-size requires precise-file-index.limit-per-file");
+}
+
+TEST(InternalReadContext, PreciseLimitRejectsRootTopK) {
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema,
+        TableSchema::Create(0,
+                            arrow::schema({arrow::field("text", arrow::utf8()),
+                                           arrow::field("vec", arrow::list(arrow::float32()))}),
+                            {}, {}, {}));
+    const std::string message =
+        "precise-file-index.limit-per-file cannot be combined with VectorSearch or FullTextSearch";
+    ReadContextBuilder builder("unused-table-path");
+    builder.EnablePreciseFileIndexEvaluate(true).SetFullTextSearch(
+        std::make_shared<FullTextSearch>("text", "apple", /*limit=*/2));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+    std::map<std::string, std::string> options = {
+        {Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "1"}};
+    ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options), message);
+    options[Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE] = "0";
+    ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options), message);
+
+    builder.EnablePreciseFileIndexEvaluate(true).SetVectorSearch(std::make_shared<VectorSearch>(
+        "vec", /*limit=*/2, std::vector<float>{1.0f}, nullptr, nullptr,
+        VectorSearch::DistanceType::EUCLIDEAN, std::map<std::string, std::string>{}));
+    ASSERT_OK_AND_ASSIGN(context, builder.Finish());
+    options[Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE] = "2";
+    ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, options), message);
+}
+
+TEST(InternalReadContext, PreciseLimitAndWindowRejectRealtimeReads) {
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema,
+        TableSchema::Create(0, arrow::schema({arrow::field("f0", arrow::int32())}), {}, {}, {}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeContext> realtime, RealtimeContext::Create());
+    ReadContextBuilder builder("unused-table-path");
+    builder.EnablePreciseFileIndexEvaluate(true).WithRealtimeContext(realtime);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+    ASSERT_OK(InternalReadContext::Create(context, table_schema, {}));
+    ASSERT_NOK_WITH_MSG(
+        InternalReadContext::Create(context, table_schema,
+                                    {{Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "0"}}),
+        "do not support real-time reads");
+    ASSERT_NOK_WITH_MSG(
+        InternalReadContext::Create(context, table_schema,
+                                    {{Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "8"}}),
+        "do not support real-time reads");
+
+    builder.EnablePreciseFileIndexEvaluate(false).WithRealtimeContext(realtime);
+    ASSERT_OK_AND_ASSIGN(context, builder.Finish());
+    ASSERT_OK(InternalReadContext::Create(context, table_schema,
+                                          {{Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE, "0"},
+                                           {Options::PRECISE_FILE_INDEX_WINDOW_SIZE, "8"}}));
 }
 
 TEST(InternalReadContext, TestPreciseEvaluationRequiresFileIndexRead) {

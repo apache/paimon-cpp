@@ -18,6 +18,7 @@
 
 #include "paimon/core/io/file_index_evaluator.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <optional>
@@ -32,7 +33,7 @@
 #include "fmt/ranges.h"
 #include "paimon/cache/cache.h"
 #include "paimon/common/index/index_reader_utils.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/io/data_file_meta.h"
@@ -43,12 +44,11 @@
 #include "paimon/io/byte_array_input_stream.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match.h"
-#include "paimon/predicate/full_text_search.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/function.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate.h"
 #include "paimon/predicate/predicate_utils.h"
-#include "paimon/predicate/vector_search.h"
 #include "paimon/status.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "paimon/utils/roaring_bitmap64.h"
@@ -181,7 +181,7 @@ Result<std::shared_ptr<FileIndexReader>> FileIndexEvaluator::GetSearchReader(
                     SearchTypeToString(search_type), field_name, file_meta_->file_name));
 }
 
-Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::EvaluateLeaf(
+Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::QueryLeaf(
     const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
     const RoaringBitmap32* candidates) {
     if (predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
@@ -194,12 +194,7 @@ Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::EvaluateLeaf(
         }
         auto match = full_text->GetFullTextMatch();
         if (candidates) {
-            match = std::make_shared<FullTextMatch>(*match);
-            RoaringBitmap64 eligible(*candidates);
-            if (match->include_row_ids) {
-                eligible &= *match->include_row_ids;
-            }
-            match->include_row_ids = std::move(eligible);
+            return IndexReaderUtils::VisitFullTextMatch(reader, match, *candidates, needs_scores);
         }
         return reader->VisitFullTextMatch(match, needs_scores);
     }
@@ -211,25 +206,93 @@ Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::EvaluateLeaf(
     return IndexReaderUtils::EvaluateScalar<RoaringBitmap32>(readers, predicate, candidates);
 }
 
+Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
+    const std::shared_ptr<LeafPredicate>& predicate, bool needs_scores,
+    const RoaringBitmap32* candidates, int32_t start, int32_t end) {
+    if (start < 0 || start >= end || end > file_meta_->row_count) {
+        return Status::Invalid(
+            fmt::format("Invalid file index window bounds [{}, {})", start, end));
+    }
+    bool full_text = predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH;
+    std::vector<std::shared_ptr<FileIndexReader>> readers;
+    if (full_text) {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<FileIndexReader> reader,
+            GetSearchReader(predicate->FieldName(), FileIndexReader::SearchType::FULL_TEXT_MATCH));
+        readers.push_back(std::move(reader));
+    } else {
+        PAIMON_ASSIGN_OR_RAISE(readers, GetReaders(predicate->FieldName()));
+    }
+    std::optional<FileIndexWindowResult> combined;
+    for (const auto& reader : readers) {
+        auto attempt = reader->EvaluateWindow(predicate, candidates, start, end, needs_scores);
+        if (!attempt.ok() && attempt.status().IsNotImplemented()) {
+            continue;
+        }
+        PAIMON_ASSIGN_OR_RAISE(FileIndexWindowResult current, std::move(attempt));
+        if (!current.result) {
+            return Status::Invalid("File index window returned a null result");
+        }
+        if (current.next_start &&
+            (*current.next_start < static_cast<uint64_t>(end) ||
+             *current.next_start >= static_cast<uint64_t>(file_meta_->row_count))) {
+            return Status::Invalid("File index window returned an invalid next_start");
+        }
+        std::optional<RoaringBitmap32> rows;
+        if (full_text) {
+            if (needs_scores && !std::dynamic_pointer_cast<ScoredFileIndexResult>(current.result)) {
+                return Status::Invalid("Full-text index did not return requested scores");
+            }
+            PAIMON_ASSIGN_OR_RAISE(rows, IndexResultUtils::GetRows(current.result));
+            if (!rows) {
+                return Status::Invalid("Full-text index did not return row positions");
+            }
+        } else {
+            PAIMON_ASSIGN_OR_RAISE(rows, IndexResultUtils::GetUnscoredRows(current.result));
+        }
+        if (rows) {
+            RoaringBitmap32 allowed;
+            allowed.AddRange(start, end);
+            if (candidates) {
+                allowed &= *candidates;
+            }
+            if (!RoaringBitmap32::AndNot(*rows, allowed).IsEmpty()) {
+                return Status::Invalid("File index window returned rows outside its candidates");
+            }
+        }
+        if (current.result->IsExact()) {
+            return current;
+        }
+        if (!combined) {
+            combined = std::move(current);
+        } else {
+            // Each reader can rule out a different prefix of the remaining rows.
+            PAIMON_ASSIGN_OR_RAISE(combined->result, combined->result->And(current.result));
+            if (!combined->next_start || !current.next_start) {
+                combined->next_start.reset();
+            } else {
+                combined->next_start = std::max(*combined->next_start, *current.next_start);
+            }
+        }
+    }
+    if (combined) {
+        return std::move(*combined);
+    }
+    return Status::NotImplemented(
+        fmt::format("No index reader supports windows for field {}", predicate->FieldName()));
+}
+
 Result<std::optional<double>> FileIndexEvaluator::EstimateSelectivity(
     const std::shared_ptr<LeafPredicate>& predicate) {
-    return IndexReaderUtils::EstimateSelectivity<FileIndexReader>(predicate, this);
-}
-
-Result<std::shared_ptr<ScoredFileIndexResult>> FileIndexEvaluator::SearchVector(
-    const std::shared_ptr<VectorSearch>& search) {
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<FileIndexReader> reader,
-        GetSearchReader(search->field_name, FileIndexReader::SearchType::VECTOR_SEARCH));
-    return reader->VisitVectorSearch(search);
-}
-
-Result<std::shared_ptr<ScoredFileIndexResult>> FileIndexEvaluator::SearchFullText(
-    const std::shared_ptr<FullTextSearch>& search) {
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<FileIndexReader> reader,
-        GetSearchReader(search->field_name, FileIndexReader::SearchType::FULL_TEXT_SEARCH));
-    return reader->VisitFullTextSearch(search);
+    if (predicate->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<FileIndexReader> reader,
+            GetSearchReader(predicate->FieldName(), FileIndexReader::SearchType::FULL_TEXT_MATCH));
+        return reader->EstimateSelectivity(predicate);
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<FileIndexReader>> readers,
+                           GetReaders(predicate->FieldName()));
+    return IndexReaderUtils::EstimateSelectivity(predicate, readers);
 }
 
 Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::Evaluate(
@@ -293,7 +356,7 @@ Result<std::shared_ptr<FileIndexResult>> FileIndexEvaluator::EvaluatePredicate(
         return EvaluateCompoundPredicate(compound, candidates);
     }
     if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
-        return EvaluateLeaf(leaf, /*needs_scores=*/false, candidates);
+        return QueryLeaf(leaf, /*needs_scores=*/false, candidates);
     }
     return Status::Invalid(fmt::format(
         "cannot cast predicate {} to CompoundPredicate or LeafPredicate", predicate->ToString()));
