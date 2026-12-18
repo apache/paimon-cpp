@@ -129,7 +129,8 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
                         const CoreOptions& options,
                         const std::shared_ptr<IndexPathFactory>& path_factory,
                         IndexMetaMap&& index_metas, CentroidGroups&& centroid_groups,
-                        LiveRowsLoader load_live_rows, const std::shared_ptr<Executor>& executor,
+                        LiveRowsLoader load_live_rows, std::optional<int64_t> snapshot_next_row_id,
+                        const std::shared_ptr<Executor>& executor,
                         const std::shared_ptr<MemoryPool>& pool);
 
     Result<std::shared_ptr<GlobalIndexEvaluator>> GetOrCreateIndexEvaluator();
@@ -137,6 +138,9 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
     Result<std::vector<std::shared_ptr<GlobalIndexReader>>> CreateReaders(
         const DataField& field, const std::optional<std::string>& index_type,
         const std::optional<RowRangeIndex>& row_range_index) const;
+
+    Result<GlobalIndexEvaluatorImpl::ArrayFieldReaders> CreateArrayFieldReaders(
+        int32_t field_id, int32_t child_field_id, bool include_uncovered_universe) const;
 
     std::vector<GlobalIndexIOMeta> ToGlobalIndexIOMetas(
         const std::vector<std::shared_ptr<IndexFileMeta>>& metas) const;
@@ -153,6 +157,7 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
     CentroidGroups centroid_groups_;
     /// Loads the rows live in the scanned snapshot; empty when deletion vectors are disabled.
     LiveRowsLoader load_live_rows_;
+    std::optional<int64_t> snapshot_next_row_id_;
     std::shared_ptr<Executor> executor_;
     std::shared_ptr<GlobalIndexEvaluator> evaluator_;
 };

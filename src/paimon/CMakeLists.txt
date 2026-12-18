@@ -89,6 +89,7 @@ set(PAIMON_COMMON_SRCS
     common/global_index/union_global_index_reader.cpp
     common/global_index/scored_global_index_result_utils.cpp
     common/global_index/offset_global_index_reader.cpp
+    common/global_index/multivalue/multi_value_index_file_meta.cpp
     common/global_index/bitmap_scored_global_index_result.cpp
     common/global_index/bitmap_global_index_result.cpp
     common/global_index/global_index_result.cpp
@@ -123,6 +124,7 @@ set(PAIMON_COMMON_SRCS
     common/options/memory_size.cpp
     common/options/time_duration.cpp
     common/predicate/and.cpp
+    common/predicate/array_leaf_function.cpp
     common/predicate/compound_predicate.cpp
     common/predicate/contains.cpp
     common/predicate/ends_with.cpp
@@ -719,6 +721,7 @@ if(PAIMON_BUILD_TESTS)
                     common/global_index/bitmap/bitmap_global_index_format_test.cpp
                     common/global_index/bitmap/bitmap_global_index_test.cpp
                     common/global_index/bitmap/lazy_filtered_bitmap_reader_test.cpp
+                    common/global_index/multivalue/multi_value_global_index_test.cpp
                     common/global_index/sorted_index_file_meta_test.cpp
                     common/global_index/btree/btree_file_footer_test.cpp
                     common/global_index/key_serializer_test.cpp

@@ -20,6 +20,7 @@
 #include "paimon/common/global_index/key_serializer.h"
 
 #include <cstdint>
+#include <numbers>
 #include <string>
 
 #include "gtest/gtest.h"
@@ -135,11 +136,11 @@ TEST_F(KeySerializerTest, SerializeAndDeserializeAllTypes) {
 
     // DOUBLE
     {
-        Literal literal(2.718281828);
+        Literal literal(std::numbers::e);
         ASSERT_OK_AND_ASSIGN(auto bytes, Serialize(literal, arrow::float64(), pool_.get()));
         auto slice = MemorySlice::Wrap(MemorySegment::Wrap(bytes));
         ASSERT_OK_AND_ASSIGN(auto result, Deserialize(slice, arrow::float64(), pool_.get()));
-        ASSERT_DOUBLE_EQ(result.GetValue<double>(), 2.718281828);
+        ASSERT_DOUBLE_EQ(result.GetValue<double>(), std::numbers::e);
     }
 
     // STRING
@@ -310,6 +311,33 @@ TEST_F(KeySerializerTest, CreateComparator) {
         ASSERT_OK_AND_ASSIGN(cmp_result, comparator(slice_b, slice_a));
         ASSERT_GT(cmp_result, 0);
         ASSERT_OK_AND_ASSIGN(cmp_result, comparator(slice_a, slice_c));
+        ASSERT_EQ(cmp_result, 0);
+    }
+
+    // BINARY comparator (unsigned byte order)
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<KeySerializer> serializer,
+                             KeySerializer::CreateBinary(pool_));
+        auto comparator = serializer->CreateComparator();
+        std::string low("\x00\x7f", 2);
+        std::string high("\x00\x80", 2);
+        Literal literal_low(FieldType::BINARY, low.data(), low.size());
+        Literal literal_high(FieldType::BINARY, high.data(), high.size());
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> bytes_low, serializer->Serialize(literal_low));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> bytes_high,
+                             serializer->Serialize(literal_high));
+        auto slice_low = MemorySlice::Wrap(MemorySegment::Wrap(bytes_low));
+        auto slice_high = MemorySlice::Wrap(MemorySegment::Wrap(bytes_high));
+
+        ASSERT_OK_AND_ASSIGN(Literal decoded_low, serializer->Deserialize(slice_low));
+        ASSERT_EQ(decoded_low.GetType(), FieldType::BINARY);
+        ASSERT_EQ(decoded_low.GetValue<std::string>(), low);
+
+        ASSERT_OK_AND_ASSIGN(int32_t cmp_result, comparator(slice_low, slice_high));
+        ASSERT_LT(cmp_result, 0);
+        ASSERT_OK_AND_ASSIGN(cmp_result, comparator(slice_high, slice_low));
+        ASSERT_GT(cmp_result, 0);
+        ASSERT_OK_AND_ASSIGN(cmp_result, comparator(slice_low, slice_low));
         ASSERT_EQ(cmp_result, 0);
     }
 }

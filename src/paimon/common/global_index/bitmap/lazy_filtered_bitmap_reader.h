@@ -42,6 +42,13 @@ class LazyFilteredBitmapReader : public SortedFileGlobalIndexReader {
         int64_t total_row_count, const std::shared_ptr<MemoryPool>& pool,
         const std::shared_ptr<Executor>& executor);
 
+    static Result<std::shared_ptr<LazyFilteredBitmapReader>> Create(
+        const std::shared_ptr<GlobalIndexFileReader>& file_reader,
+        const std::vector<GlobalIndexIOMeta>& files,
+        const std::shared_ptr<KeySerializer>& key_serializer, int64_t fallback_scan_max_size,
+        int64_t total_row_count, const std::shared_ptr<MemoryPool>& pool,
+        const std::shared_ptr<Executor>& executor);
+
     Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitVectorSearch(
         const std::shared_ptr<VectorSearch>& vector_search) override;
     Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitFullTextSearch(

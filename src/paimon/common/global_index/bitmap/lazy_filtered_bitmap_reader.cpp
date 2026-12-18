@@ -36,11 +36,26 @@ Result<std::shared_ptr<LazyFilteredBitmapReader>> LazyFilteredBitmapReader::Crea
             "Cannot create LazyFilteredBitmapReader without file reader, key type, and memory "
             "pool.");
     }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<KeySerializer> key_serializer,
+                           KeySerializer::Create(key_type, pool));
+    return Create(file_reader, files, key_serializer, fallback_scan_max_size, total_row_count, pool,
+                  executor);
+}
+
+Result<std::shared_ptr<LazyFilteredBitmapReader>> LazyFilteredBitmapReader::Create(
+    const std::shared_ptr<GlobalIndexFileReader>& file_reader,
+    const std::vector<GlobalIndexIOMeta>& files,
+    const std::shared_ptr<KeySerializer>& key_serializer, int64_t fallback_scan_max_size,
+    int64_t total_row_count, const std::shared_ptr<MemoryPool>& pool,
+    const std::shared_ptr<Executor>& executor) {
+    if (file_reader == nullptr || key_serializer == nullptr || pool == nullptr) {
+        return Status::Invalid(
+            "Cannot create LazyFilteredBitmapReader without file reader, key serializer, and "
+            "memory pool.");
+    }
     if (total_row_count < 0) {
         return Status::Invalid("Total row count must be non-negative.");
     }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<KeySerializer> key_serializer,
-                           KeySerializer::Create(key_type, pool));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<SortedFileMetaSelector> file_selector,
                            SortedFileMetaSelector::Create(files, key_serializer));
     return std::shared_ptr<LazyFilteredBitmapReader>(

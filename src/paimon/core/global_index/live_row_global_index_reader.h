@@ -96,6 +96,14 @@ class LiveRowGlobalIndexReader : public GlobalIndexReader {
     Result<std::shared_ptr<GlobalIndexResult>> VisitEndsWith(const Literal& suffix) override;
     Result<std::shared_ptr<GlobalIndexResult>> VisitContains(const Literal& literal) override;
     Result<std::shared_ptr<GlobalIndexResult>> VisitLike(const Literal& literal) override;
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContains(const Literal& literal) override;
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& literals) override;
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& literals) override;
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayField(
+        int32_t field_id, Function::Type function_type,
+        const std::vector<Literal>& literals) override;
 
     /// Searches only the live rows of the shard that pass the pre-filter, if given. The search is
     /// delegated unchanged when the whole shard is live.

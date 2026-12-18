@@ -31,6 +31,7 @@
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/global_index/global_index_reader.h"
 #include "paimon/predicate/compound_predicate.h"
+#include "paimon/utils/range.h"
 
 namespace paimon {
 class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
@@ -39,6 +40,21 @@ class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
     /// has no usable index.
     using IndexReadersCreator =
         std::function<Result<std::vector<std::shared_ptr<GlobalIndexReader>>>(int32_t)>;
+
+    /// Readers and coverage metadata for evaluating one child field of an ARRAY<ROW> column.
+    struct ArrayFieldReaders {
+        std::vector<std::shared_ptr<GlobalIndexReader>> readers;
+        /// Row ranges covered by `readers` for the requested child field.
+        std::vector<Range> covered_ranges;
+        /// Full row universe (e.g. `[0, next_row_id - 1]`). When non-empty and not fully covered
+        /// by `covered_ranges`, uncovered ranges are unioned into the leaf result and the field is
+        /// marked declined so callers post-filter uncovered rows.
+        std::vector<Range> universe_ranges;
+    };
+
+    /// Creates child-filtered readers for an ARRAY<ROW> child field lookup.
+    using ArrayFieldReadersCreator =
+        std::function<Result<ArrayFieldReaders>(int32_t /*field_id*/, int32_t /*child_field_id*/)>;
 
     /// The rows that the indexes matched for a predicate, aligned with Java
     /// `GlobalIndexEvaluator.Evaluation`.
@@ -54,8 +70,11 @@ class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
     };
 
     GlobalIndexEvaluatorImpl(const std::shared_ptr<TableSchema>& table_schema,
-                             IndexReadersCreator create_index_readers)
-        : table_schema_(table_schema), create_index_readers_(std::move(create_index_readers)) {}
+                             IndexReadersCreator create_index_readers,
+                             ArrayFieldReadersCreator create_array_field_readers = nullptr)
+        : table_schema_(table_schema),
+          create_index_readers_(std::move(create_index_readers)),
+          create_array_field_readers_(std::move(create_array_field_readers)) {}
 
     Result<std::shared_ptr<GlobalIndexResult>> Evaluate(
         const std::shared_ptr<Predicate>& predicate) override;
@@ -84,12 +103,18 @@ class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
 
     Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GetIndexReaders(int32_t field_id);
 
+    Result<ArrayFieldReaders> GetArrayFieldReaders(int32_t field_id, int32_t child_field_id);
+
  private:
     std::shared_ptr<TableSchema> table_schema_;
     // create_index_readers_(field_id)
     IndexReadersCreator create_index_readers_;
+    // optional create_array_field_readers_(field_id, child_field_id)
+    ArrayFieldReadersCreator create_array_field_readers_;
     // [field_id, vector<reader>]
     std::map<int32_t, std::vector<std::shared_ptr<GlobalIndexReader>>> index_readers_cache_;
+    // [(field_id, child_field_id), ArrayFieldReaders]
+    std::map<std::pair<int32_t, int32_t>, ArrayFieldReaders> array_field_readers_cache_;
 };
 
 }  // namespace paimon
