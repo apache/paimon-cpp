@@ -503,7 +503,8 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
         OptionsUtils::GetValueFromMap<uint32_t>(options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
                                                 DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
     PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression expr,
-                           PredicateConverter::Convert(predicate, predicate_node_count_limit));
+                           PredicateConverter::Convert(predicate, predicate_node_count_limit,
+                                                       file_schema.get(), arrow_pool_.get()));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr, expr.Bind(*file_schema));
 
     // prepare file source

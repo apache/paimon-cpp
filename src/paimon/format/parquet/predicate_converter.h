@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "arrow/compute/expression.h"
+#include "arrow/type_fwd.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate.h"
@@ -46,30 +47,34 @@ class PredicateConverter {
     PredicateConverter() = delete;
     ~PredicateConverter() = delete;
 
-    // convert paimon predicate to arrow expression, if total node count of predicate exceed
-    // predicate_node_count_limit, will return AlwaysTrue
+    // Skip row group pushdown if the Paimon predicate tree exceeds the node limit.
     static Result<arrow::compute::Expression> Convert(const std::shared_ptr<Predicate>& predicate,
-                                                      uint32_t predicate_node_count_limit);
+                                                      uint32_t predicate_node_count_limit,
+                                                      const arrow::Schema* file_schema,
+                                                      arrow::MemoryPool* pool);
 
     static arrow::compute::Expression AlwaysTrue();
 
  private:
     static Result<arrow::compute::Expression> InnerConvert(
-        const std::shared_ptr<Predicate>& predicate);
-
-    static void CollectNodeCount(const std::shared_ptr<Predicate>& predicate, uint32_t* node_count);
+        const std::shared_ptr<Predicate>& predicate, const arrow::Schema* file_schema,
+        arrow::MemoryPool* pool);
 
     static Result<arrow::compute::Expression> ConvertCompound(
-        const std::shared_ptr<CompoundPredicate>& compound_predicate);
+        const std::shared_ptr<CompoundPredicate>& compound_predicate,
+        const arrow::Schema* file_schema, arrow::MemoryPool* pool);
 
     static Status CheckLiteralNotEmpty(const std::vector<Literal>& literals,
                                        const Function& function, const std::string& field_name);
 
     static Result<arrow::compute::Expression> ConvertLeaf(
-        const std::shared_ptr<LeafPredicate>& leaf_predicate);
+        const std::shared_ptr<LeafPredicate>& leaf_predicate, const arrow::Schema* file_schema,
+        arrow::MemoryPool* pool);
 
-    static Result<arrow::compute::Expression> ConvertFloatingPointLeaf(
-        const std::shared_ptr<LeafPredicate>& leaf_predicate);
+    static Result<arrow::compute::Expression> ConvertInPredicate(const LeafPredicate& predicate,
+                                                                 bool negate,
+                                                                 const arrow::Schema* file_schema,
+                                                                 arrow::MemoryPool* pool);
 
     static Result<arrow::compute::Expression> ConvertToArrowLiteral(const Literal& literal);
 };
