@@ -15,10 +15,13 @@
   "primaryKeys" : [ "id" ],
   "options" : {
     "bucket" : "-1",
-    "owner" : "root",
+    "owner" : "paimon",
+    "compaction.size-ratio" : "0",
+    "dynamic-bucket.target-row-num" : "3",
+    "target-file-size" : "1 kb",
     "file.format" : "parquet",
-    "dynamic-bucket.target-row-num" : "2",
+    "dynamic-bucket.assigner-parallelism" : "1",
     "deletion-vectors.enabled" : "true"
   },
-  "timeMillis" : 1792572933936
+  "timeMillis" : 1797571583493
 }

@@ -3127,29 +3127,46 @@ TEST_P(ScanAndReadInteTest, TestScanAndReadWithDisableIndex) {
     ASSERT_TRUE(expected->Equals(read_result)) << read_result->ToString();
 }
 
-TEST(ScanAndReadDynamicBucketInteTest, TestBatchReadPkDynamicBucketWithDeletionVectors) {
-    // Written by Java Paimon. Keys spread over several dynamic buckets, each with its own
-    // deletion vector index, so deletion vectors must be looked up per (partition, bucket).
-    const std::string table_path =
-        GetDataDir() + "/parquet/pk_dynamic_bucket_dv.db/pk_dynamic_bucket_dv/";
-    const std::shared_ptr<arrow::DataType> result_type =
-        arrow::struct_({arrow::field("_VALUE_KIND", arrow::int8()),
-                        arrow::field("id", arrow::int32()), arrow::field("v", arrow::utf8())});
-    const std::vector<std::pair<std::string, std::string>> cases = {
-        {"2", R"([[0, 1, "a"], [0, 2, "b"], [0, 3, "x"], [0, 4, "y"], [0, 5, "z"]])"},
-        {"4", R"([[0, 1, "c"], [0, 2, "b"], [0, 3, "x"], [0, 4, "w"], [0, 5, "z"]])"},
-        {"6", R"([[0, 1, "c"], [0, 3, "x"], [0, 4, "w"]])"},
-    };
-    for (const auto& [snapshot_id, expected_json] : cases) {
-        SCOPED_TRACE("snapshot " + snapshot_id);
+class ScanAndReadDynamicBucketInteTest : public ::testing::TestWithParam<bool> {
+ protected:
+    bool WithDv() const {
+        return GetParam();
+    }
+
+    void CheckSnapshot(const std::string& table, int64_t write_number,
+                       const std::string& expected_json, size_t expected_dv_buckets = 0,
+                       const std::string& partition = "") {
+        // Each write to a DV table produces an APPEND snapshot followed by a COMPACT snapshot.
+        const int64_t snapshot_id = WithDv() ? 2 * write_number : write_number;
+        SCOPED_TRACE(fmt::format("{} snapshot {} partition {}", table, snapshot_id, partition));
+        const std::string table_path = GetDataDir() + fmt::format("parquet/{0}.db/{0}", table);
         ScanContextBuilder scan_context_builder(table_path);
-        scan_context_builder.AddOption(Options::SCAN_SNAPSHOT_ID, snapshot_id);
+        scan_context_builder.AddOption(Options::SCAN_SNAPSHOT_ID, std::to_string(snapshot_id));
+        if (!partition.empty()) {
+            scan_context_builder.SetPartitionFilter({{{"pt", partition}}});
+        }
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
                              scan_context_builder.Finish());
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> table_scan,
                              TableScan::Create(std::move(scan_context)));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, table_scan->CreatePlan());
-        ASSERT_GT(plan->Splits().size(), 1);
+        ASSERT_EQ(plan->SnapshotId(), snapshot_id);
+        ASSERT_FALSE(plan->Splits().empty());
+
+        if (WithDv()) {
+            std::set<int32_t> dv_buckets;
+            for (const auto& split : plan->Splits()) {
+                auto data_split = std::dynamic_pointer_cast<DataSplitImpl>(split);
+                ASSERT_NE(nullptr, data_split);
+                for (const auto& deletion : data_split->DeletionFiles()) {
+                    if (deletion) {
+                        ASSERT_EQ(deletion->cardinality, write_number - 1);
+                        dv_buckets.insert(data_split->Bucket());
+                    }
+                }
+            }
+            ASSERT_EQ(dv_buckets.size(), expected_dv_buckets);
+        }
 
         ReadContextBuilder read_context_builder(table_path);
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context,
@@ -3160,13 +3177,47 @@ TEST(ScanAndReadDynamicBucketInteTest, TestBatchReadPkDynamicBucketWithDeletionV
                              table_read->CreateReader(plan->Splits()));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
                              ReadResultCollector::CollectResult(std::move(batch_reader)));
-        const std::shared_ptr<arrow::Schema> sort_schema = arrow::schema(result_type->fields());
-        ASSERT_OK_AND_ASSIGN(actual, ReadResultCollector::SortArray(actual, sort_schema));
-        const std::shared_ptr<arrow::ChunkedArray> expected = std::make_shared<arrow::ChunkedArray>(
-            arrow::ipc::internal::json::ArrayFromJSON(result_type, expected_json).ValueOrDie());
+        ASSERT_OK_AND_ASSIGN(actual,
+                             ReadResultCollector::SortArray(actual, arrow::schema(fields_)));
+        const auto expected = std::make_shared<arrow::ChunkedArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields_), expected_json)
+                .ValueOrDie());
         ASSERT_TRUE(expected->Equals(actual)) << actual->ToString();
     }
+
+    arrow::FieldVector fields_ = {arrow::field("_VALUE_KIND", arrow::int8()),
+                                  arrow::field("id", arrow::int32()),
+                                  arrow::field("v", arrow::utf8())};
+};
+
+TEST_P(ScanAndReadDynamicBucketInteTest, HashDynamic) {
+    const std::string table = WithDv() ? "pk_dynamic_bucket_dv" : "pk_dynamic_bucket_mor";
+    CheckSnapshot(table, 1,
+                  R"([[0,1,"a"], [0,2,"b"], [0,3,"c"], [0,4,"d"], [0,5,"e"], [0,6,"f"]])");
+    CheckSnapshot(table, 2,
+                  R"([[0,1,"updated-1"], [0,2,"b"], [0,3,"c"], [0,4,"updated-4"],
+                      [0,5,"e"], [0,6,"f"]])",
+                  /*expected_dv_buckets=*/2);
+    CheckSnapshot(table, 3, R"([[0,1,"updated-1"], [0,3,"c"], [0,4,"updated-4"], [0,6,"f"]])",
+                  /*expected_dv_buckets=*/2);
 }
+
+TEST_P(ScanAndReadDynamicBucketInteTest, CrossPartitionUpdate) {
+    const std::string table = WithDv() ? "pk_cross_partition_dv" : "pk_cross_partition_mor";
+    fields_.push_back(arrow::field("pt", arrow::int32()));
+    CheckSnapshot(table, 1, R"([[0,1,"a",10], [0,2,"b",10], [0,3,"c",20]])");
+    // Moving id 1 must remove its old version even when scanning only the old partition.
+    CheckSnapshot(table, 2, R"([[0,1,"x",20], [0,2,"b",10], [0,3,"c",20]])",
+                  /*expected_dv_buckets=*/1);
+    CheckSnapshot(table, 2, R"([[0,2,"b",10]])", /*expected_dv_buckets=*/1, "10");
+    CheckSnapshot(table, 2, R"([[0,1,"x",20], [0,3,"c",20]])", /*expected_dv_buckets=*/0, "20");
+    CheckSnapshot(table, 3, R"([[0,1,"x",20], [0,3,"c",20]])", /*expected_dv_buckets=*/1);
+}
+
+INSTANTIATE_TEST_SUITE_P(DynamicBucket, ScanAndReadDynamicBucketInteTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "WithDeletionVectors" : "MergeOnRead";
+                         });
 
 TEST(ScanAndReadFileIndexInteTest, TestPkDvEmbeddedBitmapFiltersScanAndRead) {
     std::unique_ptr<UniqueTestDirectory> dir = UniqueTestDirectory::Create("local");

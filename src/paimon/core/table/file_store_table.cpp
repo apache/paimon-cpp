@@ -565,8 +565,7 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
     PAIMON_RETURN_NOT_OK(
         ValidateRealtimeScan(*table_schema, core_options, *context, read_optimized));
     if (core_options.GetBucket() == -1) {
-        // Batch planning of dynamic bucket primary key tables only depends on the buckets
-        // recorded in the manifest, and deletion vectors are looked up per (partition, bucket).
+        // Batch scans use the actual buckets recorded in the manifest.
         if (!table_schema->PrimaryKeys().empty() && context->IsStreamingMode()) {
             return Status::NotImplemented(
                 fmt::format("do not support pk table bucket={} in streaming scan process",

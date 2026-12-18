@@ -1,0 +1,26 @@
+Generated with Spark 3.5.9 (Scala 2.12) and Paimon 2.2-SNAPSHOT built from
+apache/paimon commit 44f448b7ff, with spark.sql.shuffle.partitions=1.
+
+CREATE TABLE pk_cross_partition_dv (id INT, v STRING, pt INT)
+PARTITIONED BY (pt)
+TBLPROPERTIES (
+    'primary-key' = 'id',
+    'bucket' = '-1',
+    'dynamic-bucket.assigner-parallelism' = '1',
+    'dynamic-bucket.target-row-num' = '3',
+    'file.format' = 'parquet',
+    'deletion-vectors.enabled' = 'true',
+    'target-file-size' = '1 kb',
+    'compaction.size-ratio' = '0'
+);
+
+INSERT INTO pk_cross_partition_dv VALUES
+    (1, 'a', 10), (2, 'b', 10), (3, 'c', 20);
+INSERT INTO pk_cross_partition_dv VALUES (1, 'x', 20);
+DELETE FROM pk_cross_partition_dv WHERE id IN (2);
+
+The primary key excludes pt (KEY_DYNAMIC). Id 1 moves from pt=10 to pt=20.
+Both partitions use bucket 0.
+The file size and compaction ratio keep the old data files in the plan.
+Read snapshots 2, 4 and 6 after lookup compaction. Snapshots 4 and 6 have
+a deletion vector in pt=10 with one and two deleted rows respectively.
