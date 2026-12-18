@@ -59,11 +59,11 @@ extern "C" {
 vx_session* vx_paimon_read_session_new();
 
 /// Fill `length` bytes starting at `offset` into `dst`. Returns 0 on success and non-zero on
-/// failure. On failure, error_message may borrow text until the next read on the calling thread.
+/// failure; a partial read must be reported as a failure. Only the status code crosses the
+/// boundary, so the callback is expected to keep its error detail on `ctx`.
 ///
 /// Must be thread-safe: Vortex issues concurrent positional reads for the same context.
-using vx_read_at_fn = int32_t (*)(void* ctx, uint64_t offset, uint8_t* dst, size_t length,
-                                  vx_view* error_message);
+using vx_read_at_fn = int32_t (*)(void* ctx, uint64_t offset, uint8_t* dst, size_t length);
 
 /// Release `ctx`. Called exactly once, when the owning data source is freed (including when it
 /// fails to open).
@@ -81,11 +81,11 @@ struct vx_input_callbacks {
 
 /// Create a callback data source with explicit I/O coalescing. `size` is the total file length
 /// in bytes. `max_size` must be in [1, INT64_MAX] and `max_gap` must not exceed it. Returns null
-/// and sets `err` on failure. Optional `footer_bytes` receives the estimated footer size.
-/// The callback context is released exactly once, even on error.
-const vx_data_source* vx_data_source_new_callback_with_coalesce(
-    const vx_session* session, vx_input_callbacks callbacks, uint64_t size, uint64_t max_gap,
-    uint64_t max_size, size_t* footer_bytes, vx_error** err);
+/// and sets `err` on failure. The callback context is released exactly once, even on error.
+const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session* session,
+                                                                vx_input_callbacks callbacks,
+                                                                uint64_t size, uint64_t max_gap,
+                                                                uint64_t max_size, vx_error** err);
 
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
 /// materializing string/binary data. `batch_size` must be positive. Consumes `partition` on both

@@ -23,7 +23,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "paimon/cache/cache.h"
@@ -56,7 +55,7 @@ class ParquetInputStream : public ArrowInputStreamAdapter {
     ParquetInputStream(const std::shared_ptr<paimon::InputStream>& input, int64_t file_size,
                        const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
                        const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<Cache>& cache,
-                       const std::optional<std::string>& file_uri)
+                       const std::string& file_uri)
         : ArrowInputStreamAdapter(input, file_size, arrow_pool),
           pool_(pool),
           cache_(cache),
@@ -79,7 +78,7 @@ class ParquetInputStream : public ArrowInputStreamAdapter {
     using ArrowInputStreamAdapter::ReadAt;
 
     arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
-        if (!cache_ || !file_uri_.has_value() || nbytes <= 0 ||
+        if (!cache_ || file_uri_.empty() || nbytes <= 0 ||
             nbytes > std::numeric_limits<int32_t>::max()) {
             return ArrowInputStreamAdapter::ReadAt(position, nbytes, out);
         }
@@ -92,7 +91,7 @@ class ParquetInputStream : public ArrowInputStreamAdapter {
             nbytes > range->second - (position - range->first)) {
             return ArrowInputStreamAdapter::ReadAt(position, nbytes, out);
         }
-        auto key = CacheKey::ForKind(*file_uri_, position, static_cast<int32_t>(nbytes),
+        auto key = CacheKey::ForKind(file_uri_, position, static_cast<int32_t>(nbytes),
                                      CacheKind::DATA_FILE_FOOTER);
         auto value = cache_->Get(
             key,
@@ -122,7 +121,7 @@ class ParquetInputStream : public ArrowInputStreamAdapter {
  private:
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<Cache> cache_;
-    std::optional<std::string> file_uri_;
+    std::string file_uri_;
     std::map<int64_t, int64_t> index_ranges_;
 };
 

@@ -26,9 +26,7 @@
 #include "paimon/predicate/predicate.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
-
 namespace paimon {
-
 /// The batch reader for a single file supports returning the line number of the last batch read for
 /// deletion vector judgment.
 class PAIMON_EXPORT FileBatchReader : public BatchReader {

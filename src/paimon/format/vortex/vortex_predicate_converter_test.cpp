@@ -166,7 +166,7 @@ void AssertNativeRows(
     VxDataSourcePtr source(vx_data_source_new_callback_with_coalesce(
         session.get(), VortexInputContext::MakeCallbacks(input_context),
         static_cast<uint64_t>(length), kDefaultVortexReadIoCoalesceMaxGap,
-        kDefaultVortexReadIoCoalesceMaxSize, /*footer_bytes=*/nullptr, &error));
+        kDefaultVortexReadIoCoalesceMaxSize, &error));
     ASSERT_OK(VortexFfiError("open Vortex callback data source", error));
     ASSERT_NE(source, nullptr);
     ASSERT_OK_AND_ASSIGN(VxExpressionPtr filter,

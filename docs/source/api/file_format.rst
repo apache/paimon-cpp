@@ -44,10 +44,6 @@ Interface
    :members:
    :undoc-members:
 
-.. doxygenclass:: paimon::CachedReaderBuilder
-   :members:
-   :undoc-members:
-
 .. doxygenclass:: paimon::FileFormatFactory
    :members:
    :undoc-members:

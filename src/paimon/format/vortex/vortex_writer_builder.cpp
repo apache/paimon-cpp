@@ -56,7 +56,7 @@ Result<std::unique_ptr<FormatWriter>> VortexWriterBuilder::Build(
         // Only the last dot separates the option from the top-level field name.
         const auto separator = field_option.rfind('.');
         if (separator == std::string::npos || separator == 0) {
-            return Status::Invalid("Missing column name for ", key);
+            return Status::Invalid("Missing column name or option suffix for ", key);
         }
         const auto indices = schema_->GetAllFieldIndices(field_option.substr(0, separator));
         if (indices.empty()) {

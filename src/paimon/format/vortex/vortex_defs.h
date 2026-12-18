@@ -39,26 +39,43 @@ inline constexpr bool kDefaultVortexReadRowFilterEnabled = true;
 inline constexpr char kVortexWorkerThreads[] = "vortex.worker-threads";
 inline constexpr uint32_t kDefaultVortexWorkerThreads = 4;
 
-/// Column options use vortex.write.column.<field>.<option>. Field names may contain dots.
+/// @name Vortex column write options
+/// Each key requires kVortexColumnPrefix followed by the exact top-level field name,
+/// a dot, and one of the suffixes below. Field names may contain dots, so only the
+/// last dot separates the suffix.
+///
+/// Examples
+/// - `vortex.write.column.message.body.compression=zstd`
+/// - `vortex.write.column.id.row-block-size=4096`
+/// - `vortex.write.column.id.zone-statistics-enabled=false`
+/// - `vortex.write.column.id.file-statistics-enabled=false`
+/// - `vortex.write.column.message.body.data-block-target-bytes=64 kb`
+///
+/// @{
+
+/// Prefix for options scoped to a single top-level field.
 inline constexpr char kVortexColumnPrefix[] = "vortex.write.column.";
 
 /// Selects the column's compression codec: zstd or none.
 /// Omit the option to let Vortex choose encodings adaptively.
 inline constexpr char kVortexColumnCompression[] = "compression";
 
-/// Sets the number of rows per block for repartitioning this column and computing zone statistics.
+/// Rows per block for repartitioning and computing zone statistics. Defaults to 8192.
 inline constexpr char kVortexColumnRowBlockSize[] = "row-block-size";
-inline constexpr uint32_t kDefaultVortexRowBlockSize = 8192;
 
-/// Set to false to omit this column's per-block statistics used for predicate pruning.
+/// Compute per-block statistics for predicate pruning. Defaults to true.
 inline constexpr char kVortexColumnZoneStatisticsEnabled[] = "zone-statistics-enabled";
 
-/// Set to false to skip computing this column's file-level statistics for the footer.
+/// Compute file-level statistics for this column in the footer. Defaults to true.
 inline constexpr char kVortexColumnFileStatisticsEnabled[] = "file-statistics-enabled";
 
-/// Sets the target uncompressed size when coalescing this column's data into blocks.
+/// Target uncompressed block size for this column. Defaults to 1 MiB.
 /// Accepts bytes or a memory size such as "64 kb". Compressed segments can differ in size.
 inline constexpr char kVortexColumnDataBlockTargetBytes[] = "data-block-target-bytes";
+/// @}
+
+// Column write defaults.
+inline constexpr uint32_t kDefaultVortexRowBlockSize = 8192;
 inline constexpr uint64_t kDefaultVortexDataBlockTargetBytes = 1024 * 1024;
 
 /// Compression level for zstd columns when file.compression.zstd-level is omitted.
@@ -85,7 +102,7 @@ struct VortexWriteOptions {
     std::vector<VortexColumnWriteOptions> columns;
 };
 
-/// Predicate settings for an individual reader sharing a file source.
+/// Predicate pushdown and row filtering settings.
 struct VortexPredicateOptions {
     /// Maximum number of input literals, including duplicates; zero disables membership pushdown.
     uint32_t max_in_values = kDefaultVortexReadInPushdownMaxValues;

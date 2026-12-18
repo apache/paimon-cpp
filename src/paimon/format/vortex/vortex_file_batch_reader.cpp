@@ -139,8 +139,35 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
     return previous_first_row_ + batch_row_id;
 }
 
-Result<std::shared_ptr<VortexFileSource>> VortexFileSource::Open(
-    const std::shared_ptr<InputStream>& input, const VortexIoCoalesceOptions& coalesce_options) {
+VortexFileBatchReader::VortexFileBatchReader(
+    const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
+    std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
+    VxDataSourcePtr data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
+    uint64_t total_rows, const VortexPredicateOptions& predicate_options,
+    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
+    : input_(input),
+      batch_size_(batch_size),
+      prefetch_workers_(prefetch_workers),
+      input_context_(std::move(input_context)),
+      session_(std::move(session)),
+      data_source_(std::move(data_source)),
+      scan_(std::move(scan)),
+      file_schema_(file_schema),
+      total_rows_(total_rows),
+      pool_(pool),
+      arrow_pool_(arrow_pool),
+      predicate_options_(predicate_options),
+      metrics_(std::make_shared<MetricsImpl>()) {}
+
+Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
+    const std::shared_ptr<InputStream>& input, int32_t batch_size,
+    const VortexPredicateOptions& predicate_options,
+    const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
+    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    if (input == nullptr || pool == nullptr || arrow_pool == nullptr || batch_size <= 0) {
+        return Status::Invalid(
+            "Vortex reader requires non-null input and memory pools, and positive batch size");
+    }
     PAIMON_ASSIGN_OR_RAISE(int64_t signed_length, input->Length());
     PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(signed_length, "Vortex input length"));
     auto length = static_cast<uint64_t>(signed_length);
@@ -148,11 +175,11 @@ Result<std::shared_ptr<VortexFileSource>> VortexFileSource::Open(
 
     VxSessionPtr session(vx_paimon_read_session_new());
     vx_error* error = nullptr;
-    size_t footer_bytes = 0;
     VxDataSourcePtr data_source(vx_data_source_new_callback_with_coalesce(
         session.get(), VortexInputContext::MakeCallbacks(input_context), length,
-        coalesce_options.max_gap, coalesce_options.max_size, &footer_bytes, &error));
-    PAIMON_RETURN_NOT_OK(VortexFfiError("open Vortex callback data source", error));
+        coalesce_options.max_gap, coalesce_options.max_size, &error));
+    PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback data source", error,
+                                             input_context->GetCallbackStatus()));
 
     // The data source dtype is available without consuming a scan.
     VxDtypePtr dtype(vx_data_source_dtype(data_source.get()));
@@ -168,31 +195,15 @@ Result<std::shared_ptr<VortexFileSource>> VortexFileSource::Open(
     if (row_count.type == VX_ESTIMATE_UNKNOWN) {
         return Status::Invalid("Vortex data source did not report a row count");
     }
-    const int64_t weight = sizeof(VortexFileSource) +
-                           std::min<uint64_t>(footer_bytes, std::numeric_limits<int64_t>::max() -
-                                                                sizeof(VortexFileSource));
-    auto source = std::make_shared<VortexFileSource>(weight);
-    source->session = std::move(session);
-    source->data_source = std::move(data_source);
-    source->schema = std::move(file_schema);
-    source->total_rows = row_count.estimate;
-    return source;
-}
+    const uint64_t total_rows = row_count.estimate;
 
-VortexFileBatchReader::VortexFileBatchReader(const std::shared_ptr<VortexFileSource>& source,
-                                             int32_t batch_size, uint32_t prefetch_workers,
-                                             const VortexPredicateOptions& predicate_options,
-                                             const std::shared_ptr<MemoryPool>& pool,
-                                             const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
-    : source_(source),
-      batch_size_(batch_size),
-      prefetch_workers_(prefetch_workers),
-      file_schema_(source_->schema),
-      total_rows_(source_->total_rows),
-      pool_(pool),
-      arrow_pool_(arrow_pool),
-      predicate_options_(predicate_options),
-      metrics_(std::make_shared<MetricsImpl>()) {}
+    // The scan is created lazily on first read (and re-created by SetReadSchema), since a Vortex
+    // scan may be consumed only once.
+    return std::unique_ptr<VortexFileBatchReader>(
+        new VortexFileBatchReader(input, batch_size, prefetch_workers, std::move(input_context),
+                                  std::move(session), std::move(data_source), VxScanPtr(),
+                                  file_schema, total_rows, predicate_options, pool, arrow_pool));
+}
 
 VortexFileBatchReader::~VortexFileBatchReader() {
     CloseInternal();
@@ -232,8 +243,7 @@ Status VortexFileBatchReader::CreateScan() {
         projection = row_position_.AppendRowIndex(*file_schema_, projection.get());
     }
     options.projection = projection.get();
-    VxScanPtr scan(
-        vx_data_source_scan(source_->data_source.get(), &options, /*estimate=*/nullptr, &error));
+    VxScanPtr scan(vx_data_source_scan(data_source_.get(), &options, /*estimate=*/nullptr, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("create Vortex scan", error));
     // Vortex owns the deserialized bitmap once the scan has been created.
     selection_bytes_.reset();
@@ -250,13 +260,14 @@ Result<bool> VortexFileBatchReader::OpenNextPartitionStream() {
     }
     vx_error* error = nullptr;
     VxPartitionPtr partition(vx_scan_next_partition(scan_.get(), &error));
-    PAIMON_RETURN_NOT_OK(VortexFfiError("advance Vortex scan partition", error));
+    PAIMON_RETURN_NOT_OK(VortexCallbackError("advance Vortex scan partition", error,
+                                             input_context_->GetCallbackStatus()));
     if (partition == nullptr) {
         return false;  // Scan exhausted.
     }
     // Arrow stream export consumes the partition (even on error), so release ownership here.
     ::ArrowArrayStream stream{};
-    if (vx_paimon_partition_scan_arrow(source_->session.get(), partition.release(),
+    if (vx_paimon_partition_scan_arrow(session_.get(), partition.release(),
                                        static_cast<size_t>(batch_size_), prefetch_workers_, &stream,
                                        &error) != 0) {
         return VortexFfiError("scan Vortex partition to Arrow", error);
@@ -276,8 +287,14 @@ Result<std::shared_ptr<arrow::Array>> VortexFileBatchReader::ReadNextArray() {
         std::shared_ptr<arrow::RecordBatch> batch;
         const arrow::Status status = current_reader_->ReadNext(&batch);
         if (!status.ok()) {
+            // Prefer the original filesystem error over the Arrow stream's error wrapper.
+            Status callback_status = input_context_->GetCallbackStatus();
             current_reader_.reset();
-            return Status::Invalid("Vortex Arrow stream error: ", status.message());
+            if (!callback_status.ok()) {
+                return callback_status.WithMessage("read Vortex batch", ": ",
+                                                   callback_status.message());
+            }
+            return Status::IOError("Vortex Arrow stream error: ", status.message());
         }
         if (batch == nullptr) {
             current_reader_.reset();  // Partition exhausted; try the next one.
@@ -373,6 +390,7 @@ Status VortexFileBatchReader::SetReadSchema(
     current_batch_.reset();
     current_batch_offset_ = 0;
     scan_.reset();
+    input_context_->ClearCallbackStatus();
     row_position_.Reset();
     return Status::OK();
 }
@@ -404,7 +422,10 @@ void VortexFileBatchReader::CloseInternal() {
     scan_.reset();
     selection_bytes_.reset();
     row_position_.Reset();
-    source_.reset();
+    data_source_.reset();
+    session_.reset();
+    input_context_.reset();
+    input_.reset();
     closed_ = true;
 }
 

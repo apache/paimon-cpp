@@ -88,7 +88,6 @@ use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::ffi_runtime;
 use crate::scan::vx_partition_free;
-use crate::string::vx_view;
 use crate::vx_array;
 use crate::vx_array_ref;
 use crate::vx_partition;
@@ -99,14 +98,10 @@ use crate::vx_session_ref;
 /// Fill `length` bytes starting at `offset` into `dst`.
 ///
 /// Returns 0 on success and non-zero on failure; a partial read must be reported as a failure.
-/// On failure the host may set an error view valid until the next read on this worker.
-pub type vx_read_at_fn = unsafe extern "C" fn(
-    ctx: *mut c_void,
-    offset: u64,
-    dst: *mut u8,
-    length: usize,
-    error_message: *mut vx_view,
-) -> i32;
+/// The host is expected to keep its own error detail on the context, since only a status code
+/// crosses the boundary.
+pub type vx_read_at_fn =
+    unsafe extern "C" fn(ctx: *mut c_void, offset: u64, dst: *mut u8, length: usize) -> i32;
 
 /// Release the host context. Called exactly once, when the owning handle is freed.
 pub type vx_release_fn = unsafe extern "C" fn(ctx: *mut c_void);
@@ -223,7 +218,6 @@ impl VortexReadAt for CallbackReadAt {
 
                     let mut buffer = ByteBufferMut::with_capacity_aligned(length, alignment);
                     if length > 0 {
-                        let mut message = vx_view::null();
                         // SAFETY: the spare capacity covers `length` bytes of live allocation, and
                         // the host contract requires the callback to fill exactly that many bytes
                         // before returning success.
@@ -233,14 +227,11 @@ impl VortexReadAt for CallbackReadAt {
                                 offset,
                                 buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
                                 length,
-                                &raw mut message,
                             )
                         };
                         if status != 0 {
-                            // SAFETY: the host keeps the error view valid until this worker's next read.
-                            let detail = String::from_utf8_lossy(unsafe { message.as_bytes() }?);
                             vortex_bail!(
-                                "host read callback failed with status {status} for {offset}..{end}: {detail}"
+                                "host read callback failed with status {status} for {offset}..{end}"
                             );
                         }
                     }
@@ -260,7 +251,6 @@ unsafe fn data_source_new_callback(
     callbacks: vx_input_callbacks,
     size: u64,
     coalesce_config: CoalesceConfig,
-    footer_bytes: *mut usize,
 ) -> VortexResult<*const vx_data_source> {
     // Take ownership before validation so errors also release the context.
     let target = Arc::new(CallbackTarget {
@@ -296,10 +286,6 @@ unsafe fn data_source_new_callback(
     });
 
     let file = ffi_runtime().block_on(async { session.open_options().open(reader).await })?;
-    if !footer_bytes.is_null() {
-        // SAFETY: the caller provides writable storage for this optional size estimate.
-        unsafe { footer_bytes.write(file.footer().approx_byte_size().unwrap_or_default()) };
-    }
     Ok(vx_data_source::new(MultiLayoutDataSource::new_with_first(
         file.layout_reader()?,
         Vec::new(),
@@ -319,7 +305,6 @@ unsafe fn data_source_new_callback(
 ///
 /// # Safety
 ///
-/// A non-null `footer_bytes` must point to writable storage for the footer size estimate.
 /// `session` must be a valid `vx_session`. `callbacks.read_at_fn` must be non-null, thread-safe,
 /// and valid for as long as the data source lives. `callbacks.ctx` must be valid for the supplied
 /// callbacks until `release_fn` is called. `err` must be null or point to a null `*mut vx_error`.
@@ -330,7 +315,6 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
     size: u64,
     max_gap: u64,
     max_size: u64,
-    footer_bytes: *mut usize,
     err: *mut *mut vx_error,
 ) -> *const vx_data_source {
     try_or(err, std::ptr::null(), || unsafe {
@@ -339,7 +323,6 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
             callbacks,
             size,
             CoalesceConfig::new(max_gap, max_size),
-            footer_bytes,
         )
     })
 }
@@ -1169,7 +1152,6 @@ mod tests {
         offset: u64,
         dst: *mut u8,
         length: usize,
-        _error_message: *mut vx_view,
     ) -> i32 {
         // SAFETY: `ctx` is the `FileContext` handed to the callback data source, and `dst`
         // covers `length` bytes, per the callback contract.
@@ -1202,7 +1184,7 @@ mod tests {
 
             let sink = vx_array_sink_open_file(
                 session,
-                vx_view::from_str(&path),
+                crate::string::vx_view::from_str(&path),
                 vx_dtype_ptr,
                 &raw mut error,
             );
@@ -1232,7 +1214,6 @@ mod tests {
                 size,
                 config.distance,
                 config.max_size,
-                ptr::null_mut(),
                 &raw mut error,
             );
             assert!(error.is_null());
@@ -1273,7 +1254,6 @@ mod tests {
                     0,
                     config.distance,
                     config.max_size,
-                    ptr::null_mut(),
                     &raw mut error,
                 );
                 assert!(data_source.is_null());
@@ -1343,7 +1323,6 @@ mod tests {
             offset: u64,
             dst: *mut u8,
             length: usize,
-            _error_message: *mut vx_view,
         ) -> i32 {
             // SAFETY: as above; `dst` covers `length` writable bytes.
             let holder = unsafe { &*ctx.cast::<Arc<BufferContext>>() };
@@ -1431,7 +1410,6 @@ mod tests {
                 size,
                 config.distance,
                 config.max_size,
-                ptr::null_mut(),
                 &raw mut error,
             );
             assert!(error.is_null());

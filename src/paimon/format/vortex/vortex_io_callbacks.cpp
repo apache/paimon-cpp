@@ -96,40 +96,52 @@ void VortexInputContext::Release(void* ctx) noexcept {
         static_cast<std::shared_ptr<VortexInputContext>*>(ctx));
 }
 
-int32_t VortexInputContext::ReadFailed(const Status& status, vx_view* error_message) {
-    // Rust copies the borrowed message on this worker before issuing another read.
-    thread_local std::string message;
-    message = status.ToString();
-    *error_message = vx_view{message.data(), message.size()};
-    return -1;
+void VortexInputContext::SetCallbackStatus(const Status& status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (callback_status_.ok()) {
+        callback_status_ = status;
+    }
 }
 
-int32_t VortexInputContext::ReadAt(void* ctx, uint64_t offset, uint8_t* dst, size_t length,
-                                   vx_view* error_message) noexcept {
+Status VortexInputContext::GetCallbackStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return callback_status_;
+}
+
+void VortexInputContext::ClearCallbackStatus() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    callback_status_ = Status::OK();
+}
+
+int32_t VortexInputContext::ReadAt(void* ctx, uint64_t offset, uint8_t* dst,
+                                   size_t length) noexcept {
     auto* context = ContextFrom<VortexInputContext>(ctx);
-    if (error_message == nullptr) {
-        return -1;
-    }
     if (context == nullptr || dst == nullptr) {
-        return ReadFailed(Status::Invalid("invalid Vortex read request"), error_message);
+        if (context != nullptr) {
+            context->SetCallbackStatus(Status::Invalid("invalid Vortex read request"));
+        }
+        return -1;
     }
     Status status = ValidateValueInRange<int64_t>(offset, "Vortex read offset");
     if (status.ok()) {
         status = ValidateValueInRange<int64_t>(length, "Vortex read length");
     }
     if (!status.ok()) {
-        return ReadFailed(status, error_message);
+        context->SetCallbackStatus(status);
+        return -1;
     }
     auto read_length = static_cast<int64_t>(length);
     auto read_offset = static_cast<int64_t>(offset);
     Result<int64_t> result =
         context->input_->Read(reinterpret_cast<char*>(dst), read_length, read_offset);
     if (!result.ok()) {
-        return ReadFailed(result.status(), error_message);
+        context->SetCallbackStatus(result.status());
+        return -1;
     }
     int64_t bytes_read = std::move(result).value();
     if (bytes_read != read_length) {
-        return ReadFailed(Status::IOError("short read while reading Vortex file"), error_message);
+        context->SetCallbackStatus(Status::IOError("short read while reading Vortex file"));
+        return -1;
     }
     return 0;
 }

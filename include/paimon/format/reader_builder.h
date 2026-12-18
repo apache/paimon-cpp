@@ -27,6 +27,7 @@
 #include "paimon/type_fwd.h"
 
 namespace paimon {
+class Cache;
 
 /// Create a file batch reader based on an input stream. Allows you to specify memory pool.
 class PAIMON_EXPORT ReaderBuilder {
@@ -35,6 +36,12 @@ class PAIMON_EXPORT ReaderBuilder {
 
     /// Set memory pool to use.
     virtual ReaderBuilder* WithMemoryPool(const std::shared_ptr<MemoryPool>& pool) = 0;
+
+    /// Inject a cache for reader-specific immutable metadata.
+    virtual ReaderBuilder* WithCache(const std::shared_ptr<Cache>& cache) {
+        (void)cache;
+        return this;
+    }
 
     /// Inject runtime read state from the framework layer, so the format can adapt
     /// its internal behavior accordingly. When present, the hints describe the
