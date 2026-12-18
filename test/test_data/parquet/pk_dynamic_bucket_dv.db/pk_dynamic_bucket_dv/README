@@ -1,0 +1,24 @@
+Generated with Spark 3.5.9 (Scala 2.12) and Paimon 2.2-SNAPSHOT built from
+apache/paimon commit 44f448b7ff, with spark.sql.shuffle.partitions=1.
+
+CREATE TABLE pk_dynamic_bucket_dv (id INT, v STRING)
+TBLPROPERTIES (
+    'primary-key' = 'id',
+    'bucket' = '-1',
+    'dynamic-bucket.assigner-parallelism' = '1',
+    'dynamic-bucket.target-row-num' = '3',
+    'file.format' = 'parquet',
+    'deletion-vectors.enabled' = 'true',
+    'target-file-size' = '1 kb',
+    'compaction.size-ratio' = '0'
+);
+
+INSERT INTO pk_dynamic_bucket_dv VALUES
+    (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f');
+INSERT INTO pk_dynamic_bucket_dv VALUES (1, 'updated-1'), (4, 'updated-4');
+DELETE FROM pk_dynamic_bucket_dv WHERE id IN (2, 5);
+
+The two HASH_DYNAMIC buckets initially contain ids 1-3 and 4-6 respectively.
+The file size and compaction ratio keep the old data files in the plan.
+Read snapshots 2, 4 and 6 after lookup compaction. Snapshots 4 and 6 have
+deletion vectors in both buckets with one and two deleted rows respectively.
