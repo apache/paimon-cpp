@@ -1,0 +1,20 @@
+{
+  "version" : 3,
+  "uuid" : "c65c0cbc-d61e-4f4b-a755-c86cca73a375",
+  "id" : 4,
+  "schemaId" : 0,
+  "baseManifestList" : "manifest-list-5f5fe52d-85a8-4c36-b795-c21114f84a04-2",
+  "baseManifestListSize" : 1304,
+  "deltaManifestList" : "manifest-list-5f5fe52d-85a8-4c36-b795-c21114f84a04-3",
+  "deltaManifestListSize" : 1264,
+  "indexManifest" : "index-manifest-c762f11b-d685-4ab8-a1da-52f50107e6a7-0",
+  "commitUser" : "57f2f3be-e4e7-45ea-ad92-9eeb20df27b6",
+  "writerVersion" : "java-2.2-SNAPSHOT-44f448b7ff331500b7d879a67bc8c2426d0b0959",
+  "commitIdentifier" : 9223372036854775807,
+  "commitKind" : "COMPACT",
+  "timeMillis" : 1797571589874,
+  "totalRecordCount" : 8,
+  "deltaRecordCount" : 0,
+  "nextRowId" : 0,
+  "operation" : "WRITE"
+}
