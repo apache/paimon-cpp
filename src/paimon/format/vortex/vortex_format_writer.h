@@ -25,6 +25,7 @@
 #include <string>
 
 #include "paimon/format/format_writer.h"
+#include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_ffi.h"
 #include "paimon/format/vortex/vortex_ffi_util.h"
 #include "paimon/format/vortex/vortex_io_callbacks.h"
@@ -46,8 +47,7 @@ class VortexFormatWriter : public FormatWriter {
  public:
     static Result<std::unique_ptr<VortexFormatWriter>> Create(
         const std::shared_ptr<OutputStream>& output, const std::shared_ptr<arrow::Schema>& schema,
-        const std::string& edition, uint32_t worker_threads,
-        const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
+        const VortexWriteOptions& options, const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     ~VortexFormatWriter() override;
 

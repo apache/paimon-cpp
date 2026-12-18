@@ -113,6 +113,22 @@ struct vx_output_callbacks {
     vx_release_fn release_fn;
 };
 
+enum class vx_column_compression : uint8_t {
+    ADAPTIVE = 0,
+    NONE = 1,
+    ZSTD = 2,
+};
+
+struct vx_column_write_options {
+    uint64_t data_block_target_bytes;
+    uint32_t row_block_size;
+    int32_t compression_level;
+    vx_column_compression compression;
+    bool has_override;
+    bool zone_statistics_enabled;
+    bool file_statistics_enabled;
+};
+
 /// A sink writing a Vortex file through host callbacks.
 struct vx_callback_sink;
 
@@ -121,6 +137,7 @@ struct vx_callback_sink;
 /// Opening the sink grows the shared worker pool to `worker_threads` if needed.
 vx_callback_sink* vx_callback_sink_open(const vx_session* session, vx_output_callbacks callbacks,
                                         const vx_dtype* dtype, uint32_t worker_threads,
+                                        const vx_column_write_options* columns, size_t column_count,
                                         vx_error** err);
 
 /// Push an array into the sink. Does not take ownership of `array`.
