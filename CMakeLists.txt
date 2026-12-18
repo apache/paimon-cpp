@@ -91,7 +91,7 @@ if(PAIMON_ENABLE_OSS
     if(PAIMON_USE_STATIC_CURL_OPENSSL)
         find_package(OpenSSL 1.1.0 REQUIRED)
         find_package(Threads REQUIRED)
-        include(StaticCurlOpenSSL)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/StaticCurlOpenSSL.cmake")
         paimon_configure_static_curl_target()
     endif()
 endif()
