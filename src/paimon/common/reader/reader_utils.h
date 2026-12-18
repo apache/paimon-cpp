@@ -33,12 +33,18 @@ class StructArray;
 }  // namespace arrow
 
 namespace paimon {
+class Predicate;
 class RoaringBitmap32;
 
 class ReaderUtils {
  public:
     ReaderUtils() = delete;
     ~ReaderUtils() = delete;
+
+    /// Resolve each field referenced by the predicate once, in field name order.
+    static Result<arrow::FieldVector> GetPredicateFields(
+        const std::shared_ptr<Predicate>& predicate,
+        const std::shared_ptr<arrow::Schema>& read_schema);
 
     /// @param batch_with_bitmap where the bitmap records the valid row ids in the array
     /// @param arrow_pool a pool for arrow

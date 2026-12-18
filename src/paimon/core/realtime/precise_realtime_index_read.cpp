@@ -31,6 +31,7 @@
 #include "fmt/format.h"
 #include "paimon/common/index/index_reader_utils.h"
 #include "paimon/common/index/index_result_utils.h"
+#include "paimon/common/predicate/predicate_normalizer.h"
 #include "paimon/common/reader/complete_row_kind_batch_reader.h"
 #include "paimon/common/reader/concat_batch_reader.h"
 #include "paimon/common/reader/index_score_batch_utils.h"
@@ -128,12 +129,18 @@ class RealtimeSourceRead {
                        const std::shared_ptr<RealtimeStore>& store,
                        const std::shared_ptr<RealtimeReadView>& view,
                        const std::shared_ptr<RealtimeIndexReadSource>& source,
-                       const RealtimeSchemaLayout& layout)
-        : context_(context), store_(store), view_(view), source_(source), layout_(layout) {}
+                       const RealtimeSchemaLayout& layout,
+                       const std::shared_ptr<Predicate>& predicate)
+        : context_(context),
+          store_(store),
+          view_(view),
+          source_(source),
+          layout_(layout),
+          predicate_(predicate) {}
 
-    Status Prepare(const std::shared_ptr<Predicate>& predicate) {
+    Status Prepare() {
         return Evaluator::Prepare(
-            predicate, [this](const std::shared_ptr<LeafPredicate>& leaf) -> Status {
+            predicate_, [this](const std::shared_ptr<LeafPredicate>& leaf) -> Status {
                 PAIMON_ASSIGN_OR_RAISE(
                     [[maybe_unused]] std::vector<std::shared_ptr<RealtimeIndexReader>> readers,
                     GetReaders(leaf->FieldName()));
@@ -169,14 +176,13 @@ class RealtimeSourceRead {
             [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap64& rows,
                    std::optional<uint64_t> start,
                    std::optional<uint64_t> end) { return QueryIndex(leaf, rows, start, end); },
-            [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap64& rows) {
-                return ScanScalar(leaf, rows);
+            [this](const std::shared_ptr<Predicate>& predicate, const RoaringBitmap64& rows) {
+                return ScanScalar(predicate, rows);
             },
             [this](const std::shared_ptr<LeafPredicate>& leaf) {
                 return EstimateSelectivity(leaf);
             });
-        PAIMON_ASSIGN_OR_RAISE(Evaluation evaluated,
-                               evaluator.Evaluate(context_->GetPredicate(), candidates));
+        PAIMON_ASSIGN_OR_RAISE(Evaluation evaluated, evaluator.Evaluate(predicate_, candidates));
         if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
             PAIMON_ASSIGN_OR_RAISE(
                 std::shared_ptr<ScoredRealtimeIndexResult> scored,
@@ -305,28 +311,28 @@ class RealtimeSourceRead {
         return RealtimeIndexWindowResult{std::move(result), std::nullopt};
     }
 
-    Result<RoaringBitmap64> ScanScalar(const std::shared_ptr<LeafPredicate>& leaf,
+    Result<RoaringBitmap64> ScanScalar(const std::shared_ptr<Predicate>& predicate,
                                        const RoaringBitmap64& candidates) const {
-        auto field = context_->GetReadSchema()->GetFieldByName(leaf->FieldName());
-        if (!field) {
-            return Status::Invalid("Missing real-time scalar field: ", leaf->FieldName());
-        }
-        arrow::FieldVector fields{field};
-        if (field->name() != OffsetField()->name()) {
-            fields.push_back(OffsetField());
+        PAIMON_ASSIGN_OR_RAISE(
+            arrow::FieldVector fields,
+            ReaderUtils::GetPredicateFields(predicate, context_->GetReadSchema()));
+        auto offset = OffsetField();
+        if (std::none_of(fields.begin(), fields.end(), [&offset](const auto& field) {
+                return field->name() == offset->name();
+            })) {
+            fields.push_back(std::move(offset));
         }
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader,
-                               ReadLogical(arrow::schema(fields), leaf,
+                               ReadLogical(arrow::schema(std::move(fields)), predicate,
                                            std::make_shared<RoaringBitmap64>(candidates)));
-        PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<PredicateBatchReader> filtered,
-            PredicateBatchReader::Create(std::move(reader), leaf, context_->GetArrowMemoryPool()));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<PredicateBatchReader> filtered,
+                               PredicateBatchReader::Create(std::move(reader), predicate,
+                                                            context_->GetArrowMemoryPool()));
         return CollectOffsets(std::move(filtered));
     }
 
     Result<std::unique_ptr<BatchReader>> ReadLogical(
-        const std::shared_ptr<arrow::Schema>& schema,
-        const std::shared_ptr<LeafPredicate>& predicate,
+        const std::shared_ptr<arrow::Schema>& schema, const std::shared_ptr<Predicate>& predicate,
         const std::shared_ptr<const RoaringBitmap64>& selection) const {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<RealtimeStoreReadPipeline> pipeline,
@@ -339,21 +345,21 @@ class RealtimeSourceRead {
         ScopeGuard schema_guard([&]() { ArrowSchemaRelease(&c_schema); });
         std::shared_ptr<Predicate> store_predicate;
         if (predicate) {
-            const auto& field_name = predicate->FieldName();
-            auto logical_field = schema->GetFieldByName(field_name);
-            auto physical_field = pipeline->StoreReadSchema()->GetFieldByName(field_name);
-            auto stored_field = layout_.StoreWriteSchema()->GetFieldByName(field_name);
             // Conversion plans may change the value representation. Only push predicates on
             // fields whose logical, requested physical and stored types agree.
-            if (logical_field && physical_field && stored_field &&
-                logical_field->type()->Equals(physical_field->type()) &&
-                logical_field->type()->Equals(stored_field->type())) {
-                PAIMON_ASSIGN_OR_RAISE(
-                    store_predicate,
-                    PredicateUtils::CreatePickedFieldFilter(
-                        predicate,
-                        {{field_name, pipeline->StoreReadSchema()->GetFieldIndex(field_name)}}));
+            std::map<std::string, int32_t> field_indices;
+            const auto& physical_schema = pipeline->StoreReadSchema();
+            for (const auto& field : schema->fields()) {
+                const auto& name = field->name();
+                auto physical = physical_schema->GetFieldByName(name);
+                auto stored = layout_.StoreWriteSchema()->GetFieldByName(name);
+                if (physical && stored && field->type()->Equals(physical->type()) &&
+                    field->type()->Equals(stored->type())) {
+                    field_indices.emplace(name, physical_schema->GetFieldIndex(name));
+                }
             }
+            PAIMON_ASSIGN_OR_RAISE(
+                store_predicate, PredicateUtils::CreatePickedFieldFilter(predicate, field_indices));
         }
         RealtimeQueryContext query{&c_schema,
                                    store_predicate,
@@ -426,6 +432,7 @@ class RealtimeSourceRead {
     std::shared_ptr<RealtimeReadView> view_;
     std::shared_ptr<RealtimeIndexReadSource> source_;
     const RealtimeSchemaLayout& layout_;
+    std::shared_ptr<Predicate> predicate_;
     std::map<std::string, std::vector<std::shared_ptr<RealtimeIndexReader>>> readers_;
     std::shared_ptr<RealtimeIndexReader> root_search_reader_;
     std::optional<std::string> root_search_field_name_;
@@ -454,6 +461,9 @@ Result<std::unique_ptr<BatchReader>> PreciseRealtimeIndexRead::CreateReader(
                            RealtimeSchemaLayout::Create(mode, table_schema));
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<RealtimeIndexReadSource>> sources,
                            indexed->CreateIndexReadSources(offset_range));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> normalized,
+                           PredicateNormalizer::Normalize(context->GetPredicate(),
+                                                          /*prune_redundant_is_not_null=*/false));
     std::vector<std::unique_ptr<RealtimeSourceRead>> plans;
     std::vector<OffsetRange> source_ranges;
     for (const auto& source : sources) {
@@ -466,8 +476,9 @@ Result<std::unique_ptr<BatchReader>> PreciseRealtimeIndexRead::CreateReader(
             return Status::Invalid("Real-time index source has invalid offset bounds");
         }
         source_ranges.push_back(range);
-        auto plan = std::make_unique<RealtimeSourceRead>(context, store, view, source, *layout);
-        PAIMON_RETURN_NOT_OK(plan->Prepare(context->GetPredicate()));
+        auto plan =
+            std::make_unique<RealtimeSourceRead>(context, store, view, source, *layout, normalized);
+        PAIMON_RETURN_NOT_OK(plan->Prepare());
         PAIMON_RETURN_NOT_OK(plan->PrepareSearch());
         plans.push_back(std::move(plan));
     }
