@@ -917,6 +917,44 @@ class NestedProjectionUtilsMapArrayTest : public ::testing::Test {
     }
 };
 
+TEST_F(NestedProjectionUtilsMapArrayTest, FilterNestedMapPreservesDictionarySibling) {
+    auto* pool = arrow::default_memory_pool();
+    auto dict_type = arrow::dictionary(arrow::int64(), arrow::large_utf8());
+    auto names =
+        arrow::ipc::internal::json::ArrayFromJSON(dict_type, R"(["x", "y", "x"])").ValueOrDie();
+    auto attrs = BuildStringInt32MapArray({{{"a", 1}}, {}, {{"a", 2}, {"b", 3}}},
+                                          /*null_mask=*/{true, false, true});
+    auto name_field = MakeField("name", arrow::utf8(), 1);
+    auto attrs_field = arrow::field("attrs", attrs->type());
+    auto input =
+        arrow::StructArray::Make({names, attrs}, {name_field->WithType(dict_type), attrs_field},
+                                 attrs->null_bitmap(), attrs->null_count())
+            .ValueOrDie();
+
+    auto read_field = arrow::field("g", arrow::struct_({name_field, attrs_field}));
+    ASSERT_OK_AND_ASSIGN(
+        auto unchanged,
+        NestedProjectionUtils::FilterMapArrayBySelectedKeysRecursively(input, read_field, pool));
+    ASSERT_EQ(unchanged.get(), input.get());
+
+    auto selected_attrs = attrs_field->WithMetadata(
+        arrow::KeyValueMetadata::Make({DataField::MAP_SELECTED_KEYS}, {"b"}));
+    auto projected = arrow::field("g", arrow::struct_({name_field, selected_attrs}));
+    ASSERT_OK_AND_ASSIGN(auto filtered,
+                         NestedProjectionUtils::FilterMapArrayBySelectedKeysRecursively(
+                             input->Slice(1), projected, pool));
+    ASSERT_TRUE(filtered->ValidateFull().ok());
+    auto result = checked_pointer_cast<arrow::StructArray>(filtered);
+    ASSERT_EQ(result->length(), 2);
+    ASSERT_TRUE(result->IsNull(0));
+    ASSERT_TRUE(result->IsValid(1));
+    ASSERT_TRUE(result->type()->field(0)->Equals(name_field->WithType(dict_type),
+                                                 /*check_metadata=*/true));
+    ASSERT_TRUE(result->field(0)->Equals(names->Slice(1)));
+    auto expected_attrs = BuildStringInt32MapArray({{}, {{"b", 3}}}, /*null_mask=*/{false, true});
+    ASSERT_TRUE(result->field(1)->Equals(expected_attrs));
+}
+
 TEST_F(NestedProjectionUtilsMapArrayTest, FilterMapArrayBySelectedKeysBasic) {
     // Map with 3 entries each, select only "a" and "c"
     auto map_array = BuildStringInt32MapArray({
