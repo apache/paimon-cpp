@@ -1150,6 +1150,46 @@ TEST_P(NestedColumnPruningInteTest, NestedStructMapSelectedKeysWithPredicate) {
                      predicate);
 }
 
+TEST_P(NestedColumnPruningInteTest, ReorderStructWithOrcDictionaryEncodedSibling) {
+    if (file_format_ != "orc") {
+        GTEST_SKIP() << "ORC-only dictionary encoding case";
+    }
+
+    auto a = arrow::field("a", arrow::int32());
+    auto b = arrow::field("b", arrow::int32());
+    auto g = arrow::field("g", arrow::struct_({arrow::field("name", arrow::utf8())}));
+    auto table_schema = arrow::schema({arrow::field("f", arrow::struct_({a, b})), g});
+    std::map<std::string, std::string> options = {
+        {Options::FILE_FORMAT, "orc"},
+        {Options::BUCKET, "-1"},
+        {"orc.dictionary-key-size-threshold", "1.0"},
+        {"orc.read.enable-lazy-decoding", "true"},
+    };
+    ASSERT_OK_AND_ASSIGN(
+        auto helper, TestHelper::Create(test_dir_, table_schema, /*partition_keys=*/{},
+                                        /*primary_keys=*/{}, options, /*is_streaming_mode=*/false));
+    std::string data = R"([
+        [[1, 10], ["alice"]],
+        [[2, 20], ["bob"]],
+        [[3, 30], ["alice"]],
+        [[4, 40], ["bob"]]
+    ])";
+    ASSERT_OK_AND_ASSIGN(auto batch,
+                         TestHelper::MakeRecordBatch(arrow::struct_(table_schema->fields()), data,
+                                                     /*partition_map=*/{}, /*bucket=*/0, {}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0,
+                                     /*expected_commit_messages=*/std::nullopt));
+
+    auto reordered_f = arrow::field("f", arrow::struct_({b, a}));
+    auto read_schema = arrow::schema({reordered_f, g});
+    ScanReadAndCheck(table_path_, read_schema, R"([
+        [0, [10, 1], ["alice"]],
+        [0, [20, 2], ["bob"]],
+        [0, [30, 3], ["alice"]],
+        [0, [40, 4], ["bob"]]
+    ])");
+}
+
 // Test: ORC dictionary-encoded map key/value should work with MAP_SELECTED_KEYS.
 TEST_P(NestedColumnPruningInteTest, MapSelectedKeysWithOrcDictionaryEncodedMap) {
     if (file_format_ != "orc") {

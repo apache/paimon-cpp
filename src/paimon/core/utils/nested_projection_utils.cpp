@@ -32,6 +32,7 @@
 #include "arrow/array/util.h"
 #include "arrow/compute/cast.h"
 #include "arrow/type.h"
+#include "arrow/util/bitmap_ops.h"
 #include "fmt/format.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/variant/variant_access_utils.h"
@@ -710,19 +711,33 @@ NestedProjectionUtils::FilterMapArrayBySelectedKeysRecursively(
             read_field->name(), struct_array->num_fields(), read_struct_type->num_fields()));
     }
 
-    std::vector<std::shared_ptr<arrow::ArrayData>> filtered_child_data;
-    filtered_child_data.reserve(struct_array->num_fields());
+    arrow::ArrayVector filtered_children(struct_array->num_fields());
+    bool changed = false;
     for (int32_t i = 0; i < struct_array->num_fields(); ++i) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> filtered_child,
-                               FilterMapArrayBySelectedKeysRecursively(
-                                   struct_array->field(i), read_struct_type->field(i), pool));
-        filtered_child_data.push_back(filtered_child->data());
+        const auto& child = struct_array->field(i);
+        PAIMON_ASSIGN_OR_RAISE(filtered_children[i], FilterMapArrayBySelectedKeysRecursively(
+                                                         child, read_struct_type->field(i), pool));
+        changed = changed || filtered_children[i] != child;
+    }
+    if (!changed) {
+        return array;
     }
 
-    auto filtered_struct_data = arrow::ArrayData::Make(
-        read_struct_type, struct_array->length(), {struct_array->null_bitmap()},
-        std::move(filtered_child_data), struct_array->null_count(), struct_array->offset());
-    return arrow::MakeArray(std::move(filtered_struct_data));
+    // A sibling of a filtered MAP may still be dictionary-encoded after ORC lazy decoding.
+    arrow::FieldVector fields = read_struct_type->fields();
+    for (int32_t i = 0; i < struct_array->num_fields(); ++i) {
+        fields[i] = fields[i]->WithType(filtered_children[i]->type());
+    }
+    // StructArray::field() already applies the parent offset to each child.
+    auto validity = struct_array->null_bitmap();
+    if (validity && struct_array->offset() != 0) {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            validity, arrow::internal::CopyBitmap(pool, struct_array->null_bitmap_data(),
+                                                  struct_array->offset(), struct_array->length()));
+    }
+    return std::make_shared<arrow::StructArray>(
+        arrow::struct_(std::move(fields)), struct_array->length(), std::move(filtered_children),
+        std::move(validity), struct_array->null_count());
 }
 
 namespace {
