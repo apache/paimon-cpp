@@ -66,7 +66,7 @@ Result<std::unique_ptr<FormatWriter>> VortexWriterBuilder::Build(
             return Status::Invalid("Ambiguous column in ", key);
         }
         if (write_options.columns.empty()) {
-            write_options.columns.resize(schema_->num_fields());
+            write_options.columns.resize(schema_->num_fields(), kDefaultVortexColumnWriteOptions);
         }
         auto& column = write_options.columns[indices.front()];
         const std::string option = field_option.substr(separator + 1);
@@ -79,13 +79,13 @@ Result<std::unique_ptr<FormatWriter>> VortexWriterBuilder::Build(
         if (option == kVortexColumnCompression) {
             const std::string codec = StringUtils::ToLowerCase(value);
             if (codec == "zstd") {
-                column.compression = VortexColumnCompression::ZSTD;
+                column.compression = vx_column_compression::ZSTD;
                 PAIMON_ASSIGN_OR_RAISE(column.compression_level,
                                        OptionsUtils::GetValueFromMap<int32_t>(
                                            options_, Options::FILE_COMPRESSION_ZSTD_LEVEL,
                                            kDefaultVortexCompressionLevel));
             } else if (codec == "none") {
-                column.compression = VortexColumnCompression::NONE;
+                column.compression = vx_column_compression::NONE;
             } else {
                 return Status::Invalid("Expected zstd or none for ", key, ", got '", value, "'");
             }

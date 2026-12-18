@@ -388,13 +388,12 @@ pub struct vx_callback_sink {
     dtype: DType,
 }
 
-/// Discriminants match VortexColumnCompression in vortex_defs.h.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ColumnCompression {
-    Adaptive = 0,
-    None = 1,
-    Zstd = 2,
+pub enum vx_column_compression {
+    ADAPTIVE = 0,
+    NONE = 1,
+    ZSTD = 2,
 }
 
 /// Top-level column overrides, in the same order as the sink schema.
@@ -403,7 +402,7 @@ pub struct vx_column_write_options {
     data_block_target_bytes: u64,
     row_block_size: u32,
     compression_level: i32,
-    compression: ColumnCompression,
+    compression: vx_column_compression,
     has_override: bool,
     zone_statistics_enabled: bool,
     file_statistics_enabled: bool,
@@ -453,7 +452,7 @@ fn build_write_options(
 ) -> VortexResult<VortexWriteOptions> {
     if columns
         .iter()
-        .any(|c| c.compression == ColumnCompression::Zstd)
+        .any(|c| c.compression == vx_column_compression::ZSTD)
     {
         session.enable_edition(ZSTD_2026_02)?;
     }
@@ -483,9 +482,9 @@ fn build_write_options(
                 .with_row_block_size(column.row_block_size as usize)
                 .with_data_block_target_bytes(Some(column.data_block_target_bytes));
             field = match column.compression {
-                ColumnCompression::Adaptive => field,
-                ColumnCompression::None => field.with_compressor(uncompressed),
-                ColumnCompression::Zstd => {
+                vx_column_compression::ADAPTIVE => field,
+                vx_column_compression::NONE => field.with_compressor(uncompressed),
+                vx_column_compression::ZSTD => {
                     let level = column.compression_level;
                     field.with_probe_compressor(uncompressed).with_compressor(
                         move |chunk: &ArrayRef, ctx: &mut ExecutionCtx| {
@@ -881,7 +880,7 @@ mod tests {
                 row_block_size: 16,
                 data_block_target_bytes: 128,
                 compression_level: 1,
-                compression: ColumnCompression::None,
+                compression: vx_column_compression::NONE,
                 has_override: true,
                 zone_statistics_enabled: true,
                 file_statistics_enabled: true,
@@ -890,7 +889,7 @@ mod tests {
                 row_block_size: 64,
                 data_block_target_bytes: 65536,
                 compression_level: 1,
-                compression: ColumnCompression::Zstd,
+                compression: vx_column_compression::ZSTD,
                 has_override: true,
                 zone_statistics_enabled: true,
                 file_statistics_enabled: true,
@@ -947,7 +946,7 @@ mod tests {
                 row_block_size: 8192,
                 data_block_target_bytes: 1024 * 1024,
                 compression_level: 1,
-                compression: ColumnCompression::Adaptive,
+                compression: vx_column_compression::ADAPTIVE,
                 has_override,
                 zone_statistics_enabled,
                 file_statistics_enabled,

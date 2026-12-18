@@ -81,25 +81,21 @@ inline constexpr uint64_t kDefaultVortexDataBlockTargetBytes = 1024 * 1024;
 /// Compression level for zstd columns when file.compression.zstd-level is omitted.
 inline constexpr int32_t kDefaultVortexCompressionLevel = 1;
 
-// Keep the numeric values and field layout in sync with the Rust callback sink ABI.
-enum class VortexColumnCompression : uint8_t { ADAPTIVE = 0, NONE = 1, ZSTD = 2 };
-
-struct VortexColumnWriteOptions {
-    uint64_t data_block_target_bytes = kDefaultVortexDataBlockTargetBytes;
-    uint32_t row_block_size = kDefaultVortexRowBlockSize;
-    int32_t compression_level = kDefaultVortexCompressionLevel;
-    VortexColumnCompression compression = VortexColumnCompression::ADAPTIVE;
-    /// Set when any field option requests a dedicated column writer.
-    bool has_override = false;
-    bool zone_statistics_enabled = true;
-    bool file_statistics_enabled = true;
+inline constexpr vx_column_write_options kDefaultVortexColumnWriteOptions{
+    .data_block_target_bytes = kDefaultVortexDataBlockTargetBytes,
+    .row_block_size = kDefaultVortexRowBlockSize,
+    .compression_level = kDefaultVortexCompressionLevel,
+    .compression = vx_column_compression::ADAPTIVE,
+    .has_override = false,
+    .zone_statistics_enabled = true,
+    .file_statistics_enabled = true,
 };
 
 struct VortexWriteOptions {
     std::string edition;
     uint32_t worker_threads = kDefaultVortexWorkerThreads;
     // Empty when there are no overrides, otherwise indexed by physical schema position.
-    std::vector<VortexColumnWriteOptions> columns;
+    std::vector<vx_column_write_options> columns;
 };
 
 /// Predicate pushdown and row filtering settings.
