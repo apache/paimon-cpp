@@ -42,12 +42,9 @@ enum class BucketMode {
     /// filter conditions. This mode only works for changelog table.
     HASH_DYNAMIC,
 
-    /// The cross partition mode is for cross partition upsert (primary keys not contain all
-    /// partition fields). It directly maintains the mapping of primary keys to partition and
-    /// bucket,
-    /// uses local disks, and initializes indexes by reading all existing keys in the table when
-    /// starting stream write job.
-    CROSS_PARTITION,
+    /// When the primary key omits a partition field, the dynamic bucket index maps each
+    /// primary key to its partition and bucket to support cross-partition updates.
+    KEY_DYNAMIC,
 
     /// Ignoring bucket concept, although all data is written to bucket-0, the parallelism of reads
     /// and writes is unrestricted. This mode only works for append-only table.

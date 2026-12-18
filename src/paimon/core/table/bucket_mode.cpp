@@ -33,7 +33,7 @@ BucketMode ResolveBucketMode(int32_t bucket, const std::shared_ptr<TableSchema>&
         if (!has_primary_keys) {
             return BucketMode::BUCKET_UNAWARE;
         }
-        return table_schema->CrossPartitionUpdate() ? BucketMode::CROSS_PARTITION
+        return table_schema->CrossPartitionUpdate() ? BucketMode::KEY_DYNAMIC
                                                     : BucketMode::HASH_DYNAMIC;
     }
     return BucketMode::HASH_FIXED;

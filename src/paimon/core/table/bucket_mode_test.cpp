@@ -60,7 +60,7 @@ TEST(BucketModeTest, TestResolveBucketMode) {
 
     EXPECT_EQ(BucketMode::BUCKET_UNAWARE, ResolveBucketMode(-1, append_schema));
     EXPECT_EQ(BucketMode::HASH_DYNAMIC, ResolveBucketMode(-1, pk_schema));
-    EXPECT_EQ(BucketMode::CROSS_PARTITION, ResolveBucketMode(-1, cross_partition_schema));
+    EXPECT_EQ(BucketMode::KEY_DYNAMIC, ResolveBucketMode(-1, cross_partition_schema));
 
     EXPECT_EQ(BucketMode::HASH_FIXED, ResolveBucketMode(4, append_schema));
     EXPECT_EQ(BucketMode::HASH_FIXED, ResolveBucketMode(4, pk_schema));
