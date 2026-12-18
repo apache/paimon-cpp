@@ -22,6 +22,8 @@
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <set>
+#include <string>
 #include <utility>
 
 #include "arrow/api.h"
@@ -30,12 +32,32 @@
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/c/helpers.h"
+#include "fmt/format.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
+#include "paimon/predicate/predicate_utils.h"
 #include "paimon/status.h"
 #include "paimon/utils/roaring_bitmap32.h"
 
 namespace paimon {
+Result<arrow::FieldVector> ReaderUtils::GetPredicateFields(
+    const std::shared_ptr<Predicate>& predicate,
+    const std::shared_ptr<arrow::Schema>& read_schema) {
+    std::set<std::string> names;
+    PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &names));
+    arrow::FieldVector fields;
+    fields.reserve(names.size());
+    for (const auto& name : names) {
+        auto field = read_schema->GetFieldByName(name);
+        if (!field) {
+            return Status::Invalid(
+                fmt::format("Predicate field {} is missing from the read schema", name));
+        }
+        fields.push_back(std::move(field));
+    }
+    return fields;
+}
+
 Result<arrow::ArrayVector> ReaderUtils::GenerateFilteredArrayVector(
     const std::shared_ptr<arrow::Array>& src_array, const RoaringBitmap32& bitmap) {
     if (bitmap.Cardinality() == 0) {

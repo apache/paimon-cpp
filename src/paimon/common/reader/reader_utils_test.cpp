@@ -33,6 +33,7 @@
 #include "gtest/gtest.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/predicate/predicate_builder.h"
 #include "paimon/status.h"
 #include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/testharness.h"
@@ -63,6 +64,20 @@ class ErrorAfterOneBatchReader : public BatchReader {
 };
 
 }  // namespace
+
+TEST(ReaderUtilsTest, TestGetPredicateFields) {
+    auto a = arrow::field("a", arrow::float64());
+    auto b = arrow::field("b", arrow::utf8());
+    auto schema = arrow::schema({b, arrow::field("unused", arrow::int32()), a});
+    auto range = PredicateBuilder::Between(2, "a", FieldType::DOUBLE, Literal(1.0), Literal(2.0));
+    auto is_null = PredicateBuilder::IsNull(0, "b", FieldType::STRING);
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({is_null, range}));
+
+    ASSERT_OK_AND_ASSIGN(auto fields, ReaderUtils::GetPredicateFields(predicate, schema));
+    ASSERT_EQ(fields, (arrow::FieldVector{a, b}));
+    ASSERT_NOK_WITH_MSG(ReaderUtils::GetPredicateFields(predicate, arrow::schema({b})),
+                        "Predicate field a is missing from the read schema");
+}
 
 TEST(ReaderUtilsTest, TestAddAllValidBitmap) {
     auto check_result = [](const std::string& src_str) {
