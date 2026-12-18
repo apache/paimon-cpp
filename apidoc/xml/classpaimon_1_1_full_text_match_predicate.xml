@@ -1,0 +1,200 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_full_text_match_predicate" kind="class" language="C++" prot="public">
+    <compoundname>paimon::FullTextMatchPredicate</compoundname>
+    <basecompoundref refid="classpaimon_1_1_leaf_predicate" prot="public" virt="non-virtual">paimon::LeafPredicate</basecompoundref>
+    <includes refid="full__text__match__predicate_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h</includes>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_full_text_match_predicate_1ac581fc967cc779ca4e3afb3880d256e8" prot="private" static="no" mutable="no">
+        <type>std::shared_ptr&lt; <ref refid="structpaimon_1_1_full_text_match" kindref="compound">FullTextMatch</ref> &gt;</type>
+        <definition>std::shared_ptr&lt;FullTextMatch&gt; paimon::FullTextMatchPredicate::full_text_match_</definition>
+        <argsstring></argsstring>
+        <name>full_text_match_</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::full_text_match_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="52" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" bodystart="52" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_full_text_match_predicate_1a3efaef9b50225fe697355e9b2eeb81ce" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::FullTextMatchPredicate::FullTextMatchPredicate</definition>
+        <argsstring>(int32_t field_index, const std::shared_ptr&lt; FullTextMatch &gt; &amp;match)</argsstring>
+        <name>FullTextMatchPredicate</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::FullTextMatchPredicate</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>field_index</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="structpaimon_1_1_full_text_match" kindref="compound">FullTextMatch</ref> &gt; &amp;</type>
+          <declname>match</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="35" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_full_text_match_predicate_1a9687148d400d3821357e0289fe9b996f" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="structpaimon_1_1_full_text_match" kindref="compound">FullTextMatch</ref> &gt; &amp;</type>
+        <definition>const std::shared_ptr&lt; FullTextMatch &gt; &amp; paimon::FullTextMatchPredicate::GetFullTextMatch</definition>
+        <argsstring>() const</argsstring>
+        <name>GetFullTextMatch</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::GetFullTextMatch</qualifiedname>
+        <briefdescription>
+<para>Returns the full-text query and optional row selection for this predicate. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="38" column="27" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" bodystart="38" bodyend="40"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_full_text_match_predicate_1ad17d64db486493f238c7c00fea70ce6d" prot="public" static="no" const="yes" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+        <definition>bool paimon::FullTextMatchPredicate::operator==</definition>
+        <argsstring>(const Predicate &amp;other) const override</argsstring>
+        <name>operator==</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::operator==</qualifiedname>
+        <reimplements refid="classpaimon_1_1_predicate_1a4766fb9716f8c6ae44000e5039e406f5">operator==</reimplements>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_predicate" kindref="compound">Predicate</ref> &amp;</type>
+          <declname>other</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="42" column="10"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_full_text_match_predicate_1a63969112e1b9cf322ae007fb0e0a6aae" prot="public" static="no" const="yes" explicit="no" inline="no" virt="virtual">
+        <type>std::string</type>
+        <definition>std::string paimon::FullTextMatchPredicate::ToString</definition>
+        <argsstring>() const override</argsstring>
+        <name>ToString</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::ToString</qualifiedname>
+        <reimplements refid="classpaimon_1_1_predicate_1ae20ec461e28b9d286d164d524bc5ba1c">ToString</reimplements>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="43" column="17"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_full_text_match_predicate_1a88eb38d98c8af1f00a8358d3795eab68" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type>std::shared_ptr&lt; <ref refid="classpaimon_1_1_full_text_match_predicate" kindref="compound">FullTextMatchPredicate</ref> &gt;</type>
+        <definition>std::shared_ptr&lt; FullTextMatchPredicate &gt; paimon::FullTextMatchPredicate::NewLeafPredicate</definition>
+        <argsstring>(int32_t new_field_index) const</argsstring>
+        <name>NewLeafPredicate</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::NewLeafPredicate</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>new_field_index</declname>
+        </param>
+        <briefdescription>
+<para>Rebind the field position while sharing the original request. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="46" column="21"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_full_text_match_predicate_1a7d8a64bed135cad62f1f6210b8d46f84" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type>std::shared_ptr&lt; <ref refid="classpaimon_1_1_full_text_match_predicate" kindref="compound">FullTextMatchPredicate</ref> &gt;</type>
+        <definition>std::shared_ptr&lt; FullTextMatchPredicate &gt; paimon::FullTextMatchPredicate::NewLeafPredicate</definition>
+        <argsstring>(const std::string &amp;new_field_name) const</argsstring>
+        <name>NewLeafPredicate</name>
+        <qualifiedname>paimon::FullTextMatchPredicate::NewLeafPredicate</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>new_field_name</declname>
+        </param>
+        <briefdescription>
+<para>Rebind the field name using a request copy, preserving the original request. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="48" column="21"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>A full-text leaf evaluated by an index. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>Use <ref refid="classpaimon_1_1_predicate_builder_1adc025216334444f1506fb18986614fbc" kindref="member">PredicateBuilder::FullTextMatch</ref> to construct it. </para>
+    </detaileddescription>
+    <inheritancegraph>
+      <node id="1">
+        <label>paimon::FullTextMatchPredicate</label>
+        <link refid="classpaimon_1_1_full_text_match_predicate"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::LeafPredicate</label>
+        <link refid="classpaimon_1_1_leaf_predicate"/>
+        <childnode refid="3" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="3">
+        <label>paimon::Predicate</label>
+        <link refid="classpaimon_1_1_predicate"/>
+      </node>
+    </inheritancegraph>
+    <collaborationgraph>
+      <node id="1">
+        <label>paimon::FullTextMatchPredicate</label>
+        <link refid="classpaimon_1_1_full_text_match_predicate"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::LeafPredicate</label>
+        <link refid="classpaimon_1_1_leaf_predicate"/>
+        <childnode refid="3" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="3">
+        <label>paimon::Predicate</label>
+        <link refid="classpaimon_1_1_predicate"/>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" line="33" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/predicate/full_text_match_predicate.h" bodystart="33" bodyend="53"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_leaf_predicate_1a316d0816a58cd49e3ca49ff7aa560d72" prot="protected" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>field_index_</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1a31126807161ac05b39f894f847bd02eb" prot="protected" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>field_name_</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1a976df9602c6c2a6365d370f183034ba6" prot="protected" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>field_type_</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1a3968cf668abed5a531f62578c07ae16b" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>FieldIndex</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1aa6e590ec4db8d5b25bbe80520899c116" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>FieldName</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1ac581fc967cc779ca4e3afb3880d256e8" prot="private" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>full_text_match_</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1a3efaef9b50225fe697355e9b2eeb81ce" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>FullTextMatchPredicate</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1a60056834144bd0f3431d656758a8628c" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>GetFieldType</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1a9687148d400d3821357e0289fe9b996f" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>GetFullTextMatch</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1a6b562f9cbc11126d1883e29a2800a3d5" prot="public" virt="virtual"><scope>paimon::FullTextMatchPredicate</scope><name>GetFunction</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1a96e27c6ed7b5acf25e5f5c942688a73b" prot="protected" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>leaf_function_</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1ac5c66ebaf9e3b5051389d64f01ec5c81" prot="protected" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>LeafPredicate</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1ad54827df5d4da06696b56bed85d1ecec" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>Literals</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1afc2301d048197cb840e7b62f2c1d1a6e" prot="protected" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>literals_</name></member>
+      <member refid="classpaimon_1_1_leaf_predicate_1aafe45884b63f0093a26908fd00b6667c" prot="public" virt="virtual"><scope>paimon::FullTextMatchPredicate</scope><name>Negate</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1a88eb38d98c8af1f00a8358d3795eab68" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>NewLeafPredicate</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1a7d8a64bed135cad62f1f6210b8d46f84" prot="public" virt="non-virtual"><scope>paimon::FullTextMatchPredicate</scope><name>NewLeafPredicate</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1ad17d64db486493f238c7c00fea70ce6d" prot="public" virt="virtual"><scope>paimon::FullTextMatchPredicate</scope><name>operator==</name></member>
+      <member refid="classpaimon_1_1_full_text_match_predicate_1a63969112e1b9cf322ae007fb0e0a6aae" prot="public" virt="virtual"><scope>paimon::FullTextMatchPredicate</scope><name>ToString</name></member>
+      <member refid="classpaimon_1_1_predicate_1af52262ff1097bb15a11f008127f479dd" prot="public" virt="virtual"><scope>paimon::FullTextMatchPredicate</scope><name>~Predicate</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>
