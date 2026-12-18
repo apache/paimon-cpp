@@ -28,7 +28,6 @@
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
-#include "paimon/cache/cache.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
@@ -140,36 +139,7 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
     return previous_first_row_ + batch_row_id;
 }
 
-// Shared by scans of the same immutable file. The data source owns the I/O callbacks.
-struct VortexFileSource final : public CacheValue {
-    explicit VortexFileSource(int64_t weight) : CacheValue(CacheCallback(), weight) {}
-
-    bool operator==(const CacheValue& other) const override {
-        return this == &other;
-    }
-
-    std::shared_ptr<InputStream> input;
-    VortexIoCoalesceOptions coalesce_options;
-    VxSessionPtr session;
-    VxDataSourcePtr data_source;
-    std::shared_ptr<arrow::Schema> schema;
-    uint64_t total_rows;
-};
-
-namespace {
-
-Result<std::shared_ptr<CacheKey>> MakeSourceCacheKey(const InputStream& input,
-                                                     const VortexIoCoalesceOptions& options) {
-    PAIMON_ASSIGN_OR_RAISE(std::string uri, input.GetUri());
-    if (uri.empty()) {
-        return Status::Invalid("Vortex reader cache requires a non-empty input URI");
-    }
-    // The source captures the coalescing options at open. Projection and bitmap belong to scans.
-    return CacheKey::ForKind(fmt::format("{}:{}:{}", options.max_gap, options.max_size, uri), -1,
-                             -1, CacheKind::DATA_FILE_SOURCE);
-}
-
-Result<std::shared_ptr<VortexFileSource>> OpenSource(
+Result<std::shared_ptr<VortexFileSource>> VortexFileSource::Open(
     const std::shared_ptr<InputStream>& input, const VortexIoCoalesceOptions& coalesce_options) {
     PAIMON_ASSIGN_OR_RAISE(int64_t signed_length, input->Length());
     PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(signed_length, "Vortex input length"));
@@ -202,8 +172,6 @@ Result<std::shared_ptr<VortexFileSource>> OpenSource(
                            std::min<uint64_t>(footer_bytes, std::numeric_limits<int64_t>::max() -
                                                                 sizeof(VortexFileSource));
     auto source = std::make_shared<VortexFileSource>(weight);
-    source->input = input;
-    source->coalesce_options = coalesce_options;
     source->session = std::move(session);
     source->data_source = std::move(data_source);
     source->schema = std::move(file_schema);
@@ -211,52 +179,12 @@ Result<std::shared_ptr<VortexFileSource>> OpenSource(
     return source;
 }
 
-Result<std::shared_ptr<VortexFileSource>> GetOrOpenSource(const std::shared_ptr<InputStream>& input,
-                                                          const VortexIoCoalesceOptions& options,
-                                                          const std::shared_ptr<Cache>& cache) {
-    if (!cache) {
-        return OpenSource(input, options);
-    }
-    auto key = MakeSourceCacheKey(*input, options);
-    if (!key.ok()) {
-        // Streams without an immutable file URI can still be scanned directly.
-        return OpenSource(input, options);
-    }
-    auto value = cache->Get(
-        key.value(), [](const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
-            // Get only inserts when its supplier succeeds.
-            return Status::NotExist("Vortex file source is not cached");
-        });
-    if (!value.ok() && !value.status().IsNotExist()) {
-        return value.status();
-    }
-    if (!value.ok() || !value.value()) {
-        return OpenSource(input, options);
-    }
-    auto source = std::dynamic_pointer_cast<VortexFileSource>(value.value());
-    if (!source) {
-        return Status::Invalid("Vortex reader cache returned an invalid value type");
-    }
-    return source;
-}
-
-}  // namespace
-
-Result<ReaderCacheEntry> VortexFileBatchReader::GetReaderCacheEntry() const {
-    if (!source_) {
-        return Status::Invalid("GetReaderCacheEntry requires an open Vortex reader");
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheKey> key,
-                           MakeSourceCacheKey(*source_->input, source_->coalesce_options));
-    return ReaderCacheEntry{std::move(key), source_};
-}
-
-VortexFileBatchReader::VortexFileBatchReader(std::shared_ptr<VortexFileSource> source,
+VortexFileBatchReader::VortexFileBatchReader(const std::shared_ptr<VortexFileSource>& source,
                                              int32_t batch_size, uint32_t prefetch_workers,
                                              const VortexPredicateOptions& predicate_options,
                                              const std::shared_ptr<MemoryPool>& pool,
                                              const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
-    : source_(std::move(source)),
+    : source_(source),
       batch_size_(batch_size),
       prefetch_workers_(prefetch_workers),
       file_schema_(source_->schema),
@@ -265,22 +193,6 @@ VortexFileBatchReader::VortexFileBatchReader(std::shared_ptr<VortexFileSource> s
       arrow_pool_(arrow_pool),
       predicate_options_(predicate_options),
       metrics_(std::make_shared<MetricsImpl>()) {}
-
-Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
-    const std::shared_ptr<InputStream>& input, int32_t batch_size,
-    const VortexPredicateOptions& predicate_options,
-    const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
-    const std::shared_ptr<Cache>& cache, const std::shared_ptr<MemoryPool>& pool,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
-    if (input == nullptr || pool == nullptr || arrow_pool == nullptr || batch_size <= 0) {
-        return Status::Invalid(
-            "Vortex reader requires non-null input and memory pools, and positive batch size");
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<VortexFileSource> source,
-                           GetOrOpenSource(input, coalesce_options, cache));
-    return std::unique_ptr<VortexFileBatchReader>(new VortexFileBatchReader(
-        std::move(source), batch_size, prefetch_workers, predicate_options, pool, arrow_pool));
-}
 
 VortexFileBatchReader::~VortexFileBatchReader() {
     CloseInternal();

@@ -25,6 +25,7 @@
 #include <string>
 
 #include "arrow/type_fwd.h"
+#include "paimon/cache/cache.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_ffi.h"
 #include "paimon/format/vortex/vortex_ffi_util.h"
@@ -44,7 +45,6 @@ class Schema;
 }  // namespace arrow
 
 namespace paimon {
-class Cache;
 class InputStream;
 class Metrics;
 class PredicateFilter;
@@ -52,24 +52,36 @@ class PredicateFilter;
 
 namespace paimon::vortex {
 
-struct VortexFileSource;
+// Shared by scans of the same immutable file. The data source owns the I/O callbacks.
+struct VortexFileSource final : public CacheValue {
+    explicit VortexFileSource(int64_t weight) : CacheValue(CacheCallback(), weight) {}
+
+    bool operator==(const CacheValue& other) const override {
+        return this == &other;
+    }
+
+    static Result<std::shared_ptr<VortexFileSource>> Open(const std::shared_ptr<InputStream>& input,
+                                                          const VortexIoCoalesceOptions& options);
+
+    VxSessionPtr session;
+    VxDataSourcePtr data_source;
+    std::shared_ptr<arrow::Schema> schema;
+    uint64_t total_rows;
+};
 
 /// Reads a Vortex file via the vortex-ffi scan API.
 class VortexFileBatchReader : public FileBatchReader {
  public:
-    static Result<std::unique_ptr<VortexFileBatchReader>> Create(
-        const std::shared_ptr<InputStream>& input, int32_t batch_size,
-        const VortexPredicateOptions& predicate_options,
-        const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
-        const std::shared_ptr<Cache>& cache, const std::shared_ptr<MemoryPool>& pool,
-        const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
+    VortexFileBatchReader(const std::shared_ptr<VortexFileSource>& source, int32_t batch_size,
+                          uint32_t prefetch_workers,
+                          const VortexPredicateOptions& predicate_options,
+                          const std::shared_ptr<MemoryPool>& pool,
+                          const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     ~VortexFileBatchReader() override;
 
     Result<ReadBatch> NextBatch() override;
     Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const override;
-    /// The cache key uses the immutable input URI and the I/O coalescing options.
-    Result<ReaderCacheEntry> GetReaderCacheEntry() const override;
     /// Read fields must be unique and present in the file, including nested projections.
     /// Schema validation failures leave the active scan and row positions unchanged.
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
@@ -105,12 +117,6 @@ class VortexFileBatchReader : public FileBatchReader {
         std::string row_idx_name_;
         std::shared_ptr<arrow::Array> previous_batch_row_idx_;
     };
-
-    VortexFileBatchReader(std::shared_ptr<VortexFileSource> source, int32_t batch_size,
-                          uint32_t prefetch_workers,
-                          const VortexPredicateOptions& predicate_options,
-                          const std::shared_ptr<MemoryPool>& pool,
-                          const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     /// Pull the next Arrow array from the current partition stream, opening the next partition's
     /// stream when the current one is exhausted. Returns nullptr at end of scan.

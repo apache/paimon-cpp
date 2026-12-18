@@ -184,11 +184,6 @@ class HighPositionReaderBuilder : public ReaderBuilder {
         return this;
     }
 
-    ReaderBuilder* WithCache(const std::shared_ptr<Cache>& cache) override {
-        builder_->WithCache(cache);
-        return this;
-    }
-
     ReaderBuilder* WithReadHints(const std::optional<ReadHints>& hints) override {
         builder_->WithReadHints(hints);
         return this;
