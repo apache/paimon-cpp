@@ -41,11 +41,6 @@ class LateMaterializingReaderBuilder : public ReaderBuilder {
         return this;
     }
 
-    ReaderBuilder* WithCache(const std::shared_ptr<Cache>& cache) override {
-        inner_->WithCache(cache);
-        return this;
-    }
-
     ReaderBuilder* WithReadHints(const std::optional<ReadHints>& hints) override {
         inner_->WithReadHints(hints);
         return this;

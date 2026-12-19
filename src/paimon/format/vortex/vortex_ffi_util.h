@@ -46,6 +46,7 @@ using VxUniquePtr = std::unique_ptr<T, VxDeleter<T, FreeFn>>;
 // Owning RAII aliases for the Vortex C handles; each frees its handle on scope exit. The element
 // type matches the constness returned by the corresponding constructor function.
 using VxSessionPtr = VxUniquePtr<vx_session, vx_session_free>;
+using VxFileMetaPtr = VxUniquePtr<const vx_file_meta, vx_file_meta_free>;
 using VxDataSourcePtr = VxUniquePtr<const vx_data_source, vx_data_source_free>;
 using VxScanPtr = VxUniquePtr<vx_scan, vx_scan_free>;
 using VxPartitionPtr = VxUniquePtr<vx_partition, vx_partition_free>;

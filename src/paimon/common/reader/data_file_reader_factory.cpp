@@ -23,6 +23,7 @@
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/reader/delegating_prefetch_reader.h"
 #include "paimon/common/reader/prefetch_file_batch_reader_impl.h"
+#include "paimon/format/cached_reader_builder.h"
 #include "paimon/format/file_format.h"
 #include "paimon/format/file_format_factory.h"
 #include "paimon/format/read_hints.h"
@@ -64,7 +65,9 @@ Result<std::unique_ptr<ReaderBuilder>> DataFileReaderFactory::CreateReaderBuilde
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
                            file_format->CreateReaderBuilder(read_options.read_batch_size));
     reader_builder->WithMemoryPool(pool);
-    reader_builder->WithCache(read_options.cache);
+    if (auto* cached_builder = dynamic_cast<CachedReaderBuilder*>(reader_builder.get())) {
+        cached_builder->WithCache(read_options.cache);
+    }
     // Runtime read state rather than more format options: parquet turns its own pre-buffering
     // off when the shared read-ahead cache is reading ahead.
     ReadHints read_hints;

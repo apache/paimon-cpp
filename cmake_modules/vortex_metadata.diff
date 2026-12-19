@@ -1,0 +1,230 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Cache physical segment locations and explicitly preloaded statistics on the layout.
+# Keep lazy reads and all expression state local to each reader.
+
+diff --git a/vortex-layout/src/layouts/zoned/mod.rs b/vortex-layout/src/layouts/zoned/mod.rs
+--- a/vortex-layout/src/layouts/zoned/mod.rs
++++ b/vortex-layout/src/layouts/zoned/mod.rs
+@@ -87,6 +87,7 @@
+ /// Zoned-layout-specific data.
+ #[derive(Clone, Debug)]
+ pub struct ZonedData {
++    preloaded: std::sync::OnceLock<vortex_array::arrays::StructArray>,
+     zone_len: usize,
+     zone_map_schema: ZoneMapSchema,
+     stats_table_dtype: DType,
+@@ -138,6 +139,7 @@
+         else {
+             args.children.child(0, args.dtype)?;
+             return Ok(ZonedData {
++                preloaded: Default::default(),
+                 zone_len: 0,
+                 zone_map_schema: ZoneMapSchema::AggregateFns(Arc::new([])),
+                 stats_table_dtype: aggregate_stats_table_dtype(args.dtype, &[]),
+@@ -148,6 +150,7 @@
+         args.children.child(0, args.dtype)?;
+         args.children.child(1, &stats_table_dtype)?;
+         Ok(ZonedData {
++            preloaded: Default::default(),
+             zone_len: metadata.zone_len as usize,
+             zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
+             stats_table_dtype,
+@@ -220,6 +223,7 @@
+         args.children.child(0, args.dtype)?;
+         args.children.child(1, &stats_table_dtype)?;
+         Ok(ZonedData {
++            preloaded: Default::default(),
+             zone_len: metadata.zone_len as usize,
+             zone_map_schema: metadata.zone_map_schema.clone(),
+             stats_table_dtype,
+@@ -327,6 +331,7 @@
+             Vec::new(),
+             OwnedLayoutChildren::layout_children(vec![data, zones]),
+             ZonedData {
++                preloaded: Default::default(),
+                 zone_len: zone_len.get(),
+                 zone_map_schema: ZoneMapSchema::LegacyStats(stats),
+                 stats_table_dtype: expected_dtype,
+@@ -402,6 +407,7 @@
+             Vec::new(),
+             OwnedLayoutChildren::layout_children(vec![data, zones]),
+             ZonedData {
++                preloaded: Default::default(),
+                 zone_len: zone_len.get(),
+                 zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
+                 stats_table_dtype: expected_dtype,
+@@ -450,6 +456,38 @@
+     pub fn nzones(&self) -> usize {
+         usize::try_from(self.children().child_row_count(1))
+             .vortex_expect("Invalid number of zones, cannot handle more than usize zones")
++    }
++}
++
++impl<V: VTable<LayoutData = ZonedData>> Layout<V> {
++    /// Materialize only the statistics child before sharing this layout with readers.
++    pub async fn preload_zones(
++        &self,
++        source: Arc<dyn SegmentSource>,
++        session: &VortexSession,
++    ) -> VortexResult<()> {
++        use vortex_array::arrays::StructArray;
++        use vortex_array::{IntoArray, MaskFuture, RecursiveCanonical, VortexSessionExecute};
++
++        if self.zone_len == 0 || self.preloaded.get().is_some() {
++            return Ok(());
++        }
++        let zones = self.slot(1)?.ok_or_else(|| vortex_err!("Missing zone statistics"))?;
++        let count = usize::try_from(zones.row_count())?;
++        vortex_ensure_eq!(zones.row_count(), self.row_count().div_ceil(self.zone_len as u64));
++        let reader = zones.new_reader("zones".into(), source, session, &Default::default())?;
++        let projection = vortex_expr::root().bind(reader.dtype())?;
++        let array = reader.projection_evaluation(
++            &(0..zones.row_count()),
++            &projection,
++            MaskFuture::new_true(count),
++        )?.await?;
++        let mut ctx = session.create_execution_ctx();
++        let table = array.execute::<RecursiveCanonical>(&mut ctx)?.0.into_array()
++            .execute::<StructArray>(&mut ctx)?;
++        vortex_ensure_eq!(table.len(), count);
++        drop(self.preloaded.set(table));
++        Ok(())
+     }
+ }
+
+diff --git a/vortex-layout/src/layouts/zoned/pruning.rs b/vortex-layout/src/layouts/zoned/pruning.rs
+--- a/vortex-layout/src/layouts/zoned/pruning.rs
++++ b/vortex-layout/src/layouts/zoned/pruning.rs
+@@ -13,6 +13,7 @@
+ use futures::future::Shared;
+ use parking_lot::RwLock;
+ use tracing::trace;
++use vortex_array::IntoArray;
+ use vortex_array::MaskFuture;
+ use vortex_array::VortexSessionExecute;
+ use vortex_array::aggregate_fn::AggregateFnRef;
+@@ -43,6 +44,7 @@
+ type PredicateCache = Arc<OnceLock<Option<BoundExpression>>>;
+
+ pub(super) struct PruningState {
++    preloaded: Option<StructArray>,
+     zone_count: usize,
+     row_count: u64,
+     zone_len: u64,
+@@ -67,6 +69,7 @@
+         V: VTable<LayoutData = ZonedData>,
+     {
+         Self {
++            preloaded: layout.preloaded.get().cloned(),
+             zone_count,
+             row_count: layout.row_count(),
+             zone_len: layout.zone_len as u64,
+@@ -149,21 +152,25 @@
+
+     fn zone_map(&self) -> SharedZoneMap {
+         self.zone_map.get_or_init(move || {
+-            let zone_count = self.zone_count;
+-            let zones_reader = self
+-                .lazy_children
+-                .get(1)
+-                .vortex_expect("failed to get zone child");
+-            let root = root()
+-                .bind(zones_reader.dtype())
+-                .vortex_expect("root must bind against the zone-map dtype");
+-            let zones_eval = zones_reader
+-                .projection_evaluation(
+-                    &(0..zone_count as u64),
+-                    &root,
+-                    MaskFuture::new_true(zone_count),
+-                )
+-                .vortex_expect("Failed construct zone map evaluation");
++            let zones_eval = if let Some(table) = &self.preloaded {
++                futures::future::ready(Ok(table.clone().into_array())).boxed()
++            } else {
++                let zone_count = self.zone_count;
++                let zones_reader = self
++                    .lazy_children
++                    .get(1)
++                    .vortex_expect("failed to get zone child");
++                let root = root()
++                    .bind(zones_reader.dtype())
++                    .vortex_expect("root must bind against the zone-map dtype");
++                zones_reader
++                    .projection_evaluation(
++                        &(0..zone_count as u64),
++                        &root,
++                        MaskFuture::new_true(zone_count),
++                    )
++                    .vortex_expect("Failed construct zone map evaluation")
++            };
+             let session = self.session.clone();
+             let zone_len = self.zone_len;
+             let row_count = self.row_count;
+diff --git a/vortex-file/src/footer/mod.rs b/vortex-file/src/footer/mod.rs
+--- a/vortex-file/src/footer/mod.rs
++++ b/vortex-file/src/footer/mod.rs
+@@ -58,6 +58,7 @@
+ /// Captures the layout information of a Vortex file.
+ #[derive(Debug, Clone)]
+ pub struct Footer {
++    preloaded_locations: Option<Arc<[SegmentLocation]>>,
+     root_layout: LayoutRef,
+     segments: Arc<[SegmentSpec]>,
+     statistics: Option<FileStatistics>,
+@@ -85,6 +86,7 @@
+         array_read_ctx: ReadContext,
+     ) -> Self {
+         Self {
++            preloaded_locations: None,
+             root_layout,
+             segments_with_metadata: Arc::clone(&segments),
+             segments_end: segments_end(&segments),
+@@ -161,6 +163,7 @@
+         let segments_with_metadata = segments_with_metadata(&segments, &metadata);
+
+         Ok(Self {
++            preloaded_locations: None,
+             root_layout,
+             segments_end: segments_end(&segments_with_metadata),
+             segments_with_metadata,
+@@ -216,6 +219,7 @@
+     }
+
+     pub(crate) fn with_metadata_segments(mut self, metadata: Arc<[(String, SegmentSpec)]>) -> Self {
++        self.preloaded_locations = None;
+         self.segments_with_metadata = segments_with_metadata(&self.segments, &metadata);
+         self.segments_end = segments_end(&self.segments_with_metadata);
+         self.metadata = metadata;
+@@ -226,8 +230,16 @@
+         Arc::clone(&self.segments_with_metadata)
+     }
+
++    /// Reuse the physical directory on subsequent opens with this footer.
++    pub fn preload_locations(&mut self) {
++        self.preloaded_locations = Some(self.segment_locations());
++    }
++
+     /// Where every segment of the file lives, metadata segments included, indexed by id.
+     pub(crate) fn segment_locations(&self) -> Arc<[SegmentLocation]> {
++        if let Some(locations) = &self.preloaded_locations {
++            return Arc::clone(locations);
++        }
+         self.segments_with_metadata
+             .iter()
+             .map(|spec| SegmentLocation {

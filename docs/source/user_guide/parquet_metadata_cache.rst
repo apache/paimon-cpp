@@ -55,6 +55,12 @@ position ``-1`` and length ``-1``. Callers do not need to construct this key
 directly; they only need to route ``CacheKind::DATA_FILE_FOOTER`` entries to an
 appropriate cache backend.
 
+For direct file format access, use ``CachedReaderBuilder::WithCache()`` and
+``PreloadCache()`` to warm the footer with a dedicated input. Both preloading
+and opening a reader populate only the footer. Page index ranges enter the
+cache independently as queries read them. Vortex uses the same cache kind and
+position for its typed metadata object.
+
 Example:
 
 .. code-block:: cpp
