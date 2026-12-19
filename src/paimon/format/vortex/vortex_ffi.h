@@ -83,6 +83,20 @@ const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session
                                                                 uint64_t size, uint64_t max_gap,
                                                                 uint64_t max_size, vx_error** err);
 
+/// Immutable layout and statistics for one file. The input callbacks are released after loading.
+struct vx_file_meta;
+const vx_file_meta* vx_file_meta_new_callback(const vx_session* session,
+                                              vx_input_callbacks callbacks, uint64_t size,
+                                              uint64_t max_gap, uint64_t max_size, uint64_t* rows,
+                                              int64_t* weight, vx_error** err);
+void vx_file_meta_free(const vx_file_meta* meta);
+const vx_dtype* vx_file_meta_dtype(const vx_file_meta* meta);
+
+/// Borrows meta for this call. The returned source owns its callbacks and a clone of the footer.
+const vx_data_source* vx_data_source_new_callback_with_meta(
+    const vx_session* session, vx_input_callbacks callbacks, uint64_t size, uint64_t max_gap,
+    uint64_t max_size, const vx_file_meta* meta, vx_error** err);
+
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
 /// materializing string/binary data. `batch_size` must be positive. Consumes `partition` on both
 /// success and error; do not free or reuse it afterwards. Returns 0 on success, or 1 and sets

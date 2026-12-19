@@ -1568,6 +1568,7 @@ macro(build_vortex)
     set(VORTEX_PATCH_FILES
         "${CMAKE_CURRENT_LIST_DIR}/vortex_pr_13227.diff"
         "${CMAKE_CURRENT_LIST_DIR}/vortex_pr_13228.diff"
+        "${CMAKE_CURRENT_LIST_DIR}/vortex_metadata.diff"
         "${CMAKE_CURRENT_LIST_DIR}/vortex.diff")
     paimon_patch_command(vortex_ep PATCH_COMMAND)
     set(VORTEX_CALLBACK_IO_SRC

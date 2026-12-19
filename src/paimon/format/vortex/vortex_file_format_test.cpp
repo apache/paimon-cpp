@@ -20,11 +20,13 @@
 // Round-trip unit tests for the Vortex file format: write, then read back via vortex-ffi.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <initializer_list>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -44,6 +46,7 @@
 #include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "paimon/common/factories/io_hook.h"
+#include "paimon/common/io/cache/lru_cache.h"
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -54,6 +57,7 @@
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
+#include "paimon/format/cached_reader_builder.h"
 #include "paimon/format/column_stats.h"
 #include "paimon/format/file_format.h"
 #include "paimon/format/file_format_factory.h"
@@ -818,6 +822,158 @@ TEST_F(VortexFileFormatTest, NestedColumnOptionsRoundTripWithProjectionAndSelect
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> eof, ReadNextBatch(reader.get()));
         ASSERT_EQ(eof, nullptr);
     }
+}
+
+TEST_F(VortexFileFormatTest, PreloadMetadataAndReadAfterEviction) {
+    const auto schema = arrow::schema({arrow::field("id", arrow::int32(), false)});
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(
+                          arrow::struct_(schema->fields()), R"([[0],[1],[2],[3],[4],[5],[6],[7]])")
+                          .ValueOrDie();
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"}, {"vortex.write.column.id.row-block-size", "4"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "metadata.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/4));
+
+    auto cache = std::make_shared<LruCache>(1 << 20);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReaderBuilder> builder, format_->CreateReaderBuilder(4));
+    auto* cached = dynamic_cast<CachedReaderBuilder*>(builder.get());
+    ASSERT_NE(cached, nullptr);
+    cached->WithCache(cache);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> warm_input, file_system_->Open(path));
+    ASSERT_OK_AND_ASSIGN(std::string uri, warm_input->GetUri());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CacheKey> key, cached->GetReaderCacheKey(uri));
+    ASSERT_EQ(CacheKind::DATA_FILE_FOOTER, key->GetKind());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CacheValue> value, cached->PreloadCache(warm_input));
+    ASSERT_NE(CacheValue::Get<const VortexFileMeta>(value), nullptr);
+    ASSERT_GT(value->GetMemoryUsage(), 1);
+    ASSERT_EQ(cache->GetCurrentWeight(), value->GetMemoryUsage());
+    warm_input.reset();
+
+    // Different scan and I/O settings share the same layout and zone statistics.
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<FileFormat> format,
+        FileFormatFactory::Get("vortex", {{kVortexReadIoCoalesceMaxGap, "0"},
+                                          {kVortexReadRowFilterEnabled, "false"}}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReaderBuilder> other, format->CreateReaderBuilder(1));
+    auto* other_cached = dynamic_cast<CachedReaderBuilder*>(other.get());
+    ASSERT_NE(other_cached, nullptr);
+    other_cached->WithCache(cache);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system_->Open(path));
+    auto tracked = std::make_shared<ReadAtTrackingInputStream>(std::move(input));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, other->Build(tracked));
+    ASSERT_TRUE(tracked->GetReadAtRanges().empty());
+    ASSERT_EQ(cache->Size(), 1u);
+    cache->Invalidate(key);
+    value.reset();
+    ASSERT_EQ(cache->Size(), 0u);
+
+    const auto predicate = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(int32_t{4}));
+    ASSERT_OK(
+        ConfigureReader(reader.get(), schema, predicate, RoaringBitmap32::From({0, 3, 4, 6})));
+    AssertNativeAndResidualRows(std::move(reader), predicate, data, {4, 6}, {4});
+    ASSERT_FALSE(tracked->GetReadAtRanges().empty());
+    ASSERT_EQ(cache->Size(), 0u);
+}
+
+TEST_F(VortexFileFormatTest, BuildCachesMetadataOnlyForIdentifiableFiles) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReaderBuilder> builder, format_->CreateReaderBuilder(2));
+    auto* cached = dynamic_cast<CachedReaderBuilder*>(builder.get());
+    ASSERT_NE(cached, nullptr);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system_->Open(path));
+    ASSERT_NOK_WITH_MSG(cached->PreloadCache(input), "requires a cache");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> plain, builder->Build(input));
+    plain->Close();
+
+    auto cache = std::make_shared<LruCache>(1 << 20);
+    cached->WithCache(cache);
+    class AnonymousInput : public ReadAtTrackingInputStream {
+     public:
+        using ReadAtTrackingInputStream::ReadAtTrackingInputStream;
+        Result<std::string> GetUri() const override {
+            return std::string();
+        }
+    };
+    ASSERT_OK_AND_ASSIGN(input, file_system_->Open(path));
+    auto anonymous = std::make_shared<AnonymousInput>(std::move(input));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> direct, builder->Build(anonymous));
+    ASSERT_EQ(cache->Size(), 0u);
+    direct->Close();
+
+    ASSERT_OK_AND_ASSIGN(input, file_system_->Open(path));
+    ASSERT_OK_AND_ASSIGN(std::string uri, input->GetUri());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CacheKey> key, cached->GetReaderCacheKey(uri));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> first, builder->Build(input));
+    ASSERT_EQ(cache->Size(), 1u);
+    const int64_t weight = cache->GetCurrentWeight();
+    ASSERT_GT(weight, 1);
+    ASSERT_OK_AND_ASSIGN(input, file_system_->Open(path));
+    auto tracked = std::make_shared<ReadAtTrackingInputStream>(std::move(input));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> second, builder->Build(tracked));
+    ASSERT_TRUE(tracked->GetReadAtRanges().empty());
+    ASSERT_OK(
+        ConfigureReader(first.get(), ReaderTestSchema(), nullptr, RoaringBitmap32::From({0, 5})));
+    ASSERT_OK(
+        ConfigureReader(second.get(), ReaderTestSchema(), nullptr, RoaringBitmap32::From({1, 4})));
+    ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> ids, CollectNativeRowIds(std::move(first)));
+    ASSERT_EQ(ids, (std::vector<uint64_t>{0, 5}));
+    ASSERT_OK_AND_ASSIGN(ids, CollectNativeRowIds(std::move(second)));
+    ASSERT_EQ(ids, (std::vector<uint64_t>{1, 4}));
+    ASSERT_EQ(cache->Size(), 1u);
+    ASSERT_EQ(cache->GetCurrentWeight(), weight);
+
+    ASSERT_OK(cache->Put(key, std::make_shared<ObjectCacheValue<int32_t>>(
+                                  std::make_shared<int32_t>(1), CacheCallback(), 1)));
+    ASSERT_OK_AND_ASSIGN(input, file_system_->Open(path));
+    ASSERT_NOK_WITH_MSG(builder->Build(input), "invalid value");
+}
+
+TEST_F(VortexFileFormatTest, ConcurrentReadersShareMetadataWithIndependentBitmaps) {
+    const auto schema = arrow::schema({arrow::field("id", arrow::int32(), false)});
+    const auto data =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
+                                                  R"([[10],[11],[12],[13],[14],[15],[16],[17]])")
+            .ValueOrDie();
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"}, {"vortex.write.column.id.row-block-size", "4"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "concurrent.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/4));
+
+    auto cache = std::make_shared<LruCache>(1 << 20);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReaderBuilder> builder, format_->CreateReaderBuilder(1));
+    auto* cached = dynamic_cast<CachedReaderBuilder*>(builder.get());
+    ASSERT_NE(cached, nullptr);
+    cached->WithCache(cache);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> warm_input, file_system_->Open(path));
+    ASSERT_OK(cached->PreloadCache(warm_input));
+
+    std::array<std::unique_ptr<FileBatchReader>, 2> readers;
+    for (auto& reader : readers) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system_->Open(path));
+        auto tracked = std::make_shared<ReadAtTrackingInputStream>(std::move(input));
+        ASSERT_OK_AND_ASSIGN(reader, builder->Build(tracked));
+        ASSERT_TRUE(tracked->GetReadAtRanges().empty());
+    }
+
+    std::latch ready(2);
+    auto query = [&](std::unique_ptr<FileBatchReader> reader, const RoaringBitmap32& bitmap,
+                     const std::vector<uint64_t>& expected) {
+        const auto predicate =
+            PredicateBuilder::GreaterOrEqual(0, "id", FieldType::INT, Literal(int32_t{14}));
+        const Status status = ConfigureReader(reader.get(), schema, predicate, bitmap);
+        ready.arrive_and_wait();
+        ASSERT_OK(status);
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, expected, expected);
+    };
+    std::thread even(query, std::move(readers[0]), RoaringBitmap32::From({0, 2, 4, 6}),
+                     std::vector<uint64_t>{4, 6});
+    std::thread odd(query, std::move(readers[1]), RoaringBitmap32::From({1, 3, 5, 7}),
+                    std::vector<uint64_t>{5, 7});
+    even.join();
+    odd.join();
+    ASSERT_EQ(cache->Size(), 1u);
 }
 
 TEST_F(VortexFileFormatTest, RowFilteringIsIndependentOfZonePruning) {
