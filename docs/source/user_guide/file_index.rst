@@ -183,9 +183,14 @@ When only a limit is configured, the window size defaults to that limit. Configu
 a window without a limit returns an error. An explicitly configured window must be
 positive. A zero limit returns no rows before evaluating any windows.
 
-Reducing index I/O requires native window support. If no reader supports a leaf
-predicate in a window, Paimon discards the partial results, evaluates the entire
-predicate once over the file's eligible rows, and then applies the limit.
+For scalar fields without an index, Paimon checks the current window's candidates
+against the data before counting matches toward the limit. This lets other
+predicates continue to use their indexes in windows.
+
+Reducing index I/O requires native window support. If a field has index readers
+but none support window evaluation for the predicate, Paimon discards the partial
+results, evaluates the entire predicate once over the file's eligible rows, and
+then applies the limit.
 
 The limit applies independently to each data file. A single file can contain all
 of the global TopK matches, so limiting it before ranking can discard valid results.

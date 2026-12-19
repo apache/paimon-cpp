@@ -222,6 +222,12 @@ Result<FileIndexWindowResult> FileIndexEvaluator::QueryLeafWindow(
         readers.push_back(std::move(reader));
     } else {
         PAIMON_ASSIGN_OR_RAISE(readers, GetReaders(predicate->FieldName()));
+        if (readers.empty()) {
+            // Check the current candidates against the data without skipping any later rows.
+            return FileIndexWindowResult{
+                FileIndexResult::Remain(),
+                end < file_meta_->row_count ? std::optional<uint64_t>(end) : std::nullopt};
+        }
     }
     std::optional<FileIndexWindowResult> combined;
     for (const auto& reader : readers) {
