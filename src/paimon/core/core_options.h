@@ -330,6 +330,7 @@ class PAIMON_EXPORT CoreOptions {
     std::optional<int32_t> GetGlobalIndexThreadNum() const;
     GlobalIndexSearchMode GetFullTextIndexSearchMode() const;
     GlobalIndexSearchMode GetScalarIndexSearchMode() const;
+    GlobalIndexSearchMode GetScalarIndexPrefilterSearchMode() const;
     GlobalIndexSearchMode GetVectorIndexSearchMode() const;
     bool GlobalIndexFilterRefineFromData() const;
 

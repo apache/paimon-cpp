@@ -21,6 +21,7 @@
 
 #include <cassert>
 #include <future>
+#include <map>
 #include <utility>
 
 #include "paimon/common/executor/future.h"
@@ -252,21 +253,111 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> UnionGlobalIndexReader::UnionSc
     return merged_result;
 }
 
+Status UnionGlobalIndexReader::WrapShardError(const Status& status, size_t index) const {
+    if (error_wrapper_ && index < row_ranges_.size()) {
+        return error_wrapper_(status, row_ranges_[index]);
+    }
+    return status;
+}
+
+Status UnionGlobalIndexReader::CheckLazyBitmapError(
+    const std::shared_ptr<GlobalIndexResult>& result, size_t index, bool force_check) const {
+    if (!force_check) {
+        return Status::OK();
+    }
+    if (auto bitmap_result = std::dynamic_pointer_cast<BitmapGlobalIndexResult>(result)) {
+        auto bitmap = bitmap_result->GetBitmap();
+        if (!bitmap.ok()) {
+            return WrapShardError(bitmap.status(), index);
+        }
+    }
+    return Status::OK();
+}
+
 Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::Union(ReaderAction action) {
     auto results = ExecuteAllReaders<Result<std::shared_ptr<GlobalIndexResult>>>(action);
 
     std::vector<std::shared_ptr<GlobalIndexResult>> index_results;
     index_results.reserve(results.size());
-    for (auto& result_or_status : results) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result,
-                               std::move(result_or_status));
-        if (result == nullptr) {
-            return std::shared_ptr<GlobalIndexResult>(nullptr);
+    bool has_declined = false;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].ok()) {
+            return WrapShardError(results[i].status(), i);
         }
+        std::shared_ptr<GlobalIndexResult> result = std::move(results[i]).value();
+        if (result == nullptr) {
+            has_declined = true;
+            continue;
+        }
+        PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, i, error_wrapper_ || has_declined));
         index_results.push_back(std::move(result));
     }
-
+    if (has_declined) {
+        if (!error_wrapper_) {
+            for (const auto& result : index_results) {
+                PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, row_ranges_.size(), true));
+            }
+        }
+        return std::shared_ptr<GlobalIndexResult>(nullptr);
+    }
     return GlobalIndexUtils::UnionResults(index_results);
+}
+
+Result<std::optional<std::vector<UnionGlobalIndexReader::EvaluatedReader>>>
+UnionGlobalIndexReader::EvaluateReaders(ReaderAction action) {
+    using ChildResult = Result<std::optional<std::vector<EvaluatedReader>>>;
+    auto child_results = ExecuteAllReadersWithIndex<ChildResult>(
+        [&action](size_t, const std::shared_ptr<GlobalIndexReader>& reader) -> ChildResult {
+            if (auto nested = std::dynamic_pointer_cast<UnionGlobalIndexReader>(reader)) {
+                return nested->EvaluateReaders(action);
+            }
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result, action(reader));
+            if (result == nullptr) {
+                return std::optional<std::vector<EvaluatedReader>>();
+            }
+            std::vector<EvaluatedReader> evaluated;
+            evaluated.push_back(EvaluatedReader{std::move(result), {reader->GetIndexType()}});
+            return std::optional<std::vector<EvaluatedReader>>(std::move(evaluated));
+        });
+
+    std::map<std::set<std::string>, std::vector<std::shared_ptr<GlobalIndexResult>>> grouped;
+    bool has_declined = false;
+    for (size_t i = 0; i < child_results.size(); ++i) {
+        if (!child_results[i].ok()) {
+            return WrapShardError(child_results[i].status(), i);
+        }
+        std::optional<std::vector<EvaluatedReader>> evaluated = std::move(child_results[i]).value();
+        if (!evaluated) {
+            has_declined = true;
+            continue;
+        }
+        for (auto& entry : *evaluated) {
+            PAIMON_RETURN_NOT_OK(
+                CheckLazyBitmapError(entry.result, i, error_wrapper_ || has_declined));
+            if (!has_declined) {
+                grouped[entry.index_types].push_back(std::move(entry.result));
+            }
+        }
+    }
+    if (has_declined) {
+        if (!error_wrapper_) {
+            for (const auto& [_, results] : grouped) {
+                for (const auto& result : results) {
+                    PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, row_ranges_.size(), true));
+                }
+            }
+        }
+        return std::optional<std::vector<EvaluatedReader>>();
+    }
+
+    std::vector<EvaluatedReader> merged;
+    merged.reserve(grouped.size());
+    for (auto& [types, results] : grouped) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> unioned,
+                               GlobalIndexUtils::UnionResults(results));
+        merged.push_back(EvaluatedReader{std::move(unioned), types});
+    }
+    return std::optional<std::vector<EvaluatedReader>>(std::move(merged));
 }
 
 bool UnionGlobalIndexReader::IsThreadSafe() const {
