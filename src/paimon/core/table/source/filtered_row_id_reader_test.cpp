@@ -23,7 +23,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -54,18 +53,10 @@ class FilteredRowIdReaderTest : public ::testing::Test {
             /*time_millis=*/0);
     }
 
-    static bool IsExact(bool all_predicates_evaluated,
-                        std::vector<GlobalIndexEvaluatorImpl::Evaluation::EvaluatedPredicate>
-                            evaluated_predicates) {
+    static bool IsExact(RoaringBitmap64 uncertain_rows) {
         GlobalIndexEvaluatorImpl::Evaluation evaluation;
-        evaluation.all_predicates_evaluated = all_predicates_evaluated;
-        evaluation.evaluated_predicates = std::move(evaluated_predicates);
+        evaluation.uncertain_rows = std::move(uncertain_rows);
         return FilteredRowIdReader::IsExact(evaluation);
-    }
-
-    static GlobalIndexEvaluatorImpl::Evaluation::EvaluatedPredicate WithTypes(
-        std::shared_ptr<Predicate> predicate, std::set<std::string> index_types) {
-        return {std::move(predicate), std::move(index_types), {}};
     }
 
     static std::shared_ptr<Predicate> AEquals(int32_t value) {
@@ -79,43 +70,10 @@ class FilteredRowIdReaderTest : public ::testing::Test {
     std::shared_ptr<TableSchema> table_schema_;
 };
 
-TEST_F(FilteredRowIdReaderTest, TestExactnessUsesEvaluatedPredicates) {
-    ASSERT_TRUE(IsExact(true, {WithTypes(AEquals(1), {"btree"})}));
-    ASSERT_FALSE(IsExact(false, {WithTypes(AEquals(1), {"btree"})}));
-    ASSERT_TRUE(IsExact(true, {}));
-    ASSERT_FALSE(IsExact(false, {}));
-    ASSERT_TRUE(IsExact(
-        true,
-        {WithTypes(AEquals(1), {"bitmap"}),
-         WithTypes(PredicateBuilder::Equal(1, "b", FieldType::STRING, BLiteral()), {"btree"})}));
-}
-
-TEST_F(FilteredRowIdReaderTest, TestCandidateOnlyLeavesDependOnIndexType) {
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> contains,
-                         PredicateBuilder::Contains(1, "b", FieldType::STRING, BLiteral()));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> ends_with,
-                         PredicateBuilder::EndsWith(1, "b", FieldType::STRING, BLiteral()));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like,
-                         PredicateBuilder::Like(1, "b", FieldType::STRING, BLiteral()));
-    for (const auto& pattern_pred : {contains, ends_with, like}) {
-        ASSERT_TRUE(IsExact(true, {WithTypes(pattern_pred, {"bitmap"})}));
-        ASSERT_TRUE(
-            IsExact(true, {WithTypes(AEquals(1), {"btree"}), WithTypes(pattern_pred, {"bitmap"})}));
-        for (const auto& non_exact_types :
-             std::vector<std::set<std::string>>{{"btree"}, {"bitmap", "btree"}, {"custom"}, {}}) {
-            ASSERT_FALSE(IsExact(true, {WithTypes(pattern_pred, non_exact_types)}));
-            ASSERT_FALSE(IsExact(true, {WithTypes(AEquals(1), {"bitmap"}),
-                                        WithTypes(pattern_pred, non_exact_types)}));
-            ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> nested,
-                                 PredicateBuilder::Or({AEquals(1), pattern_pred}));
-            ASSERT_FALSE(IsExact(true, {WithTypes(nested, non_exact_types)}));
-        }
-    }
-
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> starts_with,
-                         PredicateBuilder::StartsWith(1, "b", FieldType::STRING, BLiteral()));
-    ASSERT_TRUE(IsExact(true, {WithTypes(starts_with, {"btree"})}));
-    ASSERT_TRUE(IsExact(true, {WithTypes(starts_with, {"bitmap"})}));
+TEST_F(FilteredRowIdReaderTest, TestExactnessDependsOnUncertainRows) {
+    ASSERT_TRUE(IsExact(RoaringBitmap64()));
+    ASSERT_FALSE(IsExact(RoaringBitmap64::From({0})));
+    ASSERT_FALSE(IsExact(RoaringBitmap64::From({1, 3})));
 }
 
 TEST_F(FilteredRowIdReaderTest, TestLoadPlannedSnapshotAndRefineCandidates) {

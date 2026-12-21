@@ -22,7 +22,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -86,17 +85,14 @@ class UnionGlobalIndexReader : public GlobalIndexReader {
         return "union";
     }
 
-    struct EvaluatedReader {
-        std::shared_ptr<GlobalIndexResult> result;
-        std::set<std::string> index_types;
-    };
-
     using ReaderAction = std::function<Result<std::shared_ptr<GlobalIndexResult>>(
         const std::shared_ptr<GlobalIndexReader>&)>;
 
-    /// Evaluates `action` across all sub-readers, grouping results by contributing leaf index
-    /// types. Returns std::nullopt if any sub-reader declines (returns nullptr).
-    Result<std::optional<std::vector<EvaluatedReader>>> EvaluateReaders(ReaderAction action);
+    /// Evaluates `action` across all sub-readers, grouping results by exactness (at most one
+    /// exact result and one inexact result). Returns std::nullopt if any sub-reader declines
+    /// (returns nullptr).
+    Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>> EvaluateReaders(
+        ReaderAction action);
 
     using ErrorWrapper = std::function<Status(const Status&, const Range&)>;
     /// Attaches an error wrapper invoked when a shard reader fails during predicate evaluation.

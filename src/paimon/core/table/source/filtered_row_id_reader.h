@@ -23,7 +23,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -69,11 +68,8 @@ class FilteredRowIdReader {
                         const std::shared_ptr<MemoryPool>& pool,
                         std::optional<Snapshot> planned_snapshot);
 
-    /// Returns whether `evaluation` is an exact match set. The global index contract only promises
-    /// candidates: an evaluation drops a conjunct no index can evaluate, and non-bitmap indexes
-    /// (such as BTree) answer `Contains`, `EndsWith` and `Like` with candidate rows only while
-    /// bitmap indexes answer them exactly. A proven-empty branch contributes no uncertainty to an
-    /// enclosing OR.
+    /// Returns whether `evaluation` is an exact match set, based on `GlobalIndexResult::IsExact()`
+    /// and per-row uncertainty propagated through `GlobalIndexEvaluatorImpl`.
     static bool IsExact(const GlobalIndexEvaluatorImpl::Evaluation& evaluation);
 
     /// Returns the column names referenced by `filter` without literal values, for safe logging.

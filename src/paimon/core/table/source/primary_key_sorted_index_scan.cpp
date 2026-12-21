@@ -172,10 +172,12 @@ class SharedGroupReader {
             }
             partitions[source_index].Add(position - source_offsets_[source_index]);
         }
+        const bool is_exact = result->IsExact();
         std::vector<std::shared_ptr<GlobalIndexResult>> localized;
         localized.reserve(source_count);
         for (RoaringBitmap64& partition : partitions) {
-            localized.push_back(std::make_shared<BitmapGlobalIndexResult>(std::move(partition)));
+            localized.push_back(
+                std::make_shared<BitmapGlobalIndexResult>(std::move(partition), is_exact));
         }
         return localized;
     }

@@ -77,6 +77,18 @@ TEST_F(GlobalIndexUtilsTest, TestUnionResults) {
     ASSERT_EQ(*left_bitmap, RoaringBitmap64::From({1, high_row_id}));
     ASSERT_OK_AND_ASSIGN(const RoaringBitmap64* right_bitmap, right->GetBitmap());
     ASSERT_EQ(*right_bitmap, RoaringBitmap64::From({2, high_row_id}));
+    ASSERT_FALSE(merged->IsExact());
+
+    auto exact_left =
+        std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From({1}), /*is_exact=*/true);
+    auto exact_right =
+        std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From({2}), /*is_exact=*/true);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> exact_merged,
+                         GlobalIndexUtils::UnionResults({exact_left, exact_right}));
+    ASSERT_TRUE(exact_merged->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> mixed_merged,
+                         GlobalIndexUtils::UnionResults({exact_left, right}));
+    ASSERT_FALSE(mixed_merged->IsExact());
 }
 
 TEST_F(GlobalIndexUtilsTest, TestUnionResultsPreservesScoredSemantics) {

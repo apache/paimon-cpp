@@ -291,6 +291,23 @@ class FakeFullTextIndexerFactory : public GlobalIndexerFactory {
 };
 REGISTER_PAIMON_FACTORY(FakeFullTextIndexerFactory);
 
+class FakeScalarReader : public MockGlobalIndexReader {
+ public:
+    FakeScalarReader() : MockGlobalIndexReader(/*supports_search=*/false) {}
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitEndsWith(const Literal& suffix) override {
+        return MakeResult(/*is_exact=*/false);
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitContains(const Literal& literal) override {
+        return MakeResult(/*is_exact=*/false);
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitLike(const Literal& literal) override {
+        return MakeResult(/*is_exact=*/false);
+    }
+};
+
 class FakeScalarIndexer : public GlobalIndexer {
  public:
     Result<std::optional<std::vector<std::string>>> GetExtraFieldNames() const override {
@@ -312,7 +329,7 @@ class FakeScalarIndexer : public GlobalIndexer {
         if (files.size() != 1) {
             return Status::Invalid("fake scalar index expects one file per shard");
         }
-        auto reader = std::make_shared<MockGlobalIndexReader>(/*supports_search=*/false);
+        auto reader = std::make_shared<FakeScalarReader>();
         std::optional<std::vector<int64_t>> rows =
             FakeIndexState::Instance().ScalarRows(PathUtil::GetName(files[0].file_path));
         if (rows) {
@@ -655,7 +672,8 @@ TEST_F(DataEvolutionFullTextReadTest, TestFilterExcludesRowsThatIndexesCannotDec
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> ends_with,
                          PredicateBuilder::EndsWith(2, "title", FieldType::STRING, literal));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like,
-                         PredicateBuilder::Like(2, "title", FieldType::STRING, literal));
+                         PredicateBuilder::Like(2, "title", FieldType::STRING,
+                                                Literal(FieldType::STRING, "x_y", 3)));
     for (const auto& candidate_only : {contains, ends_with, like}) {
         ASSERT_OK_AND_ASSIGN(rows, ReadWithFilter(title_splits, candidate_only));
         ASSERT_TRUE(rows.empty());

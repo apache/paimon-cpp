@@ -675,7 +675,7 @@ Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> GlobalIndexScanImpl:
                                                          /*executor=*/nullptr)};
             return union_reader;
         });
-    return evaluator.EvaluateWithContributingFields(predicate, row_ranges, live_rows);
+    return evaluator.EvaluateWithExactness(predicate, row_ranges, live_rows);
 }
 
 }  // namespace paimon

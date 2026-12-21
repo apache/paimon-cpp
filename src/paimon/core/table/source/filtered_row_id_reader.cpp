@@ -19,9 +19,9 @@
 
 #include "paimon/core/table/source/filtered_row_id_reader.h"
 
-#include <algorithm>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,8 +45,6 @@
 #include "paimon/defs.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/logging.h"
-#include "paimon/predicate/compound_predicate.h"
-#include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/read_context.h"
 #include "paimon/reader/batch_reader.h"
@@ -56,29 +54,6 @@
 #include "paimon/table/source/table_scan.h"
 
 namespace paimon {
-namespace {
-bool IsExactForIndexTypes(const std::shared_ptr<Predicate>& predicate,
-                          const std::set<std::string>& index_types) {
-    if (auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
-        const auto& children = compound->Children();
-        return std::all_of(children.begin(), children.end(),
-                           [&index_types](const std::shared_ptr<Predicate>& child) {
-                               return IsExactForIndexTypes(child, index_types);
-                           });
-    }
-    if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
-        Function::Type type = leaf->GetFunction().GetType();
-        if (type == Function::Type::CONTAINS || type == Function::Type::ENDS_WITH ||
-            type == Function::Type::LIKE) {
-            return !index_types.empty() && std::all_of(index_types.begin(), index_types.end(),
-                                                       [](const std::string& index_type) {
-                                                           return index_type == "bitmap";
-                                                       });
-        }
-    }
-    return true;
-}
-}  // namespace
 
 Result<Snapshot> FilteredRowIdReader::LoadSnapshot(const CoreOptions& options,
                                                    const std::string& root_path,
@@ -163,14 +138,7 @@ FilteredRowIdReader::FilteredRowIdReader(
       planned_snapshot_(std::move(planned_snapshot)) {}
 
 bool FilteredRowIdReader::IsExact(const GlobalIndexEvaluatorImpl::Evaluation& evaluation) {
-    if (!evaluation.all_predicates_evaluated) {
-        return false;
-    }
-    return std::all_of(evaluation.evaluated_predicates.begin(),
-                       evaluation.evaluated_predicates.end(),
-                       [](const GlobalIndexEvaluatorImpl::Evaluation::EvaluatedPredicate& entry) {
-                           return IsExactForIndexTypes(entry.predicate, entry.index_types);
-                       });
+    return evaluation.IsExact();
 }
 
 std::string FilteredRowIdReader::DescribeFilterFields(const std::shared_ptr<Predicate>& filter) {

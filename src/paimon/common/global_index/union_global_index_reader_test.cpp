@@ -813,38 +813,43 @@ TEST_F(UnionGlobalIndexReaderTest, TestGetIndexTypeReturnsUnion) {
 }
 
 TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
-    class TypedMockReader : public MockGlobalIndexReader {
-     public:
-        explicit TypedMockReader(std::string index_type) : index_type_(std::move(index_type)) {}
-        std::string GetIndexType() const override {
-            return index_type_;
-        }
-
-     private:
-        std::string index_type_;
-    };
-    auto bitmap_reader = std::make_shared<TypedMockReader>("bitmap");
-    bitmap_reader->SetDefaultResult({1});
-    auto btree_reader = std::make_shared<TypedMockReader>("btree");
-    btree_reader->SetDefaultResult({7});
+    auto exact_reader = std::make_shared<MockGlobalIndexReader>();
+    exact_reader->SetDefaultResult({1});
+    exact_reader->SetExact(true);
+    auto exact_reader_2 = std::make_shared<MockGlobalIndexReader>();
+    exact_reader_2->SetDefaultResult({3});
+    exact_reader_2->SetExact(true);
+    auto inexact_reader = std::make_shared<MockGlobalIndexReader>();
+    inexact_reader->SetDefaultResult({7});
+    inexact_reader->SetExact(false);
     auto inner = std::make_shared<UnionGlobalIndexReader>(
-        std::vector<std::shared_ptr<GlobalIndexReader>>{bitmap_reader},
-        std::vector<Range>{Range(0, 4)}, std::vector<std::optional<Range>>{Range(0, 4)}, nullptr);
+        std::vector<std::shared_ptr<GlobalIndexReader>>{exact_reader, exact_reader_2},
+        std::vector<Range>{Range(0, 2), Range(3, 4)},
+        std::vector<std::optional<Range>>{Range(0, 2), Range(3, 4)}, nullptr);
     UnionGlobalIndexReader outer(
-        std::vector<std::shared_ptr<GlobalIndexReader>>{inner, btree_reader},
+        std::vector<std::shared_ptr<GlobalIndexReader>>{inner, inexact_reader},
         std::vector<Range>{Range(0, 4), Range(5, 9)},
         std::vector<std::optional<Range>>{Range(0, 4), Range(5, 9)}, nullptr);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> inner_visit,
+                         inner->VisitEqual(Literal(1)));
+    ASSERT_TRUE(inner_visit->IsExact());
+    CheckResult(inner_visit, {1, 3});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> outer_visit,
+                         outer.VisitEqual(Literal(1)));
+    ASSERT_FALSE(outer_visit->IsExact());
+    CheckResult(outer_visit, {1, 3, 7});
+
     auto visit_eq = [](const std::shared_ptr<GlobalIndexReader>& reader) {
         return reader->VisitEqual(Literal(1));
     };
-    ASSERT_OK_AND_ASSIGN(std::optional<std::vector<UnionGlobalIndexReader::EvaluatedReader>> evals,
+    ASSERT_OK_AND_ASSIGN(std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>> evals,
                          outer.EvaluateReaders(visit_eq));
     ASSERT_TRUE(evals);
     ASSERT_EQ(evals->size(), 2u);
-    ASSERT_EQ((*evals)[0].index_types, (std::set<std::string>{"bitmap"}));
-    CheckResult((*evals)[0].result, {1});
-    ASSERT_EQ((*evals)[1].index_types, (std::set<std::string>{"btree"}));
-    CheckResult((*evals)[1].result, {7});
+    ASSERT_TRUE((*evals)[0]->IsExact());
+    CheckResult((*evals)[0], {1, 3});
+    ASSERT_FALSE((*evals)[1]->IsExact());
+    CheckResult((*evals)[1], {7});
 
     auto declining_reader = std::make_shared<MockGlobalIndexReader>();
     declining_reader->SetReturnNullptr();
@@ -855,7 +860,7 @@ TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
     ASSERT_OK_AND_ASSIGN(evals, declining_outer.EvaluateReaders(visit_eq));
     ASSERT_FALSE(evals);
 
-    btree_reader->SetReturnError("corrupt btree");
+    inexact_reader->SetReturnError("corrupt btree");
     outer.SetErrorWrapper([](const Status& status, const Range& range) {
         return status.WithMessage(
             fmt::format("shard [{}, {}]: {}", range.from, range.to, status.message()));
@@ -888,7 +893,7 @@ TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
     };
     UnionGlobalIndexReader lazy_outer(
         std::vector<std::shared_ptr<GlobalIndexReader>>{
-            bitmap_reader, std::make_shared<LazyFailingReader>(detail)},
+            exact_reader, std::make_shared<LazyFailingReader>(detail)},
         std::vector<Range>{Range(0, 4), Range(10, 14)},
         std::vector<std::optional<Range>>{Range(0, 4), Range(10, 14)}, nullptr);
     lazy_outer.SetErrorWrapper([](const Status& status, const Range& range) {
@@ -899,7 +904,7 @@ TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
     ASSERT_NOK_WITH_MSG(lazy_visit, "shard [10, 14]: lazy io fail");
     ASSERT_TRUE(lazy_visit.status().detail());
     ASSERT_EQ(*lazy_visit.status().detail(), *detail);
-    Result<std::optional<std::vector<UnionGlobalIndexReader::EvaluatedReader>>> lazy_eval =
+    Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>> lazy_eval =
         lazy_outer.EvaluateReaders(visit_eq);
     ASSERT_NOK_WITH_MSG(lazy_eval, "shard [10, 14]: lazy io fail");
     ASSERT_TRUE(lazy_eval.status().detail());
@@ -910,8 +915,8 @@ TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
         for (bool declining_first : {true, false}) {
             std::vector<std::shared_ptr<GlobalIndexReader>> eager_readers =
                 declining_first ? std::vector<std::shared_ptr<GlobalIndexReader>>{declining_reader,
-                                                                                  btree_reader}
-                                : std::vector<std::shared_ptr<GlobalIndexReader>>{btree_reader,
+                                                                                  inexact_reader}
+                                : std::vector<std::shared_ptr<GlobalIndexReader>>{inexact_reader,
                                                                                   declining_reader};
             std::vector<Range> ranges = declining_first
                                             ? std::vector<Range>{Range(0, 4), Range(5, 9)}
@@ -955,7 +960,7 @@ TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
                 ASSERT_NOK_WITH_MSG(lazy_union_visit, expected_msg);
                 ASSERT_TRUE(lazy_union_visit.status().detail());
                 ASSERT_EQ(*lazy_union_visit.status().detail(), *detail);
-                Result<std::optional<std::vector<UnionGlobalIndexReader::EvaluatedReader>>>
+                Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>>
                     lazy_union_eval = lazy_union.EvaluateReaders(visit_eq);
                 ASSERT_NOK_WITH_MSG(lazy_union_eval, expected_msg);
                 ASSERT_TRUE(lazy_union_eval.status().detail());

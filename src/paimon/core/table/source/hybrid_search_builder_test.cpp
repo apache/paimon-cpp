@@ -2580,6 +2580,87 @@ TEST_F(HybridSearchBuilderTest, BitmapPatternPredicatesAreExactWhileMixedBitmapA
     }
 }
 
+TEST_F(HybridSearchBuilderTest, BTreePrefixLikeMatchesStartsWithWithoutRefinement) {
+    ASSERT_OK(WriteRows(1, R"([[1,[9],"apple",0],[1,[8],"apricot",1],[1,[7],"banana",2]])"));
+    ASSERT_OK(CommitIndexes(1, 0, {9, 8, 7}, {9, 8, 7}, {}));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::string> btree_files,
+                         CommitBTreeIndexes({"content"}, Range(0, 2)));
+    ASSERT_FALSE(btree_files.empty());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> starts_with_app,
+                         PredicateBuilder::StartsWith(2, "content", FieldType::STRING,
+                                                      Literal(FieldType::STRING, "app", 3)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like_app_pct,
+                         PredicateBuilder::Like(2, "content", FieldType::STRING,
+                                                Literal(FieldType::STRING, "app%", 4)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like_exact,
+                         PredicateBuilder::Like(2, "content", FieldType::STRING,
+                                                Literal(FieldType::STRING, "apricot", 7)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like_suffix,
+                         PredicateBuilder::Like(2, "content", FieldType::STRING,
+                                                Literal(FieldType::STRING, "%ple", 4)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like_contains,
+                         PredicateBuilder::Like(2, "content", FieldType::STRING,
+                                                Literal(FieldType::STRING, "%ppl%", 5)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> like_inexact,
+                         PredicateBuilder::Like(2, "content", FieldType::STRING,
+                                                Literal(FieldType::STRING, "ap_le", 5)));
+
+    for (const auto& predicate : {starts_with_app, like_app_pct}) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredGlobalIndexResult> vec,
+                             VectorSearchBuilder(path_)
+                                 .WithFilter(predicate)
+                                 .SetQuery("vec", {1}, kInnerProduct)
+                                 .SetLimit(3)
+                                 .ExecuteLocal());
+        ASSERT_EQ(ToRows(*vec), Rows({{0, 9}}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredGlobalIndexResult> ft,
+                             FullTextSearchBuilder(path_)
+                                 .WithFilter(predicate)
+                                 .SetQuery("content", "lake")
+                                 .SetLimit(3)
+                                 .ExecuteLocal());
+        ASSERT_EQ(ToRows(*ft), Rows({{0, 9}}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredGlobalIndexResult> hybrid,
+                             HybridSearchBuilder(path_)
+                                 .WithFilter(predicate)
+                                 .AddVectorRoute("vec", {1}, kInnerProduct, 3)
+                                 .AddFullTextRoute("content", "lake", 3)
+                                 .WithRanker(RankerType::MRR)
+                                 .SetLimit(3)
+                                 .ExecuteLocal());
+        ASSERT_EQ(ToRows(*hybrid), Rows({{0, 2}}));
+    }
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredGlobalIndexResult> exact_vec,
+                         VectorSearchBuilder(path_)
+                             .WithFilter(like_exact)
+                             .SetQuery("vec", {1}, kInnerProduct)
+                             .SetLimit(3)
+                             .ExecuteLocal());
+    ASSERT_EQ(ToRows(*exact_vec), Rows({{1, 8}}));
+
+    for (const auto& predicate : {like_suffix, like_contains, like_inexact}) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredGlobalIndexResult> inexact_unrefined,
+                             VectorSearchBuilder(path_)
+                                 .WithFilter(predicate)
+                                 .SetQuery("vec", {1}, kInnerProduct)
+                                 .SetLimit(3)
+                                 .ExecuteLocal());
+        ASSERT_TRUE(ToRows(*inexact_unrefined).empty());
+
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<ScoredGlobalIndexResult> inexact_refined,
+            VectorSearchBuilder(path_)
+                .SetOptions({{Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA, "true"}})
+                .WithFilter(predicate)
+                .SetQuery("vec", {1}, kInnerProduct)
+                .SetLimit(3)
+                .ExecuteLocal());
+        ASSERT_EQ(ToRows(*inexact_refined), Rows({{0, 9}}));
+    }
+}
+
 TEST_F(HybridSearchBuilderTest, SkipsIncompatibleScalarIndexAfterColumnTypeEvolution) {
     ASSERT_OK(WriteRows(1, R"([[1,[9],"lake",10],[1,[5],"lake",20]])"));
     ASSERT_OK(CommitIndexes(1, 0, {9, 5}, {9, 5}, {}));

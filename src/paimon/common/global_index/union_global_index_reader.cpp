@@ -21,7 +21,6 @@
 
 #include <cassert>
 #include <future>
-#include <map>
 #include <utility>
 
 #include "paimon/common/executor/future.h"
@@ -303,9 +302,9 @@ Result<std::shared_ptr<GlobalIndexResult>> UnionGlobalIndexReader::Union(ReaderA
     return GlobalIndexUtils::UnionResults(index_results);
 }
 
-Result<std::optional<std::vector<UnionGlobalIndexReader::EvaluatedReader>>>
+Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>>
 UnionGlobalIndexReader::EvaluateReaders(ReaderAction action) {
-    using ChildResult = Result<std::optional<std::vector<EvaluatedReader>>>;
+    using ChildResult = Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>>;
     auto child_results = ExecuteAllReadersWithIndex<ChildResult>(
         [&action](size_t, const std::shared_ptr<GlobalIndexReader>& reader) -> ChildResult {
             if (auto nested = std::dynamic_pointer_cast<UnionGlobalIndexReader>(reader)) {
@@ -313,51 +312,62 @@ UnionGlobalIndexReader::EvaluateReaders(ReaderAction action) {
             }
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result, action(reader));
             if (result == nullptr) {
-                return std::optional<std::vector<EvaluatedReader>>();
+                return std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>();
             }
-            std::vector<EvaluatedReader> evaluated;
-            evaluated.push_back(EvaluatedReader{std::move(result), {reader->GetIndexType()}});
-            return std::optional<std::vector<EvaluatedReader>>(std::move(evaluated));
+            std::vector<std::shared_ptr<GlobalIndexResult>> evaluated;
+            evaluated.push_back(std::move(result));
+            return std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>(
+                std::move(evaluated));
         });
 
-    std::map<std::set<std::string>, std::vector<std::shared_ptr<GlobalIndexResult>>> grouped;
+    std::vector<std::shared_ptr<GlobalIndexResult>> exact_results;
+    std::vector<std::shared_ptr<GlobalIndexResult>> inexact_results;
     bool has_declined = false;
     for (size_t i = 0; i < child_results.size(); ++i) {
         if (!child_results[i].ok()) {
             return WrapShardError(child_results[i].status(), i);
         }
-        std::optional<std::vector<EvaluatedReader>> evaluated = std::move(child_results[i]).value();
+        std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>> evaluated =
+            std::move(child_results[i]).value();
         if (!evaluated) {
             has_declined = true;
             continue;
         }
-        for (auto& entry : *evaluated) {
-            PAIMON_RETURN_NOT_OK(
-                CheckLazyBitmapError(entry.result, i, error_wrapper_ || has_declined));
+        for (auto& result : *evaluated) {
+            PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, i, error_wrapper_ || has_declined));
             if (!has_declined) {
-                grouped[entry.index_types].push_back(std::move(entry.result));
+                if (result->IsExact()) {
+                    exact_results.push_back(std::move(result));
+                } else {
+                    inexact_results.push_back(std::move(result));
+                }
             }
         }
     }
     if (has_declined) {
         if (!error_wrapper_) {
-            for (const auto& [_, results] : grouped) {
-                for (const auto& result : results) {
-                    PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, row_ranges_.size(), true));
-                }
+            for (const auto& result : exact_results) {
+                PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, row_ranges_.size(), true));
+            }
+            for (const auto& result : inexact_results) {
+                PAIMON_RETURN_NOT_OK(CheckLazyBitmapError(result, row_ranges_.size(), true));
             }
         }
-        return std::optional<std::vector<EvaluatedReader>>();
+        return std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>();
     }
 
-    std::vector<EvaluatedReader> merged;
-    merged.reserve(grouped.size());
-    for (auto& [types, results] : grouped) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> unioned,
-                               GlobalIndexUtils::UnionResults(results));
-        merged.push_back(EvaluatedReader{std::move(unioned), types});
+    std::vector<std::shared_ptr<GlobalIndexResult>> merged;
+    if (!exact_results.empty()) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> exact_union,
+                               GlobalIndexUtils::UnionResults(exact_results));
+        merged.push_back(std::move(exact_union));
     }
-    return std::optional<std::vector<EvaluatedReader>>(std::move(merged));
+    if (!inexact_results.empty()) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> inexact_union,
+                               GlobalIndexUtils::UnionResults(inexact_results));
+        merged.push_back(std::move(inexact_union));
+    }
+    return std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>(std::move(merged));
 }
 
 bool UnionGlobalIndexReader::IsThreadSafe() const {
