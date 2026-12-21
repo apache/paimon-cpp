@@ -35,7 +35,6 @@
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/leaf_predicate.h"
-#include "paimon/predicate/predicate_builder.h"
 
 namespace paimon {
 
@@ -71,8 +70,9 @@ class PreciseIndexEvaluator {
     using IndexEvaluator = std::function<Result<IndexWindowResult<Bitmap>>(
         const std::shared_ptr<LeafPredicate>&, const Bitmap&, std::optional<uint64_t>,
         std::optional<uint64_t>)>;
-    using ScalarScanner =
-        std::function<Result<Bitmap>(const std::shared_ptr<Predicate>&, const Bitmap&)>;
+    // Each scalar scan evaluates one leaf or a group of leaves joined by AND.
+    using Conjuncts = std::vector<std::shared_ptr<Predicate>>;
+    using ScalarScanner = std::function<Result<Bitmap>(const Conjuncts&, const Bitmap&)>;
     using LeafEstimator =
         std::function<Result<std::optional<double>>(const std::shared_ptr<LeafPredicate>&)>;
 
@@ -191,7 +191,7 @@ class PreciseIndexEvaluator {
                                    EvaluateLeafIndex(leaf, candidates, window));
             if (indexed.needs_scan) {
                 auto& rows = indexed.result.evaluation.rows;
-                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_(leaf, rows));
+                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_({leaf}, rows));
             }
             return std::move(indexed.result);
         }
@@ -217,12 +217,10 @@ class PreciseIndexEvaluator {
         WindowEvaluation result{Evaluation{candidates, {}},
                                 window ? std::make_optional(window->end) : std::nullopt};
         auto& [rows, scores] = result.evaluation;
-        std::vector<std::shared_ptr<Predicate>> residuals;
+        Conjuncts residuals;
         auto scan_residuals = [&]() -> Status {
             if (!residuals.empty()) {
-                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> filter,
-                                       PredicateBuilder::And(residuals));
-                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_(filter, rows));
+                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_(residuals, rows));
                 residuals.clear();
             }
             return Status::OK();
@@ -259,34 +257,13 @@ class PreciseIndexEvaluator {
                                         const Bitmap& candidates,
                                         const std::optional<Window>& window) const {
         WindowEvaluation result;
-        Bitmap scan_rows;
-        std::vector<std::shared_ptr<Predicate>> residuals;
         for (const auto& child : children) {
             // All branches see the original candidates, even after an exact match.
-            WindowEvaluation child_result;
-            bool needs_scan = false;
-            if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(child)) {
-                PAIMON_ASSIGN_OR_RAISE(LeafEvaluation indexed,
-                                       EvaluateLeafIndex(leaf, candidates, window));
-                needs_scan = indexed.needs_scan;
-                child_result = std::move(indexed.result);
-            } else {
-                PAIMON_ASSIGN_OR_RAISE(child_result, EvaluateInternal(child, candidates, window));
-            }
+            PAIMON_ASSIGN_OR_RAISE(WindowEvaluation child_result,
+                                   EvaluateInternal(child, candidates, window));
             result.MergeOrNextStart(child_result.next_start);
-            if (needs_scan) {
-                scan_rows |= child_result.evaluation.rows;
-                residuals.push_back(child);
-                continue;
-            }
             result.evaluation.rows |= child_result.evaluation.rows;
             result.evaluation.scores.merge(child_result.evaluation.scores);
-        }
-        if (!residuals.empty()) {
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> filter,
-                                   PredicateBuilder::Or(residuals));
-            PAIMON_ASSIGN_OR_RAISE(Bitmap matched, scan_scalar_(filter, scan_rows));
-            result.evaluation.rows |= matched;
         }
         return result;
     }

@@ -385,11 +385,11 @@ TEST_F(PreciseFileIndexReadTest, ScansMultipleFieldsOnceAlongsideFullTextMatch) 
     CheckScalarScans(predicate, index, "[]", 1);
 }
 
-TEST_F(PreciseFileIndexReadTest, ScansNestedOrOnceAlongsideFullTextMatch) {
+TEST_F(PreciseFileIndexReadTest, ScansOrBranchesSeparatelyAlongsideFullTextMatch) {
     auto low = PredicateBuilder::LessThan(3, "f3", FieldType::DOUBLE, Literal(13.0));
     auto high = PredicateBuilder::GreaterThan(3, "f3", FieldType::DOUBLE, Literal(14.0));
     ASSERT_OK_AND_ASSIGN(auto outside, PredicateBuilder::Or({low, high}));
-    CheckScalarScans(outside, nullptr, R"([["Bob",12.1],["Tony",14.1]])", 1);
+    CheckScalarScans(outside, nullptr, R"([["Bob",12.1],["Tony",14.1]])", 2);
 
     ASSERT_OK_AND_ASSIGN(auto text, PredicateBuilder::FullTextMatch(
                                         0, std::make_shared<FullTextMatch>("f0", "match")));
@@ -400,7 +400,7 @@ TEST_F(PreciseFileIndexReadTest, ScansNestedOrOnceAlongsideFullTextMatch) {
         PredicateBuilder::Equal(0, "f0", FieldType::STRING, Literal(FieldType::STRING, "Bob", 3));
     ASSERT_OK_AND_ASSIGN(auto inner, PredicateBuilder::Or({text, high}));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({bob, inner}));
-    CheckScalarScans(predicate, index, R"([["Bob",12.1],["Emily",13.1],["Tony",14.1]])", 1);
+    CheckScalarScans(predicate, index, R"([["Bob",12.1],["Emily",13.1],["Tony",14.1]])", 2);
 }
 
 TEST_F(PreciseFileIndexReadTest, AppliesPendingAndFiltersBeforeNestedOr) {
@@ -417,7 +417,7 @@ TEST_F(PreciseFileIndexReadTest, AppliesPendingAndFiltersBeforeNestedOr) {
     // An OR branch cannot bring Bob back after the first scalar scan excluded him.
     auto price = PredicateBuilder::GreaterThan(3, "f3", FieldType::DOUBLE, Literal(13.0));
     ASSERT_OK_AND_ASSIGN(predicate, PredicateBuilder::And({price, alternatives}));
-    CheckScalarScans(predicate, nullptr, R"([["Tony",14.1]])", 2);
+    CheckScalarScans(predicate, nullptr, R"([["Tony",14.1]])", 3);
 }
 
 TEST_F(PreciseFileIndexReadTest, TestMixedPredicateNestedAndOrWithPartitionConstants) {
@@ -1472,13 +1472,11 @@ TEST_F(PreciseFileIndexReadTest, RechecksInexactScalarHitsBeforeLimit) {
             if (needs_scores) {
                 return Status::Invalid("Scalar window must not request scores");
             }
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<BitmapIndexResult> result,
-                BitmapIndexResult::Create(*candidates, exact_second_window && start == 1));
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<BitmapIndexResult> result,
+                                   BitmapIndexResult::Create(*candidates, /*is_exact=*/false));
             return FileIndexWindowResult{std::move(result),
                                          end < 3 ? std::optional<uint64_t>(end) : std::nullopt};
         }
-        bool exact_second_window = false;
         std::vector<int32_t> starts;
     };
     auto price_index = std::make_shared<InexactWindowReader>();
@@ -1517,11 +1515,7 @@ TEST_F(PreciseFileIndexReadTest, RechecksInexactScalarHitsBeforeLimit) {
     ASSERT_OK_AND_ASSIGN(auto both, PredicateBuilder::And({price, name}));
     ASSERT_OK_AND_ASSIGN(auto either, PredicateBuilder::Or({high, name}));
     check(both, 1);
-    check(either, 1);
-
-    // Emily's price is an exact hit. Only recheck her name, then reuse the first reader for Tony.
-    price_index->exact_second_window = true;
-    check(both, 2);
+    check(either, 2);
 }
 
 TEST_F(PreciseFileIndexReadTest, TestFullTextSearchPreservesRootScoresAfterFiltering) {

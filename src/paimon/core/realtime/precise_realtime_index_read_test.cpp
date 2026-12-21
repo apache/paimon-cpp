@@ -389,7 +389,7 @@ TEST_F(PreciseRealtimeIndexReadTest, RechecksMultipleFieldsBeforeTopK) {
     CheckResult(context, result, R"([["d"]])");
 }
 
-TEST_F(PreciseRealtimeIndexReadTest, NestedOrCombinesScalarFieldsWithIndexedOffsets) {
+TEST_F(PreciseRealtimeIndexReadTest, NestedOrUnionsScalarAndIndexedOffsets) {
     ASSERT_OK(Write(R"([[10,1,0,"a",[1]],[20,2,1,"b",[2]],
                        [30,3,0,"c",[3]],[40,4,0,"d",[4]]])",
                     OffsetRange(10, 41)));

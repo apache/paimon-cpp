@@ -33,6 +33,8 @@
 
 namespace paimon {
 
+/// Flattens nested AND or OR predicates with the same operator while preserving mixed subtrees.
+/// Optionally removes redundant IS NOT NULL checks from conjunctions.
 class PredicateNormalizer {
  public:
     PredicateNormalizer() = delete;

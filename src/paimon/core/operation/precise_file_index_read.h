@@ -19,7 +19,6 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -75,7 +74,8 @@ class PreciseFileIndexRead {
     using Evaluation = Evaluator::Evaluation;
     using WindowEvaluation = Evaluator::WindowEvaluation;
     struct ScalarReader;
-    using ScalarReaders = std::deque<ScalarReader>;
+    // Windows reuse the same leaf objects in each group of scalar predicates.
+    using ScalarReaders = std::map<Evaluator::Conjuncts, ScalarReader>;
 
     PreciseFileIndexRead(const RawFileSplitRead& split_read, const BinaryRow& partition,
                          const std::shared_ptr<DataFileMeta>& file,
@@ -105,7 +105,7 @@ class PreciseFileIndexRead {
     /// predicates or deletion vectors.
     Result<std::unique_ptr<FieldMappingReader>> CreateSelectedFileReader(
         const RoaringBitmap32& selection, const FieldMappingBuilder* field_mapping_builder) const;
-    Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<Predicate>& predicate,
+    Result<RoaringBitmap32> ScanScalar(const Evaluator::Conjuncts& conjuncts,
                                        const RoaringBitmap32& candidates,
                                        ScalarReaders* scalar_readers) const;
     static void ApplyLimit(int32_t limit, Evaluation* evaluated);
