@@ -41,11 +41,11 @@ shift
 TEST_EXECUTABLE="$TEST_DIRNAME/$TEST_FILENAME"
 TEST_NAME=$(echo $TEST_FILENAME | perl -pe 's/\..+?$//') # Remove path and extension (if any).
 
-# Isolate core files even if two runs of the same test overlap.
-TEST_WORKROOT=$OUTPUT_ROOT/build/test-work
-mkdir -p "$TEST_WORKROOT" || exit 1
-TEST_WORKDIR=$(mktemp -d "$TEST_WORKROOT/$TEST_NAME.XXXXXXXX") || exit 1
+# We run each test in its own subdir to avoid core file related races.
+TEST_WORKDIR=$OUTPUT_ROOT/build/test-work/$TEST_NAME
+mkdir -p "$TEST_WORKDIR"
 pushd "$TEST_WORKDIR" >/dev/null || exit 1
+rm -f -- core.*
 # copy test data before run test
 TEST_DATA_SRC_DIR=$OUTPUT_ROOT/../test/test_data
 TEST_DATA_DST_DIR=$TEST_WORKDIR/test
