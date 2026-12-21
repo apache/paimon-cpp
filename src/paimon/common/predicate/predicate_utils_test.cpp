@@ -20,6 +20,7 @@
 
 #include <utility>
 
+#include "arrow/type.h"
 #include "gtest/gtest.h"
 #include "paimon/common/predicate/predicate_normalizer.h"
 #include "paimon/defs.h"
@@ -101,6 +102,20 @@ TEST(PredicateUtilsTest, NormalizeFlattensOnlyMatchingOperatorsAndKeepsLeaves) {
     ASSERT_EQ(disjunction->GetFunction().GetType(), Function::Type::OR);
     ASSERT_EQ(disjunction->Children(), disjuncts);
     ASSERT_EQ(std::dynamic_pointer_cast<CompoundPredicate>(predicate)->Children().size(), 2u);
+}
+
+TEST(PredicateUtilsTest, TestGetPredicateFields) {
+    auto a = arrow::field("a", arrow::float64());
+    auto b = arrow::field("b", arrow::utf8());
+    auto schema = arrow::schema({b, arrow::field("unused", arrow::int32()), a});
+    auto range = PredicateBuilder::Between(2, "a", FieldType::DOUBLE, Literal(1.0), Literal(2.0));
+    auto is_null = PredicateBuilder::IsNull(0, "b", FieldType::STRING);
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({is_null, range}));
+
+    ASSERT_OK_AND_ASSIGN(auto fields, PredicateNormalizer::GetPredicateFields(predicate, schema));
+    ASSERT_EQ(fields, (arrow::FieldVector{a, b}));
+    ASSERT_NOK_WITH_MSG(PredicateNormalizer::GetPredicateFields(predicate, arrow::schema({b})),
+                        "Predicate field a is missing from the read schema");
 }
 
 TEST(PredicateUtilsTest, TestSplitAnd) {

@@ -23,8 +23,10 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "arrow/type.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate_builder.h"
@@ -65,6 +67,25 @@ class PredicateNormalizer {
         }
         return type == Function::Type::AND ? PredicateBuilder::And(children)
                                            : PredicateBuilder::Or(children);
+    }
+
+    /// Resolve each field referenced by the predicate once, in field name order.
+    static Result<arrow::FieldVector> GetPredicateFields(
+        const std::shared_ptr<Predicate>& predicate,
+        const std::shared_ptr<arrow::Schema>& read_schema) {
+        std::set<std::string> names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &names));
+        arrow::FieldVector fields;
+        fields.reserve(names.size());
+        for (const auto& name : names) {
+            auto field = read_schema->GetFieldByName(name);
+            if (!field) {
+                return Status::Invalid("Predicate field ", name,
+                                       " is missing from the read schema");
+            }
+            fields.push_back(std::move(field));
+        }
+        return fields;
     }
 
  private:

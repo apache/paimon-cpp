@@ -112,16 +112,16 @@ Status PreparePredicate(
 }  // namespace
 
 struct PreciseFileIndexRead::ScalarReader {
-    static ScalarReader& GetOrCreate(ScalarReaders& readers,
+    static ScalarReader* GetOrCreate(ScalarReaders* readers,
                                      const std::shared_ptr<Predicate>& predicate) {
         // Each window may rebuild the same compound predicate.
-        for (auto& reader : readers) {
+        for (auto& reader : *readers) {
             if (*reader.predicate == *predicate) {
-                return reader;
+                return &reader;
             }
         }
-        auto& reader = readers.emplace_back();
-        reader.predicate = predicate;
+        auto* reader = &readers->emplace_back();
+        reader->predicate = predicate;
         return reader;
     }
 
@@ -289,11 +289,11 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
     const std::shared_ptr<Predicate>& predicate, const RoaringBitmap32& input,
     ScalarReaders* scalar_readers) const {
     ScalarReader local_reader;
-    auto& [_, file_reader, filtered_reader] =
-        scalar_readers ? ScalarReader::GetOrCreate(*scalar_readers, predicate) : local_reader;
-    if (!filtered_reader) {
+    auto* scalar_reader =
+        scalar_readers ? ScalarReader::GetOrCreate(scalar_readers, predicate) : &local_reader;
+    if (!scalar_reader->filtered_reader) {
         PAIMON_ASSIGN_OR_RAISE(arrow::FieldVector fields,
-                               ReaderUtils::GetPredicateFields(predicate, read_schema_));
+                               PredicateNormalizer::GetPredicateFields(predicate, read_schema_));
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
             FieldMappingBuilder::Create(arrow::schema(std::move(fields)),
@@ -304,17 +304,18 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
             return Status::Invalid(
                 fmt::format("Null reader for scalar scan of file '{}'", file_->file_name));
         }
-        file_reader = reader.get();
-        PAIMON_ASSIGN_OR_RAISE(filtered_reader, PredicateBatchReader::Create(
-                                                    std::move(reader), predicate,
-                                                    split_read_.context_->GetArrowMemoryPool()));
+        scalar_reader->file_reader = reader.get();
+        PAIMON_ASSIGN_OR_RAISE(
+            scalar_reader->filtered_reader,
+            PredicateBatchReader::Create(std::move(reader), predicate,
+                                         split_read_.context_->GetArrowMemoryPool()));
     } else {
-        PAIMON_RETURN_NOT_OK(file_reader->ResetSelection(input));
+        PAIMON_RETURN_NOT_OK(scalar_reader->file_reader->ResetSelection(input));
     }
     RoaringBitmap32 matches;
     while (true) {
         PAIMON_ASSIGN_OR_RAISE(BatchReader::ReadBatchWithBitmap batch,
-                               filtered_reader->NextBatchWithBitmap());
+                               scalar_reader->filtered_reader->NextBatchWithBitmap());
         if (BatchReader::IsEofBatch(batch)) {
             break;
         }
@@ -325,7 +326,8 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
             if (batch_row < 0 || batch_row >= batch.first.first->length) {
                 return Status::Invalid("Scalar scan returned an invalid batch row position");
             }
-            PAIMON_ASSIGN_OR_RAISE(uint64_t row, file_reader->GetPreviousBatchFileRowId(batch_row));
+            PAIMON_ASSIGN_OR_RAISE(
+                uint64_t row, scalar_reader->file_reader->GetPreviousBatchFileRowId(batch_row));
             if (row >= static_cast<uint64_t>(file_->row_count)) {
                 return Status::Invalid("Scalar scan returned an invalid file row position");
             }

@@ -315,7 +315,7 @@ class RealtimeSourceRead {
                                        const RoaringBitmap64& candidates) const {
         PAIMON_ASSIGN_OR_RAISE(
             arrow::FieldVector fields,
-            ReaderUtils::GetPredicateFields(predicate, context_->GetReadSchema()));
+            PredicateNormalizer::GetPredicateFields(predicate, context_->GetReadSchema()));
         auto offset = OffsetField();
         if (std::none_of(fields.begin(), fields.end(), [&offset](const auto& field) {
                 return field->name() == offset->name();
