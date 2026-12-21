@@ -183,6 +183,16 @@ TEST_P(NestedColumnPruningInteTest, PruneStructSubFields) {
         [0, 3, [30]],
         [0, 4, [40]]
     ])");
+
+    // Read a subset in reverse file order and check both field names and values.
+    auto reordered_type = arrow::struct_({struct_type->field(1), struct_type->field(0)});
+    auto reordered_schema = arrow::schema({arrow::field("f1", reordered_type)});
+    ScanReadAndCheck(table_path_, reordered_schema, R"([
+        [0, ["hello", 10]],
+        [0, ["world", 20]],
+        [0, ["foo", 30]],
+        [0, ["bar", 40]]
+    ])");
 }
 
 // Test: Projecting a STRUCT column as empty struct should return this column
@@ -1140,6 +1150,46 @@ TEST_P(NestedColumnPruningInteTest, NestedStructMapSelectedKeysWithPredicate) {
                      predicate);
 }
 
+TEST_P(NestedColumnPruningInteTest, ReorderStructWithOrcDictionaryEncodedSibling) {
+    if (file_format_ != "orc") {
+        GTEST_SKIP() << "ORC-only dictionary encoding case";
+    }
+
+    auto a = arrow::field("a", arrow::int32());
+    auto b = arrow::field("b", arrow::int32());
+    auto g = arrow::field("g", arrow::struct_({arrow::field("name", arrow::utf8())}));
+    auto table_schema = arrow::schema({arrow::field("f", arrow::struct_({a, b})), g});
+    std::map<std::string, std::string> options = {
+        {Options::FILE_FORMAT, "orc"},
+        {Options::BUCKET, "-1"},
+        {"orc.dictionary-key-size-threshold", "1.0"},
+        {"orc.read.enable-lazy-decoding", "true"},
+    };
+    ASSERT_OK_AND_ASSIGN(
+        auto helper, TestHelper::Create(test_dir_, table_schema, /*partition_keys=*/{},
+                                        /*primary_keys=*/{}, options, /*is_streaming_mode=*/false));
+    std::string data = R"([
+        [[1, 10], ["alice"]],
+        [[2, 20], ["bob"]],
+        [[3, 30], ["alice"]],
+        [[4, 40], ["bob"]]
+    ])";
+    ASSERT_OK_AND_ASSIGN(auto batch,
+                         TestHelper::MakeRecordBatch(arrow::struct_(table_schema->fields()), data,
+                                                     /*partition_map=*/{}, /*bucket=*/0, {}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0,
+                                     /*expected_commit_messages=*/std::nullopt));
+
+    auto reordered_f = arrow::field("f", arrow::struct_({b, a}));
+    auto read_schema = arrow::schema({reordered_f, g});
+    ScanReadAndCheck(table_path_, read_schema, R"([
+        [0, [10, 1], ["alice"]],
+        [0, [20, 2], ["bob"]],
+        [0, [30, 3], ["alice"]],
+        [0, [40, 4], ["bob"]]
+    ])");
+}
+
 // Test: ORC dictionary-encoded map key/value should work with MAP_SELECTED_KEYS.
 TEST_P(NestedColumnPruningInteTest, MapSelectedKeysWithOrcDictionaryEncodedMap) {
     if (file_format_ != "orc") {
@@ -1298,6 +1348,26 @@ TEST_P(NestedColumnPruningInteTest, PruneDeeperNestedStruct) {
         [0, 1, [[[ "ppp" ]]]],
         [0, 2, [[[ "qqq" ]]]],
         [0, 3, [[[ "rrr" ]]]]
+    ])");
+
+    // Reverse both children at every STRUCT level in the same read.
+    auto reordered_inner2 = arrow::struct_({
+        arrow::field("q", arrow::float64()),
+        arrow::field("p", arrow::utf8()),
+    });
+    auto reordered_inner1 = arrow::struct_({
+        arrow::field("inner2", reordered_inner2),
+        arrow::field("x", arrow::int64()),
+    });
+    auto reordered_outer = arrow::struct_({
+        arrow::field("inner1", reordered_inner1),
+        arrow::field("a", arrow::int32()),
+    });
+    auto reordered_schema = arrow::schema({arrow::field("f1", reordered_outer)});
+    ScanReadAndCheck(table_path_, reordered_schema, R"([
+        [0, [[[1.1, "ppp"], 100], 10]],
+        [0, [[[2.2, "qqq"], 200], 20]],
+        [0, [[[3.3, "rrr"], 300], 30]]
     ])");
 }
 
