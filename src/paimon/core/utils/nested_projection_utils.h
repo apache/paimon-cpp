@@ -52,9 +52,8 @@ class PAIMON_EXPORT NestedProjectionUtils {
     static Result<std::shared_ptr<arrow::Field>> FindFieldByPaimonId(
         const std::shared_ptr<arrow::DataType>& struct_type, int32_t field_id);
 
-    /// Recursively prune `data_type` so that only the sub-fields requested by
-    /// `read_type` are retained. Matching is done by paimon field ID to support
-    /// schema evolution (field renames).
+    /// Recursively prune `data_type` to the sub-fields requested by `read_type`.
+    /// Match STRUCT children by Paimon field ID and retain them in file order.
     ///
     /// Supported nesting: STRUCT, LIST (element recurse), MAP (key/value recurse).
     /// For atomic types, `data_type` is returned as-is.

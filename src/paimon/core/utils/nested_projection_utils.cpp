@@ -32,6 +32,7 @@
 #include "arrow/array/util.h"
 #include "arrow/compute/cast.h"
 #include "arrow/type.h"
+#include "arrow/util/bitmap_ops.h"
 #include "fmt/format.h"
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/data/variant/variant_access_utils.h"
@@ -75,16 +76,27 @@ Result<int32_t> NestedProjectionUtils::GetPaimonFieldId(
     return field_id.value();
 }
 
-Result<std::shared_ptr<arrow::Field>> NestedProjectionUtils::FindFieldByPaimonId(
-    const std::shared_ptr<arrow::DataType>& struct_type, int32_t field_id) {
-    for (const auto& child : struct_type->fields()) {
-        PAIMON_ASSIGN_OR_RAISE(int32_t paimon_field_id, GetPaimonFieldId(child));
+namespace {
+
+Result<int32_t> FindFieldIndexByPaimonId(const std::shared_ptr<arrow::DataType>& struct_type,
+                                         int32_t field_id) {
+    for (int32_t i = 0; i < struct_type->num_fields(); ++i) {
+        PAIMON_ASSIGN_OR_RAISE(int32_t paimon_field_id,
+                               NestedProjectionUtils::GetPaimonFieldId(struct_type->field(i)));
         if (paimon_field_id == field_id) {
-            return child;
+            return i;
         }
     }
     return Status::Invalid(
         fmt::format("cannot find field {} in struct type {}", field_id, struct_type->ToString()));
+}
+
+}  // namespace
+
+Result<std::shared_ptr<arrow::Field>> NestedProjectionUtils::FindFieldByPaimonId(
+    const std::shared_ptr<arrow::DataType>& struct_type, int32_t field_id) {
+    PAIMON_ASSIGN_OR_RAISE(int32_t index, FindFieldIndexByPaimonId(struct_type, field_id));
+    return struct_type->field(index);
 }
 
 Result<bool> NestedProjectionUtils::HasNestedSubfieldProjectionType(
@@ -341,11 +353,13 @@ Result<std::optional<std::shared_ptr<arrow::DataType>>> NestedProjectionUtils::P
                 // so the read path extracts the described paths.
                 return std::optional<std::shared_ptr<arrow::DataType>>(read_type);
             }
-            arrow::FieldVector pruned_fields;
+            // Format readers need file order. FieldMappingReader restores the requested order.
+            arrow::FieldVector pruned_fields(data_type->num_fields());
             for (const auto& read_child : read_type->fields()) {
                 PAIMON_ASSIGN_OR_RAISE(int32_t read_child_id, GetPaimonFieldId(read_child));
-                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Field> data_child,
-                                       FindFieldByPaimonId(data_type, read_child_id));
+                PAIMON_ASSIGN_OR_RAISE(int32_t data_index,
+                                       FindFieldIndexByPaimonId(data_type, read_child_id));
+                const auto& data_child = data_type->field(data_index);
                 if (read_child->name() != data_child->name()) {
                     return Status::Invalid(fmt::format(
                         "PruneDataType does not support schema evolution inside struct: nested "
@@ -365,8 +379,9 @@ Result<std::optional<std::shared_ptr<arrow::DataType>>> NestedProjectionUtils::P
                     // All sub-fields of this child were pruned away; skip it.
                     continue;
                 }
-                pruned_fields.push_back(data_child->WithType(pruned_child_type.value()));
+                pruned_fields[data_index] = data_child->WithType(pruned_child_type.value());
             }
+            std::erase(pruned_fields, nullptr);
             if (pruned_fields.empty()) {
                 // All fields pruned — return nullopt so the caller can skip this field.
                 return std::optional<std::shared_ptr<arrow::DataType>>(std::nullopt);
@@ -696,19 +711,33 @@ NestedProjectionUtils::FilterMapArrayBySelectedKeysRecursively(
             read_field->name(), struct_array->num_fields(), read_struct_type->num_fields()));
     }
 
-    std::vector<std::shared_ptr<arrow::ArrayData>> filtered_child_data;
-    filtered_child_data.reserve(struct_array->num_fields());
+    arrow::ArrayVector filtered_children(struct_array->num_fields());
+    bool changed = false;
     for (int32_t i = 0; i < struct_array->num_fields(); ++i) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> filtered_child,
-                               FilterMapArrayBySelectedKeysRecursively(
-                                   struct_array->field(i), read_struct_type->field(i), pool));
-        filtered_child_data.push_back(filtered_child->data());
+        const auto& child = struct_array->field(i);
+        PAIMON_ASSIGN_OR_RAISE(filtered_children[i], FilterMapArrayBySelectedKeysRecursively(
+                                                         child, read_struct_type->field(i), pool));
+        changed = changed || filtered_children[i] != child;
+    }
+    if (!changed) {
+        return array;
     }
 
-    auto filtered_struct_data = arrow::ArrayData::Make(
-        read_struct_type, struct_array->length(), {struct_array->null_bitmap()},
-        std::move(filtered_child_data), struct_array->null_count(), struct_array->offset());
-    return arrow::MakeArray(std::move(filtered_struct_data));
+    // A sibling of a filtered MAP may still be dictionary-encoded after ORC lazy decoding.
+    arrow::FieldVector fields = read_struct_type->fields();
+    for (int32_t i = 0; i < struct_array->num_fields(); ++i) {
+        fields[i] = fields[i]->WithType(filtered_children[i]->type());
+    }
+    // StructArray::field() already applies the parent offset to each child.
+    auto validity = struct_array->null_bitmap();
+    if (validity && struct_array->offset() != 0) {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            validity, arrow::internal::CopyBitmap(pool, struct_array->null_bitmap_data(),
+                                                  struct_array->offset(), struct_array->length()));
+    }
+    return std::make_shared<arrow::StructArray>(
+        arrow::struct_(std::move(fields)), struct_array->length(), std::move(filtered_children),
+        std::move(validity), struct_array->null_count());
 }
 
 namespace {
