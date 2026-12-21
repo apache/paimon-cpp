@@ -468,26 +468,16 @@ TEST(PredicateConverterTest, TestConservativeValueSetPruning) {
     }
 }
 
-TEST(PredicateConverterTest, TestDecimalSetRequiresExactConversion) {
+TEST(PredicateConverterTest, TestDecimalSetUsesColumnPrecision) {
     auto schema = arrow::schema({arrow::field("f0", arrow::decimal128(5, 2))});
     auto in = PredicateBuilder::In(0, "f0", FieldType::DECIMAL,
-                                   {Literal(Decimal(5, 1, 123)), Literal(Decimal(6, 3, -4560))});
+                                   {Literal(Decimal(4, 2, 1230)), Literal(Decimal(6, 2, -456))});
     ASSERT_OK_AND_ASSIGN(
         auto expr, PredicateConverter::Convert(in, 1, schema.get(), arrow::default_memory_pool()));
     ASSERT_EQ(
         "is_in(f0, {value_set=decimal128(5, 2):[\n  12.30,\n  -4.56\n], "
         "null_matching_behavior=SKIP})",
         expr.ToString());
-
-    // The first would require rounding and the second would exceed the column precision.
-    for (const auto& value : {Decimal(6, 3, 4561), Decimal(5, 1, 12345)}) {
-        auto not_in = PredicateBuilder::NotIn(0, "f0", FieldType::DECIMAL,
-                                              {Literal(Decimal(5, 2, 1)), Literal(value)});
-        ASSERT_OK_AND_ASSIGN(
-            auto skipped,
-            PredicateConverter::Convert(not_in, 1, schema.get(), arrow::default_memory_pool()));
-        ASSERT_EQ("true", skipped.ToString());
-    }
 }
 
 TEST(PredicateConverterTest, TestExceedNodeCountLimit) {

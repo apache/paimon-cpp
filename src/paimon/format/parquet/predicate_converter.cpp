@@ -43,8 +43,7 @@
 namespace paimon::parquet {
 namespace {
 
-// The Java reader converts each literal to the column's decimal type with rounding disabled.
-// A null array means that this predicate cannot be pushed down for this file.
+// Use the file column's type because valid literals can have different declared precisions.
 Result<std::shared_ptr<arrow::Array>> MakeDecimalValueSet(const LeafPredicate& predicate,
                                                           const arrow::Schema* schema,
                                                           arrow::MemoryPool* pool) {
@@ -53,29 +52,15 @@ Result<std::shared_ptr<arrow::Array>> MakeDecimalValueSet(const LeafPredicate& p
         return std::shared_ptr<arrow::Array>();
     }
     const auto& type = checked_cast<const arrow::Decimal128Type&>(*column->type());
-    if (type.scale() < 0 || type.scale() > type.precision()) {
-        return std::shared_ptr<arrow::Array>();
-    }
     arrow::Decimal128Builder builder(column->type(), pool);
     PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Reserve(predicate.Literals().size()));
     for (const auto& literal : predicate.Literals()) {
-        auto value = literal.GetValue<Decimal>();
-        if (value.Scale() < 0 || value.Scale() > Decimal::MAX_PRECISION) {
+        const auto value = literal.GetValue<Decimal>();
+        const arrow::Decimal128 unscaled(value.HighBits(), value.LowBits());
+        if (value.Scale() != type.scale() || !unscaled.FitsInPrecision(type.precision())) {
             return std::shared_ptr<arrow::Array>();
         }
-        arrow::Decimal128 unscaled(value.HighBits(), value.LowBits());
-        const int32_t scale_up = type.scale() - value.Scale();
-        // Check before multiplication since a large scale increase can overflow 128 bits.
-        if (scale_up > 0 && unscaled != 0 &&
-            (scale_up >= type.precision() ||
-             !unscaled.FitsInPrecision(type.precision() - scale_up))) {
-            return std::shared_ptr<arrow::Array>();
-        }
-        auto normalized = unscaled.Rescale(value.Scale(), type.scale());
-        if (!normalized.ok() || !normalized->FitsInPrecision(type.precision())) {
-            return std::shared_ptr<arrow::Array>();
-        }
-        PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Append(*normalized));
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Append(unscaled));
     }
     std::shared_ptr<arrow::Array> values;
     PAIMON_RETURN_NOT_OK_FROM_ARROW(builder.Finish(&values));
@@ -110,6 +95,9 @@ Result<arrow::compute::Expression> ConvertFloatingPointComparison(
                 // exact predicate can distinguish the opposite zero sign.
                 return arrow::compute::is_valid(std::move(field));
             }
+            // TODO(xinyu.lxy): Handle NaNs in floating-point NOT_EQUAL pruning at both
+            // row group and page level. For [1.0, NaN], min/max can be [1.0, 1.0],
+            // so pruning on x != 1.0 can discard the matching NaN row.
             return arrow::compute::not_equal(std::move(field), arrow_literal);
         case Function::Type::GREATER_THAN:
             if (FloatingPointPredicateUtils::IsNegativeZero(literal)) {
@@ -345,8 +333,8 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertInPredicate(
     if (field_type == FieldType::BINARY || field_type == FieldType::TIMESTAMP) {
         return AlwaysTrue();
     }
-    // The Java reader's StatisticsFilter keeps row groups for NOT IN. Bounds for [1, NaN]
-    // can be [1, 1], so Arrow could incorrectly drop this group for floating NOT IN (1).
+    // Like the Java reader's StatisticsFilter for a native NotIn, keep floating-point row
+    // groups because their bounds can omit NaNs that satisfy NOT IN.
     // TODO(xinyu.lxy): Use Parquet nan_count to prune row groups for IN predicates
     // containing NaN. Min/max alone cannot rule out a NaN match.
     if (has_nan || (negate && FloatingPointPredicateUtils::IsType(field_type))) {
