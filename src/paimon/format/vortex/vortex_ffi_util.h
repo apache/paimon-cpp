@@ -46,6 +46,13 @@ using VxUniquePtr = std::unique_ptr<T, VxDeleter<T, FreeFn>>;
 // Owning RAII aliases for the Vortex C handles; each frees its handle on scope exit. The element
 // type matches the constness returned by the corresponding constructor function.
 using VxSessionPtr = VxUniquePtr<vx_session, vx_session_free>;
+using VxScanPtr = VxUniquePtr<vx_scan, vx_scan_free>;
+using VxPartitionPtr = VxUniquePtr<vx_partition, vx_partition_free>;
+using VxDtypePtr = VxUniquePtr<const vx_dtype, vx_dtype_free>;
+using VxArrayPtr = VxUniquePtr<const vx_array, vx_array_free>;
+using VxExpressionPtr = VxUniquePtr<vx_expression, vx_expression_free>;
+using VxScalarPtr = VxUniquePtr<vx_scalar, vx_scalar_free>;
+
 struct VxCallbackDataSourceDeleter {
     void operator()(const vx_data_source* source) const noexcept {
         vx_data_source_free(source);
@@ -66,12 +73,5 @@ inline VxDataSourceHandle OpenVxCallbackDataSource(const vx_session* session,
         session, callbacks, size, max_gap, max_size, &release, error);
     return VxDataSourceHandle(source, VxCallbackDataSourceDeleter{release});
 }
-
-using VxScanPtr = VxUniquePtr<vx_scan, vx_scan_free>;
-using VxPartitionPtr = VxUniquePtr<vx_partition, vx_partition_free>;
-using VxDtypePtr = VxUniquePtr<const vx_dtype, vx_dtype_free>;
-using VxArrayPtr = VxUniquePtr<const vx_array, vx_array_free>;
-using VxExpressionPtr = VxUniquePtr<vx_expression, vx_expression_free>;
-using VxScalarPtr = VxUniquePtr<vx_scalar, vx_scalar_free>;
 
 }  // namespace paimon::vortex
