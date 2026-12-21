@@ -108,7 +108,8 @@ std::string Describe(const IndexFullTextSearchSplitImpl& split) {
 }
 
 Result<std::vector<Range>> ScalarIndexCoverage(
-    const std::vector<std::shared_ptr<IndexFileMeta>>& files, const std::set<int32_t>& field_ids,
+    const std::vector<std::shared_ptr<IndexFileMeta>>& files,
+    const std::set<DataEvolutionGlobalIndexCoverage::FieldTarget>& targets,
     const CoreOptions& options) {
     // A worker may have fewer index backends than the process that planned its splits.
     std::map<std::string, bool> readable_types;
@@ -128,7 +129,7 @@ Result<std::vector<Range>> ScalarIndexCoverage(
             readable_files.push_back(file);
         }
     }
-    return DataEvolutionGlobalIndexCoverage::IndexedRanges(readable_files, field_ids);
+    return DataEvolutionGlobalIndexCoverage::IndexedRangesForTargets(readable_files, targets);
 }
 
 Status ExcludeRawRanges(const RowRangeIndex& raw_rows,
@@ -303,10 +304,11 @@ Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::MatchedRows(
     bool use_scalar_indexes = !scalar_index_files.empty();
     if (search_mode != GlobalIndexSearchMode::FAST) {
         search_ranges = Range::SortAndMergeOverlap(CollectSearchRanges(index_splits), true);
-        PAIMON_ASSIGN_OR_RAISE(std::set<int32_t> filter_field_ids,
-                               GlobalIndexEvaluatorImpl::CollectFieldIds(*table_schema_, filter_));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::set<DataEvolutionGlobalIndexCoverage::FieldTarget> filter_targets,
+            DataEvolutionGlobalIndexCoverage::CollectFieldTargets(*table_schema_, filter_));
         PAIMON_ASSIGN_OR_RAISE(std::vector<Range> indexed_ranges,
-                               ScalarIndexCoverage(scalar_index_files, filter_field_ids, options_));
+                               ScalarIndexCoverage(scalar_index_files, filter_targets, options_));
         const std::vector<Range> covered = Range::And(search_ranges, indexed_ranges);
         use_scalar_indexes =
             std::any_of(covered.begin(), covered.end(), [&live_rows](const Range& range) {

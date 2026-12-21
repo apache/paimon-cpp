@@ -305,6 +305,57 @@ Result<std::optional<std::shared_ptr<Predicate>>> FieldMappingBuilder::Reconstru
     if (data_field_iter == field_id_to_data_fields.end()) {
         return std::optional<std::shared_ptr<Predicate>>();
     }
+    const Function::Type func_type = leaf_predicate->GetFunction().GetType();
+    if (func_type == Function::Type::ARRAY_CONTAINS ||
+        func_type == Function::Type::ARRAYS_OVERLAP ||
+        func_type == Function::Type::ARRAY_CONTAINS_ALL) {
+        const auto& [data_field_idx, data_field] = data_field_iter->second;
+        if (read_field_iter->second.Type()->id() != arrow::Type::LIST ||
+            data_field.Type()->id() != arrow::Type::LIST) {
+            return std::optional<std::shared_ptr<Predicate>>();
+        }
+        const auto& read_list =
+            checked_cast<const arrow::ListType&>(*read_field_iter->second.Type());
+        const auto& data_list = checked_cast<const arrow::ListType&>(*data_field.Type());
+        std::optional<std::string> data_child_field_name;
+        if (leaf_predicate->ChildFieldName().has_value()) {
+            if (read_list.value_type()->id() != arrow::Type::STRUCT ||
+                data_list.value_type()->id() != arrow::Type::STRUCT) {
+                return std::optional<std::shared_ptr<Predicate>>();
+            }
+            const auto& read_struct =
+                checked_cast<const arrow::StructType&>(*read_list.value_type());
+            const auto& data_struct =
+                checked_cast<const arrow::StructType&>(*data_list.value_type());
+            auto read_child_arrow =
+                read_struct.GetFieldByName(leaf_predicate->ChildFieldName().value());
+            if (read_child_arrow == nullptr) {
+                return std::optional<std::shared_ptr<Predicate>>();
+            }
+            PAIMON_ASSIGN_OR_RAISE(DataField read_child_field,
+                                   DataField::ConvertArrowFieldToDataField(read_child_arrow));
+            std::shared_ptr<arrow::Field> data_child_arrow;
+            for (const auto& candidate : data_struct.fields()) {
+                PAIMON_ASSIGN_OR_RAISE(DataField candidate_field,
+                                       DataField::ConvertArrowFieldToDataField(candidate));
+                if (candidate_field.Id() == read_child_field.Id()) {
+                    data_child_arrow = candidate;
+                    break;
+                }
+            }
+            if (data_child_arrow == nullptr ||
+                !read_child_arrow->type()->Equals(data_child_arrow->type())) {
+                return std::optional<std::shared_ptr<Predicate>>();
+            }
+            data_child_field_name = data_child_arrow->name();
+        } else if (!read_list.value_type()->Equals(data_list.value_type())) {
+            return std::optional<std::shared_ptr<Predicate>>();
+        }
+        return std::optional<std::shared_ptr<Predicate>>(std::make_shared<LeafPredicateImpl>(
+            leaf_predicate->GetLeafFunction(), /*data_field_idx=*/data_field_idx,
+            /*data_field_name=*/data_field.Name(), std::move(data_child_field_name),
+            /*data_field_type=*/leaf_predicate->GetFieldType(), leaf_predicate->Literals()));
+    }
     std::vector<Literal> new_literals;
     PAIMON_ASSIGN_OR_RAISE(FieldType read_type, FieldTypeUtils::ConvertToFieldType(
                                                     read_field_iter->second.Type()->id()));

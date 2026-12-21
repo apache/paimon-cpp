@@ -381,4 +381,97 @@ TEST_F(GlobalIndexEvaluatorImplTest, NullPredicateIsNotEvaluated) {
     ASSERT_EQ(nullptr, result);
 }
 
+TEST_F(GlobalIndexEvaluatorImplTest, ArrayFieldPartialCoverageUnionsUncoveredAndMarksDeclined) {
+    class StubArrayFieldReader : public RecordingGlobalIndexReader {
+     public:
+        explicit StubArrayFieldReader(std::map<int32_t, std::vector<int64_t>> hits)
+            : hits_(std::move(hits)) {}
+
+        Result<std::shared_ptr<GlobalIndexResult>> VisitArrayField(
+            int32_t field_id, Function::Type /*function_type*/,
+            const std::vector<Literal>& /*literals*/) override {
+            auto iter = hits_.find(field_id);
+            if (iter == hits_.end()) {
+                return std::shared_ptr<GlobalIndexResult>(nullptr);
+            }
+            RoaringBitmap64 bitmap;
+            for (int64_t id : iter->second) {
+                bitmap.Add(id);
+            }
+            return std::make_shared<BitmapGlobalIndexResult>(std::move(bitmap));
+        }
+
+     private:
+        std::map<int32_t, std::vector<int64_t>> hits_;
+    };
+
+    auto child_struct = DataField::ConvertDataFieldsToArrowStructType(
+        {DataField(11, arrow::field("tag_id", arrow::int64())),
+         DataField(12, arrow::field("tag_key", arrow::utf8()))});
+    auto schema = std::make_shared<TableSchema>(
+        /*version=*/1, /*id=*/0,
+        std::vector<DataField>{DataField(0, arrow::field("tags", arrow::list(child_struct)))},
+        /*highest_field_id=*/12, /*partition_keys=*/std::vector<std::string>(),
+        /*primary_keys=*/std::vector<std::string>(), std::map<std::string, std::string>(),
+        std::nullopt, 0);
+
+    // Universe is [0, 5]:
+    // - tag_id (11) is covered only on [0, 2] with hit {1} -> candidate superset {1, 3, 4, 5}.
+    // - tag_key (12) is covered on all [0, 5] with hits {1, 4} -> exact {1, 4}.
+    auto reader_id =
+        std::make_shared<StubArrayFieldReader>(std::map<int32_t, std::vector<int64_t>>{{11, {1}}});
+    auto reader_key = std::make_shared<StubArrayFieldReader>(
+        std::map<int32_t, std::vector<int64_t>>{{12, {1, 4}}});
+
+    GlobalIndexEvaluatorImpl evaluator(
+        schema,
+        [](int32_t) -> Result<std::vector<std::shared_ptr<GlobalIndexReader>>> {
+            return std::vector<std::shared_ptr<GlobalIndexReader>>();
+        },
+        [reader_id, reader_key](int32_t field_id, int32_t child_field_id)
+            -> Result<GlobalIndexEvaluatorImpl::ArrayFieldReaders> {
+            if (field_id != 0) {
+                return GlobalIndexEvaluatorImpl::ArrayFieldReaders{};
+            }
+            if (child_field_id == 11) {
+                return GlobalIndexEvaluatorImpl::ArrayFieldReaders{
+                    {reader_id}, {Range(0, 2)}, {Range(0, 5)}};
+            }
+            if (child_field_id == 12) {
+                return GlobalIndexEvaluatorImpl::ArrayFieldReaders{
+                    {reader_key}, {Range(0, 5)}, {Range(0, 5)}};
+            }
+            return GlobalIndexEvaluatorImpl::ArrayFieldReaders{};
+        });
+
+    auto p_id = PredicateBuilder::ArrayFieldContains(0, "tags", "tag_id", FieldType::BIGINT,
+                                                     Literal(static_cast<int64_t>(10)));
+    auto p_key = PredicateBuilder::ArrayFieldContains(0, "tags", "tag_key", FieldType::STRING,
+                                                      Literal(FieldType::STRING, "room", 4));
+    auto p_not_null = PredicateBuilder::IsNotNull(0, "tags", FieldType::ARRAY);
+
+    // Partial coverage on tag_id preserves uncovered rows {3, 4, 5} and marks field 0 declined.
+    ASSERT_OK_AND_ASSIGN(auto eval_id, evaluator.EvaluateWithContributingFields(p_id));
+    ASSERT_TRUE(eval_id);
+    ASSERT_EQ(CollectPositions(eval_id->result), (std::set<int64_t>{1, 3, 4, 5}));
+    ASSERT_TRUE(eval_id->contributing_field_ids.empty());
+    ASSERT_EQ(eval_id->declined_field_ids, (std::set<int32_t>{0}));
+
+    // Full coverage on tag_key yields exact {1, 4} and marks field 0 contributing.
+    ASSERT_OK_AND_ASSIGN(auto eval_key, evaluator.EvaluateWithContributingFields(p_key));
+    ASSERT_TRUE(eval_key);
+    ASSERT_EQ(CollectPositions(eval_key->result), (std::set<int64_t>{1, 4}));
+    ASSERT_EQ(eval_key->contributing_field_ids, (std::set<int32_t>{0}));
+    ASSERT_TRUE(eval_key->declined_field_ids.empty());
+
+    // AND(tag_id, tag_key, tags IS NOT NULL): tag_key still prunes row 3 and 5 in shard [3, 5],
+    // redundant IS NOT NULL is pruned, and field 0 remains declined so post-filter checks row 4.
+    ASSERT_OK_AND_ASSIGN(auto p_and, PredicateBuilder::And({p_id, p_key, p_not_null}));
+    ASSERT_OK_AND_ASSIGN(auto eval_and, evaluator.EvaluateWithContributingFields(p_and));
+    ASSERT_TRUE(eval_and);
+    ASSERT_EQ(CollectPositions(eval_and->result), (std::set<int64_t>{1, 4}));
+    ASSERT_TRUE(eval_and->contributing_field_ids.empty());
+    ASSERT_EQ(eval_and->declined_field_ids, (std::set<int32_t>{0}));
+}
+
 }  // namespace paimon::test

@@ -218,8 +218,10 @@ Status PredicateConverter::ConvertLeaf(
         case Function::Type::ENDS_WITH:
         case Function::Type::CONTAINS:
         case Function::Type::LIKE:
-            // SearchArgument does not support predicates including StartsWith, EndsWith, Contains
-            // and Like that should skip.
+        case Function::Type::ARRAY_CONTAINS:
+        case Function::Type::ARRAYS_OVERLAP:
+        case Function::Type::ARRAY_CONTAINS_ALL:
+            // SearchArgument does not support these predicates and should skip them.
             builder->literal(::orc::TruthValue::YES);
             break;
         default:
@@ -391,6 +393,12 @@ Result<bool> PredicateConverter::IsLeafPredicatePushable(
     auto iter = name_id_mapping.find(field_name);
     if (iter == name_id_mapping.end()) {
         return Status::Invalid(fmt::format("field {} is not exist in data file", field_name));
+    }
+    const Function::Type func_type = leaf_predicate->GetFunction().GetType();
+    if (func_type == Function::Type::ARRAY_CONTAINS ||
+        func_type == Function::Type::ARRAYS_OVERLAP ||
+        func_type == Function::Type::ARRAY_CONTAINS_ALL) {
+        return false;
     }
     if (leaf_predicate->GetFieldType() == FieldType::BINARY) {
         return false;

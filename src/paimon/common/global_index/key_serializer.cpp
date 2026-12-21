@@ -157,6 +157,14 @@ Result<std::shared_ptr<KeySerializer>> KeySerializer::Create(
     }
 }
 
+Result<std::shared_ptr<KeySerializer>> KeySerializer::CreateBinary(
+    const std::shared_ptr<MemoryPool>& pool) {
+    if (pool == nullptr) {
+        return Status::Invalid("Cannot create KeySerializer without a memory pool.");
+    }
+    return std::shared_ptr<KeySerializer>(new KeySerializer(arrow::binary(), pool));
+}
+
 Result<std::shared_ptr<Bytes>> KeySerializer::Serialize(const Literal& literal) const {
     const std::shared_ptr<arrow::DataType>& type = type_;
     MemoryPool* pool = pool_.get();
@@ -208,7 +216,8 @@ Result<std::shared_ptr<Bytes>> KeySerializer::Serialize(const Literal& literal) 
             output.WriteValue<int64_t>(CanonicalizeDoubleToLongBits(literal.GetValue<double>()));
             return output.ToSlice().CopyBytes(pool);
         }
-        case FieldType::STRING: {
+        case FieldType::STRING:
+        case FieldType::BINARY: {
             auto svalue = literal.GetValue<std::string>();
             std::shared_ptr<Bytes> bytes = Bytes::AllocateBytes(svalue, pool);
             return bytes;
@@ -290,6 +299,11 @@ Result<Literal> KeySerializer::Deserialize(const MemorySlice& slice) const {
             auto bytes = slice.CopyBytes(pool);
             return Literal(FieldType::STRING, bytes->data(), bytes->size());
         }
+        case arrow::Type::type::BINARY:
+        case arrow::Type::type::FIXED_SIZE_BINARY: {
+            auto bytes = slice.CopyBytes(pool);
+            return Literal(FieldType::BINARY, bytes->data(), bytes->size());
+        }
         case arrow::Type::type::TIMESTAMP: {
             auto ts_type = checked_pointer_cast<arrow::TimestampType>(type);
             if (Timestamp::IsCompact(DateTimeUtils::GetPrecisionFromType(ts_type))) {
@@ -342,6 +356,8 @@ Status KeySerializer::ValidateSerializedKey(const MemorySlice& slice) const {
         case arrow::Type::type::DOUBLE:
             return ValidateExactLength(slice, type, sizeof(int64_t));
         case arrow::Type::type::STRING:
+        case arrow::Type::type::BINARY:
+        case arrow::Type::type::FIXED_SIZE_BINARY:
             return Status::OK();
         case arrow::Type::type::TIMESTAMP: {
             auto timestamp_type = checked_pointer_cast<arrow::TimestampType>(type);
@@ -367,6 +383,8 @@ MemorySlice::SliceComparator KeySerializer::CreateComparator() const {
     // deserialization, avoiding heap allocations entirely.
     switch (type->id()) {
         case arrow::Type::type::STRING:
+        case arrow::Type::type::BINARY:
+        case arrow::Type::type::FIXED_SIZE_BINARY:
             return [](const MemorySlice& a, const MemorySlice& b) -> Result<int32_t> {
                 std::string_view sv_a = a.ReadStringView();
                 std::string_view sv_b = b.ReadStringView();

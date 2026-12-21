@@ -37,6 +37,10 @@ class PAIMON_EXPORT KeySerializer {
     static Result<std::shared_ptr<KeySerializer>> Create(
         const std::shared_ptr<arrow::DataType>& type, const std::shared_ptr<MemoryPool>& pool);
 
+    /// Creates a serializer for raw binary keys ordered in unsigned byte order.
+    static Result<std::shared_ptr<KeySerializer>> CreateBinary(
+        const std::shared_ptr<MemoryPool>& pool);
+
     Result<std::shared_ptr<Bytes>> Serialize(const Literal& literal) const;
 
     Result<Literal> Deserialize(const MemorySlice& slice) const;

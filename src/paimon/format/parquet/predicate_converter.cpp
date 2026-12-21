@@ -285,6 +285,10 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
             return arrow::compute::call("match_like", {arrow::compute::field_ref(field_name)},
                                         options);
         }
+        case Function::Type::ARRAY_CONTAINS:
+        case Function::Type::ARRAYS_OVERLAP:
+        case Function::Type::ARRAY_CONTAINS_ALL:
+            return AlwaysTrue();
         default:
             return Status::Invalid(
                 fmt::format("invalid predicate type {}", static_cast<int32_t>(function_type)));

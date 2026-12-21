@@ -19,6 +19,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,9 @@ class PAIMON_EXPORT LeafPredicate : virtual public Predicate {
     const std::string& FieldName() const {
         return field_name_;
     }
+    const std::optional<std::string>& ChildFieldName() const {
+        return child_field_name_;
+    }
     FieldType GetFieldType() const {
         return field_type_;
     }
@@ -60,9 +64,14 @@ class PAIMON_EXPORT LeafPredicate : virtual public Predicate {
                   const std::string& field_name, const FieldType& field_type,
                   const std::vector<Literal>& literals);
 
+    LeafPredicate(const LeafFunction& leaf_function, int32_t field_index,
+                  const std::string& field_name, std::optional<std::string> child_field_name,
+                  const FieldType& field_type, const std::vector<Literal>& literals);
+
     const LeafFunction& leaf_function_;
     int32_t field_index_;
     std::string field_name_;
+    std::optional<std::string> child_field_name_;
     FieldType field_type_;
     std::vector<Literal> literals_;
 };

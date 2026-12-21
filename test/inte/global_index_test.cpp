@@ -32,7 +32,11 @@
 #include "paimon/common/data/blob_utils.h"
 #include "paimon/common/factories/io_hook.h"
 #include "paimon/common/global_index/bitmap/bitmap_global_index_factory.h"
+#include "paimon/common/global_index/bitmap/bitmap_global_index_format.h"
 #include "paimon/common/global_index/bitmap/bitmap_global_index_options.h"
+#include "paimon/common/global_index/key_serializer.h"
+#include "paimon/common/global_index/multivalue/multi_value_bitmap_index_reader.h"
+#include "paimon/common/global_index/multivalue/multi_value_index_file_meta.h"
 #include "paimon/common/global_index/scored_global_index_result_utils.h"
 #include "paimon/common/global_index/sorted_index_file_meta.h"
 #include "paimon/common/global_index/union_global_index_reader.h"
@@ -46,8 +50,11 @@
 #include "paimon/core/global_index/global_index_scan_impl.h"
 #include "paimon/core/global_index/indexed_split_impl.h"
 #include "paimon/core/index/data_evolution_index_source_meta.h"
+#include "paimon/core/index/index_file_meta.h"
+#include "paimon/core/io/data_increment.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
+#include "paimon/core/table/sink/commit_message_impl.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/table/source/filtered_row_id_reader.h"
 #include "paimon/core/table/source/index_full_text_search_split_impl.h"
@@ -6914,6 +6921,211 @@ TEST_P(GlobalIndexTest, TestConcurrentTantivyAndLuminaSearch) {
     }
 }
 #endif
+
+TEST_P(GlobalIndexTest, TestMultiValueArrayRowScanAndReadEndToEnd) {
+    auto tag_struct = arrow::struct_(
+        {arrow::field("tag_id", arrow::int64()), arrow::field("tag_key", arrow::utf8())});
+    auto schema = arrow::schema(
+        {arrow::field("id", arrow::int32()), arrow::field("tags", arrow::list(tag_struct))});
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, file_format_},
+                                                  {Options::FILE_SYSTEM, "local"},
+                                                  {Options::ROW_TRACKING_ENABLED, "true"},
+                                                  {Options::DATA_EVOLUTION_ENABLED, "true"},
+                                                  {Options::GLOBAL_INDEX_ENABLED, "true"}};
+    CreateTable(/*partition_keys=*/{}, schema, options);
+    std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+
+    auto src_array =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()), R"([
+        [0, [[10, "room"], [20, "scene"]]],
+        [1, [[20, "garden"]]],
+        [2, [[10, "room"]]],
+        [3, []]
+    ])")
+            .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto commit_msgs, WriteArray(table_path, {"id", "tags"}, src_array));
+    ASSERT_OK(Commit(table_path, commit_msgs));
+
+    // Resolve actual table schema field IDs for tags and its children.
+    auto local_fs = fs_ ? fs_ : dir_->GetFileSystem();
+    SchemaManager schema_manager(local_fs, table_path);
+    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<TableSchema>> latest_schema,
+                         schema_manager.Latest());
+    ASSERT_TRUE(latest_schema.has_value());
+    ASSERT_OK_AND_ASSIGN(DataField tags_field, (*latest_schema)->GetField("tags"));
+    const auto& list_type = checked_cast<const arrow::ListType&>(*tags_field.Type());
+    const auto& struct_type = checked_cast<const arrow::StructType&>(*list_type.value_type());
+    ASSERT_OK_AND_ASSIGN(DataField tag_id_field, DataField::ConvertArrowFieldToDataField(
+                                                     struct_type.GetFieldByName("tag_id")));
+    ASSERT_OK_AND_ASSIGN(DataField tag_key_field, DataField::ConvertArrowFieldToDataField(
+                                                      struct_type.GetFieldByName("tag_key")));
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<KeySerializer> bigint_ser,
+                         KeySerializer::Create(arrow::int64(), pool_));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<KeySerializer> str_ser,
+                         KeySerializer::Create(arrow::utf8(), pool_));
+    ASSERT_OK_AND_ASSIGN(auto compression_factory,
+                         BlockCompressionFactory::Create(BlockCompressionType::NONE));
+
+    std::string index_dir = PathUtil::JoinPath(table_path, "index");
+    ASSERT_OK(local_fs->Mkdirs(index_dir));
+
+    auto write_shard =
+        [&](const std::string& file_name, const Range& range, const std::vector<int32_t>& child_ids,
+            const std::vector<std::pair<std::shared_ptr<Bytes>, std::vector<int64_t>>>& entries)
+        -> Result<std::shared_ptr<IndexFileMeta>> {
+        std::map<std::string, RoaringBitmap64> sorted;
+        for (const auto& [key_bytes, rel_rows] : entries) {
+            std::string key(key_bytes->data(), key_bytes->size());
+            auto& bm = sorted[key];
+            for (int64_t r : rel_rows) {
+                bm.Add(r);
+            }
+        }
+        std::string full_path = PathUtil::JoinPath(index_dir, file_name);
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<OutputStream> out_u,
+                               local_fs->Create(full_path, /*overwrite=*/true));
+        std::shared_ptr<OutputStream> out(std::move(out_u));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BitmapGlobalIndexFormat::StreamingWriter> writer,
+                               BitmapGlobalIndexFormat::StreamingWriter::Create(
+                                   out, /*dictionary_block_size=*/64, compression_factory, pool_));
+        std::shared_ptr<Bytes> first_key;
+        std::shared_ptr<Bytes> last_key;
+        for (const auto& [k, bm] : sorted) {
+            std::shared_ptr<Bytes> kb = Bytes::AllocateBytes(k, pool_.get());
+            if (!first_key) {
+                first_key = kb;
+            }
+            last_key = kb;
+            PAIMON_RETURN_NOT_OK(writer->Write(BitmapGlobalIndexFormat::SerializedKey(kb), bm));
+        }
+        PAIMON_RETURN_NOT_OK(writer->Finish(RoaringBitmap64(), RoaringBitmap64()));
+        PAIMON_ASSIGN_OR_RAISE(FileStatus st, local_fs->GetFileStatus(full_path));
+        SortedIndexFileMeta bounds(first_key, last_key, /*has_nulls=*/false);
+        MultiValueIndexFileMeta mv_meta(child_ids, bounds.Serialize(pool_.get()));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Bytes> mv_bytes, mv_meta.Serialize(pool_.get()));
+        return std::make_shared<IndexFileMeta>(
+            "multivalue", file_name, st.GetLen(), range.Count(), /*dv_ranges=*/std::nullopt,
+            /*external_path=*/std::nullopt,
+            GlobalIndexMeta(range.from, range.to, tags_field.Id(), /*extra_field_ids=*/std::nullopt,
+                            mv_bytes));
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto k_id_10, MultiValueBitmapIndexReader::EncodeFieldKey(
+                                           tag_id_field.Id(), *bigint_ser,
+                                           Literal(static_cast<int64_t>(10)), pool_.get()));
+    ASSERT_OK_AND_ASSIGN(auto k_id_20, MultiValueBitmapIndexReader::EncodeFieldKey(
+                                           tag_id_field.Id(), *bigint_ser,
+                                           Literal(static_cast<int64_t>(20)), pool_.get()));
+    ASSERT_OK_AND_ASSIGN(auto k_key_room, MultiValueBitmapIndexReader::EncodeFieldKey(
+                                              tag_key_field.Id(), *str_ser,
+                                              Literal(FieldType::STRING, "room", 4), pool_.get()));
+    ASSERT_OK_AND_ASSIGN(
+        auto k_key_scene,
+        MultiValueBitmapIndexReader::EncodeFieldKey(
+            tag_key_field.Id(), *str_ser, Literal(FieldType::STRING, "scene", 5), pool_.get()));
+    ASSERT_OK_AND_ASSIGN(
+        auto k_key_garden,
+        MultiValueBitmapIndexReader::EncodeFieldKey(
+            tag_key_field.Id(), *str_ser, Literal(FieldType::STRING, "garden", 6), pool_.get()));
+
+    // Shard 0 [0,1]: covers {tag_id, tag_key}.
+    ASSERT_OK_AND_ASSIGN(auto meta0,
+                         write_shard("multivalue-global-index-shard0.index", Range(0, 1),
+                                     {tag_id_field.Id(), tag_key_field.Id()},
+                                     {{k_id_10, {0}},
+                                      {k_id_20, {0, 1}},
+                                      {k_key_room, {0}},
+                                      {k_key_scene, {0}},
+                                      {k_key_garden, {1}}}));
+    // Shard 1 [2,2]: covers {tag_key} only (partial coverage for tag_id).
+    ASSERT_OK_AND_ASSIGN(auto meta1,
+                         write_shard("multivalue-global-index-shard1.index", Range(2, 2),
+                                     {tag_key_field.Id()}, {{k_key_room, {0}}}));
+    // Shard 2 [3,3]: covers {tag_id, tag_key} with empty keys (mirrors row 3 = []).
+    ASSERT_OK_AND_ASSIGN(auto meta2,
+                         write_shard("multivalue-global-index-shard2.index", Range(3, 3),
+                                     {tag_id_field.Id(), tag_key_field.Id()}, {}));
+
+    DataIncrement data_increment({meta0, meta1, meta2});
+    auto index_commit_msg = std::make_shared<CommitMessageImpl>(
+        BinaryRow::EmptyRow(), /*bucket=*/0, /*total_buckets=*/std::nullopt, data_increment,
+        CompactIncrement({}, {}, {}));
+    ASSERT_OK(Commit(table_path, {index_commit_msg}));
+
+    auto query_and_check = [&](const std::shared_ptr<Predicate>& pred,
+                               const std::vector<Range>& expected_ranges,
+                               const std::vector<int32_t>& expected_ids) {
+        ScanContextBuilder scan_builder(table_path);
+        scan_builder.SetPredicate(pred).WithFileSystem(fs_);
+        ASSERT_OK_AND_ASSIGN(auto scan_ctx, scan_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto table_scan, TableScan::Create(std::move(scan_ctx)));
+        ASSERT_OK_AND_ASSIGN(auto plan, table_scan->CreatePlan());
+
+        std::vector<Range> actual_ranges;
+        for (const auto& split : plan->Splits()) {
+            auto indexed = std::dynamic_pointer_cast<IndexedSplit>(split);
+            ASSERT_NE(indexed, nullptr);
+            for (const auto& r : indexed->RowRanges()) {
+                actual_ranges.push_back(r);
+            }
+        }
+        ASSERT_EQ(actual_ranges, expected_ranges);
+
+        ReadContextBuilder read_builder(table_path);
+        read_builder.SetReadFieldNames({"id"})
+            .SetPredicate(pred)
+            .EnablePredicateFilter(true)
+            .WithFileSystem(fs_);
+        ASSERT_OK_AND_ASSIGN(auto read_ctx, read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_ctx)));
+        ASSERT_OK_AND_ASSIGN(auto batch_reader, table_read->CreateReader(plan->Splits()));
+        std::vector<int32_t> actual_ids;
+        while (true) {
+            ASSERT_OK_AND_ASSIGN(auto batch, batch_reader->NextBatch());
+            if (BatchReader::IsEofBatch(batch)) {
+                break;
+            }
+            auto arrow_arr = arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
+            auto struct_arr = std::static_pointer_cast<arrow::StructArray>(arrow_arr);
+            auto id_arr =
+                std::static_pointer_cast<arrow::Int32Array>(struct_arr->GetFieldByName("id"));
+            for (int64_t i = 0; i < id_arr->length(); ++i) {
+                actual_ids.push_back(id_arr->Value(i));
+            }
+        }
+        ASSERT_EQ(actual_ids, expected_ids);
+    };
+
+    // 1. Fully covered child field (tag_key = "room") -> prunes rows 1 and 3.
+    auto p_key_room = PredicateBuilder::ArrayFieldContains(1, "tags", "tag_key", FieldType::STRING,
+                                                           Literal(FieldType::STRING, "room", 4));
+    query_and_check(p_key_room, {Range(0, 0), Range(2, 2)}, {0, 2});
+
+    // 2. Partially covered child field (tag_id = 10) -> prunes row 1 (shard 0) and row 3 (empty
+    // shard 2), keeps row 0 and uncovered shard 1 [2, 2].
+    auto p_id_10 = PredicateBuilder::ArrayFieldContains(1, "tags", "tag_id", FieldType::BIGINT,
+                                                        Literal(static_cast<int64_t>(10)));
+    query_and_check(p_id_10, {Range(0, 0), Range(2, 2)}, {0, 2});
+
+    // 3. AND(tag_id = 10, tag_key = "scene") -> prunes row 1, row 2 (via tag_key), and row 3.
+    auto p_key_scene = PredicateBuilder::ArrayFieldContains(1, "tags", "tag_key", FieldType::STRING,
+                                                            Literal(FieldType::STRING, "scene", 5));
+    ASSERT_OK_AND_ASSIGN(auto p_and, PredicateBuilder::And({p_id_10, p_key_scene}));
+    query_and_check(p_and, {Range(0, 0)}, {0});
+
+    // 4. ArrayFieldContainsAll(tag_id, {10, 20}) -> shard 0 hits {0}, shard 1 uncovered [2, 2],
+    // post-filter keeps only row 0.
+    auto p_all = PredicateBuilder::ArrayFieldContainsAll(
+        1, "tags", "tag_id", FieldType::BIGINT,
+        {Literal(static_cast<int64_t>(10)), Literal(static_cast<int64_t>(20))});
+    query_and_check(p_all, {Range(0, 0), Range(2, 2)}, {0});
+
+    // 5. Miss across all shards -> empty plan.
+    auto p_miss = PredicateBuilder::ArrayFieldContains(1, "tags", "tag_key", FieldType::STRING,
+                                                       Literal(FieldType::STRING, "missing", 7));
+    query_and_check(p_miss, {}, {});
+}
 
 std::vector<ParamType> GetTestValuesForGlobalIndexTest() {
     std::vector<ParamType> values;

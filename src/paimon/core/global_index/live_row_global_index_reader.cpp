@@ -205,6 +205,26 @@ Result<std::shared_ptr<GlobalIndexResult>> LiveRowGlobalIndexReader::VisitLike(
     return wrapped_->VisitLike(literal);
 }
 
+Result<std::shared_ptr<GlobalIndexResult>> LiveRowGlobalIndexReader::VisitArrayContains(
+    const Literal& literal) {
+    return wrapped_->VisitArrayContains(literal);
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> LiveRowGlobalIndexReader::VisitArraysOverlap(
+    const std::vector<Literal>& literals) {
+    return wrapped_->VisitArraysOverlap(literals);
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> LiveRowGlobalIndexReader::VisitArrayContainsAll(
+    const std::vector<Literal>& literals) {
+    return wrapped_->VisitArrayContainsAll(literals);
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> LiveRowGlobalIndexReader::VisitArrayField(
+    int32_t field_id, Function::Type function_type, const std::vector<Literal>& literals) {
+    return wrapped_->VisitArrayField(field_id, function_type, literals);
+}
+
 Result<std::shared_ptr<ScoredGlobalIndexResult>> LiveRowGlobalIndexReader::VisitVectorSearch(
     const std::shared_ptr<VectorSearch>& vector_search) {
     if (!vector_search) {
