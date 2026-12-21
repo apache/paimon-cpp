@@ -122,7 +122,7 @@ push down ``IS NULL`` and ``IS NOT NULL`` on these columns.
 
 - Vortex skips pushdown for ``FLOAT`` and ``DOUBLE`` even when the literals
   are finite because Vortex and Paimon order NaN values differently.
-- Vortex skips pushdown for ``TIME``, ``BINARY`` and ``VARBINARY``.
+- Vortex skips pushdown for ``TIME``.
 - Timestamp literals must convert exactly to the file's timestamp unit without
   overflow and stay within the supported native range. The stored timezone
   must be empty or exactly ``UTC``, regardless of the reader's timezone.

@@ -128,6 +128,12 @@ Result<VxScalarPtr> MakeLiteralScalar(const Literal& literal,
             scalar.reset(vx_scalar_new_utf8(vx_view{value.data(), value.size()}, false, &error));
             break;
         }
+        case FieldType::BINARY: {
+            const auto value = literal.GetValue<std::string>();
+            scalar.reset(vx_scalar_new_binary(reinterpret_cast<const uint8_t*>(value.data()),
+                                              value.size(), false, &error));
+            break;
+        }
         case FieldType::DECIMAL: {
             // PredicateValidator checks that the literal matches the table column's scale and
             // fits its precision. FieldMappingBuilder skips pushdown if the file's decimal type
@@ -206,6 +212,7 @@ Result<bool> CheckFieldTypePushdownEligibility(const std::shared_ptr<LeafPredica
         case FieldType::INT:
         case FieldType::BIGINT:
         case FieldType::STRING:
+        case FieldType::BINARY:
         case FieldType::DATE:
         case FieldType::DECIMAL:
         case FieldType::TIMESTAMP:
