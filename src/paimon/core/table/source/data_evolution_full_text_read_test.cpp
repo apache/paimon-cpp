@@ -941,7 +941,8 @@ TEST_F(DataEvolutionFullTextReadTest, TestBuilderValidatesSettings) {
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> full_text_match,
                          PredicateBuilder::FullTextMatch(
-                             /*field_index=*/2, std::make_shared<FullTextMatch>("title", kQuery)));
+                             /*field_index=*/2, FieldType::STRING,
+                             std::make_shared<FullTextMatch>("title", kQuery)));
     std::unique_ptr<FullTextSearchBuilder> with_match = NewBuilder(3);
     with_match->WithFilter(full_text_match);
     ASSERT_NOK_WITH_MSG(with_match->NewFullTextScan(),

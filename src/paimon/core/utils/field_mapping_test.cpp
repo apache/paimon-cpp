@@ -115,7 +115,7 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     auto match =
         std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})", candidates);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
     std::map<std::string, DataField> read_fields = {
         {"text", DataField(7, arrow::field("text", arrow::utf8()))}};
     std::map<int32_t, std::pair<int32_t, DataField>> data_fields = {
@@ -128,6 +128,7 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     ASSERT_TRUE(full_text);
     ASSERT_EQ(full_text->FieldName(), "old_text");
     ASSERT_EQ(full_text->FieldIndex(), 3);
+    ASSERT_EQ(full_text->GetFieldType(), FieldType::STRING);
     ASSERT_EQ(full_text->GetFullTextMatch()->field_name, "old_text");
     ASSERT_EQ(full_text->GetFullTextMatch()->query, match->query);
     ASSERT_EQ(full_text->GetFullTextMatch()->include_row_ids, match->include_row_ids);
@@ -136,6 +137,19 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     auto original = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
     ASSERT_EQ(original->FieldName(), "text");
     ASSERT_EQ(original->FieldIndex(), 1);
+
+    ASSERT_OK_AND_ASSIGN(predicate, PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
+    read_fields = {{"text", DataField(7, arrow::field("text", arrow::binary()))}};
+    data_fields = {{7, {3, DataField(7, arrow::field("old_text", arrow::binary()))}}};
+    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<Predicate>> binary,
+                         FieldMappingBuilder::ReconstructPredicateWithDataFields(
+                             predicate, read_fields, data_fields));
+    ASSERT_TRUE(binary);
+    auto binary_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(binary.value());
+    ASSERT_TRUE(binary_text);
+    ASSERT_EQ(binary_text->GetFieldType(), FieldType::BINARY);
+    ASSERT_EQ(binary_text->FieldIndex(), 3);
+    ASSERT_EQ(*binary_text->GetFullTextMatch(), *full_text->GetFullTextMatch());
 
     ASSERT_NOK_WITH_MSG(
         FieldMappingBuilder::ReconstructPredicateWithDataFields(predicate, {}, data_fields),
@@ -146,7 +160,7 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     data_fields = {{7, {0, DataField(7, arrow::field("old_text", arrow::int32()))}}};
     ASSERT_NOK_WITH_MSG(FieldMappingBuilder::ReconstructPredicateWithDataFields(
                             predicate, read_fields, data_fields),
-                        "FullTextMatch field 'old_text' must have STRING type");
+                        "FullTextMatch field 'old_text' must have STRING or BINARY type");
 }
 
 TEST_F(FieldMappingTest, TestEmptyPartitionKeys) {

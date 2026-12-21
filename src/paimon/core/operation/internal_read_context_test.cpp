@@ -151,7 +151,8 @@ TEST(InternalReadContext, TestPreciseScalarEvaluation) {
         }
     }
     auto match = std::make_shared<FullTextMatch>("f1", R"({"match":{"query":"apple"}})");
-    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(1, match));
+    ASSERT_OK_AND_ASSIGN(auto full_text,
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
     ReadContextBuilder builder("unused-table-path");
     builder.SetPredicate(full_text);
     ASSERT_NOK_WITH_MSG(builder.Finish(), "EnablePreciseFileIndexEvaluate(true)");
@@ -577,10 +578,11 @@ TEST(InternalReadContext, TestPreciseEvaluationRejectsUnnamedScoreProjection) {
                 builder.SetFullTextSearch(
                     std::make_shared<FullTextSearch>("f0", R"({"match":{"query":"apple"}})", 1));
             } else if (search_type == "full-text-match") {
-                ASSERT_OK_AND_ASSIGN(auto predicate,
-                                     PredicateBuilder::FullTextMatch(
-                                         0, std::make_shared<FullTextMatch>(
-                                                "f0", R"({"match":{"query":"apple"}})")));
+                ASSERT_OK_AND_ASSIGN(
+                    auto predicate,
+                    PredicateBuilder::FullTextMatch(
+                        0, FieldType::STRING,
+                        std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"apple"}})")));
                 builder.SetPredicate(predicate);
             }
             ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
@@ -633,8 +635,8 @@ TEST(InternalReadContext, TestFullTextMatchValidatesTableSchema) {
     for (const auto& test_case : cases) {
         auto match =
             std::make_shared<FullTextMatch>(test_case.field_name, R"({"match":{"query":"apple"}})");
-        ASSERT_OK_AND_ASSIGN(auto predicate,
-                             PredicateBuilder::FullTextMatch(test_case.field_index, match));
+        ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(
+                                                 test_case.field_index, FieldType::STRING, match));
         ReadContextBuilder builder(path);
         builder.EnablePreciseFileIndexEvaluate(true)
             .SetReadFieldNames(test_case.projection)
@@ -744,9 +746,9 @@ TEST_F(InternalReadContextScoreTest, BindsFullTextScoresByProjection) {
     auto first = std::make_shared<FullTextMatch>("F1", R"({"match":{"query":"apple"}})");
     auto second = std::make_shared<FullTextMatch>("F2", first->query);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> first_predicate,
-                         PredicateBuilder::FullTextMatch(0, first));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, first));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> second_predicate,
-                         PredicateBuilder::FullTextMatch(1, second));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, second));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({first_predicate, second_predicate}));
     struct TestCase {
@@ -818,7 +820,7 @@ TEST_F(InternalReadContextScoreTest, BindsRootAndPredicateScores) {
     const InternalReadContext::IndexScoreSource match_source = {SourceType::FULL_TEXT_MATCH, "F1"};
     auto match = std::make_shared<FullTextMatch>("F1", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(0, match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     auto search = std::make_shared<FullTextSearch>("F2", match->query, /*limit=*/10);
     ReadContextBuilder builder("/tmp/unused-table-path");
     builder.SetPredicate(predicate)
@@ -859,7 +861,7 @@ TEST_F(InternalReadContextScoreTest, RejectsAmbiguousOrConditionalScoreProjectio
     using SourceType = InternalReadContext::IndexScoreSource::Type;
     auto match = std::make_shared<FullTextMatch>("F1", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(0, match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     auto scalar = PredicateBuilder::IsNotNull(0, "F1", FieldType::STRING);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> duplicate, PredicateBuilder::And({text, text}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> conditional,
@@ -906,7 +908,7 @@ TEST_F(InternalReadContextScoreTest, RejectsAmbiguousOrConditionalScoreProjectio
 TEST_F(InternalReadContextScoreTest, RejectsPredicatesOnFullTextMatchScores) {
     auto match = std::make_shared<FullTextMatch>("F1", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(0, match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     const std::vector<std::shared_ptr<Predicate>> score_predicates = {
         PredicateBuilder::GreaterThan(1, "_F1_INDEX_SCORE", FieldType::FLOAT, Literal(0.5f)),
         PredicateBuilder::IsNull(1, "_F1_INDEX_SCORE", FieldType::FLOAT),

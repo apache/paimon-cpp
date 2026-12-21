@@ -144,7 +144,8 @@ TEST_F(FileStoreScanTest, TestCreatePartitionPredicateWithInvalidPartitionFilter
 
 TEST_F(FileStoreScanTest, TestFullTextMatchDoesNotEnterPartitionOrStatsFilters) {
     auto match = std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"apple"}})");
-    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(/*field_index=*/0, match));
+    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(/*field_index=*/0,
+                                                                         FieldType::STRING, match));
     auto scalar = PredicateBuilder::Equal(/*field_index=*/1, "f1", FieldType::INT, Literal(1));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({scalar, full_text}));
     auto filters = std::make_shared<ScanFilter>(

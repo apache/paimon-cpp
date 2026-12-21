@@ -25,10 +25,10 @@
 
 namespace paimon {
 
-FullTextMatchPredicate::FullTextMatchPredicate(int32_t field_index,
+FullTextMatchPredicate::FullTextMatchPredicate(int32_t field_index, const FieldType& field_type,
                                                const std::shared_ptr<FullTextMatch>& match)
-    : LeafPredicate(FullTextMatchFunction::Instance(), field_index, match->field_name,
-                    FieldType::STRING, {}),
+    : LeafPredicate(FullTextMatchFunction::Instance(), field_index, match->field_name, field_type,
+                    {}),
       full_text_match_(match) {}
 
 bool FullTextMatchPredicate::operator==(const Predicate& other) const {
@@ -51,14 +51,15 @@ std::string FullTextMatchPredicate::ToString() const {
 
 std::shared_ptr<FullTextMatchPredicate> FullTextMatchPredicate::NewLeafPredicate(
     int32_t new_field_index) const {
-    return std::make_shared<FullTextMatchPredicate>(new_field_index, full_text_match_);
+    return std::make_shared<FullTextMatchPredicate>(new_field_index, GetFieldType(),
+                                                    full_text_match_);
 }
 
 std::shared_ptr<FullTextMatchPredicate> FullTextMatchPredicate::NewLeafPredicate(
     const std::string& new_field_name) const {
     auto request = std::make_shared<FullTextMatch>(*full_text_match_);
     request->field_name = new_field_name;
-    return std::make_shared<FullTextMatchPredicate>(FieldIndex(), request);
+    return std::make_shared<FullTextMatchPredicate>(FieldIndex(), GetFieldType(), request);
 }
 
 }  // namespace paimon

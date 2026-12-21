@@ -32,7 +32,8 @@ namespace paimon {
 /// Use PredicateBuilder::FullTextMatch to construct it.
 class PAIMON_EXPORT FullTextMatchPredicate : public LeafPredicate {
  public:
-    FullTextMatchPredicate(int32_t field_index, const std::shared_ptr<FullTextMatch>& match);
+    FullTextMatchPredicate(int32_t field_index, const FieldType& field_type,
+                           const std::shared_ptr<FullTextMatch>& match);
 
     /// Returns the full-text query and optional row selection for this predicate.
     const std::shared_ptr<FullTextMatch>& GetFullTextMatch() const {

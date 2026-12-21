@@ -328,10 +328,12 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateNestedAndOrWithPartitionConst
     const std::string second_query = R"({"match":{"query":"second"}})";
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> first,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", first_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", first_query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> second,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", second_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", second_query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> first_branch,
         PredicateBuilder::And(
@@ -377,10 +379,11 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateReordersQueries) {
     auto wide_match =
         std::make_shared<FullTextMatch>("f0", wide_query, RoaringBitmap64::From({1, 2}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> wide,
-                         PredicateBuilder::FullTextMatch(0, wide_match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, wide_match));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> narrow,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", narrow_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", narrow_query)));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({wide, narrow,
                                                 PredicateBuilder::GreaterThan(
@@ -414,7 +417,8 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateSelectivityOrder) {
     for (const auto& query : queries) {
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> leaf,
-            PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", query)));
+            PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                            std::make_shared<FullTextMatch>("f0", query)));
         leaves.push_back(leaf);
     }
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate, PredicateBuilder::And(leaves));
@@ -450,12 +454,12 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateSelectivityOrder) {
 TEST_F(PreciseFileIndexReadTest, TestMixedPredicateZeroEstimateOnlyChangesOrder) {
     const std::string a_query = R"({"match":{"query":"a"}})";
     const std::string b_query = R"({"match":{"query":"b"}})";
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> a,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", a_query)));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> b,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", b_query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> a,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", a_query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> b,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", b_query)));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate, PredicateBuilder::And({a, b}));
     for (bool a_first : {true, false}) {
         MockSearchFileIndex::QueryMatches matches = {
@@ -475,15 +479,15 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateCompoundSelectivity) {
     const std::string a_query = R"({"match":{"query":"a"}})";
     const std::string b_query = R"({"match":{"query":"b"}})";
     const std::string c_query = R"({"match":{"query":"c"}})";
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> a,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", a_query)));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> b,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", b_query)));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> c,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", c_query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> a,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", a_query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> b,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", b_query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> c,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", c_query)));
     struct Case {
         bool inner_and;
         std::optional<double> a_estimate;
@@ -531,10 +535,12 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateEmptyRowsShortCircuitExecutio
     const std::string all_query = R"({"match":{"query":"all"}})";
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> empty,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", empty_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", empty_query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> all,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", all_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", all_query)));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate, PredicateBuilder::And({empty, all}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> index,
                          MockSearchFileIndex::MakeQueryIndex(
@@ -565,10 +571,12 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateOrEvaluatesAllBranches) {
     const std::string one_query = R"({"match":{"query":"one"}})";
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> all,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", all_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", all_query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> one,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", one_query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", one_query)));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate, PredicateBuilder::Or({all, one}));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<arrow::ChunkedArray> result,
@@ -583,9 +591,9 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateOrEvaluatesAllBranches) {
 
 TEST_F(PreciseFileIndexReadTest, TestMixedPredicateIndexedLeafSkipsUnselectedScalarBatches) {
     const std::string query = R"({"match":{"query":"selected"}})";
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> indexed,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> indexed,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", query)));
     auto scalar = std::dynamic_pointer_cast<LeafPredicateImpl>(
         PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(13.0)));
     ASSERT_TRUE(scalar);
@@ -641,9 +649,9 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateRechecksScalarIndexCandidates
     indexes["f0"][statistics_index_type_] = text_payload;
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Bytes> index,
                          MockSearchFileIndex::Serialize(indexes, pool_));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> predicate,
         PredicateBuilder::And(
@@ -685,9 +693,9 @@ TEST_F(PreciseFileIndexReadTest, TestInexactScalarIndexRechecksCandidates) {
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Bytes> text_payload,
         MockSearchFileIndex::MakeQueryPayload({{query, {{{0, 0.25f}, {1, 0.5f}}, 0.1}}}, pool_));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", query)));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> conjunction,
                          PredicateBuilder::And({text, predicate}));
     ReadContextBuilder and_builder(SearchTablePath());
@@ -768,10 +776,10 @@ TEST_F(PreciseFileIndexReadTest, TestExactScalarIndexAvoidsRecheckingRows) {
 }
 
 TEST_F(PreciseFileIndexReadTest, TestMixedPredicatePrechecksSearchBeforeEmptyCandidates) {
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(
-            0, std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"q"}})")));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING,
+                             std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"q"}})")));
     for (int32_t case_id : {0, 1, 2}) {
         auto scalar =
             PredicateBuilder::Equal(1, "f1", FieldType::INT, Literal(case_id == 0 ? 20 : 10));
@@ -803,7 +811,8 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateRenamedTextAndMissingScalarCo
     const std::string query = R"({"match":{"query":"all"}})";
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("renamed_f0", query)));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("renamed_f0", query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> predicate,
         PredicateBuilder::And(
@@ -844,9 +853,9 @@ TEST_F(PreciseFileIndexReadTest, TestMixedPredicateRenamedTextAndMissingScalarCo
 
 TEST_F(PreciseFileIndexReadTest, TestMixedPredicateFullTextAndVectorScoresAfterFiltering) {
     const std::string query = R"({"match":{"query":"all"}})";
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(1, std::make_shared<FullTextMatch>("f0", query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
+                         PredicateBuilder::FullTextMatch(
+                             1, FieldType::STRING, std::make_shared<FullTextMatch>("f0", query)));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> predicate,
         PredicateBuilder::And(
@@ -1012,7 +1021,8 @@ TEST_F(PreciseFileIndexReadTest, TestPreciseEvaluationRejectsBitmap64DeletionVec
         } else if (query_type == "match") {
             ASSERT_OK_AND_ASSIGN(
                 std::shared_ptr<Predicate> predicate,
-                PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", query)));
+                PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                                std::make_shared<FullTextMatch>("f0", query)));
             builder.SetPredicate(predicate);
         } else if (query_type == "full-text") {
             builder.SetFullTextSearch(std::make_shared<FullTextSearch>("f0", query, /*limit=*/1));
@@ -1050,7 +1060,8 @@ TEST_F(PreciseFileIndexReadTest, TestPreciseEvaluationRejectsRowsAboveBitmap32Li
             ASSERT_OK_AND_ASSIGN(
                 std::shared_ptr<Predicate> predicate,
                 PredicateBuilder::FullTextMatch(
-                    0, std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"all"}})")));
+                    0, FieldType::STRING,
+                    std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"all"}})")));
             builder.SetPredicate(predicate);
         } else if (search_type == "full-text") {
             builder.SetFullTextSearch(std::make_shared<FullTextSearch>(
@@ -1092,7 +1103,8 @@ TEST_F(PreciseFileIndexReadTest, TestPreciseEvaluationAtBitmap32Limit) {
 
 TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithLimit) {
     auto match = std::make_shared<FullTextMatch>("f0", "all");
-    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(0, match));
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     ASSERT_OK_AND_ASSIGN(auto index,
                          MockSearchFileIndex::MakeQueryIndex(
                              "f0", statistics_index_type_,
@@ -1160,8 +1172,9 @@ TEST_F(PreciseFileIndexReadTest, EvaluatesBsiOnceWhenNoRowsMatchLimit) {
 }
 
 TEST_F(PreciseFileIndexReadTest, AppliesLimitIndependentlyToEachFileInSplit) {
-    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(
-                                             0, std::make_shared<FullTextMatch>("f0", "all")));
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", "all")));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context,
                          ReadContextBuilder(SearchTablePath())
                              .EnablePreciseFileIndexEvaluate(true)
@@ -1202,8 +1215,9 @@ TEST_F(PreciseFileIndexReadTest, OnlyFullTextWindowRequestsScoresOnSharedField) 
     };
     auto scalar = std::make_shared<ScalarWindowReader>();
     window_scalar_readers_["f0"] = scalar;
-    ASSERT_OK_AND_ASSIGN(auto text, PredicateBuilder::FullTextMatch(
-                                        0, std::make_shared<FullTextMatch>("f0", "Tony")));
+    ASSERT_OK_AND_ASSIGN(
+        auto text, PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                                   std::make_shared<FullTextMatch>("f0", "Tony")));
     ASSERT_OK_AND_ASSIGN(
         auto predicate,
         PredicateBuilder::And({text, PredicateBuilder::IsNotNull(0, "f0", FieldType::STRING)}));
@@ -1233,10 +1247,12 @@ TEST_F(PreciseFileIndexReadTest, MergesFullTextScoresByFieldAcrossWindows) {
     std::string path =
         GetDataDir() +
         "/orc/append_table_alter_table_with_cast.db/append_table_alter_table_with_cast";
-    ASSERT_OK_AND_ASSIGN(auto first, PredicateBuilder::FullTextMatch(
-                                         0, std::make_shared<FullTextMatch>("f0", "all")));
-    ASSERT_OK_AND_ASSIGN(auto second, PredicateBuilder::FullTextMatch(
-                                          1, std::make_shared<FullTextMatch>("f3", "even")));
+    ASSERT_OK_AND_ASSIGN(
+        auto first, PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                                    std::make_shared<FullTextMatch>("f0", "all")));
+    ASSERT_OK_AND_ASSIGN(auto second,
+                         PredicateBuilder::FullTextMatch(
+                             1, FieldType::STRING, std::make_shared<FullTextMatch>("f3", "even")));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({first, second}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context,
                          ReadContextBuilder(path)
@@ -1273,8 +1289,9 @@ TEST_F(PreciseFileIndexReadTest, MergesFullTextScoresByFieldAcrossWindows) {
 }
 
 TEST_F(PreciseFileIndexReadTest, RejectsInexactFullTextHitsBeforeLimit) {
-    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(
-                                             0, std::make_shared<FullTextMatch>("f0", "Tony")));
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::STRING, std::make_shared<FullTextMatch>("f0", "Tony")));
     // Row 0 (Bob) is a false positive before the actual match at row 2 (Tony).
     MockSearchFileIndex::QueryMatches matches = {{"Tony", {{{0, 0.2f}, {2, 0.9f}}}}};
     ASSERT_OK_AND_ASSIGN(auto index, MockSearchFileIndex::MakeQueryIndex(
@@ -1304,9 +1321,9 @@ TEST_F(PreciseFileIndexReadTest, RejectsInexactFullTextHitsBeforeLimit) {
 
 TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithCompoundPredicate) {
     auto match = std::make_shared<FullTextMatch>("f0", "first");
-    ASSERT_OK_AND_ASSIGN(auto first, PredicateBuilder::FullTextMatch(0, match));
+    ASSERT_OK_AND_ASSIGN(auto first, PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     match = std::make_shared<FullTextMatch>("f0", "second", RoaringBitmap64::From({1, 2}));
-    ASSERT_OK_AND_ASSIGN(auto second, PredicateBuilder::FullTextMatch(0, match));
+    ASSERT_OK_AND_ASSIGN(auto second, PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({first, second}));
     ASSERT_OK_AND_ASSIGN(
         auto index, MockSearchFileIndex::MakeQueryIndex("f0", statistics_index_type_,
@@ -1330,8 +1347,9 @@ TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithCompoundPredicate) {
 }
 
 TEST_F(PreciseFileIndexReadTest, FallsBackToWholePredicateWithLimitAndDeletionVector) {
-    ASSERT_OK_AND_ASSIGN(auto text, PredicateBuilder::FullTextMatch(
-                                        0, std::make_shared<FullTextMatch>("f0", "all")));
+    ASSERT_OK_AND_ASSIGN(
+        auto text, PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                                   std::make_shared<FullTextMatch>("f0", "all")));
     auto scalar = PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(12.5));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({text, scalar}));
     ASSERT_OK_AND_ASSIGN(auto index,
@@ -1410,7 +1428,8 @@ TEST_F(PreciseFileIndexReadTest, RechecksInexactScalarHitsBeforeLimit) {
 TEST_F(PreciseFileIndexReadTest, TestFullTextSearchPreservesRootScoresAfterFiltering) {
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(0, std::make_shared<FullTextMatch>("f0", "eligible")));
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("f0", "eligible")));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> predicate,
         PredicateBuilder::And(

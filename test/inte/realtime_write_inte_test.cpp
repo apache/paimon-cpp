@@ -7075,7 +7075,7 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextSearchAndMixedPredicateScores) 
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> match,
                          PredicateBuilder::FullTextMatch(
-                             schema_->GetFieldIndex("payload"),
+                             schema_->GetFieldIndex("payload"), FieldType::STRING,
                              std::make_shared<FullTextMatch>("payload", text_query, std::nullopt)));
     auto range = PredicateBuilder::GreaterThan(0, "id", FieldType::BIGINT, Literal(int64_t{1}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
@@ -7493,7 +7493,7 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextOrUnindexedScalarAcrossDiskAndM
                                {}, writer.get()));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> match,
                          PredicateBuilder::FullTextMatch(
-                             schema_->GetFieldIndex("payload"),
+                             schema_->GetFieldIndex("payload"), FieldType::STRING,
                              std::make_shared<FullTextMatch>("payload", text_query, std::nullopt)));
     auto scalar = EqualString("pt", "keep");
     const std::vector<std::vector<std::shared_ptr<Predicate>>> branches{{match, scalar},

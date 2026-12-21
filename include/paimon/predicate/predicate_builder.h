@@ -43,13 +43,15 @@ class PAIMON_EXPORT PredicateBuilder {
     ~PredicateBuilder() = delete;
 
     /// Create a full-text predicate returning all matching rows without TopK truncation.
-    /// The field must have STRING type and a full-text index.
+    /// The field must have a full-text index and type STRING or BINARY.
     /// Project `_<field>_INDEX_SCORE` in the read schema to request score output.
     /// @param field_index Field index stored in the predicate; table queries rebind it by name.
+    /// @param field_type The indexed column's type in the table schema.
     /// @param match The full-text request, including the field name, JSON DSL query and
     /// optional eligible row ids.
     static Result<std::shared_ptr<Predicate>> FullTextMatch(
-        int32_t field_index, const std::shared_ptr<FullTextMatch>& match);
+        int32_t field_index, const FieldType& field_type,
+        const std::shared_ptr<FullTextMatch>& match);
 
     /// Create an equality predicate (field == literal).
     ///

@@ -367,9 +367,10 @@ FieldMappingBuilder::ReconstructPredicateWithDataFields(
                 "FullTextMatch field '{}' does not exist in file schema", full_text->FieldName()));
         }
         const auto& [field_index, field] = data_field->second;
-        if (field.Type()->id() != arrow::Type::STRING) {
-            return Status::Invalid(
-                fmt::format("FullTextMatch field '{}' must have STRING type", field.Name()));
+        const auto type_id = field.Type()->id();
+        if (type_id != arrow::Type::STRING && type_id != arrow::Type::BINARY) {
+            return Status::Invalid(fmt::format(
+                "FullTextMatch field '{}' must have STRING or BINARY type", field.Name()));
         }
         return std::optional<std::shared_ptr<Predicate>>(
             full_text->NewLeafPredicate(field.Name())->NewLeafPredicate(field_index));

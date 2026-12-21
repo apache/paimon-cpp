@@ -95,9 +95,10 @@ Full-text predicates and root TopK requests require this option; configuring
 them while it is disabled is rejected by ``ReadContextBuilder::Finish()``.
 
 ``PredicateBuilder::FullTextMatch`` creates a ``LeafPredicate`` for a full-text
-condition without TopK truncation. It holds a shared ``FullTextMatch`` request,
-whose query uses the same JSON DSL as ``FullTextSearch``. Do not modify a request
-after passing it to a predicate or read context.
+condition without TopK truncation. Pass the indexed column's type as the second
+argument, either ``FieldType::STRING`` or ``FieldType::BINARY``. Both types use
+the same JSON DSL query string as ``FullTextSearch``. The predicate holds a shared
+``FullTextMatch`` request. Do not modify it after passing it to a predicate or read context.
 
 Compose full-text and scalar predicates with the existing
 ``PredicateBuilder::And`` and ``PredicateBuilder::Or`` factories. Referenced fields
@@ -112,7 +113,7 @@ validated. For a table containing ``body`` and ``price``, the following construc
        "body", R"({"match":{"query":"apple"}})");
    PAIMON_ASSIGN_OR_RAISE(
        std::shared_ptr<paimon::Predicate> text,
-       paimon::PredicateBuilder::FullTextMatch(0, request));
+       paimon::PredicateBuilder::FullTextMatch(0, paimon::FieldType::STRING, request));
    auto price = paimon::PredicateBuilder::LessThan(
        1, "price", paimon::FieldType::INT, paimon::Literal(10));
    PAIMON_ASSIGN_OR_RAISE(
@@ -141,7 +142,7 @@ predicate by projecting ``_body_INDEX_SCORE``:
        "body", R"({"match":{"query":"apple"}})");
    PAIMON_ASSIGN_OR_RAISE(
        std::shared_ptr<paimon::Predicate> text,
-       paimon::PredicateBuilder::FullTextMatch(0, request));
+       paimon::PredicateBuilder::FullTextMatch(0, paimon::FieldType::STRING, request));
    paimon::ReadContextBuilder builder(table_path);
    builder.EnablePreciseFileIndexEvaluate(true)
        .SetReadFieldNames({"body", "_body_INDEX_SCORE"})

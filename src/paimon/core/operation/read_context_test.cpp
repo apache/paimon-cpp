@@ -348,7 +348,7 @@ TEST(ReadContextTest, TestSearchRequiresPreciseFileIndexEvaluate) {
     auto text = std::make_shared<FullTextSearch>("body", R"({"match":{"query":"apple"}})", 3);
     auto match = std::make_shared<FullTextMatch>("body", text->query);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> full_text,
-                         PredicateBuilder::FullTextMatch(0, match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     auto scalar = PredicateBuilder::IsNotNull(1, "price", FieldType::INT);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> disjunction,
                          PredicateBuilder::Or({scalar, full_text}));
@@ -539,7 +539,7 @@ TEST(ReadContextTest, TestRejectConflictingFileIndexSearch) {
 TEST(ReadContextTest, TestFullTextPredicateAndRootTopKConfiguration) {
     auto match = std::make_shared<FullTextMatch>("body", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(0, match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     auto scalar = PredicateBuilder::LessThan(1, "price", FieldType::INT, Literal(10));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> filter, PredicateBuilder::Or({text, scalar}));
     auto vector = std::make_shared<VectorSearch>("embedding", 3, std::vector<float>{1.0f}, nullptr,

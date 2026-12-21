@@ -2089,7 +2089,8 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvMixedFilePredicatesAndScores) {
     {
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> text,
-            PredicateBuilder::FullTextMatch(2, std::make_shared<FullTextMatch>("f0", query)));
+            PredicateBuilder::FullTextMatch(2, FieldType::STRING,
+                                            std::make_shared<FullTextMatch>("f0", query)));
         auto scalar = PredicateBuilder::GreaterThan(3, "f3", FieldType::DOUBLE, Literal(15.0));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                              PredicateBuilder::And({text, scalar}));
@@ -2106,7 +2107,8 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvMixedFilePredicatesAndScores) {
     {
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> text,
-            PredicateBuilder::FullTextMatch(1, std::make_shared<FullTextMatch>("f0", query)));
+            PredicateBuilder::FullTextMatch(1, FieldType::STRING,
+                                            std::make_shared<FullTextMatch>("f0", query)));
         auto scalar = PredicateBuilder::GreaterThan(2, "f3", FieldType::DOUBLE, Literal(15.0));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                              PredicateBuilder::Or({text, scalar}));
@@ -2172,9 +2174,9 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvFullTextAndVectorTopKScoreAlignmen
                          MockSearchFileIndex::Serialize(indexes, pool_));
     std::shared_ptr<DataSplitImpl> split;
     ASSERT_NO_FATAL_FAILURE(CreatePkDvSplit(&split, index));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(2, std::make_shared<FullTextMatch>("f0", query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
+                         PredicateBuilder::FullTextMatch(
+                             2, FieldType::STRING, std::make_shared<FullTextMatch>("f0", query)));
     auto search = std::make_shared<VectorSearch>(
         "f3", /*limit=*/2, std::vector<float>{1.0f}, nullptr, nullptr,
         VectorSearch::DistanceType::EUCLIDEAN, std::map<std::string, std::string>{});
