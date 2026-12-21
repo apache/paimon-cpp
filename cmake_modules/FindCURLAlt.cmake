@@ -23,6 +23,54 @@ endif()
 
 include(FindPackageUtils)
 
+function(_paimon_curl_target_location OUT_VAR TARGET_NAME)
+    set(_location "")
+    if(TARGET "${TARGET_NAME}")
+        set(_resolved "${TARGET_NAME}")
+        get_target_property(_aliased "${_resolved}" ALIASED_TARGET)
+        while(_aliased AND NOT _aliased MATCHES "-NOTFOUND$")
+            set(_resolved "${_aliased}")
+            get_target_property(_aliased "${_resolved}" ALIASED_TARGET)
+        endwhile()
+        get_target_property(_type "${_resolved}" TYPE)
+        if(NOT _type STREQUAL "INTERFACE_LIBRARY")
+            string(TOUPPER "${CMAKE_BUILD_TYPE}" _cfg)
+            set(_props)
+            if(_cfg)
+                get_target_property(_mapped "${_resolved}" "MAP_IMPORTED_CONFIG_${_cfg}")
+                if(_mapped AND NOT _mapped MATCHES "-NOTFOUND$")
+                    foreach(_m IN LISTS _mapped)
+                        string(TOUPPER "${_m}" _m_upper)
+                        if(_m_upper)
+                            list(APPEND _props "IMPORTED_LOCATION_${_m_upper}")
+                        endif()
+                    endforeach()
+                endif()
+                list(APPEND _props "IMPORTED_LOCATION_${_cfg}")
+            endif()
+            list(APPEND
+                 _props
+                 IMPORTED_LOCATION
+                 IMPORTED_LOCATION_NOCONFIG
+                 IMPORTED_LOCATION_RELEASE
+                 IMPORTED_LOCATION_RELWITHDEBINFO
+                 IMPORTED_LOCATION_MINSIZEREL
+                 IMPORTED_LOCATION_DEBUG)
+            list(REMOVE_DUPLICATES _props)
+            foreach(_prop IN LISTS _props)
+                get_target_property(_cand "${_resolved}" "${_prop}")
+                if(_cand AND NOT _cand MATCHES "-NOTFOUND$")
+                    set(_location "${_cand}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+    set(${OUT_VAR}
+        "${_location}"
+        PARENT_SCOPE)
+endfunction()
+
 if(NOT CURL_LIBRARY)
     find_package(CURL CONFIG QUIET ${_PAIMON_CURL_FIND_ARGS})
 endif()
@@ -75,7 +123,7 @@ if(_PAIMON_CURL_TARGET)
         set(PAIMON_CURL_INCLUDE_DIR "${CURL_INCLUDE_DIR}")
     endif()
 
-    paimon_get_target_location(PAIMON_CURL_LIBRARY ${_PAIMON_CURL_TARGET})
+    _paimon_curl_target_location(PAIMON_CURL_LIBRARY ${_PAIMON_CURL_TARGET})
     if(NOT PAIMON_CURL_LIBRARY)
         string(TOUPPER "${CMAKE_BUILD_TYPE}" _paimon_curl_cfg)
         if(_paimon_curl_cfg STREQUAL "DEBUG" AND CURL_LIBRARY_DEBUG)
