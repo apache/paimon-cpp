@@ -1747,29 +1747,12 @@ macro(build_oss_sdk_v2)
              "-DCURL_LIBRARY_RELEASE=${OSS_SDK_V2_CURL_LIBRARY}")
     endif()
 
-    # Avoid copying the metadata variant, which triggers GCC 12's
-    # -Wmaybe-uninitialized warning in optimized builds.
-    set(OSS_SDK_V2_PATCH_FILE "${CMAKE_CURRENT_LIST_DIR}/oss_sdk_v2.diff")
-    paimon_patch_command(oss_sdk_v2_ep PATCH_COMMAND)
     externalproject_add(oss_sdk_v2_ep
                         ${EP_COMMON_OPTIONS}
                         URL ${OSS_SDK_V2_SOURCE_URL}
                         URL_HASH "SHA256=${PAIMON_OSS_SDK_V2_BUILD_SHA256_CHECKSUM}"
-                        LOG_PATCH ON
-                        PATCH_COMMAND ${PATCH_COMMAND}
                         CMAKE_ARGS ${OSS_SDK_V2_CMAKE_ARGS} ${THIRDPARTY_LOG_OPTIONS}
                         BUILD_BYPRODUCTS "${OSS_SDK_V2_STATIC_LIB}")
-
-    paimon_register_patched_project(oss_sdk_v2_ep
-                                    VERSION
-                                    "${PAIMON_OSS_SDK_V2_BUILD_VERSION}"
-                                    PATCHES
-                                    "${OSS_SDK_V2_PATCH_FILE}"
-                                    INSTALL_DIR
-                                    "${OSS_SDK_V2_PREFIX}"
-                                    VERSION_VARIABLES
-                                    PAIMON_OSS_SDK_V2_BUILD_VERSION
-                                    PAIMON_OSS_SDK_V2_BUILD_SHA256_CHECKSUM)
 
     file(MAKE_DIRECTORY "${OSS_SDK_V2_INCLUDE_DIR}")
     file(MAKE_DIRECTORY "${OSS_SDK_V2_LIB_DIR}")

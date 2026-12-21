@@ -113,18 +113,21 @@ Result<std::unique_ptr<RestCatalog>> RestCatalog::Create(
     const std::string& warehouse, const std::map<std::string, std::string>& options,
     const std::shared_ptr<FileSystem>& file_system, const RestHttpClient::Config& http_config,
     const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
+    const bool fs_explicitly_supplied = file_system != nullptr;
+    const std::map<std::string, std::string> effective_scheme_map =
+        fs_explicitly_supplied ? std::map<std::string, std::string>{} : fs_scheme_to_identifier_map;
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<RestApi> api,
         RestApi::Create(options, warehouse, /*config_required=*/true, http_config));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileSystem> fs,
-                           CoreOptions::ResolveFileSystem(api->GetMergedOptions(), file_system,
-                                                          fs_scheme_to_identifier_map));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FileSystem> fs,
+        CoreOptions::ResolveFileSystem(api->GetMergedOptions(), file_system, effective_scheme_map));
     PAIMON_ASSIGN_OR_RAISE(bool data_token_enabled,
                            OptionsUtils::GetValueFromMap<bool>(
                                api->GetMergedOptions(), CatalogOptions::DATA_TOKEN_ENABLED, false));
-    return std::unique_ptr<RestCatalog>(new RestCatalog(
-        std::move(api), fs, warehouse, data_token_enabled,
-        /*fs_explicitly_supplied=*/file_system != nullptr, fs_scheme_to_identifier_map));
+    return std::unique_ptr<RestCatalog>(new RestCatalog(std::move(api), fs, warehouse,
+                                                        data_token_enabled, fs_explicitly_supplied,
+                                                        effective_scheme_map));
 }
 
 const std::map<std::string, std::string>& RestCatalog::GetOptions() const {

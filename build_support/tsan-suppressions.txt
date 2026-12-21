@@ -68,6 +68,8 @@ race:vortex_compressor*stats*chunks*padded
 race:vortex_compressor*CascadingCompressor
 race:vortex_fsst*FSSTSymbolTable
 race:vortex_fsst*FSSTData
+# ZstdBuffers::compress allocates buffers that another Rust worker drops with ZstdBuffersData.
+race:vortex_zstd*zstd_buffers*ZstdBuffersData
 race:fsst*Compressor*compress_into
 race:vortex_functions*list_contains*SharedSet
 race:vortex_functions*list_contains*BytesSet

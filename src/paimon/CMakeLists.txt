@@ -1185,6 +1185,7 @@ if(PAIMON_BUILD_TESTS)
                         rest/rest_http_client_test.cpp
                         rest/mock_rest_server.cpp
                         rest/resource_paths_test.cpp
+                        rest/rest_auth_test.cpp
                         rest/dlf_auth_test.cpp
                         rest/rest_catalog_test.cpp
                         rest/rest_commit_lock_test.cpp
