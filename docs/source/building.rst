@@ -237,9 +237,23 @@ The supported dependency source values are:
 
 You can override individual dependencies with ``<Dependency>_SOURCE``. The
 supported dependency set includes Arrow/Parquet, ORC, Protobuf, Avro, RE2, fmt,
-RapidJSON, TBB, glog, GoogleTest, and compression libraries. Arrow and ORC
-require project-specific patches, so their supported source values are
-``AUTO`` and ``BUNDLED``; ``AUTO`` resolves to bundled sources for them.
+RapidJSON, TBB, glog, GoogleTest, OpenSSL, libcurl (``CURL_SOURCE``), and
+compression libraries. Arrow and ORC require project-specific patches, so their
+supported source values are ``AUTO`` and ``BUNDLED``; ``AUTO`` resolves to
+bundled sources for them.
+
+For portable Linux shared builds that require symbol isolation from host
+OpenSSL and libcurl libraries, build both dependencies from bundled static
+PIC sources:
+
+.. code-block:: shell
+
+   cmake -B build \
+     -DPAIMON_ENABLE_REST=ON \
+     -DPAIMON_ENABLE_S3=ON \
+     -DPAIMON_ENABLE_OSS=ON \
+     -DOpenSSL_SOURCE=BUNDLED \
+     -DCURL_SOURCE=BUNDLED
 
 .. code-block:: shell
 

@@ -31,19 +31,35 @@ function(paimon_add_s2n_project)
     set(S2N_CXX_FLAGS "${EP_CXX_FLAGS}")
     string(REPLACE "-Wdocumentation" "" S2N_C_FLAGS "${S2N_C_FLAGS}")
     string(REPLACE "-Wdocumentation" "" S2N_CXX_FLAGS "${S2N_CXX_FLAGS}")
+    set(S2N_CMAKE_ARGS
+        ${EP_COMMON_CMAKE_ARGS}
+        -DCMAKE_C_FLAGS=${S2N_C_FLAGS}
+        -DCMAKE_CXX_FLAGS=${S2N_CXX_FLAGS}
+        -DCMAKE_INSTALL_PREFIX=${AWS_AUTH_PREFIX}
+        -DCMAKE_INSTALL_LIBDIR=${AWS_AUTH_INSTALL_LIBDIR}
+        -DCMAKE_PREFIX_PATH=${AWS_AUTH_PREFIX}
+        -DOPENSSL_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
+        -DOPENSSL_SSL_LIBRARY=${PAIMON_OPENSSL_SSL_LIBRARY}
+        -DOPENSSL_CRYPTO_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}
+        -Dcrypto_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
+        -Dcrypto_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+        -DS2N_INTERN_LIBCRYPTO=OFF)
+    if(PAIMON_OPENSSL_ROOT_DIR)
+        list(APPEND S2N_CMAKE_ARGS -DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR})
+    endif()
+    if(PAIMON_OpenSSL_ACTUAL_SOURCE STREQUAL "BUNDLED")
+        list(APPEND S2N_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON)
+    endif()
+    set(S2N_DEPENDS)
+    if(PAIMON_OPENSSL_EP_TARGET)
+        list(APPEND S2N_DEPENDS ${PAIMON_OPENSSL_EP_TARGET})
+    endif()
     externalproject_add(s2n_ep
                         URL ${S2N_URL}
                         URL_HASH SHA256=${PAIMON_AWS_S2N_BUILD_SHA256_CHECKSUM}
-                        CMAKE_ARGS ${EP_COMMON_CMAKE_ARGS}
-                                   -DCMAKE_C_FLAGS=${S2N_C_FLAGS}
-                                   -DCMAKE_CXX_FLAGS=${S2N_CXX_FLAGS}
-                                   -DCMAKE_INSTALL_PREFIX=${AWS_AUTH_PREFIX}
-                                   -DCMAKE_INSTALL_LIBDIR=${AWS_AUTH_INSTALL_LIBDIR}
-                                   -DCMAKE_PREFIX_PATH=${AWS_AUTH_PREFIX}
-                                   -Dcrypto_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}
-                                   -Dcrypto_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}
-                                   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-                                   -DS2N_INTERN_LIBCRYPTO=OFF
+                        CMAKE_ARGS ${S2N_CMAKE_ARGS}
+                        DEPENDS ${S2N_DEPENDS}
                         BUILD_BYPRODUCTS ${AWS_AUTH_LIB_DIR}/libs2n.a
                                          ${THIRDPARTY_LOG_OPTIONS})
 endfunction()
@@ -69,11 +85,17 @@ function(paimon_add_aws_c_project
     set(AWS_PLATFORM_CMAKE_ARGS)
     list(APPEND
          AWS_PLATFORM_CMAKE_ARGS
-         -DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}
-         -DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}
-         -DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}
-         -Dcrypto_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}
-         -Dcrypto_LIBRARY=${OPENSSL_CRYPTO_LIBRARY})
+         -DOPENSSL_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
+         -DOPENSSL_SSL_LIBRARY=${PAIMON_OPENSSL_SSL_LIBRARY}
+         -DOPENSSL_CRYPTO_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}
+         -Dcrypto_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
+         -Dcrypto_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY})
+    if(PAIMON_OPENSSL_ROOT_DIR)
+        list(APPEND AWS_PLATFORM_CMAKE_ARGS -DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR})
+    endif()
+    if(PAIMON_OpenSSL_ACTUAL_SOURCE STREQUAL "BUNDLED")
+        list(APPEND AWS_PLATFORM_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON)
+    endif()
     if(NAME STREQUAL "aws-c-cal")
         list(APPEND AWS_PLATFORM_CMAKE_ARGS -DUSE_OPENSSL=ON)
     endif()
@@ -85,6 +107,11 @@ function(paimon_add_aws_c_project
     if(APPLE AND (NAME STREQUAL "aws-c-http" OR NAME STREQUAL "aws-c-auth"))
         list(APPEND AWS_PLATFORM_CMAKE_ARGS -DBYO_CRYPTO=ON)
     endif()
+    set(AWS_EP_DEPENDS ${DEPENDS})
+    if(PAIMON_OPENSSL_EP_TARGET)
+        list(APPEND AWS_EP_DEPENDS ${PAIMON_OPENSSL_EP_TARGET})
+        list(REMOVE_DUPLICATES AWS_EP_DEPENDS)
+    endif()
     externalproject_add(${NAME}_ep
                         URL ${URL}
                         URL_HASH SHA256=${CHECKSUM}
@@ -95,7 +122,7 @@ function(paimon_add_aws_c_project
                                    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
                                    -DENABLE_TESTING=OFF
                                    ${AWS_PLATFORM_CMAKE_ARGS}
-                        DEPENDS ${DEPENDS}
+                        DEPENDS ${AWS_EP_DEPENDS}
                         BUILD_BYPRODUCTS ${AWS_AUTH_LIB_DIR}/lib${NAME}.a
                                          ${THIRDPARTY_LOG_OPTIONS})
 endfunction()
@@ -110,7 +137,9 @@ function(build_aws_auth)
     file(MAKE_DIRECTORY "${AWS_AUTH_PREFIX}/include")
     file(MAKE_DIRECTORY "${AWS_AUTH_LIB_DIR}")
 
-    find_package(OpenSSL REQUIRED)
+    if(NOT TARGET paimon_openssl_ssl OR NOT TARGET paimon_openssl_crypto)
+        message(FATAL_ERROR "OpenSSL must be resolved before calling build_aws_auth()")
+    endif()
 
     set(AWS_IO_DEPENDS "aws-c-common_ep;aws-c-cal_ep")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -166,8 +195,7 @@ function(build_aws_auth)
     endif()
     # Keep OpenSSL after the static AWS archives. In embedded builds CMake can
     # resolve these targets to static archives, where link order matters.
-    list(APPEND AWS_AUTH_RUNTIME_LIBS "${OPENSSL_SSL_LIBRARY}"
-         "${OPENSSL_CRYPTO_LIBRARY}")
+    list(APPEND AWS_AUTH_RUNTIME_LIBS paimon_openssl_ssl paimon_openssl_crypto)
     add_library(aws_auth_minimal STATIC IMPORTED GLOBAL)
     set_target_properties(aws_auth_minimal
                           PROPERTIES IMPORTED_LOCATION

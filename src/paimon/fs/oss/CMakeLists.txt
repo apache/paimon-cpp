@@ -24,7 +24,7 @@ if(PAIMON_ENABLE_OSS)
                    ${OSS_SDK_V2_INCLUDE_DIR}
                    DEPENDENCIES
                    paimon_shared
-                   CURL::libcurl
+                   paimon_curl
                    STATIC_LINK_LIBS
                    alibabacloud_oss_v2::oss
                    fmt

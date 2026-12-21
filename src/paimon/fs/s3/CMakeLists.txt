@@ -23,9 +23,9 @@ if(PAIMON_ENABLE_S3)
                    ${AWS_AUTH_INCLUDE_DIR}
                    DEPENDENCIES
                    paimon_shared
-                   CURL::libcurl
+                   paimon_curl
                    STATIC_LINK_LIBS
-                   CURL::libcurl
+                   paimon_curl
                    aws_auth_minimal
                    fmt
                    SHARED_LINK_LIBS
