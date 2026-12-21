@@ -57,7 +57,6 @@
 #include "paimon/predicate/full_text_search.h"
 #include "paimon/predicate/function.h"
 #include "paimon/predicate/leaf_predicate.h"
-#include "paimon/predicate/predicate_builder.h"
 #include "paimon/predicate/vector_search.h"
 #include "paimon/utils/roaring_bitmap64.h"
 
@@ -113,12 +112,26 @@ Status PreparePredicate(
 }  // namespace
 
 struct PreciseFileIndexRead::ScalarReader {
+    static ScalarReader& GetOrCreate(ScalarReaders& readers,
+                                     const std::shared_ptr<Predicate>& predicate) {
+        // Each window may rebuild the same compound predicate.
+        for (auto& reader : readers) {
+            if (*reader.predicate == *predicate) {
+                return reader;
+            }
+        }
+        auto& reader = readers.emplace_back();
+        reader.predicate = predicate;
+        return reader;
+    }
+
     ~ScalarReader() {
         if (filtered_reader) {
             filtered_reader->Close();
         }
     }
 
+    std::shared_ptr<Predicate> predicate;
     FieldMappingReader* file_reader = nullptr;
     std::unique_ptr<PredicateBatchReader> filtered_reader;
 };
@@ -272,15 +285,13 @@ Result<FileIndexWindowResult> PreciseFileIndexRead::QueryIndex(
     return FileIndexWindowResult{std::move(result), std::nullopt};
 }
 
-Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(const Evaluator::Conjuncts& conjuncts,
-                                                         const RoaringBitmap32& input,
-                                                         ScalarReaders* scalar_readers) const {
+Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
+    const std::shared_ptr<Predicate>& predicate, const RoaringBitmap32& input,
+    ScalarReaders* scalar_readers) const {
     ScalarReader local_reader;
-    auto& [file_reader, filtered_reader] =
-        scalar_readers ? (*scalar_readers)[conjuncts] : local_reader;
+    auto& [_, file_reader, filtered_reader] =
+        scalar_readers ? ScalarReader::GetOrCreate(*scalar_readers, predicate) : local_reader;
     if (!filtered_reader) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> predicate,
-                               PredicateBuilder::And(conjuncts));
         PAIMON_ASSIGN_OR_RAISE(arrow::FieldVector fields,
                                ReaderUtils::GetPredicateFields(predicate, read_schema_));
         PAIMON_ASSIGN_OR_RAISE(
@@ -342,8 +353,9 @@ PreciseFileIndexRead::Evaluator PreciseFileIndexRead::CreateEvaluator(
         [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows,
                std::optional<uint64_t> start,
                std::optional<uint64_t> end) { return QueryIndex(leaf, rows, start, end); },
-        [this, scalar_readers](const Evaluator::Conjuncts& conjuncts, const RoaringBitmap32& rows) {
-            return ScanScalar(conjuncts, rows, scalar_readers);
+        [this, scalar_readers](const std::shared_ptr<Predicate>& predicate,
+                               const RoaringBitmap32& rows) {
+            return ScanScalar(predicate, rows, scalar_readers);
         },
         [this](const std::shared_ptr<LeafPredicate>& leaf) {
             return EstimateLeafSelectivity(leaf);

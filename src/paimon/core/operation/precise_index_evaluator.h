@@ -35,6 +35,7 @@
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/leaf_predicate.h"
+#include "paimon/predicate/predicate_builder.h"
 
 namespace paimon {
 
@@ -70,9 +71,8 @@ class PreciseIndexEvaluator {
     using IndexEvaluator = std::function<Result<IndexWindowResult<Bitmap>>(
         const std::shared_ptr<LeafPredicate>&, const Bitmap&, std::optional<uint64_t>,
         std::optional<uint64_t>)>;
-    // Each scalar scan evaluates one leaf or a group of leaves joined by AND.
-    using Conjuncts = std::vector<std::shared_ptr<Predicate>>;
-    using ScalarScanner = std::function<Result<Bitmap>(const Conjuncts&, const Bitmap&)>;
+    using ScalarScanner =
+        std::function<Result<Bitmap>(const std::shared_ptr<Predicate>&, const Bitmap&)>;
     using LeafEstimator =
         std::function<Result<std::optional<double>>(const std::shared_ptr<LeafPredicate>&)>;
 
@@ -191,7 +191,7 @@ class PreciseIndexEvaluator {
                                    EvaluateLeafIndex(leaf, candidates, window));
             if (indexed.needs_scan) {
                 auto& rows = indexed.result.evaluation.rows;
-                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_({leaf}, rows));
+                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_(leaf, rows));
             }
             return std::move(indexed.result);
         }
@@ -217,10 +217,12 @@ class PreciseIndexEvaluator {
         WindowEvaluation result{Evaluation{candidates, {}},
                                 window ? std::make_optional(window->end) : std::nullopt};
         auto& [rows, scores] = result.evaluation;
-        Conjuncts residuals;
+        std::vector<std::shared_ptr<Predicate>> residuals;
         auto scan_residuals = [&]() -> Status {
             if (!residuals.empty()) {
-                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_(residuals, rows));
+                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> filter,
+                                       PredicateBuilder::And(residuals));
+                PAIMON_ASSIGN_OR_RAISE(rows, scan_scalar_(filter, rows));
                 residuals.clear();
             }
             return Status::OK();

@@ -49,7 +49,6 @@
 #include "paimon/core/realtime/realtime_store_read_pipeline.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/predicate/full_text_match.h"
-#include "paimon/predicate/predicate_builder.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/realtime/index/realtime_index_read_source.h"
 
@@ -177,8 +176,8 @@ class RealtimeSourceRead {
             [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap64& rows,
                    std::optional<uint64_t> start,
                    std::optional<uint64_t> end) { return QueryIndex(leaf, rows, start, end); },
-            [this](const Evaluator::Conjuncts& conjuncts, const RoaringBitmap64& rows) {
-                return ScanScalar(conjuncts, rows);
+            [this](const std::shared_ptr<Predicate>& predicate, const RoaringBitmap64& rows) {
+                return ScanScalar(predicate, rows);
             },
             [this](const std::shared_ptr<LeafPredicate>& leaf) {
                 return EstimateSelectivity(leaf);
@@ -312,10 +311,8 @@ class RealtimeSourceRead {
         return RealtimeIndexWindowResult{std::move(result), std::nullopt};
     }
 
-    Result<RoaringBitmap64> ScanScalar(const Evaluator::Conjuncts& conjuncts,
+    Result<RoaringBitmap64> ScanScalar(const std::shared_ptr<Predicate>& predicate,
                                        const RoaringBitmap64& candidates) const {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> predicate,
-                               PredicateBuilder::And(conjuncts));
         PAIMON_ASSIGN_OR_RAISE(
             arrow::FieldVector fields,
             ReaderUtils::GetPredicateFields(predicate, context_->GetReadSchema()));

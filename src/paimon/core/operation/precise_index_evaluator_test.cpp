@@ -65,7 +65,8 @@ class WindowPredicateTest : public ::testing::Test {
                                        BitmapIndexResult::Create(std::move(selected), true));
                 return FileIndexWindowResult{std::move(result), next_start};
             },
-            [](const Evaluator::Conjuncts&, const RoaringBitmap32&) -> Result<RoaringBitmap32> {
+            [](const std::shared_ptr<Predicate>&,
+               const RoaringBitmap32&) -> Result<RoaringBitmap32> {
                 return Status::Invalid("Exact indexes must not trigger a value scan");
             },
             [](const std::shared_ptr<LeafPredicate>&) -> Result<std::optional<double>> {
@@ -211,7 +212,8 @@ TEST(PrecisePredicateTest, ExactAndInexactIndexesShareWholeAndWindowFiltering) {
             return FileIndexWindowResult{indexed,
                                          start && end ? std::optional<uint64_t>(10) : std::nullopt};
         },
-        [&](const Evaluator::Conjuncts&, const RoaringBitmap32& rows) -> Result<RoaringBitmap32> {
+        [&](const std::shared_ptr<Predicate>&,
+            const RoaringBitmap32& rows) -> Result<RoaringBitmap32> {
             ++scans;
             scanned = rows;
             return RoaringBitmap32::And(rows, matches);
@@ -258,7 +260,7 @@ TEST(PrecisePredicateTest, CombinesInexactLeavesOnlyForAnd) {
                                                 {"b", RoaringBitmap32::From({1, 2, 3})},
                                                 {"c", RoaringBitmap32::From({1, 4})}};
     std::vector<RoaringBitmap32> scans;
-    Evaluator::Conjuncts filter;
+    std::shared_ptr<Predicate> filter;
     Evaluator evaluator(
         [&](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows,
             std::optional<uint64_t>, std::optional<uint64_t> end) -> Result<FileIndexWindowResult> {
@@ -276,9 +278,9 @@ TEST(PrecisePredicateTest, CombinesInexactLeavesOnlyForAnd) {
             }
             return FileIndexWindowResult{std::move(result), next};
         },
-        [&](const Evaluator::Conjuncts& conjuncts,
+        [&](const std::shared_ptr<Predicate>& predicate,
             const RoaringBitmap32& rows) -> Result<RoaringBitmap32> {
-            filter = conjuncts;
+            filter = predicate;
             scans.push_back(rows);
             return RoaringBitmap32::And(rows, RoaringBitmap32::From({1, 2}));
         },
@@ -290,8 +292,9 @@ TEST(PrecisePredicateTest, CombinesInexactLeavesOnlyForAnd) {
     ASSERT_OK_AND_ASSIGN(auto result, evaluator.Evaluate(conjunction, candidates));
     ASSERT_EQ(scans.size(), 1u);
     ASSERT_EQ(scans.front(), RoaringBitmap32::From({1}));
-    const Evaluator::Conjuncts expected{a, b};
-    ASSERT_EQ(filter, expected);
+    ASSERT_OK_AND_ASSIGN(auto expected, PredicateBuilder::And({a, b}));
+    ASSERT_TRUE(filter);
+    ASSERT_EQ(*filter, *expected);
     ASSERT_EQ(result.rows, RoaringBitmap32::From({1}));
 
     scans.clear();
@@ -299,7 +302,7 @@ TEST(PrecisePredicateTest, CombinesInexactLeavesOnlyForAnd) {
     ASSERT_EQ(window.evaluation.rows, result.rows);
     ASSERT_EQ(window.next_start, 12u);
     ASSERT_EQ(scans, (std::vector<RoaringBitmap32>{RoaringBitmap32::From({1})}));
-    ASSERT_EQ(filter, expected);
+    ASSERT_EQ(*filter, *expected);
 
     scans.clear();
     ASSERT_OK_AND_ASSIGN(auto disjunction, PredicateBuilder::Or({exact, a, b}));
@@ -323,7 +326,7 @@ TEST(PrecisePredicateTest, CombinesInexactLeavesOnlyForAnd) {
     ASSERT_TRUE(window.evaluation.rows.IsEmpty());
     ASSERT_EQ(window.next_start, 8u);
     ASSERT_EQ(scans.size(), 1u);
-    ASSERT_EQ(filter, Evaluator::Conjuncts{a});
+    ASSERT_EQ(*filter, *a);
 
     scans.clear();
     ASSERT_OK_AND_ASSIGN(auto with_missing, PredicateBuilder::Or({exact, a, missing}));
@@ -367,7 +370,7 @@ TEST(PrecisePredicateTest, SharedResultToolsProjectScoresAfterFiltering) {
             }
             return FileIndexWindowResult{scored, std::nullopt};
         },
-        [](const Evaluator::Conjuncts&, const RoaringBitmap32&) -> Result<RoaringBitmap32> {
+        [](const std::shared_ptr<Predicate>&, const RoaringBitmap32&) -> Result<RoaringBitmap32> {
             return Status::Invalid("Full-text matches must not scan scalar values");
         },
         [](const std::shared_ptr<LeafPredicate>&) -> Result<std::optional<double>> {
