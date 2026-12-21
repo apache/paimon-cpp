@@ -142,7 +142,7 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
 VortexFileBatchReader::VortexFileBatchReader(
     const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
     std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
-    VxDataSourcePtr data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
+    VxDataSourceHandle data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
     uint64_t total_rows, const VortexPredicateOptions& predicate_options,
     const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : input_(input),
@@ -175,9 +175,9 @@ Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
 
     VxSessionPtr session(vx_paimon_read_session_new());
     vx_error* error = nullptr;
-    VxDataSourcePtr data_source(vx_data_source_new_callback_with_coalesce(
+    VxDataSourceHandle data_source = OpenVxCallbackDataSource(
         session.get(), VortexInputContext::MakeCallbacks(input_context), length,
-        coalesce_options.max_gap, coalesce_options.max_size, &error));
+        coalesce_options.max_gap, coalesce_options.max_size, &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback data source", error,
                                              input_context->GetCallbackStatus()));
 

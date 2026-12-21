@@ -104,7 +104,7 @@ class VortexFileBatchReader : public FileBatchReader {
     VortexFileBatchReader(const std::shared_ptr<InputStream>& input, int32_t batch_size,
                           uint32_t prefetch_workers,
                           std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
-                          VxDataSourcePtr data_source, VxScanPtr scan,
+                          VxDataSourceHandle data_source, VxScanPtr scan,
                           const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
                           const VortexPredicateOptions& predicate_options,
                           const std::shared_ptr<MemoryPool>& pool,
@@ -132,7 +132,7 @@ class VortexFileBatchReader : public FileBatchReader {
     uint32_t prefetch_workers_;
     std::shared_ptr<VortexInputContext> input_context_;
     VxSessionPtr session_;
-    VxDataSourcePtr data_source_;
+    VxDataSourceHandle data_source_;
     VxScanPtr scan_;
     // Full file schema with standard Arrow types, as reported by GetFileSchema().
     std::shared_ptr<arrow::Schema> file_schema_;

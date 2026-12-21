@@ -61,8 +61,7 @@ vx_session* vx_paimon_read_session_new();
 /// Must be thread-safe: Vortex issues concurrent positional reads for the same context.
 using vx_read_at_fn = int32_t (*)(void* ctx, uint64_t offset, uint8_t* dst, size_t length);
 
-/// Release `ctx`. Called exactly once, when the owning data source is freed (including when it
-/// fails to open).
+/// Release `ctx` once the last Rust reference to it is dropped, including on open failure.
 using vx_release_fn = void (*)(void* ctx);
 
 /// Host callbacks backing a positional reader.
@@ -75,13 +74,15 @@ struct vx_input_callbacks {
     vx_release_fn release_fn;
 };
 
-/// Create a callback data source with explicit I/O coalescing. `size` is the total file length
-/// in bytes. `max_size` must be in [1, INT64_MAX] and `max_gap` must not exceed it. Returns null
-/// and sets `err` on failure. The callback context is released exactly once, even on error.
-const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session* session,
-                                                                vx_input_callbacks callbacks,
-                                                                uint64_t size, uint64_t max_gap,
-                                                                uint64_t max_size, vx_error** err);
+struct vx_callback_release;
+
+/// On failure, waits for the release callback, sets `err` and returns a null source and token.
+const vx_data_source* vx_data_source_new_callback_with_coalesce(
+    const vx_session* session, vx_input_callbacks callbacks, uint64_t size, uint64_t max_gap,
+    uint64_t max_size, vx_callback_release** release, vx_error** err);
+
+/// Consume after freeing the source and its scans; may drive other callbacks on the executor.
+void vx_callback_release_wait(vx_callback_release* release);
 
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
 /// materializing string/binary data. `batch_size` must be positive. Consumes `partition` on both

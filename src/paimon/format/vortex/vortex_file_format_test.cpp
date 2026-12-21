@@ -333,8 +333,9 @@ namespace {
 // Record callback I/O without serializing the underlying reads.
 class ReadAtTrackingInputStream : public InputStream {
  public:
-    explicit ReadAtTrackingInputStream(std::shared_ptr<InputStream> input)
-        : input_(std::move(input)) {}
+    explicit ReadAtTrackingInputStream(std::shared_ptr<InputStream> input,
+                                       std::function<void()> on_close = {})
+        : input_(std::move(input)), on_close_(std::move(on_close)) {}
 
     Status Seek(int64_t offset, SeekOrigin origin) override {
         return input_->Seek(offset, origin);
@@ -361,7 +362,11 @@ class ReadAtTrackingInputStream : public InputStream {
         return input_->Length();
     }
     Status Close() override {
-        return input_->Close();
+        Status status = input_->Close();
+        if (on_close_) {
+            on_close_();
+        }
+        return status;
     }
     void ClearReadAtRanges() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -379,6 +384,7 @@ class ReadAtTrackingInputStream : public InputStream {
     }
 
     std::shared_ptr<InputStream> input_;
+    std::function<void()> on_close_;
     mutable std::mutex mutex_;
     std::vector<std::pair<int64_t, int64_t>> read_at_ranges_;
 };
@@ -2574,7 +2580,14 @@ TEST_F(VortexFileFormatTest, SelectionAndFilterPreserveFileColumnNamedRowIdx) {
 
 TEST_F(VortexFileFormatTest, ClosedReaderRejectsReadAndReconfiguration) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+    auto closes = std::make_shared<std::atomic<int32_t>>(0);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system_->Open(path));
+    auto tracked =
+        std::make_shared<ReadAtTrackingInputStream>(std::move(input), [closes] { ++*closes; });
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReaderBuilder> builder, format_->CreateReaderBuilder(1));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder->Build(tracked));
+    const std::weak_ptr<InputStream> weak_input = tracked;
+    tracked.reset();
     ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema()));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> batch, ReadNextBatch(reader.get()));
     ASSERT_NE(batch, nullptr);
@@ -2583,6 +2596,9 @@ TEST_F(VortexFileFormatTest, ClosedReaderRejectsReadAndReconfiguration) {
     ASSERT_FALSE(stream_reader.expired());
     reader->Close();
     ASSERT_TRUE(stream_reader.expired());
+    ASSERT_TRUE(weak_input.expired());
+    ASSERT_EQ(closes->load(), 1);
+    ASSERT_TRUE(batch->ValidateFull().ok());
     ASSERT_NOK_WITH_MSG(ConfigureReader(reader.get(), ReaderTestSchema()),
                         "Vortex reader is closed");
     ASSERT_NOK_WITH_MSG(reader->NextBatch(), "Vortex reader is closed");
