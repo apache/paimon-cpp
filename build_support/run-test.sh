@@ -45,12 +45,12 @@ TEST_NAME=$(echo $TEST_FILENAME | perl -pe 's/\..+?$//') # Remove path and exten
 TEST_WORKDIR=$OUTPUT_ROOT/build/test-work/$TEST_NAME
 mkdir -p "$TEST_WORKDIR"
 pushd "$TEST_WORKDIR" >/dev/null || exit 1
-rm -f -- core.*
 # copy test data before run test
 TEST_DATA_SRC_DIR=$OUTPUT_ROOT/../test/test_data
 TEST_DATA_DST_DIR=$TEST_WORKDIR/test
 mkdir -p $TEST_DATA_DST_DIR
 cp -r $TEST_DATA_SRC_DIR $TEST_DATA_DST_DIR
+rm -f -- *
 
 set -o pipefail
 
