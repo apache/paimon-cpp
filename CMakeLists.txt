@@ -351,10 +351,16 @@ if(PAIMON_ENABLE_LUCENE)
             PATTERN "*.md" EXCLUDE)
 endif()
 
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/"
         DESTINATION "include"
         FILES_MATCHING
-        PATTERN "*.h")
+        PATTERN "*.h"
+        PATTERN "paimon/rest/auth_provider.h" EXCLUDE)
+
+if(PAIMON_ENABLE_REST)
+    install(FILES "${PROJECT_SOURCE_DIR}/include/paimon/rest/auth_provider.h"
+            DESTINATION "include/paimon/rest")
+endif()
 
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_C_VISIBILITY_PRESET hidden)

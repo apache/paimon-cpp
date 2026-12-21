@@ -238,6 +238,7 @@ Status VortexFileBatchReader::CreateScan() {
         VxExpressionPtr filter,
         VortexPredicateConverter::Convert(predicate_filter_, file_schema_, predicate_options_));
     options.filter = filter.get();
+    options.pruning_only = filter && !predicate_options_.row_filter_enabled;
     if (filter || selection_bytes_) {
         projection = row_position_.AppendRowIndex(*file_schema_, projection.get());
     }

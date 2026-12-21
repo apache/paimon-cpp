@@ -26,6 +26,51 @@ diff --git a/vortex-ffi/src/lib.rs b/vortex-ffi/src/lib.rs
  mod data_source;
  mod dtype;
  mod error;
+diff --git a/vortex-ffi/src/scan.rs b/vortex-ffi/src/scan.rs
+--- a/vortex-ffi/src/scan.rs
++++ b/vortex-ffi/src/scan.rs
+@@ -26,7 +26,6 @@
+ use vortex::expr::root;
+ use vortex::io::runtime::BlockingRuntime;
+ use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
+-use vortex::scan::DataSource;
+ use vortex::scan::DataSourceScan;
+ use vortex::scan::Partition;
+ use vortex::scan::PartitionStream;
+@@ -142,6 +141,8 @@
+     pub limit: u64,
+     /// If true, return in storage order.
+     pub ordered: bool,
++    /// Use the filter only to prune blocks. The caller filters the candidate rows.
++    pub pruning_only: bool,
+ }
+
+ #[repr(C)]
+@@ -272,15 +273,15 @@
+ ) -> *mut vx_scan {
+     try_or(err, ptr::null_mut(), || {
+         let request = scan_request(options)?;
+-        RUNTIME.block_on(async {
+-            let scan = vx_data_source::as_ref(data_source).scan(request).await?;
+-            if !estimate.is_null() {
+-                write_estimate(scan.partition_count().map(|v| v as u64), unsafe {
+-                    &mut *estimate
+-                });
+-            }
+-            Ok(vx_scan::new(VxScan::Pending(scan)))
+-        })
++        let pruning_only = unsafe { options.as_ref() }.is_some_and(|opts| opts.pruning_only);
++        let scan =
++            vx_data_source::as_ref(data_source).scan_with_filter_mode(request, pruning_only)?;
++        if !estimate.is_null() {
++            write_estimate(scan.partition_count().map(|v| v as u64), unsafe {
++                &mut *estimate
++            });
++        }
++        Ok(vx_scan::new(VxScan::Pending(scan)))
+     })
+ }
+
 diff --git a/vortex-ffi/src/dtype.rs b/vortex-ffi/src/dtype.rs
 --- a/vortex-ffi/src/dtype.rs
 +++ b/vortex-ffi/src/dtype.rs
@@ -42,59 +87,24 @@ diff --git a/vortex-ffi/src/dtype.rs b/vortex-ffi/src/dtype.rs
          let arrow_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
          unsafe { ptr::write(schema, arrow_schema) };
          Ok(0)
+diff --git a/vortex-ffi/cinclude/vortex.h b/vortex-ffi/cinclude/vortex.h
+--- a/vortex-ffi/cinclude/vortex.h
++++ b/vortex-ffi/cinclude/vortex.h
+@@ -595,6 +595,10 @@
+      * If true, return in storage order.
+      */
+     bool ordered;
++    /**
++     * Use the filter only to prune blocks. The caller filters the candidate rows.
++     */
++    bool pruning_only;
+ } vx_scan_options;
+
+ #ifdef __cplusplus
 diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.rs
 --- a/vortex-arrow/src/executor/list.rs
 +++ b/vortex-arrow/src/executor/list.rs
-@@ -11,6 +11,12 @@
- use vortex_array::ArrayRef;
- use vortex_array::Canonical;
- use vortex_array::ExecutionCtx;
-+use vortex_array::IntoArray;
-+use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
-+use vortex_array::arrays::listview::list_view_from_list;
-+use vortex_array::dtype::PType;
-+use vortex_array::validity::Validity;
-+use vortex_error::vortex_err;
- use vortex_array::arrays::List;
- use vortex_array::arrays::ListArray;
- use vortex_array::arrays::ListView;
-@@ -63,7 +69,14 @@
-
-     // If the Vortex array is already in List format, we can directly convert it.
-     if let Some(list) = array.as_opt::<List>() {
--        return list_to_list::<O>(&list.into_owned(), elements_field, options, ctx);
-+        let list = list.into_owned();
-+        // Null lists may retain child ranges that are never logically referenced.
-+        let list = if list.validity()?.execute_no_nulls(list.len(), ctx)? {
-+            list
-+        } else {
-+            compact_list_view_elements(&list_view_from_list(list, ctx)?, ctx)?
-+        };
-+        return list_to_list::<O>(&list, elements_field, options, ctx);
-     }
-
-     // Otherwise the array is canonical: a ListViewArray, which we rebuild to ZCTL if needed.
-@@ -77,12 +90,13 @@
-         .vortex_expect("Must be ListView from Matcher")
-         .into_owned();
-
--    let zctl = if list_view.is_zero_copy_to_list() {
--        list_view
--    } else {
--        list_view.rebuild(ListViewRebuildMode::MakeZeroCopyToList, ctx)?
--    };
--    list_view_zctl::<O>(zctl, elements_field, options, ctx)
-+    if !list_view.is_zero_copy_to_list()
-+        || !list_view.validity()?.execute_no_nulls(list_view.len(), ctx)?
-+    {
-+        let list = compact_list_view_elements(&list_view, ctx)?;
-+        return list_to_list::<O>(&list, elements_field, options, ctx);
-+    }
-+    list_view_zctl::<O>(list_view, elements_field, options, ctx)
- }
-
- #[allow(rustdoc::broken_intra_doc_links)]
-@@ -139,7 +153,7 @@
+@@ -139,7 +139,7 @@
      assert!(array.is_zero_copy_to_list());
 
      if array.is_empty() {
@@ -103,67 +113,6 @@ diff --git a/vortex-arrow/src/executor/list.rs b/vortex-arrow/src/executor/list.
              Some(elements_field.as_ref()),
              options,
              ctx,
-@@ -214,6 +228,60 @@
-         elements,
-         null_buffer,
-     )))
-+}
-+
-+// Assemble only referenced slices in output order. In particular, a take of arbitrary encoded
-+// children may execute the entire values array before selecting indices; a ListView rebuild may
-+// do the same. Keeping the ranges as chunks lets recursive Arrow export materialize each slice.
-+fn compact_list_view_elements(
-+    array: &ListViewArray,
-+    ctx: &mut ExecutionCtx,
-+) -> VortexResult<ListArray> {
-+    let validity = array.validity()?;
-+    let valid = validity.execute_mask(array.len(), ctx)?;
-+    let offsets = array
-+        .offsets()
-+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-+        .execute::<PrimitiveArray>(ctx)?
-+        .to_buffer::<u64>();
-+    let sizes = array
-+        .sizes()
-+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-+        .execute::<PrimitiveArray>(ctx)?
-+        .to_buffer::<u64>();
-+
-+    let mut chunks = Vec::with_capacity(array.len());
-+    let mut list_offsets = BufferMut::<u64>::with_capacity(array.len() + 1);
-+    let mut n_elements = 0u64;
-+    list_offsets.push(n_elements);
-+    for index in 0..array.len() {
-+        if valid.value(index) && sizes[index] != 0 {
-+            let start = usize::try_from(offsets[index])
-+                .map_err(|error| vortex_err!("List offset out of range: {error}"))?;
-+            let size = usize::try_from(sizes[index])
-+                .map_err(|error| vortex_err!("List size out of range: {error}"))?;
-+            let end = start
-+                .checked_add(size)
-+                .ok_or_else(|| vortex_err!("List element range overflow"))?;
-+            n_elements = n_elements
-+                .checked_add(sizes[index])
-+                .ok_or_else(|| vortex_err!("List output element count overflow"))?;
-+            chunks.push(array.elements().slice(start..end)?);
-+        }
-+        list_offsets.push(n_elements);
-+    }
-+
-+    let elements = if chunks.is_empty() {
-+        Canonical::empty(array.elements().dtype()).into_array()
-+    } else {
-+        ChunkedArray::try_new(chunks, array.elements().dtype().clone())?.into_array()
-+    };
-+    ListArray::try_new(
-+        elements,
-+        PrimitiveArray::new(list_offsets.freeze(), Validity::NonNullable).into_array(),
-+        validity,
-+        ctx,
-+    )
- }
-
- #[cfg(test)]
 diff --git a/vortex-layout/src/layouts/dict/reader.rs b/vortex-layout/src/layouts/dict/reader.rs
 --- a/vortex-layout/src/layouts/dict/reader.rs
 +++ b/vortex-layout/src/layouts/dict/reader.rs
@@ -248,3 +197,291 @@ diff --git a/vortex-ffi/src/session.rs b/vortex-ffi/src/session.rs
 
  /// Create an FFI session from a configured default session.
  pub fn vx_session_new_with(
+diff --git a/vortex-file/src/strategy.rs b/vortex-file/src/strategy.rs
+--- a/vortex-file/src/strategy.rs
++++ b/vortex-file/src/strategy.rs
+@@ -232,4 +232,9 @@
+     /// applied.
+     pub fn build(self) -> Arc<dyn LayoutStrategy> {
++        self.build_with_zone_statistics(true)
++    }
++
++    /// Build the same column layout, optionally omitting its per-row-block zone maps.
++    pub fn build_with_zone_statistics(self, enabled: bool) -> Arc<dyn LayoutStrategy> {
+         let flat: Arc<dyn LayoutStrategy> = if let Some(flat) = self.flat_strategy {
+             flat
+@@ -287,30 +292,33 @@
+         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
+
+-        // 2. calculate stats for each row group
+-        let stats = ZonedStrategy::new(
+-            dict,
+-            compress_then_flat.clone(),
+-            ZonedLayoutOptions {
+-                block_size: row_block_size,
+-                ..Default::default()
+-            },
+-        );
+-
+-        // 1. repartition each column to fixed row counts
+-        let repartition = RepartitionStrategy::new(
+-            stats,
+-            RepartitionWriterOptions {
+-                // No minimum block size in bytes
+-                block_size_minimum: 0,
+-                // Always repartition into 8K row blocks
+-                block_len_multiple: self.row_block_size,
+-                block_size_target: None,
+-                canonicalize: false,
+-            },
+-        );
++        // Repartition both primitive and list columns, with optional statistics per row block.
++        let stats_writer = compress_then_flat.clone();
++        let repartition = move |child: Arc<dyn LayoutStrategy>| {
++            let child: Arc<dyn LayoutStrategy> = if enabled {
++                Arc::new(ZonedStrategy::new(
++                    child,
++                    stats_writer.clone(),
++                    ZonedLayoutOptions {
++                        block_size: row_block_size,
++                        ..Default::default()
++                    },
++                ))
++            } else {
++                child
++            };
++            RepartitionStrategy::new(
++                child,
++                RepartitionWriterOptions {
++                    block_size_minimum: 0,
++                    block_len_multiple: row_block_size.get(),
++                    block_size_target: None,
++                    canonicalize: false,
++                },
++            )
++        };
+
+         // 0.1. write a column with one value in all rows as one constant chunk, without the
+         // repartition steps that follow
+-        let constant = ConstantStrategy::new(repartition, Arc::clone(&flat));
++        let constant = ConstantStrategy::new(repartition(Arc::new(dict)), Arc::clone(&flat));
+
+         // 0. start with splitting columns
+@@ -326,21 +334,5 @@
+             table_strategy = table_strategy.with_list_layout_factory(
+                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
+-                    let zoned = ZonedStrategy::new(
+-                        list_layout,
+-                        compress_then_flat.clone(),
+-                        ZonedLayoutOptions {
+-                            block_size: row_block_size,
+-                            ..Default::default()
+-                        },
+-                    );
+-                    Arc::new(RepartitionStrategy::new(
+-                        zoned,
+-                        RepartitionWriterOptions {
+-                            block_size_minimum: 0,
+-                            block_len_multiple: row_block_size.get(),
+-                            block_size_target: None,
+-                            canonicalize: false,
+-                        },
+-                    ))
++                    Arc::new(repartition(Arc::new(list_layout)))
+                 },
+             );
+diff --git a/vortex-layout/src/scan/multi.rs b/vortex-layout/src/scan/multi.rs
+--- a/vortex-layout/src/scan/multi.rs
++++ b/vortex-layout/src/scan/multi.rs
+@@ -295,7 +295,22 @@
+     }
+
+     async fn scan(&self, scan_request: ScanRequest) -> VortexResult<DataSourceScanRef> {
+-        let request = BoundScanRequest::try_new(scan_request, &self.dtype)?;
++        self.scan_with_filter_mode(scan_request, false)
++    }
++
++    async fn field_statistics(&self, _field_path: &FieldPath) -> VortexResult<StatsSet> {
++        Ok(StatsSet::default())
++    }
++}
++
++impl MultiLayoutDataSource {
++    /// When pruning_only is set, each partition returns candidates for residual filtering.
++    pub fn scan_with_filter_mode(
++        &self,
++        scan_request: ScanRequest,
++        pruning_only: bool,
++    ) -> VortexResult<DataSourceScanRef> {
++        let request = BoundScanRequest::try_new(scan_request, &self.dtype, pruning_only)?;
+         let dtype = request.projection.dtype().clone();
+
+         let mut ready = VecDeque::new();
+@@ -334,16 +349,13 @@
+             concurrency: self.concurrency,
+         }))
+     }
+-
+-    async fn field_statistics(&self, _field_path: &FieldPath) -> VortexResult<StatsSet> {
+-        Ok(StatsSet::default())
+-    }
+ }
+
+ #[derive(Clone)]
+ struct BoundScanRequest {
+     projection: BoundExpression,
+     filter: SharedVortexResult<Option<BoundExpression>>,
++    pruning_only: bool,
+     row_range: Option<Range<u64>>,
+     selection: Selection,
+     partition_selection: Selection,
+@@ -354,7 +366,7 @@
+ }
+
+ impl BoundScanRequest {
+-    fn try_new(request: ScanRequest, dtype: &DType) -> VortexResult<Self> {
++    fn try_new(request: ScanRequest, dtype: &DType, pruning_only: bool) -> VortexResult<Self> {
+         let ScanRequest {
+             projection,
+             filter,
+@@ -373,6 +385,7 @@
+                 .map(|expr| expr.bind(dtype)?.optimize_recursive())
+                 .transpose()
+                 .map_err(Arc::new),
++            pruning_only,
+             // A range that starts after it ends selects no rows.
+             row_range: row_range.map(|range| range.start..range.end.max(range.start)),
+             selection,
+@@ -603,6 +616,7 @@
+             .with_selection(request.selection)
+             .with_projection(request.projection)
+             .with_some_filter(filter)
++            .with_pruning_only(request.pruning_only)
+             .with_ordered(request.ordered)
+             .with_some_max_splits_in_flight(request.split_concurrency);
+         builder = match self.row_limit {
+@@ -690,7 +704,7 @@
+             ..ScanRequest::default()
+         };
+
+-        let request = BoundScanRequest::try_new(request, &dtype)?;
++        let request = BoundScanRequest::try_new(request, &dtype, false)?;
+
+         assert_eq!(request.projection.dtype(), &dtype);
+         assert!(request.filter.is_err());
+diff --git a/vortex-layout/src/scan/scan_builder.rs b/vortex-layout/src/scan/scan_builder.rs
+--- a/vortex-layout/src/scan/scan_builder.rs
++++ b/vortex-layout/src/scan/scan_builder.rs
+@@ -65,6 +65,7 @@
+     layout_reader: LayoutReaderRef,
+     projection: BoundExpression,
+     filter: Option<BoundExpression>,
++    pruning_only: bool,
+     /// Whether the scan needs to return splits in the order they appear in the file.
+     ordered: bool,
+     /// Optionally read a subset of the rows in the file.
+@@ -101,6 +102,7 @@
+             layout_reader,
+             projection,
+             filter: None,
++            pruning_only: false,
+             ordered: true,
+             row_range: None,
+             selection: Default::default(),
+@@ -156,6 +158,12 @@
+         self
+     }
+
++    /// Use the filter for statistics pruning only, leaving exact evaluation to the caller.
++    pub fn with_pruning_only(mut self, pruning_only: bool) -> Self {
++        self.pruning_only = pruning_only;
++        self
++    }
++
+     /// Set a projection expression bound against the reader dtype.
+     pub fn with_projection(mut self, projection: BoundExpression) -> Self {
+         self.projection = projection;
+@@ -344,6 +352,7 @@
+             layout_reader: self.layout_reader,
+             projection: self.projection,
+             filter: self.filter,
++            pruning_only: self.pruning_only,
+             ordered: self.ordered,
+             row_range: self.row_range,
+             selection: self.selection,
+@@ -418,6 +427,7 @@
+             layout_reader,
+             bound_projection,
+             bound_filter,
++            self.pruning_only,
+             self.ordered,
+             self.row_range,
+             self.selection,
+diff --git a/vortex-layout/src/scan/repeated_scan.rs b/vortex-layout/src/scan/repeated_scan.rs
+--- a/vortex-layout/src/scan/repeated_scan.rs
++++ b/vortex-layout/src/scan/repeated_scan.rs
+@@ -60,6 +60,7 @@
+     layout_reader: LayoutReaderRef,
+     projection: BoundExpression,
+     filter: Option<BoundExpression>,
++    pruning_only: bool,
+     ordered: bool,
+     /// Optionally read a subset of the rows in the file.
+     row_range: Option<Range<u64>>,
+@@ -157,6 +158,7 @@
+         layout_reader: LayoutReaderRef,
+         projection: BoundExpression,
+         filter: Option<BoundExpression>,
++        pruning_only: bool,
+         ordered: bool,
+         row_range: Option<Range<u64>>,
+         selection: Selection,
+@@ -173,6 +175,7 @@
+             layout_reader,
+             projection,
+             filter,
++            pruning_only,
+             ordered,
+             row_range,
+             selection,
+@@ -189,6 +192,7 @@
+     /// Each execution gets its own recorder, so file events count once for each execution.
+     fn task_context(&self) -> Arc<TaskContext> {
+         Arc::new(TaskContext {
++            pruning_only: self.pruning_only,
+             filter: self
+                 .filter
+                 .clone()
+diff --git a/vortex-layout/src/scan/tasks/mod.rs b/vortex-layout/src/scan/tasks/mod.rs
+--- a/vortex-layout/src/scan/tasks/mod.rs
++++ b/vortex-layout/src/scan/tasks/mod.rs
+@@ -126,6 +126,10 @@
+             if mask.all_false() {
+                 return Ok(mask);
+             }
++        }
++
++        if ctx.pruning_only {
++            return Ok(mask);
+         }
+
+         // Now we loop through the conjuncts in the preferred order and evaluate them.
+@@ -215,6 +219,7 @@
+ pub(crate) struct TaskContext {
+     /// The shared filter expression.
+     pub filter: Option<Arc<FilterExpr>>,
++    pub pruning_only: bool,
+     /// The layout reader.
+     pub reader: LayoutReaderRef,
+     /// The projection expression to apply to gather the scanned rows.
+diff --git a/vortex-layout/src/scan/tasks/tests.rs b/vortex-layout/src/scan/tasks/tests.rs
+--- a/vortex-layout/src/scan/tasks/tests.rs
++++ b/vortex-layout/src/scan/tasks/tests.rs
+@@ -160,6 +160,7 @@
+     let reader = Arc::new(reader);
+     let usage = Arc::new(ScanUsage::default());
+     let ctx = Arc::new(TaskContext {
++        pruning_only: false,
+         filter: Some(Arc::new(FilterExpr::new(predicate))),
+         reader: Arc::<DeferredReader>::clone(&reader),
+         projection: BoundExpression::new_root(reader.dtype.clone()),

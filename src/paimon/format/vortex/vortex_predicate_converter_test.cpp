@@ -148,7 +148,7 @@ void AssertNativeRows(
         ASSERT_NE(dtype, nullptr);
         sink = vx_callback_sink_open(
             session.get(), VortexOutputContext::MakeCallbacks(output_context), dtype.get(),
-            /*worker_threads=*/0, &error);
+            /*worker_threads=*/0, /*columns=*/nullptr, /*column_count=*/0, &error);
         ASSERT_OK(VortexFfiError("open Vortex callback sink", error));
         ASSERT_NE(sink, nullptr);
         vx_callback_sink_push(sink, array.get(), &error);

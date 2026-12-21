@@ -716,6 +716,209 @@ TEST_F(VortexFileFormatTest, WriteEditionOption) {
                         "Unknown Vortex edition: core1999.01.0");
 }
 
+TEST_F(VortexFileFormatTest, WriteColumnOptions) {
+    const auto fields = arrow::FieldVector{arrow::field("id", arrow::int32()),
+                                           arrow::field("message.body", arrow::list(arrow::utf8())),
+                                           arrow::field("extra", arrow::utf8())};
+    const auto schema = arrow::schema(fields);
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(
+                          arrow::struct_(fields), R"([[1,["one"],"a"],[2,null,"b"],[3,[],null]])")
+                          .ValueOrDie();
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {Options::FILE_COMPRESSION_ZSTD_LEVEL, "3"},
+        {"vortex.write.column.message.body.compression", "ZSTD"},
+        {"vortex.write.column.message.body.file-statistics-enabled", "false"},
+        {"vortex.write.column.message.body.zone-statistics-enabled", "false"},
+        {"vortex.write.column.message.body.row-block-size", "1"},
+        {"vortex.write.column.message.body.data-block-target-bytes", "64 kb"},
+        {"vortex.write.column.extra.compression", "none"},
+        {"vortex.write.column.extra.row-block-size", "2"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "columns.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    AssertReadWithBatchSizes(path, schema, data, {1, 2});
+
+    // A partial write receives the same table options even when it only writes id.
+    const auto id_schema = arrow::schema({fields.front()});
+    const auto ids = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(id_schema->fields()),
+                                                               R"([[1],[2],[3]])")
+                         .ValueOrDie();
+    const std::string id_path = PathUtil::JoinPath(directory_->Str(), "id.vortex");
+    ASSERT_OK(WriteFile(id_path, id_schema, ids, /*batch_size=*/2));
+    AssertReadWithBatchSizes(id_path, id_schema, ids, {1, 2});
+}
+
+TEST_F(VortexFileFormatTest, NestedColumnOptionsRoundTripWithProjectionAndSelection) {
+    const auto item =
+        arrow::struct_({arrow::field("id", arrow::int32()), arrow::field("text", arrow::utf8())});
+    const auto tags = arrow::field("tags", arrow::list(arrow::list(arrow::utf8())));
+    const auto schema = arrow::schema(
+        {arrow::field("message", item), arrow::field("messages", arrow::list(item)), tags});
+    const auto data =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()), R"([
+        [{"id":1,"text":"a long message beyond the inline limit"},
+         [{"id":10,"text":"first"},null,{"id":11,"text":null}], [["a",null],[],null]],
+        [null, [], []],
+        [{"id":2,"text":"skipped"}, [{"id":20,"text":"skipped"}], [["skipped"]]],
+        [{"id":3,"text":null}, null, null],
+        [{"id":null,"text":"last"}, [{"id":null,"text":"another long message"}], [["","end"]]]
+    ])")
+            .ValueOrDie();
+
+    // Project the second child both directly and inside a list of structs.
+    const auto text = arrow::struct_({arrow::field("text", arrow::utf8())});
+    const auto projected = arrow::schema(
+        {arrow::field("message", text), arrow::field("messages", arrow::list(text)), tags});
+    const auto expected =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(projected->fields()), R"([
+        [{"text":"a long message beyond the inline limit"},
+         [{"text":"first"},null,{"text":null}], [["a",null],[],null]],
+        [null, [], []],
+        [{"text":"skipped"}, [{"text":"skipped"}], [["skipped"]]],
+        [{"text":null}, null, null],
+        [{"text":"last"}, [{"text":"another long message"}], [["","end"]]]
+    ])")
+            .ValueOrDie();
+
+    const std::vector<int32_t> selected_rows = {0, 1, 3, 4};
+    const auto selection = RoaringBitmap32::From(selected_rows);
+    for (const std::string codec : {"zstd", "none"}) {
+        SCOPED_TRACE(codec);
+        std::map<std::string, std::string> options = {
+            {kVortexWriteEdition, "core2026.08.3"},
+            {"vortex.write.column.message.row-block-size", "1"},
+            {"vortex.write.column.messages.row-block-size", "2"},
+            {"vortex.write.column.tags.row-block-size", "3"},
+            {"vortex.write.column.message.data-block-target-bytes", "64"},
+            {"vortex.write.column.messages.data-block-target-bytes", "128"},
+            {"vortex.write.column.tags.data-block-target-bytes", "256"}};
+        for (const auto& name : schema->field_names()) {
+            const std::string prefix = kVortexColumnPrefix + name + ".";
+            options[prefix + kVortexColumnCompression] = codec;
+            options[prefix + kVortexColumnZoneStatisticsEnabled] = "false";
+        }
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+        const auto path = PathUtil::JoinPath(directory_->Str(), codec + ".vortex");
+        ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+        AssertReadWithBatchSizes(path, schema, data, {1, 3});
+        AssertReadWithBatchSizes(path, projected, expected, {2});
+
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreateReader(path, /*batch_size=*/1));
+        ASSERT_OK(ConfigureReader(reader.get(), projected, /*predicate=*/nullptr, selection));
+        for (int32_t row : selected_rows) {
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> batch, ReadNextBatch(reader.get()));
+            ASSERT_NE(batch, nullptr);
+            ASSERT_TRUE(batch->ValidateFull().ok());
+            ASSERT_TRUE(batch->Equals(expected->Slice(row, 1))) << "row " << row;
+            ASSERT_OK_AND_ASSIGN(uint64_t row_id, reader->GetPreviousBatchFileRowId(0));
+            ASSERT_EQ(row_id, static_cast<uint64_t>(row));
+        }
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> eof, ReadNextBatch(reader.get()));
+        ASSERT_EQ(eof, nullptr);
+    }
+}
+
+TEST_F(VortexFileFormatTest, RowFilteringIsIndependentOfZonePruning) {
+    const auto schema = arrow::schema({arrow::field("zoned", arrow::int32(), false),
+                                       arrow::field("plain", arrow::int32(), false)});
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(
+                          arrow::struct_(schema->fields()),
+                          R"([[0,0],[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[7,7]])")
+                          .ValueOrDie();
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {"vortex.write.column.zoned.row-block-size", "4"},
+        {"vortex.write.column.plain.row-block-size", "4"},
+        {"vortex.write.column.plain.zone-statistics-enabled", "false"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "row-filter.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/4));
+
+    // Only row 4 matches. Zone statistics can rule out the first four rows.
+    const auto selection = RoaringBitmap32::From({0, 3, 4, 6});
+    auto check = [&](const std::string& setting, const std::string& name,
+                     const std::vector<uint64_t>& candidates) {
+        SCOPED_TRACE(name + " row-filter-enabled=" + setting);
+        std::map<std::string, std::string> read_options;
+        if (!setting.empty()) {
+            read_options[kVortexReadRowFilterEnabled] = setting;
+        }
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", read_options));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreateReader(path, /*batch_size=*/1));
+        const auto predicate = PredicateBuilder::Equal(schema->GetFieldIndex(name), name,
+                                                       FieldType::INT, Literal(int32_t{4}));
+        ASSERT_OK(ConfigureReader(reader.get(), schema, predicate, selection));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, candidates, {4});
+    };
+    check("", "zoned", {4});
+    check("false", "zoned", {4, 6});
+    check("false", "plain", {0, 3, 4, 6});
+    check("true", "plain", {4});
+
+    ASSERT_OK_AND_ASSIGN(
+        format_, FileFormatFactory::Get("vortex", {{kVortexReadRowFilterEnabled, "invalid"}}));
+    ASSERT_NOK_WITH_MSG(CreateReader(path), kVortexReadRowFilterEnabled);
+}
+
+TEST_F(VortexFileFormatTest, FileStatisticsControlFilePruningPerColumn) {
+    const auto schema = arrow::schema({arrow::field("with_stats", arrow::int32(), false),
+                                       arrow::field("without_stats", arrow::int32(), false)});
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
+                                                                R"([[0,0],[1,1],[2,2],[3,3]])")
+                          .ValueOrDie();
+    // Disable zone pruning and row filtering so only the footer can rule out the file.
+    const std::map<std::string, std::string> options = {
+        {kVortexReadRowFilterEnabled, "false"},
+        {"vortex.write.column.with_stats.zone-statistics-enabled", "false"},
+        {"vortex.write.column.with_stats.file-statistics-enabled", "true"},
+        {"vortex.write.column.without_stats.zone-statistics-enabled", "false"},
+        {"vortex.write.column.without_stats.file-statistics-enabled", "false"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "file-stats.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    auto check = [&](const std::string& name, const std::vector<uint64_t>& candidates) {
+        SCOPED_TRACE(name);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+        const auto predicate = PredicateBuilder::Equal(schema->GetFieldIndex(name), name,
+                                                       FieldType::INT, Literal(int32_t{4}));
+        ASSERT_OK(ConfigureReader(reader.get(), schema, predicate));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, candidates, {});
+    };
+    check("with_stats", {});
+    check("without_stats", {0, 1, 2, 3});
+}
+
+TEST_F(VortexFileFormatTest, RejectInvalidWriteColumnOptions) {
+    const auto schema = arrow::schema(
+        {arrow::field("id", arrow::int32()), arrow::field("message.body", arrow::utf8())});
+    const std::vector<std::pair<std::string, std::string>> invalid = {
+        {"id.compression", "lz4"},
+        {".compression", "zstd"},
+        {"id.compression", "compact"},
+        {"id.compression", ""},
+        {"id.compression", "uncompress"},
+        {"message.body.compression", "uncompressed"},
+        {"id.zone-statistics-enabled", "invalid"},
+        {"id.file-statistics-enabled", "invalid"},
+        {"id.row-block-size", "0"},
+        {"id.row-block-size", "4294967296"},
+        {"id.data-block-target-bytes", "-1"},
+        {"id.data-block-target-bytes", "2x"}};
+    for (const auto& [suffix, value] : invalid) {
+        const std::string key = kVortexColumnPrefix + suffix;
+        SCOPED_TRACE(key + "=" + value);
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", {{key, value}}));
+        ::ArrowSchema ffi_schema{};
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &ffi_schema).ok());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriterBuilder> builder,
+                             format_->CreateWriterBuilder(&ffi_schema, 2));
+        ASSERT_NOK_WITH_MSG(builder->Build(nullptr, "zstd"), key);
+    }
+}
+
 TEST_F(VortexFileFormatTest, WriteThenReadSupportedTypes) {
     std::string path = PathUtil::JoinPath(directory_->Str(), "supported-types.vortex");
     arrow::FieldVector fields = {
@@ -768,6 +971,33 @@ TEST_F(VortexFileFormatTest, WriteThenReadListOfString) {
 
     ASSERT_OK(WriteFile(path, schema, expected, /*batch_size=*/2));
     AssertReadWithBatchSizes(path, schema, expected, {1, 2, 3, 5});
+}
+
+TEST_F(VortexFileFormatTest, ZstdListOfFloatRoundTrip) {
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {"vortex.write.column.embedding.compression", "zstd"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+
+    auto values = std::make_shared<arrow::FloatBuilder>(arrow_pool_.get());
+    arrow::ListBuilder lists(arrow_pool_.get(), values);
+    // Keep the first 32 vectors contiguous, then check offsets across null and empty lists.
+    for (int32_t row = 0; row < 33; ++row) {
+        if (row == 32) {
+            ASSERT_TRUE(lists.AppendNull().ok());
+            ASSERT_TRUE(lists.Append().ok());
+        }
+        ASSERT_TRUE(lists.Append().ok());
+        for (int32_t i = 0; i < 512; ++i) {
+            ASSERT_TRUE(values->Append(static_cast<float>(row * 512 + i)).ok());
+        }
+    }
+    const auto embeddings = lists.Finish().ValueOrDie();
+    const auto schema = arrow::schema({arrow::field("embedding", embeddings->type())});
+    const auto data = arrow::StructArray::Make({embeddings}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "zstd-list-float.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/35));
+    AssertReadWithBatchSizes(path, schema, data, {32, 35});
 }
 
 // NULL parent lists must export correctly even when a bounded batch has no child ranges.
