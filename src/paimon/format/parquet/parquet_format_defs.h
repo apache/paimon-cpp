@@ -101,8 +101,8 @@ static inline const char PARQUET_READ_BITMAP_ROW_RANGE_REFINING_STRATEGY[] =
 static inline const char PARQUET_READ_ROW_RANGES_COALESCE_HOLE_SIZE_LIMIT[] =
     "parquet.read.bitmap.coalesce-hole-size-limit";
 
-// stack-overflow may happen while the number of predicate node is too large, limit the number of
-// predicate nodes. Predicate will not be pushdown when exceed limit.
+// Skip row group predicate pushdown above this limit to bound Arrow's recursive AND/OR
+// expressions. Each compound or leaf predicate counts once, regardless of IN/NOT IN list size.
 static inline const char PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT[] =
     "parquet.read.predicate-node-count-limit";
 

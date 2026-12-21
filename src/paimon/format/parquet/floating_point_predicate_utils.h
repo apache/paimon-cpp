@@ -36,6 +36,12 @@ class FloatingPointPredicateUtils {
         return field_type == FieldType::FLOAT || field_type == FieldType::DOUBLE;
     }
 
+    static bool IsNaN(const Literal& literal) {
+        return !literal.IsNull() &&
+               ((literal.GetType() == FieldType::FLOAT && std::isnan(literal.GetValue<float>())) ||
+                (literal.GetType() == FieldType::DOUBLE && std::isnan(literal.GetValue<double>())));
+    }
+
     static bool IsZero(const Literal& literal) {
         if (literal.IsNull()) {
             return false;
