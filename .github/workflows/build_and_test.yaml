@@ -187,7 +187,6 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DPAIMON_BUILD_SHARED=ON \
             -DPAIMON_BUILD_TESTS=ON \
-            -DPAIMON_ENABLE_ORC=OFF \
             -DPAIMON_ENABLE_REST=ON \
             -DPAIMON_ENABLE_S3=ON \
             -DPAIMON_ENABLE_OSS=ON \
