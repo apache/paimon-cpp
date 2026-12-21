@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -40,6 +41,7 @@ class BinaryRow;
 class CompoundPredicate;
 class DataFilePathFactory;
 class FieldMappingBuilder;
+class FieldMappingReader;
 class FileIndexEvaluator;
 class FileIndexReader;
 class LeafPredicate;
@@ -73,7 +75,7 @@ class PreciseFileIndexRead {
     using Evaluation = Evaluator::Evaluation;
     using WindowEvaluation = Evaluator::WindowEvaluation;
     struct ScalarReader;
-    using ScalarReaders = std::map<std::shared_ptr<LeafPredicate>, ScalarReader>;
+    using ScalarReaders = std::deque<ScalarReader>;
 
     PreciseFileIndexRead(const RawFileSplitRead& split_read, const BinaryRow& partition,
                          const std::shared_ptr<DataFileMeta>& file,
@@ -101,9 +103,9 @@ class PreciseFileIndexRead {
         const std::shared_ptr<LeafPredicate>& predicate) const;
     /// Opens a fresh mapped reader for selected physical rows without re-evaluating indexes,
     /// predicates or deletion vectors.
-    Result<std::unique_ptr<FileBatchReader>> CreateSelectedFileReader(
+    Result<std::unique_ptr<FieldMappingReader>> CreateSelectedFileReader(
         const RoaringBitmap32& selection, const FieldMappingBuilder* field_mapping_builder) const;
-    Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<LeafPredicate>& predicate,
+    Result<RoaringBitmap32> ScanScalar(const std::shared_ptr<Predicate>& predicate,
                                        const RoaringBitmap32& candidates,
                                        ScalarReaders* scalar_readers) const;
     static void ApplyLimit(int32_t limit, Evaluation* evaluated);

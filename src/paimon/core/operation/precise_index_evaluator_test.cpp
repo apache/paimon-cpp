@@ -65,7 +65,7 @@ class WindowPredicateTest : public ::testing::Test {
                                        BitmapIndexResult::Create(std::move(selected), true));
                 return FileIndexWindowResult{std::move(result), next_start};
             },
-            [](const std::shared_ptr<LeafPredicate>&,
+            [](const std::shared_ptr<Predicate>&,
                const RoaringBitmap32&) -> Result<RoaringBitmap32> {
                 return Status::Invalid("Exact indexes must not trigger a value scan");
             },
@@ -212,7 +212,7 @@ TEST(PrecisePredicateTest, ExactAndInexactIndexesShareWholeAndWindowFiltering) {
             return FileIndexWindowResult{indexed,
                                          start && end ? std::optional<uint64_t>(10) : std::nullopt};
         },
-        [&](const std::shared_ptr<LeafPredicate>&,
+        [&](const std::shared_ptr<Predicate>&,
             const RoaringBitmap32& rows) -> Result<RoaringBitmap32> {
             ++scans;
             scanned = rows;
@@ -250,6 +250,104 @@ TEST(PrecisePredicateTest, ExactAndInexactIndexesShareWholeAndWindowFiltering) {
     ASSERT_NOK_WITH_MSG(evaluator.Evaluate(predicate, candidates), "null result");
 }
 
+TEST(PrecisePredicateTest, CombinesInexactLeavesOnlyForAnd) {
+    auto a = PredicateBuilder::Equal(0, "a", FieldType::INT, Literal(1));
+    auto b = PredicateBuilder::Equal(1, "b", FieldType::INT, Literal(2));
+    auto exact = PredicateBuilder::Equal(2, "c", FieldType::INT, Literal(3));
+    auto missing = PredicateBuilder::Equal(3, "d", FieldType::INT, Literal(4));
+    auto candidates = RoaringBitmap32::From({0, 1, 2, 3, 4, 5});
+    std::map<std::string, RoaringBitmap32> hits{{"a", RoaringBitmap32::From({0, 1, 2})},
+                                                {"b", RoaringBitmap32::From({1, 2, 3})},
+                                                {"c", RoaringBitmap32::From({1, 4})}};
+    std::vector<RoaringBitmap32> scans;
+    std::shared_ptr<Predicate> filter;
+    Evaluator evaluator(
+        [&](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap32& rows,
+            std::optional<uint64_t>, std::optional<uint64_t> end) -> Result<FileIndexWindowResult> {
+            if (leaf == missing) {
+                return FileIndexWindowResult{FileIndexResult::Remain(), end};
+            }
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<BitmapIndexResult> result,
+                BitmapIndexResult::Create(RoaringBitmap32::And(rows, hits.at(leaf->FieldName())),
+                                          leaf == exact));
+            // The two inexact leaves determine both the earliest OR and latest AND continuation.
+            std::optional<uint64_t> next;
+            if (end) {
+                next = leaf == a ? 8 : (leaf == b ? 12 : 10);
+            }
+            return FileIndexWindowResult{std::move(result), next};
+        },
+        [&](const std::shared_ptr<Predicate>& predicate,
+            const RoaringBitmap32& rows) -> Result<RoaringBitmap32> {
+            filter = predicate;
+            scans.push_back(rows);
+            return RoaringBitmap32::And(rows, RoaringBitmap32::From({1, 2}));
+        },
+        [](const std::shared_ptr<LeafPredicate>&) -> Result<std::optional<double>> {
+            return std::optional<double>();
+        });
+
+    ASSERT_OK_AND_ASSIGN(auto conjunction, PredicateBuilder::And({a, exact, b}));
+    ASSERT_OK_AND_ASSIGN(auto result, evaluator.Evaluate(conjunction, candidates));
+    ASSERT_EQ(scans.size(), 1u);
+    ASSERT_EQ(scans.front(), RoaringBitmap32::From({1}));
+    ASSERT_OK_AND_ASSIGN(auto expected, PredicateBuilder::And({a, b}));
+    ASSERT_TRUE(filter);
+    ASSERT_EQ(*filter, *expected);
+    ASSERT_EQ(result.rows, RoaringBitmap32::From({1}));
+
+    scans.clear();
+    ASSERT_OK_AND_ASSIGN(auto window, evaluator.EvaluateWindow(conjunction, candidates, 0, 6));
+    ASSERT_EQ(window.evaluation.rows, result.rows);
+    ASSERT_EQ(window.next_start, 12u);
+    ASSERT_EQ(scans, (std::vector<RoaringBitmap32>{RoaringBitmap32::From({1})}));
+    ASSERT_EQ(*filter, *expected);
+
+    scans.clear();
+    ASSERT_OK_AND_ASSIGN(auto disjunction, PredicateBuilder::Or({exact, a, b}));
+    ASSERT_OK_AND_ASSIGN(result, evaluator.Evaluate(disjunction, candidates));
+    // Each OR branch rechecks its own hits, including row 1, also matched by the exact index.
+    const std::vector<RoaringBitmap32> branch_scans{hits.at("a"), hits.at("b")};
+    ASSERT_EQ(scans, branch_scans);
+    ASSERT_EQ(result.rows, RoaringBitmap32::From({1, 2, 4}));
+
+    scans.clear();
+    ASSERT_OK_AND_ASSIGN(window, evaluator.EvaluateWindow(disjunction, candidates, 0, 6));
+    ASSERT_EQ(window.evaluation.rows, result.rows);
+    ASSERT_EQ(window.next_start, 8u);
+    ASSERT_EQ(scans, branch_scans);
+
+    // An empty scalar recheck skips the nested OR but does not exhaust future windows.
+    ASSERT_OK_AND_ASSIGN(auto nested, PredicateBuilder::And({a, disjunction}));
+    scans.clear();
+    ASSERT_OK_AND_ASSIGN(window,
+                         evaluator.EvaluateWindow(nested, RoaringBitmap32::From({0}), 0, 6));
+    ASSERT_TRUE(window.evaluation.rows.IsEmpty());
+    ASSERT_EQ(window.next_start, 8u);
+    ASSERT_EQ(scans.size(), 1u);
+    ASSERT_EQ(*filter, *a);
+
+    scans.clear();
+    ASSERT_OK_AND_ASSIGN(auto with_missing, PredicateBuilder::Or({exact, a, missing}));
+    ASSERT_OK_AND_ASSIGN(result, evaluator.Evaluate(with_missing, candidates));
+    ASSERT_EQ(scans, (std::vector<RoaringBitmap32>{hits.at("a"), candidates}));
+    ASSERT_EQ(result.rows, RoaringBitmap32::From({1, 2, 4}));
+
+    scans.clear();
+    hits["a"] = RoaringBitmap32();
+    hits["b"] = RoaringBitmap32();
+    ASSERT_OK_AND_ASSIGN(result, evaluator.Evaluate(disjunction, candidates));
+    ASSERT_TRUE(scans.empty());
+    ASSERT_EQ(result.rows, hits.at("c"));
+
+    hits["a"] = candidates;
+    hits["c"] = RoaringBitmap32();
+    ASSERT_OK_AND_ASSIGN(result, evaluator.Evaluate(conjunction, candidates));
+    ASSERT_TRUE(scans.empty());
+    ASSERT_TRUE(result.rows.IsEmpty());
+}
+
 TEST(PrecisePredicateTest, SharedResultToolsProjectScoresAfterFiltering) {
     RoaringBitmap32 indexed_rows;
     indexed_rows.Add(1);
@@ -272,8 +370,7 @@ TEST(PrecisePredicateTest, SharedResultToolsProjectScoresAfterFiltering) {
             }
             return FileIndexWindowResult{scored, std::nullopt};
         },
-        [](const std::shared_ptr<LeafPredicate>&,
-           const RoaringBitmap32&) -> Result<RoaringBitmap32> {
+        [](const std::shared_ptr<Predicate>&, const RoaringBitmap32&) -> Result<RoaringBitmap32> {
             return Status::Invalid("Full-text matches must not scan scalar values");
         },
         [](const std::shared_ptr<LeafPredicate>&) -> Result<std::optional<double>> {

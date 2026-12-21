@@ -53,6 +53,12 @@ class PAIMON_EXPORT PredicateUtils {
     static std::vector<std::shared_ptr<Predicate>> SplitAnd(
         const std::shared_ptr<Predicate>& predicate);
 
+    /// Recursively flattens AND or OR nodes matching `type` and appends the resulting predicates
+    /// to `result` in order. Subtrees with a different operator stay intact.
+    static void SplitCompound(const Function::Type& type,
+                              const std::shared_ptr<Predicate>& predicate,
+                              std::vector<std::shared_ptr<Predicate>>* result);
+
     // picked_field_name_to_idx: [field_name, idx in target schema]
     static Result<std::shared_ptr<Predicate>> CreatePickedFieldFilter(
         const std::shared_ptr<Predicate>& predicate,
@@ -135,10 +141,6 @@ class PAIMON_EXPORT PredicateUtils {
     static Result<std::optional<std::shared_ptr<Predicate>>> ReconstructPredicateWithPickedFields(
         const std::shared_ptr<Predicate>& predicate,
         const std::map<std::string, int32_t>& picked_field_name_to_idx);
-
-    static void SplitCompound(const Function::Type& type,
-                              const std::shared_ptr<Predicate>& predicate,
-                              std::vector<std::shared_ptr<Predicate>>* result);
 };
 
 }  // namespace paimon
