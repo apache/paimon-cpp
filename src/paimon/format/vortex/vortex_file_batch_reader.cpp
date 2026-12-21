@@ -142,9 +142,10 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
 VortexFileBatchReader::VortexFileBatchReader(
     const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
     std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
-    VxDataSourceHandle data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
-    uint64_t total_rows, const VortexPredicateOptions& predicate_options,
-    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
+    VxDataSourceHandle data_source, VxScanPtr scan,
+    const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
+    const VortexPredicateOptions& predicate_options, const std::shared_ptr<MemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : input_(input),
       batch_size_(batch_size),
       prefetch_workers_(prefetch_workers),
