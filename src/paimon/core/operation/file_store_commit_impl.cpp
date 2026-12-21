@@ -138,7 +138,8 @@ FileStoreCommitImpl::FileStoreCommitImpl(
     const std::shared_ptr<ManifestList>& manifest_list,
     const std::shared_ptr<IndexManifestFile>& index_manifest_file,
     const std::shared_ptr<ExpireSnapshots>& expire_snapshots,
-    const std::shared_ptr<SchemaManager>& schema_manager, CommitScanner::ScanSupplier scan_supplier)
+    const std::shared_ptr<SchemaManager>& schema_manager, CommitScanner::ScanSupplier scan_supplier,
+    bool require_published_schemas)
     : memory_pool_(pool),
       executor_(executor),
       schema_(schema),
@@ -158,6 +159,7 @@ FileStoreCommitImpl::FileStoreCommitImpl(
       bucket_mode_(ResolveBucketMode(options.GetBucket(), table_schema)),
       table_schema_(table_schema),
       schema_id_loader_(std::move(schema_id_loader)),
+      require_published_schemas_(require_published_schemas),
       commit_scanner_(std::make_shared<CommitScanner>(
           snapshot_manager, schema_manager, manifest_list, manifest_file, index_manifest_file,
           table_schema, schema, options, executor, pool, partition_computer_.get(),
@@ -403,12 +405,6 @@ Result<bool> FileStoreCommitImpl::RollbackToAsLatest(int64_t target_snapshot_id)
         last_committed_snapshot_id_ = new_snapshot.Id();
     }
     return success;
-}
-
-FileStoreCommit& FileStoreCommitImpl::RowIdCheckConflict(
-    std::optional<int64_t> row_id_check_from_snapshot) {
-    conflict_detection_.SetRowIdCheckFromSnapshot(row_id_check_from_snapshot);
-    return *this;
 }
 
 Result<int32_t> FileStoreCommitImpl::FilterAndCommit(
@@ -706,6 +702,7 @@ Status FileStoreCommitImpl::ExecuteOverwrite(
     ManifestEntryChanges* changes, int64_t identifier, std::optional<int64_t> watermark,
     const std::shared_ptr<ManifestCommittable>& committable, int32_t* generated_snapshot,
     int32_t* attempt) {
+    auto baseline_guard = conflict_detection_.UseMessageBaseline(changes->check_from_snapshot);
     if (!changes->append_changelog.empty() || !changes->compact_changelog.empty()) {
         std::string warning =
             "Overwrite mode currently does not commit any changelog.\n"
@@ -915,6 +912,7 @@ Status FileStoreCommitImpl::Commit(
 
     PAIMON_ASSIGN_OR_RAISE(ManifestEntryChanges changes,
                            CollectChanges(committable->FileCommittables()));
+    auto baseline_guard = conflict_detection_.UseMessageBaseline(changes.check_from_snapshot);
     ScopeGuard report_guard([&]() {
         PAIMON_LOG_INFO(logger_,
                         "Finished (Uncertain of success) commit to table %s%s, duration %ld ms",
@@ -1067,6 +1065,7 @@ Result<int64_t> FileStoreCommitImpl::CommitWithProgress(
                                     /*retry_on_conflict=*/true, realtime_ranges));
     } else {
         PAIMON_ASSIGN_OR_RAISE(ManifestEntryChanges changes, CollectChanges(commit_messages));
+        auto baseline_guard = conflict_detection_.UseMessageBaseline(changes.check_from_snapshot);
         auto provider = std::make_shared<RealtimeDeduplicateCommitChangesProvider>(
             changes, deleted_offsets, table_schema_, path_factory_, commit_scanner_, options_,
             memory_pool_);
@@ -1358,6 +1357,10 @@ Result<bool> FileStoreCommitImpl::TryCommitOnce(
         PAIMON_LOG_DEBUG(logger_, "  * %s", entry.ToString().c_str());
     }
 
+    if (require_published_schemas_) {
+        PAIMON_RETURN_NOT_OK(CheckReferencedSchemasArePublished(delta_files, changelog_entries));
+    }
+
     bool discard_duplicate =
         options_.CommitDiscardDuplicateFiles() && commit_kind == Snapshot::CommitKind::Append();
     bool check_conflicts = latest_snapshot.has_value() && (discard_duplicate || detect_conflicts);
@@ -1538,6 +1541,10 @@ Result<bool> FileStoreCommitImpl::TryCommitOnce(
                                schema_manager_->Latest());
         if (latest_schema) {
             schema_id = latest_schema.value()->Id();
+        } else if (require_published_schemas_) {
+            return Status::Invalid(fmt::format(
+                "Cannot commit snapshot to '{}': no schema exists in the table directory '{}'",
+                root_path_, schema_manager_->SchemaDirectory()));
         }
     }
 
@@ -1625,6 +1632,32 @@ Status FileStoreCommitImpl::CheckRowIdSchemasArePublished(
                 "but schema {} is not there; the catalog supplies only the current schema. "
                 "Publish the required schema before checking conflicts",
                 schema_id));
+        }
+    }
+    return Status::OK();
+}
+
+Status FileStoreCommitImpl::CheckReferencedSchemasArePublished(
+    const std::vector<ManifestEntry>& delta_files,
+    const std::vector<ManifestEntry>& changelog_files) const {
+    std::set<int64_t> referenced_schema_ids;
+    for (const ManifestEntry& entry : delta_files) {
+        if (entry.Kind() == FileKind::Add() && entry.File() != nullptr) {
+            referenced_schema_ids.insert(entry.File()->schema_id);
+        }
+    }
+    for (const ManifestEntry& entry : changelog_files) {
+        if (entry.Kind() == FileKind::Add() && entry.File() != nullptr) {
+            referenced_schema_ids.insert(entry.File()->schema_id);
+        }
+    }
+    for (int64_t schema_id : referenced_schema_ids) {
+        PAIMON_ASSIGN_OR_RAISE(bool published, schema_manager_->SchemaExists(schema_id));
+        if (!published) {
+            return Status::Invalid(fmt::format(
+                "Cannot commit data files referencing schema {} to '{}': schema {} does not "
+                "exist in the table directory '{}'",
+                schema_id, root_path_, schema_id, schema_manager_->SchemaDirectory()));
         }
     }
     return Status::OK();
@@ -1745,8 +1778,35 @@ std::shared_ptr<ManifestCommittable> FileStoreCommitImpl::CreateManifestCommitta
 Result<ManifestEntryChanges> FileStoreCommitImpl::CollectChanges(
     const std::vector<std::shared_ptr<CommitMessage>>& commit_messages) {
     ManifestEntryChanges changes(num_bucket_, options_.ManifestDeleteFileDropStats());
+    bool untagged_row_id_changes = false;
     for (const auto& message : commit_messages) {
         PAIMON_RETURN_NOT_OK(changes.Collect(message));
+        if (!options_.DataEvolutionEnabled()) {
+            continue;
+        }
+        const auto& impl = static_cast<const CommitMessageImpl&>(*message);
+        const std::optional<int64_t> baseline = impl.CheckFromSnapshot();
+        if (baseline) {
+            if (*baseline < 0) {
+                return Status::Invalid(fmt::format("Invalid row-id check snapshot: {}", *baseline));
+            }
+            if (changes.check_from_snapshot && changes.check_from_snapshot != baseline) {
+                return Status::Invalid(
+                    fmt::format("Commit messages have different row-id check snapshots: {} and {}",
+                                *changes.check_from_snapshot, *baseline));
+            }
+            changes.check_from_snapshot = baseline;
+        } else if (!untagged_row_id_changes) {
+            const auto has_row_id = [](const auto& file) { return file->first_row_id.has_value(); };
+            const auto& increment = impl.GetNewFilesIncrement();
+            const auto& added = increment.NewFiles();
+            const auto& deleted = increment.DeletedFiles();
+            untagged_row_id_changes = std::any_of(added.begin(), added.end(), has_row_id) ||
+                                      std::any_of(deleted.begin(), deleted.end(), has_row_id);
+        }
+    }
+    if (changes.check_from_snapshot && untagged_row_id_changes) {
+        return Status::Invalid("A row-id commit message is missing its check-from snapshot.");
     }
     PAIMON_LOG_INFO(logger_, "Finished collecting changes, including: %s",
                     changes.ToString().c_str());

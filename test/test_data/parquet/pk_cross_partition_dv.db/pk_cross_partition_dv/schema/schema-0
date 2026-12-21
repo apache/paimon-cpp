@@ -1,0 +1,31 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "id",
+    "type" : "INT NOT NULL"
+  }, {
+    "id" : 1,
+    "name" : "v",
+    "type" : "STRING"
+  }, {
+    "id" : 2,
+    "name" : "pt",
+    "type" : "INT"
+  } ],
+  "highestFieldId" : 2,
+  "partitionKeys" : [ "pt" ],
+  "primaryKeys" : [ "id" ],
+  "options" : {
+    "bucket" : "-1",
+    "owner" : "paimon",
+    "compaction.size-ratio" : "0",
+    "dynamic-bucket.target-row-num" : "3",
+    "target-file-size" : "1 kb",
+    "file.format" : "parquet",
+    "dynamic-bucket.assigner-parallelism" : "1",
+    "deletion-vectors.enabled" : "true"
+  },
+  "timeMillis" : 1797571592819
+}

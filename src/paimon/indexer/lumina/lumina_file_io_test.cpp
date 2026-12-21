@@ -17,6 +17,7 @@
  */
 #include <future>
 
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/indexer/lumina/lumina_file_reader.h"
 #include "paimon/indexer/lumina/lumina_file_writer.h"
 #include "paimon/testing/utils/testharness.h"
@@ -93,7 +94,7 @@ TEST_F(LuminaFileIOTest, TestReadAsync) {
 
         ASSERT_EQ(future.get(), 10);
         ASSERT_TRUE(read_finished);
-        ASSERT_EQ(content.substr(0, read_content.size()), read_content);
+        ASSERT_TRUE(StringUtils::StartsWith(content, read_content));
     };
 
     std::string read_content(content.size(), '\0');

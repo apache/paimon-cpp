@@ -30,6 +30,15 @@ Interface
 .. doxygenclass:: paimon::CatalogFactory
    :members:
 
+.. doxygenstruct:: paimon::RestAuthParameter
+   :members:
+
+.. doxygenclass:: paimon::AuthProvider
+   :members:
+
+.. doxygenclass:: paimon::RestAuthFactory
+   :members:
+
 .. doxygenclass:: paimon::Identifier
    :members:
    :undoc-members:

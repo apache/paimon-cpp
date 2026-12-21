@@ -48,7 +48,9 @@ std::shared_ptr<TableSchema> CreateTableSchema(const std::vector<std::string>& p
 
 TEST(BucketModeTest, TestResolveBucketMode) {
     std::shared_ptr<TableSchema> append_schema = CreateTableSchema(/*primary_keys=*/{});
-    std::shared_ptr<TableSchema> pk_schema = CreateTableSchema(/*primary_keys=*/{"f0"});
+    std::shared_ptr<TableSchema> pk_schema = CreateTableSchema(/*primary_keys=*/{"f0", "f1"});
+    std::shared_ptr<TableSchema> cross_partition_schema =
+        CreateTableSchema(/*primary_keys=*/{"f0"});
 
     // Postpone bucket only applies to primary key tables.
     EXPECT_EQ(BucketMode::POSTPONE_MODE,
@@ -58,6 +60,7 @@ TEST(BucketModeTest, TestResolveBucketMode) {
 
     EXPECT_EQ(BucketMode::BUCKET_UNAWARE, ResolveBucketMode(-1, append_schema));
     EXPECT_EQ(BucketMode::HASH_DYNAMIC, ResolveBucketMode(-1, pk_schema));
+    EXPECT_EQ(BucketMode::KEY_DYNAMIC, ResolveBucketMode(-1, cross_partition_schema));
 
     EXPECT_EQ(BucketMode::HASH_FIXED, ResolveBucketMode(4, append_schema));
     EXPECT_EQ(BucketMode::HASH_FIXED, ResolveBucketMode(4, pk_schema));

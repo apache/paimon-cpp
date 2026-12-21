@@ -187,8 +187,10 @@ class PAIMON_EXPORT CommitContextBuilder {
     CommitContextBuilder& UseRESTCatalogCommit(bool use_rest_catalog_commit);
 
     /// Loads the current schema from `catalog`. Catalogs with version management also load and
-    /// commit snapshots, rebasing on conflicts. Other catalogs use file-system snapshot commits.
-    /// Mutually exclusive with `UseRESTCatalogCommit()`.
+    /// commit snapshots for catalog-managed tables, rebasing on conflicts. Non-version-managed
+    /// catalogs and REST external tables publish snapshots to the file system; see the catalog user
+    /// guide for REST external table validation and schema-ID rules. Mutually exclusive with
+    /// `UseRESTCatalogCommit()`.
     ///
     /// Data and manifests remain on the file system. Recovery, rollback and row-id checks require
     /// historical snapshots there; row-id checks also require the inspected data files' schemas.
@@ -206,8 +208,10 @@ class PAIMON_EXPORT CommitContextBuilder {
 
     /// Sets the catalog table UUID sent as `tableId` to detect table recreation (default is unset).
     ///
-    /// Capture `Table::CatalogUuid()` before preparing changes. `Table::Uuid()` may fall back to
-    /// the table name. An unset ID is sent as null and validated by the server.
+    /// Capture `Table::CatalogUuid()` before preparing changes; `Table::Uuid()` may fall back to
+    /// the table name. Catalog-managed commits (and `UseRESTCatalogCommit()`) send this ID for
+    /// server-side validation; REST external tables check it (or a loaded `Table`'s
+    /// `CatalogUuid()`) against the catalog's current registration when the committer is created.
     /// Requires `WithCatalog()` or `UseRESTCatalogCommit()`.
     /// @param table_id Catalog UUID of the table to commit to.
     /// @return Reference to this builder for method chaining.

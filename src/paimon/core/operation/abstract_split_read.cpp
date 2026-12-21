@@ -292,9 +292,14 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ApplyIndexAndDvReade
     } else if (selection) {
         actual_selection = *selection;
     } else if (deletion) {
-        actual_selection = *deletion;
         PAIMON_ASSIGN_OR_RAISE(uint64_t num_rows, file_reader->GetNumberOfRows());
-        actual_selection->Flip(0, num_rows);
+        if (num_rows > RoaringBitmap32::MAX_VALUE) {
+            return Status::Invalid(fmt::format(
+                "Cannot flip Bitmap32 deletion vector for file {} with {} rows, maximum is {}",
+                file->file_name, num_rows, RoaringBitmap32::MAX_VALUE));
+        }
+        actual_selection = *deletion;
+        actual_selection->Flip(0, static_cast<int32_t>(num_rows));
     }
 
     if (actual_selection && actual_selection->IsEmpty()) {

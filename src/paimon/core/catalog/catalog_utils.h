@@ -72,7 +72,8 @@ class CatalogUtils {
     static Result<Identifier> ResolvedBranchIdentifier(const Identifier& identifier,
                                                        const std::string& branch);
 
-    /// Compares scheme, authority and normalized path, treating a missing scheme as "file".
+    /// Compares scheme, authority and normalized path, treating a missing scheme as "file" and
+    /// equating empty and `localhost` authorities for local `file` URIs.
     static Result<bool> SameTableLocation(const std::string& left, const std::string& right);
 
     /// Fails unless `path` is `location`, where the catalog keeps `identifier`, so the query auth
@@ -90,7 +91,8 @@ class CatalogUtils {
         const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
         const std::map<std::string, std::string>& options, const std::string& branch,
         const std::shared_ptr<FileSystem>& file_system, const std::string& path,
-        const std::optional<std::string>& supplied, const std::string& operation);
+        const std::optional<std::string>& supplied, const std::string& operation,
+        const std::shared_ptr<FileSystem>& context_file_system = nullptr);
 
     /// Checks the fallback branch's catalog and published schema for query auth.
     static Result<bool> FallbackBranchQueryAuthEnabled(
@@ -101,7 +103,8 @@ class CatalogUtils {
     static Result<std::map<std::string, std::string>> ResolveSystemTableReadOptions(
         const std::shared_ptr<Catalog>& catalog, const std::optional<Identifier>& identifier,
         const std::map<std::string, std::string>& options, const std::string& branch,
-        const SystemTablePath& path, const std::string& operation);
+        const SystemTablePath& path, const std::string& operation,
+        const std::shared_ptr<FileSystem>& context_file_system = nullptr);
 
     /// Fails when `db_name` cannot be used as a single path component, which is required to
     /// keep the database path under the warehouse.

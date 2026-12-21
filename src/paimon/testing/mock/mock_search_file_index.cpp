@@ -27,13 +27,13 @@
 #include "paimon/common/io/data_output_stream.h"
 #include "paimon/common/io/memory_segment_output_stream.h"
 #include "paimon/common/io/offset_input_stream.h"
-#include "paimon/common/predicate/full_text_match_predicate.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/factories/factory.h"
 #include "paimon/file_index/file_index_result.h"
 #include "paimon/io/data_input_stream.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/predicate/full_text_match.h"
+#include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/full_text_search.h"
 #include "paimon/predicate/vector_search.h"
 
@@ -79,9 +79,10 @@ std::optional<double> MockSearchFileIndexReader::EstimateSelectivity(
 
 Result<std::shared_ptr<FileIndexResult>> MockSearchFileIndexReader::MakeResult(
     const std::map<int32_t, float>& selected, bool needs_scores) const {
+    const bool is_exact = !statistics_ || statistics_->is_exact;
     if (needs_scores) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ScoredFileIndexResult> result,
-                               MakeScoredResult(selected, /*is_exact=*/true));
+                               MakeScoredResult(selected, is_exact));
         return result;
     }
     RoaringBitmap32 positions;
@@ -89,8 +90,7 @@ Result<std::shared_ptr<FileIndexResult>> MockSearchFileIndexReader::MakeResult(
         positions.Add(row_id);
     }
     return std::make_shared<BitmapIndexResult>(
-        [bitmap = std::move(positions)]() -> Result<RoaringBitmap32> { return bitmap; },
-        /*is_exact=*/true);
+        [bitmap = std::move(positions)]() -> Result<RoaringBitmap32> { return bitmap; }, is_exact);
 }
 
 Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::MakeScoredResult(
@@ -102,6 +102,40 @@ Result<std::shared_ptr<ScoredFileIndexResult>> MockSearchFileIndexReader::MakeSc
         scores.push_back(score);
     }
     return ScoredFileIndexResult::Create(std::move(positions), std::move(scores), is_exact);
+}
+
+Result<FileIndexWindowResult> MockSearchFileIndexReader::EvaluateWindow(
+    const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32* candidates,
+    int32_t start, int32_t end, bool needs_scores) {
+    auto full_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
+    if (index_type_ != SearchIndexType::FULL_TEXT || !full_text ||
+        (statistics_ && !statistics_->supports_windows)) {
+        return FileIndexReader::EvaluateWindow(predicate, candidates, start, end, needs_scores);
+    }
+    const auto& match = full_text->GetFullTextMatch();
+    if (statistics_) {
+        statistics_->executions.push_back(
+            {field_name_, match->query, needs_scores,
+             candidates ? std::make_optional(RoaringBitmap64(*candidates)) : std::nullopt,
+             std::make_pair(start, end)});
+    }
+    std::map<int32_t, float> selected;
+    std::optional<int32_t> next;
+    for (const auto& [row_id, score] : GetRows(match->query)) {
+        if (match->include_row_ids && !match->include_row_ids->Contains(row_id)) {
+            continue;
+        }
+        if (row_id >= end) {
+            if (!next || row_id < *next) {
+                next = row_id;
+            }
+        } else if (row_id >= start && (!candidates || candidates->Contains(row_id))) {
+            selected.emplace(row_id, score);
+        }
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> result,
+                           MakeResult(selected, needs_scores));
+    return FileIndexWindowResult{std::move(result), next};
 }
 
 Result<std::shared_ptr<FileIndexResult>> MockSearchFileIndexReader::VisitFullTextMatch(

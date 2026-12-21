@@ -126,6 +126,8 @@ const char Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP[] =
 const char Options::SCAN_FALLBACK_BRANCH[] = "scan.fallback-branch";
 const char Options::BRANCH[] = "branch";
 const char Options::FILE_INDEX_READ_ENABLED[] = "file-index.read.enabled";
+const char Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE[] = "precise-file-index.limit-per-file";
+const char Options::PRECISE_FILE_INDEX_WINDOW_SIZE[] = "precise-file-index.window-size";
 const char Options::FILE_INDEX_WRITE_ENABLED[] = "file-index.write.enabled";
 const char Options::FILE_INDEX_FORMAT_VERSION[] = "file-index.format.version";
 const char Options::FILE_INDEX_PAYLOAD_ALIGNMENT[] = "file-index.payload-alignment";
@@ -139,6 +141,9 @@ const char Options::ROW_TRACKING_ENABLED[] = "row-tracking.enabled";
 const char Options::ROW_TRACKING_PARTITION_GROUP_ON_COMMIT[] =
     "row-tracking.partition-group-on-commit";
 const char Options::DATA_EVOLUTION_ENABLED[] = "data-evolution.enabled";
+const char Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED[] = "data-evolution.nested-field.enabled";
+const char Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED[] =
+    "data-evolution.write-cols-optimization.enabled";
 const char Options::PARTITION_GENERATE_LEGACY_NAME[] = "partition.legacy-name";
 const char Options::MAP_STORAGE_LAYOUT[] = "map.storage-layout";
 const char Options::MAP_SHARED_SHREDDING_MAX_COLUMNS[] = "map.shared-shredding.max-columns";

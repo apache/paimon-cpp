@@ -70,55 +70,89 @@ existing readers.
 Predicate Pushdown
 ------------------
 
-``vortex.read.in-pushdown.max-values`` sets the maximum list length eligible for
-native IN/NOT IN pushdown. It accepts a decimal integer from ``0`` to
-``4294967295`` (``UINT32_MAX``), with a default of ``32``. Negative, malformed or
-out-of-range values are rejected. The limit applies independently to each IN or
-NOT IN predicate and counts the original list entries, including duplicates.
+Supported Predicates
+~~~~~~~~~~~~~~~~~~~~
 
-A positive value permits lists of up to that length, subject to type and value
-safety checks. ``0`` disables only IN/NOT IN pushdown. A list exceeding the limit
-is not pushed down and is never truncated. Vortex also skips native pushdown for
-empty IN/NOT IN lists. ``TableRead`` rejects IN/NOT IN predicates containing a
-``NULL`` literal during predicate validation.
+Vortex can push down comparisons (``=``, ``<>``, ``<``, ``<=``, ``>``, ``>=``),
+``IN``, ``NOT IN``, ``IS NULL`` and ``IS NOT NULL`` on top-level columns.
 
-An ``AND`` expression can push down its eligible children. An ``OR`` expression
-can be pushed down when each direct child yields a native candidate expression.
-For example, Vortex can use ``A OR C`` as a candidate filter for
-``(A AND B) OR C`` when ``A`` and ``C`` are eligible and ``B`` requires residual
-filtering.
+For ``AND``, Vortex can push down any eligible child. For ``OR``, every branch
+must provide a filter that Vortex can evaluate. For example, Vortex can use
+``A OR C`` to filter candidates for ``(A AND B) OR C`` when only ``A`` and ``C``
+are eligible for pushdown.
 
-Increasing the membership limit does not bypass these fallback conditions:
+Type Restrictions
+~~~~~~~~~~~~~~~~~
 
-- ``FLOAT``/``DOUBLE`` comparisons and IN/NOT IN are not pushed down, including
-  predicates with finite constants, because native NaN ordering differs from
-  Paimon's comparisons.
-- Timestamp constants must convert to the file's timestamp unit without precision
-  loss or integer overflow and remain within the supported native temporal range.
-  This checks the predicate constant; stored values are not truncated.
-- Timestamp value predicates require an empty stored timezone or the exact
-  timezone label ``UTC``. Other stored labels fall back, independently of the
-  timezone requested by the reader.
-- Decimal constants must normalize to the file's precision and scale without
-  rounding or overflow.
+The following rules apply to comparisons, ``IN`` and ``NOT IN``. Vortex can still
+push down ``IS NULL`` and ``IS NOT NULL`` on these columns.
 
-``IS NULL`` and ``IS NOT NULL`` remain eligible for floating-point and timestamp
-fields. If the file contains a top-level user column named ``_row_idx``, however,
-the reader disables all native predicate filtering, even when that column is not
-projected. Projection and bitmap selection remain available.
+- Vortex skips pushdown for ``FLOAT`` and ``DOUBLE`` even when the literals
+  are finite because Vortex and Paimon order NaN values differently.
+- Vortex skips pushdown for ``TIME``, ``BINARY`` and ``VARBINARY``.
+- Timestamp literals must convert exactly to the file's timestamp unit without
+  overflow and stay within the supported native range. The stored timezone
+  must be empty or exactly ``UTC``, regardless of the reader's timezone.
+- For ``DECIMAL``, the table and file columns must have the same precision and
+  scale. ``TableRead`` requires the literal's scale to match the table column's
+  scale. The literal's declared precision may differ, but its unscaled value
+  must fit the column's precision. Vortex uses the file column's precision
+  and scale with that unscaled value.
 
-The Vortex adapter does not deduplicate lists or compress consecutive integer
-values into ranges. The query engine is responsible for these optimizations.
-To allow up to 128 entries per IN/NOT IN predicate:
+IN / NOT IN Pushdown Limit
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``vortex.read.in-pushdown.max-values`` limits the number of entries in each
+``IN`` or ``NOT IN`` list eligible for pushdown. The default is ``32``. The option
+accepts decimal integers from ``0`` to ``4294967295`` (``UINT32_MAX``).
+Setting it to ``0`` disables only ``IN`` and ``NOT IN`` pushdown.
+
+Duplicates count toward the limit. If a list exceeds the limit, Vortex skips
+pushdown for that predicate. It never truncates the list. The query engine
+can deduplicate values or combine consecutive integers into ranges before
+building the predicate.
+
+``TableRead`` rejects empty lists and lists containing ``NULL``.
+
+For example, with a limit of ``2``, Vortex can push down ``id IN (1, 2)``
+for an ``INT`` column but skips ``id IN (1, 2, 3)``. For a ``FLOAT`` column,
+neither predicate is eligible at any limit.
+
+Use the following setting to allow up to 128 entries per list.
 
 .. code-block:: cpp
 
     read_context_builder.AddOption("vortex.read.in-pushdown.max-values", "128");
 
-Native pushdown may return candidate rows requiring further filtering. For exact
-results, retain the full residual predicate: enable ``EnablePredicateFilter(true)``
-with ``TableRead``, or apply equivalent filtering in the caller. This also applies
-when an IN/NOT IN predicate exceeds the configured limit.
+Residual Filtering
+~~~~~~~~~~~~~~~~~~
+
+``vortex.read.row-filter-enabled`` defaults to ``true``. Set it to ``false`` to
+use pushed predicates only for statistics pruning. The reader applies bitmap
+selection and returns candidate rows from the remaining blocks.
+
+A pushed-down filter can return rows that satisfy only part of the predicate.
+For exact results, call ``read_context_builder.EnablePredicateFilter(true)``
+before creating the ``TableRead``, or evaluate the full predicate in the caller.
+
+Bitmap Selection
+----------------
+
+The reader passes a Roaring bitmap of selected file positions to Vortex.
+Vortex can apply the bitmap and a predicate in the same scan. The bitmap
+selects exact positions even when the predicate requires residual filtering.
+
+``FileBatchReader::GetPreviousBatchFileRowId`` returns the original file position
+of a row in the last batch. If the file already has a top-level ``_row_idx``
+column, the reader preserves it and chooses a different name for the hidden
+row index. Both predicate pushdown and bitmap selection remain available.
+
+Column Projection
+-----------------
+
+Vortex projects top-level columns. If a query requests only ``address.city``
+from a ``ROW`` column, Vortex reads the entire ``address`` column and Paimon
+removes the unrequested fields before returning the batch.
 
 I/O Coalescing
 --------------
@@ -146,6 +180,22 @@ The table option ``vortex.write.edition`` selects the file format edition for ne
 files. The default, ``core2025.10.0``, keeps them readable by the Vortex versions
 used in earlier Paimon releases. Upgrade all readers before selecting a newer
 edition such as ``core2026.08.3``.
+
+Replace ``<field>`` with the exact top-level field name, including any dots.
+The writer skips options for fields absent from the file schema.
+
+* ``vortex.write.column.<field>.compression`` accepts ``zstd`` or ``none``
+  (case-insensitive). Omit it for adaptive encoding. Zstd uses
+  ``file.compression.zstd-level`` (default 1).
+* ``vortex.write.column.<field>.row-block-size`` sets the number of rows per
+  block for zone statistics (positive integer, default 8192).
+* ``vortex.write.column.<field>.zone-statistics-enabled`` defaults to ``true``.
+  Set it to ``false`` to omit the column's zone statistics used for block pruning.
+* ``vortex.write.column.<field>.file-statistics-enabled`` defaults to ``true``.
+  Set it to ``false`` to skip computing the column's footer statistics for
+  file pruning. This setting leaves zone statistics unchanged.
+* ``vortex.write.column.<field>.data-block-target-bytes`` sets the target
+  uncompressed block size (positive byte count or size such as ``64 kb``, default 1 MiB).
 
 Vortex Timestamp Storage
 ========================

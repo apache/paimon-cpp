@@ -19,6 +19,7 @@
 #include "paimon/catalog/catalog.h"
 
 #include "gtest/gtest.h"
+#include "paimon/core/catalog/catalog_utils.h"
 #include "paimon/defs.h"
 #include "paimon/testing/mock/mock_file_system.h"
 #include "paimon/testing/utils/testharness.h"
@@ -39,6 +40,35 @@ TEST(CatalogTest, CreateWithSpecificFileSystem) {
     ASSERT_OK_AND_ASSIGN(auto catalog, Catalog::Create(path, options, fs));
     ASSERT_EQ(path, catalog->GetRootPath());
     ASSERT_EQ(fs, catalog->GetFileSystem());
+}
+
+TEST(CatalogTest, SameTableLocation) {
+    ASSERT_OK_AND_ASSIGN(bool same, CatalogUtils::SameTableLocation("/tmp/t", "/tmp/t/"));
+    ASSERT_TRUE(same);
+    ASSERT_OK_AND_ASSIGN(same, CatalogUtils::SameTableLocation("/tmp/t", "file:///tmp/t"));
+    ASSERT_TRUE(same);
+    ASSERT_OK_AND_ASSIGN(same, CatalogUtils::SameTableLocation("/tmp/t", "file://localhost/tmp/t"));
+    ASSERT_TRUE(same);
+    ASSERT_OK_AND_ASSIGN(
+        same, CatalogUtils::SameTableLocation("file:///tmp/t", "FILE://LOCALHOST/tmp/t/"));
+    ASSERT_TRUE(same);
+    ASSERT_OK_AND_ASSIGN(same, CatalogUtils::SameTableLocation("/tmp/t", "file://otherhost/tmp/t"));
+    ASSERT_FALSE(same);
+    ASSERT_OK_AND_ASSIGN(
+        same, CatalogUtils::SameTableLocation("file://otherhost/tmp/t", "file://otherhost/tmp/t/"));
+    ASSERT_TRUE(same);
+    ASSERT_OK_AND_ASSIGN(
+        same, CatalogUtils::SameTableLocation("oss://bucket/db.db/t", "OSS://bucket/db.db/t/"));
+    ASSERT_TRUE(same);
+    ASSERT_OK_AND_ASSIGN(
+        same, CatalogUtils::SameTableLocation("oss://bucket/db.db/t", "s3://bucket/db.db/t"));
+    ASSERT_FALSE(same);
+    ASSERT_OK_AND_ASSIGN(
+        same, CatalogUtils::SameTableLocation("oss://bucket-a/db.db/t", "oss://bucket-b/db.db/t"));
+    ASSERT_FALSE(same);
+    ASSERT_OK_AND_ASSIGN(
+        same, CatalogUtils::SameTableLocation("oss://bucket/db.db/t1", "oss://bucket/db.db/t2"));
+    ASSERT_FALSE(same);
 }
 
 }  // namespace paimon::test

@@ -123,9 +123,11 @@ through the regular ``Catalog`` API, and table snapshots can be listed through
 Committing through the catalog
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 A REST catalog reports ``Catalog::SupportsVersionManagement() == true`` and
-publishes snapshots through the server. Pass the catalog and table identifier
-to ``CommitContextBuilder::WithCatalog`` to commit on local or object storage
-without an atomic snapshot-file rename:
+publishes snapshots through the server for catalog-managed (internal) tables.
+For those tables, pass the catalog and table identifier to
+``CommitContextBuilder::WithCatalog`` to commit on local or object storage
+without an atomic snapshot-file rename, with server-side UUID validation when
+``WithTableId`` is set:
 
 .. code-block:: cpp
 
@@ -136,7 +138,7 @@ without an atomic snapshot-file rename:
    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<paimon::Table> table,
                           shared_catalog->GetTable(paimon::Identifier("db", "tbl")));
 
-   paimon::CommitContextBuilder builder(table_path, "commit-user");
+   paimon::CommitContextBuilder builder(table->GetRootPath(), "commit-user");
    builder.WithCatalog(shared_catalog, paimon::Identifier("db", "tbl"));
    // CatalogUuid() stays null when the server supplies no id.
    if (std::optional<std::string> table_uuid = table->CatalogUuid()) {
@@ -147,13 +149,14 @@ without an atomic snapshot-file rename:
                           paimon::FileStoreCommit::Create(std::move(context)));
    PAIMON_RETURN_NOT_OK(commit->Commit(commit_messages));
 
-Configure native writers with the same catalog and identifier. They load the
-current schema and latest snapshot from the catalog, including committed
-offsets when a real-time writer is created:
+Configure native writers with the same catalog, identifier, and registered root
+path (``table->GetRootPath()``) as the committer. They load the current schema
+from the catalog and, for catalog-managed tables, recover the latest snapshot
+(including committed offsets for real-time writers) from the catalog:
 
 .. code-block:: cpp
 
-   paimon::WriteContextBuilder write_builder(table_path, "commit-user");
+   paimon::WriteContextBuilder write_builder(table->GetRootPath(), "commit-user");
    write_builder.WithCatalog(shared_catalog, paimon::Identifier("db", "tbl"));
    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::WriteContext> write_context,
                           write_builder.Finish());
@@ -188,10 +191,12 @@ For real-time writes, also set ``WithStreamingMode(true)`` and
 ``WithRealtimeContext(...)`` with ``realtime.enabled=true``. After
 ``CommitWithProgress`` succeeds, pass its returned snapshot id to
 ``writer->RefreshCommittedSnapshot`` to release committed in-memory data.
-The refresh reads the current snapshot from the catalog. If another commit has
-already advanced the latest snapshot, the requested snapshot must be published
-under the table path. Recreating the writer restores offsets from the catalog's
-current snapshot.
+For catalog-managed tables, the refresh reads the current snapshot from the
+catalog, and recreating the writer restores offsets from the catalog's current
+snapshot; if another commit has already advanced the latest snapshot, the
+requested snapshot must be published under the table path. For REST external
+tables and non-version-managed catalogs, both refresh and offset recovery read
+snapshots from the table directory.
 
 Both builders use the file system of the table being written or committed for
 manifests and data, so a catalog that issues temporary credentials per table
@@ -199,6 +204,35 @@ serves them through ``Catalog::GetTableFileSystem``. ``WithFileSystem`` override
 it; writers also allow ``WithFileSystemSchemeToIdentifierMap`` to override
 file-system selection. For format tables, use ``WriteContextBuilder(FormatTable)``
 instead.
+
+For a REST-registered external Paimon table (``isExternal: true``), the catalog
+still provides the table's schema, location and identity, while snapshots are
+read from and published directly to the table directory (recording the table
+directory's latest schema ID without REST snapshot, commit or commit-lock
+requests) and data access uses the catalog's configured file system instead of
+per-table data tokens. Writers and committers check the root path and table UUID
+(explicit ``WithTableId`` if provided, or the loaded ``Table::CatalogUuid()``)
+against the catalog's current registration at creation time rather than
+enforcing them server-side during atomic file-system publication, and reject an
+already loaded external ``Table`` if the catalog entry has been re-registered as
+a catalog-managed table. They also
+require data file schema IDs to exist in the table directory before writing or
+committing, including when a writer or committer is created from an already
+loaded external ``Table`` without passing ``WithCatalog`` again. Direct
+object-store commits remain unsupported by default for external Paimon tables.
+For non-main branches with ``WithCatalog``, catalog-managed tables require the
+branch metadata to exist in REST, whereas for an external Paimon table whose
+branch exists only in the table directory, writers, committers, scans and reads
+fall back to the main table's REST registration for path, UUID and file system
+while loading the schema and snapshots from the branch directory (using the
+context's ``WithFileSystem`` when supplied).
+
+This file-system snapshot and branch fallback applies to table read, scan, write
+and commit operations. Direct REST ``Catalog`` metadata APIs — including
+``RestCatalog::GetLatestSnapshot``, ``ListSnapshots``, and direct ``GetTable``
+or ``LoadTableSchema`` calls on a filesystem-only branch — continue to query the
+REST service directly without falling back to the table directory, matching the
+Java ``RESTCatalog`` boundary.
 
 A file system passed to ``WithFileSystem`` is used exactly as it is: neither the
 built-in file systems nor the table's own credentials are involved, so a custom
@@ -223,9 +257,10 @@ can tell a commit that raced another. A commit which lost such a race is
 rebased on the new latest snapshot and retried, bounded by ``commit.max-retries``
 and ``commit.timeout`` as a file-system commit is.
 
-A REST catalog can also give a writer a commit lease, so concurrent writers take
-turns instead of racing. The table property ``rest.commit.lock-enabled = true``
-turns on lease enforcement on the server, and a writer that sets
+For tables whose snapshots are managed by the REST catalog, the server can also
+give a writer a commit lease, so concurrent writers take turns instead of
+racing. The table property ``rest.commit.lock-enabled = true`` turns on lease
+enforcement on the server, and a writer that sets
 ``rest.commit.acquire-lock = true``, usually as a commit context option, acquires
 a lease for each publication attempt. Both default to ``false``; enabling the
 table property alone does not make writers acquire, and asking to acquire without
@@ -243,7 +278,7 @@ keep it across recovery.
    if (!table_uuid) {
        return paimon::Status::Invalid("a commit lease needs the table UUID");
    }
-   paimon::CommitContextBuilder builder(table_path, "writer-1");
+   paimon::CommitContextBuilder builder(table->GetRootPath(), "writer-1");
    builder.WithCatalog(shared_catalog, paimon::Identifier("db", "tbl"))
        .WithTableId(table_uuid.value())
        .AddOption(paimon::Options::REST_COMMIT_ACQUIRE_LOCK, "true");
@@ -282,9 +317,11 @@ Its metadata files are retained. Use ``FilterAndCommit`` for batch recovery;
 after a real-time error, recreate the writer and context and recover from durable
 offsets as described by ``CommitWithProgress``.
 
-The main branch's current schema and latest snapshot need no files under the table
-path. A branch needs its schema published under its own directory, while its
-latest snapshot can be held by the catalog alone, as described below.
+For catalog-managed tables, the main branch's current schema and latest snapshot
+need no files under the table path; a branch needs its schema published under
+its own directory, while its latest snapshot can be held by the catalog alone,
+as described below. For REST external tables, snapshots and every schema
+referenced by newly written data files must live in the table directory.
 A catalog response of ``{"snapshot": null}`` means the table has no snapshot.
 Only a catalog reporting that snapshot loading is unsupported falls back to
 file-system lookup; other catalog errors propagate to the caller.
@@ -292,9 +329,11 @@ file-system lookup; other catalog errors propagate to the caller.
 Read ``Table::CatalogUuid()`` before preparing changes and pass it to
 ``WithTableId`` so the server can reject commits to a dropped and recreated table.
 ``Table::Uuid()`` can fall back to the table name and must not supply this id.
-An unset table id is sent as null and subject to server validation. Each commit
-attempt to the main branch reloads the catalog's current schema id for the new
-snapshot; on a branch it reloads the id published under the branch.
+For catalog-managed tables, an unset table id is sent as null and subject to
+server validation, and each commit attempt to the main branch reloads the
+catalog's current schema id for the new snapshot (while on a branch it reloads
+the id published under the branch). For REST external tables, commits record the
+latest schema id published under the target branch's directory.
 
 .. note::
 
@@ -345,7 +384,10 @@ and ``TableRead::Create`` select one schema for both the fields and the
 ``query-auth.enabled`` setting, in this order.
 
 1. On the main branch, use the schema supplied through ``SetTableSchema``.
-2. If a catalog is configured, load the branch schema from that catalog.
+2. If a catalog is configured, load the branch schema from that catalog; for a
+   REST external table whose non-main branch is not registered in REST, fall
+   back to the latest schema under the branch's table path (using the context's
+   file system when supplied).
 3. Otherwise, load the latest schema under the branch's table path.
 
 If the filesystem schema enables query auth before the catalog schema does,
@@ -667,10 +709,12 @@ read also uses the fields of the schema published under the branch, but through
 ``query-auth.enabled`` (see `Reading through the catalog`_).
 
 The new snapshot records the schema id published under the branch, which is the
-id a read of the branch resolves under ``branch/branch-<name>``; only on the main
-branch is the recorded id the one the catalog reports, as its current schema may
-live nowhere else. Data files record the schema they were written with, as they
-do on the main branch.
+id a read of the branch resolves under ``branch/branch-<name>``; only for
+catalog-managed tables (and non-version-managed catalogs) on the main branch is
+the recorded id the one the catalog reports, as its current schema may live
+nowhere else. REST external tables record the latest schema id published under
+the table directory on both the main branch and named branches. Data files
+record the schema they were written with, as they do on the main branch.
 
 Addressing a branch without a catalog client
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

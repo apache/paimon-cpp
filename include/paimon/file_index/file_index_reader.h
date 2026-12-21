@@ -60,6 +60,15 @@ class PAIMON_EXPORT FileIndexReader : public IndexReaderCapabilities,
     virtual Result<std::shared_ptr<FileIndexResult>> Evaluate(
         const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32* candidates);
 
+    /// Evaluate a leaf predicate completely within [start, end).
+    /// Return Status::NotImplemented if this reader cannot evaluate the predicate in windows.
+    /// Returned rows must also belong to candidates when non-null. Positions are file-local.
+    /// next_start is a safe position in [end, row_count) at which to resume. It need not match,
+    /// but [end, next_start) must contain no matches, regardless of the current candidates.
+    virtual Result<FileIndexWindowResult> EvaluateWindow(
+        const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap32* candidates,
+        int32_t start, int32_t end, bool needs_scores);
+
     Result<std::shared_ptr<FileIndexResult>> VisitIsNotNull() override;
 
     Result<std::shared_ptr<FileIndexResult>> VisitIsNull() override;

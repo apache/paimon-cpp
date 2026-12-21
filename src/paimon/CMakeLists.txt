@@ -293,9 +293,12 @@ set(PAIMON_CORE_SRCS
     core/global_index/global_index_evaluator_impl.cpp
     core/global_index/global_index_live_row_filter.cpp
     core/global_index/global_index_scan.cpp
+    core/global_index/centroid_index_scan.cpp
+    core/global_index/centroid_router.cpp
     core/global_index/global_index_scan_impl.cpp
     core/global_index/global_index_write_task.cpp
     core/global_index/live_row_global_index_reader.cpp
+    core/index/data_evolution_index_source_meta.cpp
     core/index/index_file_handler.cpp
     core/index/global_index_meta.cpp
     core/index/index_file_meta_serializer.cpp
@@ -942,6 +945,7 @@ if(PAIMON_BUILD_TESTS)
                     core/io/single_file_writer_test.cpp
                     core/io/rolling_blob_file_writer_test.cpp
                     core/io/rolling_vector_file_writer_test.cpp
+                    core/global_index/centroid_router_test.cpp
                     core/global_index/global_index_file_manager_test.cpp
                     core/global_index/data_evolution_global_index_coverage_test.cpp
                     core/global_index/global_index_evaluator_impl_test.cpp
@@ -1048,6 +1052,7 @@ if(PAIMON_BUILD_TESTS)
                     core/operation/key_value_file_store_write_test.cpp
                     core/realtime/precise_realtime_index_read_test.cpp
                     core/operation/precise_file_index_read_test.cpp
+                    core/operation/precise_index_evaluator_test.cpp
                     core/operation/internal_read_context_test.cpp
                     core/operation/abstract_split_read_test.cpp
                     core/operation/append_only_file_store_write_test.cpp
@@ -1180,6 +1185,7 @@ if(PAIMON_BUILD_TESTS)
                         rest/rest_http_client_test.cpp
                         rest/mock_rest_server.cpp
                         rest/resource_paths_test.cpp
+                        rest/rest_auth_test.cpp
                         rest/dlf_auth_test.cpp
                         rest/rest_catalog_test.cpp
                         rest/rest_commit_lock_test.cpp

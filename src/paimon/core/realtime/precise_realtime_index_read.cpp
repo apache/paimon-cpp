@@ -30,6 +30,7 @@
 #include "arrow/c/helpers.h"
 #include "fmt/format.h"
 #include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/common/reader/complete_row_kind_batch_reader.h"
 #include "paimon/common/reader/concat_batch_reader.h"
 #include "paimon/common/reader/index_score_batch_utils.h"
@@ -147,15 +148,16 @@ class RealtimeSourceRead {
     }
 
     Status PrepareSearch() {
-        if (context_->GetVectorSearch()) {
-            PAIMON_ASSIGN_OR_RAISE([[maybe_unused]] std::shared_ptr<RealtimeIndexReader> reader,
-                                   GetSearchReader(context_->GetVectorSearch()->field_name,
+        if (const auto& vector = context_->GetVectorSearch()) {
+            root_search_field_name_ = vector->field_name;
+            PAIMON_ASSIGN_OR_RAISE(root_search_reader_,
+                                   GetSearchReader(vector->field_name,
                                                    RealtimeIndexReader::SearchType::VECTOR_SEARCH));
-        }
-        if (context_->GetFullTextSearch()) {
+        } else if (const auto& text = context_->GetFullTextSearch()) {
+            root_search_field_name_ = text->field_name;
             PAIMON_ASSIGN_OR_RAISE(
-                [[maybe_unused]] std::shared_ptr<RealtimeIndexReader> reader,
-                GetSearchReader(context_->GetFullTextSearch()->field_name,
+                root_search_reader_,
+                GetSearchReader(text->field_name,
                                 RealtimeIndexReader::SearchType::FULL_TEXT_SEARCH));
         }
         return Status::OK();
@@ -164,32 +166,32 @@ class RealtimeSourceRead {
     Result<std::unique_ptr<BatchReader>> CreateReader() {
         PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 candidates, source_->CreateCandidates());
         Evaluator evaluator(
+            [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap64& rows,
+                   std::optional<uint64_t> start,
+                   std::optional<uint64_t> end) { return QueryIndex(leaf, rows, start, end); },
             [this](const std::shared_ptr<LeafPredicate>& leaf, const RoaringBitmap64& rows) {
-                return EvaluateLeaf(leaf, rows);
+                return ScanScalar(leaf, rows);
             },
             [this](const std::shared_ptr<LeafPredicate>& leaf) {
                 return EstimateSelectivity(leaf);
             });
         PAIMON_ASSIGN_OR_RAISE(Evaluation evaluated,
                                evaluator.Evaluate(context_->GetPredicate(), candidates));
-        if (evaluated.rows.IsEmpty()) {
-            return std::unique_ptr<BatchReader>();
+        if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<ScoredRealtimeIndexResult> scored,
+                IndexReaderUtils::Search(root_search_reader_, context_->GetVectorSearch(),
+                                         context_->GetFullTextSearch(), evaluated.rows));
+            PAIMON_RETURN_NOT_OK(IndexResultUtils::ApplySearchResult(
+                *root_search_field_name_, std::move(scored), &evaluated.rows, &evaluated.scores));
         }
-        PAIMON_RETURN_NOT_OK(ApplyRootSearch(&evaluated));
         if (evaluated.rows.IsEmpty()) {
             return std::unique_ptr<BatchReader>();
         }
 
-        std::optional<std::string> root_search_field_name;
-        if (context_->GetVectorSearch()) {
-            root_search_field_name = context_->GetVectorSearch()->field_name;
-        } else if (context_->GetFullTextSearch()) {
-            root_search_field_name = context_->GetFullTextSearch()->field_name;
-        }
         auto output_schema = context_->GetReadSchemaPlan()->GetOutputSchema();
-        if (root_search_field_name) {
-            std::string score_name =
-                SpecialFields::IndexScoreFieldName(root_search_field_name.value());
+        if (root_search_field_name_) {
+            std::string score_name = SpecialFields::IndexScoreFieldName(*root_search_field_name_);
             if (output_schema->GetAllFieldIndices(score_name).empty()) {
                 PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
                     output_schema,
@@ -200,8 +202,9 @@ class RealtimeSourceRead {
         using AlignedScores = std::map<std::string, std::vector<float>>;
         PAIMON_ASSIGN_OR_RAISE(
             AlignedScores aligned_scores,
-            Evaluator::CreateOutputScores(evaluated, context_->GetIndexScoreBindings(),
-                                          output_schema, root_search_field_name));
+            IndexResultUtils::CreateOutputScores(evaluated.rows, evaluated.scores,
+                                                 context_->GetIndexScoreBindings(), output_schema,
+                                                 root_search_field_name_));
         OutputScores scores;
         for (const auto& [field, aligned] : aligned_scores) {
             auto& output = scores[field];
@@ -259,19 +262,47 @@ class RealtimeSourceRead {
     }
 
     Result<std::optional<double>> EstimateSelectivity(const std::shared_ptr<LeafPredicate>& leaf) {
-        return IndexReaderUtils::EstimateSelectivity<RealtimeIndexReader>(leaf, this);
+        if (leaf->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<RealtimeIndexReader> reader,
+                GetSearchReader(leaf->FieldName(),
+                                RealtimeIndexReader::SearchType::FULL_TEXT_MATCH));
+            return reader->EstimateSelectivity(leaf);
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<RealtimeIndexReader>> readers,
+                               GetReaders(leaf->FieldName()));
+        return IndexReaderUtils::EstimateSelectivity(leaf, readers);
     }
 
-    Result<Evaluation> EvaluateLeaf(const std::shared_ptr<LeafPredicate>& leaf,
-                                    const RoaringBitmap64& candidates) {
-        bool needs_scores = context_->NeedsScores(
-            {InternalReadContext::IndexScoreSource::Type::FULL_TEXT_MATCH, leaf->FieldName()});
-        return Evaluator::EvaluateLeaf<RealtimeIndexReader>(
-            leaf, leaf, candidates, needs_scores,
-            [this](const std::shared_ptr<LeafPredicate>& predicate, const RoaringBitmap64& rows) {
-                return ScanScalar(predicate, rows);
-            },
-            this);
+    Result<RealtimeIndexWindowResult> QueryIndex(const std::shared_ptr<LeafPredicate>& leaf,
+                                                 const RoaringBitmap64& candidates,
+                                                 std::optional<uint64_t> start,
+                                                 std::optional<uint64_t> end) {
+        if (start || end) {
+            return Status::NotImplemented("Real-time precise reads do not query windows");
+        }
+        std::shared_ptr<RealtimeIndexResult> result;
+        if (leaf->GetFunction().GetType() == Function::Type::FULL_TEXT_MATCH) {
+            auto full_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(leaf);
+            if (!full_text) {
+                return Status::Invalid("FullTextMatch requires a full-text match predicate");
+            }
+            bool needs_scores = context_->NeedsScores(
+                {InternalReadContext::IndexScoreSource::Type::FULL_TEXT_MATCH, leaf->FieldName()});
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<RealtimeIndexReader> reader,
+                GetSearchReader(leaf->FieldName(),
+                                RealtimeIndexReader::SearchType::FULL_TEXT_MATCH));
+            PAIMON_ASSIGN_OR_RAISE(
+                result, IndexReaderUtils::VisitFullTextMatch(reader, full_text->GetFullTextMatch(),
+                                                             candidates, needs_scores));
+        } else {
+            PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<RealtimeIndexReader>> readers,
+                                   GetReaders(leaf->FieldName()));
+            PAIMON_ASSIGN_OR_RAISE(result, IndexReaderUtils::EvaluateScalar<RoaringBitmap64>(
+                                               readers, leaf, &candidates));
+        }
+        return RealtimeIndexWindowResult{std::move(result), std::nullopt};
     }
 
     Result<RoaringBitmap64> ScanScalar(const std::shared_ptr<LeafPredicate>& leaf,
@@ -291,19 +322,6 @@ class RealtimeSourceRead {
             std::unique_ptr<PredicateBatchReader> filtered,
             PredicateBatchReader::Create(std::move(reader), leaf, context_->GetArrowMemoryPool()));
         return CollectOffsets(std::move(filtered));
-    }
-
-    Status ApplyRootSearch(Evaluation* evaluated) {
-        const auto& vector = context_->GetVectorSearch();
-        const auto& text = context_->GetFullTextSearch();
-        std::optional<std::string> field;
-        if (vector) {
-            field = vector->field_name;
-        } else if (text) {
-            field = text->field_name;
-        }
-        return Evaluator::ApplyRootSearch<RealtimeIndexReader>(vector, text, field, this,
-                                                               evaluated);
     }
 
     Result<std::unique_ptr<BatchReader>> ReadLogical(
@@ -409,6 +427,8 @@ class RealtimeSourceRead {
     std::shared_ptr<RealtimeIndexReadSource> source_;
     const RealtimeSchemaLayout& layout_;
     std::map<std::string, std::vector<std::shared_ptr<RealtimeIndexReader>>> readers_;
+    std::shared_ptr<RealtimeIndexReader> root_search_reader_;
+    std::optional<std::string> root_search_field_name_;
 };
 
 }  // namespace

@@ -50,6 +50,7 @@
 #include "paimon/common/factories/io_hook.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/append/append_only_writer.h"
 #include "paimon/core/append/append_write_buffer.h"
 #include "paimon/core/disk/io_manager.h"
@@ -919,7 +920,7 @@ std::vector<std::string> ListBucketFiles(const std::string& table_path) {
     std::vector<std::string> files;
     for (const BasicFileStatus& entry : entries) {
         std::string dir_name = PathUtil::GetName(entry.GetPath());
-        if (!entry.IsDir() || dir_name.rfind("bucket-", 0) != 0) {
+        if (!entry.IsDir() || !StringUtils::StartsWith(dir_name, "bucket-")) {
             continue;
         }
         std::vector<BasicFileStatus> bucket_files;

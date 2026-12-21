@@ -50,6 +50,8 @@
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/scope_guard.h"
+#include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
+#include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/format/column_stats.h"
@@ -277,10 +279,17 @@ class VortexFileFormatTest : public ::testing::Test {
         return path;
     }
 
-    Result<std::unique_ptr<FileBatchReader>> CreateReader(const std::string& path,
-                                                          int32_t batch_size = 2) const {
+    Result<std::unique_ptr<FileBatchReader>> CreateReader(
+        const std::string& path, int32_t batch_size = 2,
+        std::optional<uint32_t> workers = std::nullopt) const {
+        std::shared_ptr<FileFormat> format = format_;
+        if (workers.has_value()) {
+            PAIMON_ASSIGN_OR_RAISE(
+                format, FileFormatFactory::Get("vortex",
+                                               {{kVortexWorkerThreads, std::to_string(*workers)}}));
+        }
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
-                               format_->CreateReaderBuilder(batch_size));
+                               format->CreateReaderBuilder(batch_size));
         builder->WithMemoryPool(pool_);
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, file_system_->Open(path));
         return builder->Build(input);
@@ -659,6 +668,26 @@ TEST_F(VortexFileFormatTest, WriteThenRead) {
     AssertReadWithBatchSizes(path, schema, expected, {1, 2, 3, 5, 8});
 }
 
+TEST_F(VortexFileFormatTest, WritersAndReadersShareRuntimeWorkersInSameProcess) {
+    const auto schema = ReaderTestSchema();
+    const std::shared_ptr<arrow::Array> data =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
+                                                  R"([[1,"one"],[2,null],[3,"three"]])")
+            .ValueOrDie();
+    uint32_t expected_workers = 8;
+    ASSERT_OK_AND_ASSIGN(format_,
+                         FileFormatFactory::Get(
+                             "vortex", {{kVortexWorkerThreads, std::to_string(expected_workers)}}));
+    const std::string path =
+        PathUtil::JoinPath(directory_->Str(), std::to_string(expected_workers));
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    ASSERT_EQ(expected_workers, vx_runtime_worker_count());
+
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", {{kVortexWorkerThreads, "0"}}));
+    AssertReadWithBatchSizes(path, schema, data, {2});
+    ASSERT_EQ(expected_workers, vx_runtime_worker_count());
+}
+
 TEST_F(VortexFileFormatTest, WriteEditionOption) {
     const arrow::FieldVector fields = {arrow::field("id", arrow::int32(), false)};
     const std::shared_ptr<arrow::Schema> schema = arrow::schema(fields);
@@ -685,6 +714,209 @@ TEST_F(VortexFileFormatTest, WriteEditionOption) {
     ASSERT_NOK_WITH_MSG(WriteFile(PathUtil::JoinPath(directory_->Str(), "invalid.vortex"), schema,
                                   expected, /*batch_size=*/2),
                         "Unknown Vortex edition: core1999.01.0");
+}
+
+TEST_F(VortexFileFormatTest, WriteColumnOptions) {
+    const auto fields = arrow::FieldVector{arrow::field("id", arrow::int32()),
+                                           arrow::field("message.body", arrow::list(arrow::utf8())),
+                                           arrow::field("extra", arrow::utf8())};
+    const auto schema = arrow::schema(fields);
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(
+                          arrow::struct_(fields), R"([[1,["one"],"a"],[2,null,"b"],[3,[],null]])")
+                          .ValueOrDie();
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {Options::FILE_COMPRESSION_ZSTD_LEVEL, "3"},
+        {"vortex.write.column.message.body.compression", "ZSTD"},
+        {"vortex.write.column.message.body.file-statistics-enabled", "false"},
+        {"vortex.write.column.message.body.zone-statistics-enabled", "false"},
+        {"vortex.write.column.message.body.row-block-size", "1"},
+        {"vortex.write.column.message.body.data-block-target-bytes", "64 kb"},
+        {"vortex.write.column.extra.compression", "none"},
+        {"vortex.write.column.extra.row-block-size", "2"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "columns.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    AssertReadWithBatchSizes(path, schema, data, {1, 2});
+
+    // A partial write receives the same table options even when it only writes id.
+    const auto id_schema = arrow::schema({fields.front()});
+    const auto ids = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(id_schema->fields()),
+                                                               R"([[1],[2],[3]])")
+                         .ValueOrDie();
+    const std::string id_path = PathUtil::JoinPath(directory_->Str(), "id.vortex");
+    ASSERT_OK(WriteFile(id_path, id_schema, ids, /*batch_size=*/2));
+    AssertReadWithBatchSizes(id_path, id_schema, ids, {1, 2});
+}
+
+TEST_F(VortexFileFormatTest, NestedColumnOptionsRoundTripWithProjectionAndSelection) {
+    const auto item =
+        arrow::struct_({arrow::field("id", arrow::int32()), arrow::field("text", arrow::utf8())});
+    const auto tags = arrow::field("tags", arrow::list(arrow::list(arrow::utf8())));
+    const auto schema = arrow::schema(
+        {arrow::field("message", item), arrow::field("messages", arrow::list(item)), tags});
+    const auto data =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()), R"([
+        [{"id":1,"text":"a long message beyond the inline limit"},
+         [{"id":10,"text":"first"},null,{"id":11,"text":null}], [["a",null],[],null]],
+        [null, [], []],
+        [{"id":2,"text":"skipped"}, [{"id":20,"text":"skipped"}], [["skipped"]]],
+        [{"id":3,"text":null}, null, null],
+        [{"id":null,"text":"last"}, [{"id":null,"text":"another long message"}], [["","end"]]]
+    ])")
+            .ValueOrDie();
+
+    // Project the second child both directly and inside a list of structs.
+    const auto text = arrow::struct_({arrow::field("text", arrow::utf8())});
+    const auto projected = arrow::schema(
+        {arrow::field("message", text), arrow::field("messages", arrow::list(text)), tags});
+    const auto expected =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(projected->fields()), R"([
+        [{"text":"a long message beyond the inline limit"},
+         [{"text":"first"},null,{"text":null}], [["a",null],[],null]],
+        [null, [], []],
+        [{"text":"skipped"}, [{"text":"skipped"}], [["skipped"]]],
+        [{"text":null}, null, null],
+        [{"text":"last"}, [{"text":"another long message"}], [["","end"]]]
+    ])")
+            .ValueOrDie();
+
+    const std::vector<int32_t> selected_rows = {0, 1, 3, 4};
+    const auto selection = RoaringBitmap32::From(selected_rows);
+    for (const std::string codec : {"zstd", "none"}) {
+        SCOPED_TRACE(codec);
+        std::map<std::string, std::string> options = {
+            {kVortexWriteEdition, "core2026.08.3"},
+            {"vortex.write.column.message.row-block-size", "1"},
+            {"vortex.write.column.messages.row-block-size", "2"},
+            {"vortex.write.column.tags.row-block-size", "3"},
+            {"vortex.write.column.message.data-block-target-bytes", "64"},
+            {"vortex.write.column.messages.data-block-target-bytes", "128"},
+            {"vortex.write.column.tags.data-block-target-bytes", "256"}};
+        for (const auto& name : schema->field_names()) {
+            const std::string prefix = kVortexColumnPrefix + name + ".";
+            options[prefix + kVortexColumnCompression] = codec;
+            options[prefix + kVortexColumnZoneStatisticsEnabled] = "false";
+        }
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+        const auto path = PathUtil::JoinPath(directory_->Str(), codec + ".vortex");
+        ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+        AssertReadWithBatchSizes(path, schema, data, {1, 3});
+        AssertReadWithBatchSizes(path, projected, expected, {2});
+
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreateReader(path, /*batch_size=*/1));
+        ASSERT_OK(ConfigureReader(reader.get(), projected, /*predicate=*/nullptr, selection));
+        for (int32_t row : selected_rows) {
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> batch, ReadNextBatch(reader.get()));
+            ASSERT_NE(batch, nullptr);
+            ASSERT_TRUE(batch->ValidateFull().ok());
+            ASSERT_TRUE(batch->Equals(expected->Slice(row, 1))) << "row " << row;
+            ASSERT_OK_AND_ASSIGN(uint64_t row_id, reader->GetPreviousBatchFileRowId(0));
+            ASSERT_EQ(row_id, static_cast<uint64_t>(row));
+        }
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> eof, ReadNextBatch(reader.get()));
+        ASSERT_EQ(eof, nullptr);
+    }
+}
+
+TEST_F(VortexFileFormatTest, RowFilteringIsIndependentOfZonePruning) {
+    const auto schema = arrow::schema({arrow::field("zoned", arrow::int32(), false),
+                                       arrow::field("plain", arrow::int32(), false)});
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(
+                          arrow::struct_(schema->fields()),
+                          R"([[0,0],[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[7,7]])")
+                          .ValueOrDie();
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {"vortex.write.column.zoned.row-block-size", "4"},
+        {"vortex.write.column.plain.row-block-size", "4"},
+        {"vortex.write.column.plain.zone-statistics-enabled", "false"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "row-filter.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/4));
+
+    // Only row 4 matches. Zone statistics can rule out the first four rows.
+    const auto selection = RoaringBitmap32::From({0, 3, 4, 6});
+    auto check = [&](const std::string& setting, const std::string& name,
+                     const std::vector<uint64_t>& candidates) {
+        SCOPED_TRACE(name + " row-filter-enabled=" + setting);
+        std::map<std::string, std::string> read_options;
+        if (!setting.empty()) {
+            read_options[kVortexReadRowFilterEnabled] = setting;
+        }
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", read_options));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreateReader(path, /*batch_size=*/1));
+        const auto predicate = PredicateBuilder::Equal(schema->GetFieldIndex(name), name,
+                                                       FieldType::INT, Literal(int32_t{4}));
+        ASSERT_OK(ConfigureReader(reader.get(), schema, predicate, selection));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, candidates, {4});
+    };
+    check("", "zoned", {4});
+    check("false", "zoned", {4, 6});
+    check("false", "plain", {0, 3, 4, 6});
+    check("true", "plain", {4});
+
+    ASSERT_OK_AND_ASSIGN(
+        format_, FileFormatFactory::Get("vortex", {{kVortexReadRowFilterEnabled, "invalid"}}));
+    ASSERT_NOK_WITH_MSG(CreateReader(path), kVortexReadRowFilterEnabled);
+}
+
+TEST_F(VortexFileFormatTest, FileStatisticsControlFilePruningPerColumn) {
+    const auto schema = arrow::schema({arrow::field("with_stats", arrow::int32(), false),
+                                       arrow::field("without_stats", arrow::int32(), false)});
+    const auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
+                                                                R"([[0,0],[1,1],[2,2],[3,3]])")
+                          .ValueOrDie();
+    // Disable zone pruning and row filtering so only the footer can rule out the file.
+    const std::map<std::string, std::string> options = {
+        {kVortexReadRowFilterEnabled, "false"},
+        {"vortex.write.column.with_stats.zone-statistics-enabled", "false"},
+        {"vortex.write.column.with_stats.file-statistics-enabled", "true"},
+        {"vortex.write.column.without_stats.zone-statistics-enabled", "false"},
+        {"vortex.write.column.without_stats.file-statistics-enabled", "false"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+    const std::string path = PathUtil::JoinPath(directory_->Str(), "file-stats.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
+    auto check = [&](const std::string& name, const std::vector<uint64_t>& candidates) {
+        SCOPED_TRACE(name);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+        const auto predicate = PredicateBuilder::Equal(schema->GetFieldIndex(name), name,
+                                                       FieldType::INT, Literal(int32_t{4}));
+        ASSERT_OK(ConfigureReader(reader.get(), schema, predicate));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, candidates, {});
+    };
+    check("with_stats", {});
+    check("without_stats", {0, 1, 2, 3});
+}
+
+TEST_F(VortexFileFormatTest, RejectInvalidWriteColumnOptions) {
+    const auto schema = arrow::schema(
+        {arrow::field("id", arrow::int32()), arrow::field("message.body", arrow::utf8())});
+    const std::vector<std::pair<std::string, std::string>> invalid = {
+        {"id.compression", "lz4"},
+        {".compression", "zstd"},
+        {"id.compression", "compact"},
+        {"id.compression", ""},
+        {"id.compression", "uncompress"},
+        {"message.body.compression", "uncompressed"},
+        {"id.zone-statistics-enabled", "invalid"},
+        {"id.file-statistics-enabled", "invalid"},
+        {"id.row-block-size", "0"},
+        {"id.row-block-size", "4294967296"},
+        {"id.data-block-target-bytes", "-1"},
+        {"id.data-block-target-bytes", "2x"}};
+    for (const auto& [suffix, value] : invalid) {
+        const std::string key = kVortexColumnPrefix + suffix;
+        SCOPED_TRACE(key + "=" + value);
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", {{key, value}}));
+        ::ArrowSchema ffi_schema{};
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &ffi_schema).ok());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriterBuilder> builder,
+                             format_->CreateWriterBuilder(&ffi_schema, 2));
+        ASSERT_NOK_WITH_MSG(builder->Build(nullptr, "zstd"), key);
+    }
 }
 
 TEST_F(VortexFileFormatTest, WriteThenReadSupportedTypes) {
@@ -739,6 +971,33 @@ TEST_F(VortexFileFormatTest, WriteThenReadListOfString) {
 
     ASSERT_OK(WriteFile(path, schema, expected, /*batch_size=*/2));
     AssertReadWithBatchSizes(path, schema, expected, {1, 2, 3, 5});
+}
+
+TEST_F(VortexFileFormatTest, ZstdListOfFloatRoundTrip) {
+    const std::map<std::string, std::string> options = {
+        {kVortexWriteEdition, "core2026.08.3"},
+        {"vortex.write.column.embedding.compression", "zstd"}};
+    ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+
+    auto values = std::make_shared<arrow::FloatBuilder>(arrow_pool_.get());
+    arrow::ListBuilder lists(arrow_pool_.get(), values);
+    // Keep the first 32 vectors contiguous, then check offsets across null and empty lists.
+    for (int32_t row = 0; row < 33; ++row) {
+        if (row == 32) {
+            ASSERT_TRUE(lists.AppendNull().ok());
+            ASSERT_TRUE(lists.Append().ok());
+        }
+        ASSERT_TRUE(lists.Append().ok());
+        for (int32_t i = 0; i < 512; ++i) {
+            ASSERT_TRUE(values->Append(static_cast<float>(row * 512 + i)).ok());
+        }
+    }
+    const auto embeddings = lists.Finish().ValueOrDie();
+    const auto schema = arrow::schema({arrow::field("embedding", embeddings->type())});
+    const auto data = arrow::StructArray::Make({embeddings}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "zstd-list-float.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/35));
+    AssertReadWithBatchSizes(path, schema, data, {32, 35});
 }
 
 // NULL parent lists must export correctly even when a bounded batch has no child ranges.
@@ -1427,85 +1686,9 @@ TEST_F(VortexFileFormatTest, SelectionPushdownReturnsSelectedRowsAndPhysicalRowI
     ASSERT_EQ(got_row_ids, (std::vector<uint64_t>{1, 3, 5, 7}));
 }
 
-TEST(VortexSelectionStateTest, LargeDenseSelectionsPreserveBitmapAndPhysicalRanks) {
-    constexpr int32_t kRows = 100000000;
-    for (const int32_t deleted_row : {-1, 0, kRows / 2, kRows - 1}) {
-        SCOPED_TRACE(deleted_row);
-        RoaringBitmap32 bitmap;
-        bitmap.AddRange(0, kRows);
-        if (deleted_row >= 0) {
-            bitmap.RemoveRange(deleted_row, deleted_row + 1);
-        }
-        const RoaringBitmap32 original = bitmap;
-        ASSERT_OK_AND_ASSIGN(VortexFileBatchReader::SelectionState state,
-                             VortexFileBatchReader::SelectionState::Create(bitmap, kRows));
-        ASSERT_TRUE(bitmap == original);
-        const uint64_t expected_count = kRows - (deleted_row >= 0 ? 1 : 0);
-        ASSERT_EQ(state.SelectedRowCount(), expected_count);
-        ASSERT_EQ(state.IndexCount(), deleted_row >= 0 ? 1 : 0);
-        for (const uint64_t rank : {uint64_t{0}, expected_count / 2, expected_count - 1}) {
-            ASSERT_OK_AND_ASSIGN(uint64_t physical_row, state.GetPhysicalRowId(rank));
-            ASSERT_EQ(physical_row,
-                      rank + (deleted_row >= 0 && rank >= static_cast<uint64_t>(deleted_row)));
-        }
-    }
-}
-
-TEST(VortexSelectionStateTest, DenseSelectionSupportsRowsBeyondSignedBitmapRange) {
-    constexpr int32_t kMaxRow = std::numeric_limits<int32_t>::max();
-    for (const bool selects_max_row : {false, true}) {
-        SCOPED_TRACE(selects_max_row);
-        RoaringBitmap32 bitmap;
-        bitmap.AddRange(0, kMaxRow);
-        if (selects_max_row) {
-            bitmap.RemoveRange(kMaxRow - 1, kMaxRow);
-            bitmap.Add(kMaxRow);
-            ASSERT_NOK_WITH_MSG(
-                VortexFileBatchReader::SelectionState::Create(bitmap, kMaxRow),
-                fmt::format("Vortex selected row {} is out of range {}", kMaxRow, kMaxRow));
-        }
-        const RoaringBitmap32 original = bitmap;
-        const uint64_t total_rows = static_cast<uint64_t>(kMaxRow) + 2;
-        ASSERT_OK_AND_ASSIGN(VortexFileBatchReader::SelectionState state,
-                             VortexFileBatchReader::SelectionState::Create(bitmap, total_rows));
-        ASSERT_TRUE(bitmap == original);
-        ASSERT_EQ(state.SelectedRowCount(), static_cast<uint64_t>(kMaxRow));
-        const auto excluded = static_cast<uint64_t>(selects_max_row ? kMaxRow - 1 : kMaxRow);
-        ASSERT_EQ(state.indices_, (std::vector<uint64_t>{excluded, total_rows - 1}));
-        ASSERT_OK_AND_ASSIGN(uint64_t physical_row, state.GetPhysicalRowId(kMaxRow - 1));
-        ASSERT_EQ(physical_row, static_cast<uint64_t>(selects_max_row ? kMaxRow : kMaxRow - 1));
-        ASSERT_NOK_WITH_MSG(
-            state.GetPhysicalRowId(kMaxRow),
-            fmt::format("emitted row offset {} exceeds selection size {}", kMaxRow, kMaxRow));
-    }
-}
-
-TEST(VortexSelectionStateTest, SelectionBoundsAreValidatedBeforeFastPaths) {
-    constexpr uint64_t kInvalidRow = std::numeric_limits<uint64_t>::max();
-    ASSERT_NOK_WITH_MSG(
-        VortexFileBatchReader::SelectionState::Create(RoaringBitmap32::From({0, 1, 2, 4}), 4),
-        "Vortex selected row 4 is out of range 4");
-    ASSERT_NOK_WITH_MSG(
-        VortexFileBatchReader::SelectionState::Create(RoaringBitmap32::From({-1, 0, 1, 2}), 4),
-        fmt::format("Vortex selected row {} is out of range 4", kInvalidRow));
-    constexpr int32_t kMaxRow = std::numeric_limits<int32_t>::max();
-    const RoaringBitmap32 bitmap = RoaringBitmap32::From({0, kMaxRow});
-    ASSERT_NOK_WITH_MSG(VortexFileBatchReader::SelectionState::Create(bitmap, kMaxRow),
-                        fmt::format("Vortex selected row {} is out of range {}", kMaxRow, kMaxRow));
-    ASSERT_OK_AND_ASSIGN(
-        VortexFileBatchReader::SelectionState state,
-        VortexFileBatchReader::SelectionState::Create(bitmap, static_cast<uint64_t>(kMaxRow) + 1));
-    ASSERT_OK_AND_ASSIGN(uint64_t physical_row, state.GetPhysicalRowId(1));
-    ASSERT_EQ(physical_row, static_cast<uint64_t>(kMaxRow));
-    const uint64_t total_rows = static_cast<uint64_t>(kMaxRow) + 2;
-    ASSERT_NOK_WITH_MSG(
-        VortexFileBatchReader::SelectionState::Create(RoaringBitmap32::From({0, -1}), total_rows),
-        fmt::format("Vortex selected row {} is out of range {}", kInvalidRow, total_rows));
-}
-
 TEST_F(VortexFileFormatTest, DenseSelectionPreservesPhysicalRowIdsAndNullValues) {
-    constexpr int32_t kRows = 4096;
-    constexpr int32_t kDeletedRow = 2048;
+    constexpr int32_t kRows = 70000;
+    constexpr int32_t kDeletedRow = 65536;
     arrow::Int32Builder id_builder;
     arrow::Int32Builder value_builder;
     for (int32_t row = 0; row < kRows; ++row) {
@@ -1560,7 +1743,7 @@ TEST_F(VortexFileFormatTest, DenseSelectionPreservesPhysicalRowIdsAndNullValues)
     ASSERT_NOK_WITH_MSG(reader->GetPreviousBatchFileRowId(0), "last Vortex batch was EOF");
 }
 
-TEST_F(VortexFileFormatTest, DenseSelectionMapsConsecutiveExcludedRowsAndSparseSelections) {
+TEST_F(VortexFileFormatTest, DenseAndSparseSelectionsPreservePhysicalRowIds) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
     const std::vector<std::vector<int32_t>> selections = {
         {1, 2, 3, 4, 5}, {0, 1, 2, 3, 4}, {0, 1, 4, 5}, {2, 3, 4, 5},
@@ -1956,6 +2139,57 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
     ASSERT_EQ(repeated_eof, nullptr);
 }
 
+TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    size_t expected_workers = vx_runtime_worker_count();
+    for (uint32_t workers : {0u, 6u, 2u}) {
+        SCOPED_TRACE(workers);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreateReader(path, /*batch_size=*/2, workers));
+        ASSERT_EQ(workers,
+                  checked_cast<const VortexFileBatchReader*>(reader.get())->prefetch_workers_);
+        ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema()));
+        ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> rows, CollectNativeRowIds(std::move(reader)));
+        expected_workers = std::max<size_t>(expected_workers, workers);
+        ASSERT_EQ(expected_workers, vx_runtime_worker_count());
+        ASSERT_EQ((std::vector<uint64_t>{0, 1, 2, 3, 4, 5}), rows);
+    }
+}
+
+TEST_F(VortexFileFormatTest, WorkerSettingsPreserveBatchesWithDeletionVector) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> zero_workers,
+                         CreateReader(path, /*batch_size=*/2, /*workers=*/0));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> default_workers, CreateReader(path));
+    const auto predicate = PredicateBuilder::GreaterThan(0, "id", FieldType::INT, Literal(0));
+    auto deleted = std::make_shared<BitmapDeletionVector>(RoaringBitmap32::From({3, 4}));
+    for (auto* reader : {&zero_workers, &default_workers}) {
+        ASSERT_OK(ConfigureReader(reader->get(), ReaderTestSchema(), predicate,
+                                  RoaringBitmap32::From({0, 1, 3, 4, 5})));
+        *reader = std::make_unique<ApplyDeletionVectorBatchReader>(std::move(*reader), deleted);
+    }
+    std::vector<uint64_t> surviving;
+    while (true) {
+        ASSERT_OK_AND_ASSIGN(auto expected, zero_workers->NextBatchWithBitmap());
+        ASSERT_OK_AND_ASSIGN(auto actual, default_workers->NextBatchWithBitmap());
+        ASSERT_EQ(BatchReader::IsEofBatch(expected), BatchReader::IsEofBatch(actual));
+        if (BatchReader::IsEofBatch(expected)) {
+            break;
+        }
+        auto import = [](BatchReader::ReadBatch& batch) {
+            return arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
+        };
+        ASSERT_TRUE(import(actual.first)->Equals(import(expected.first)));
+        ASSERT_EQ(actual.second, expected.second);
+        for (auto it = actual.second.Begin(); it != actual.second.End(); ++it) {
+            ASSERT_OK_AND_ASSIGN(uint64_t id, default_workers->GetPreviousBatchFileRowId(*it));
+            ASSERT_EQ(zero_workers->GetPreviousBatchFileRowId(*it).value(), id);
+            surviving.push_back(id);
+        }
+    }
+    ASSERT_EQ((std::vector<uint64_t>{1, 5}), surviving);
+}
+
 TEST_F(VortexFileFormatTest, CombinedSelectionAndFilterPreservePhysicalRowsAfterProjection) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
@@ -2279,88 +2513,62 @@ TEST_F(VortexFileFormatTest, NestedProjectionValidatesEveryRequestedField) {
 TEST_F(VortexFileFormatTest, InvalidResetPreservesFilterSelectionAndPhysicalRows) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
     const auto schema = ReaderTestSchema();
-    const auto& id = schema->field(0);
-    struct ResetCase {
-        std::shared_ptr<arrow::Schema> projection;
-        RoaringBitmap32 selection;
-        const char* error;
-    };
-    const ResetCase cases[] = {
-        {arrow::schema({id, arrow::field("extra", arrow::utf8())}), RoaringBitmap32::From({0}),
-         "Field 'extra' not found or duplicate in src schema"},
-        {schema, RoaringBitmap32::From({1, 6}), "Vortex selected row 6 is out of range 6"},
-    };
     const auto predicate =
         PredicateBuilder::GreaterThan(0, "id", FieldType::INT, Literal(int32_t{0}));
     const RoaringBitmap32 selection = RoaringBitmap32::From({0, 1, 3, 4, 5});
-    for (const ResetCase& test_case : cases) {
-        SCOPED_TRACE(test_case.error);
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
-        ASSERT_OK(ConfigureReader(reader.get(), schema, predicate, selection));
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> first, ReadNextBatch(reader.get()));
-        ASSERT_NE(first, nullptr);
-        ASSERT_EQ(first->length(), 2);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+    ASSERT_OK(ConfigureReader(reader.get(), schema, predicate, selection));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> first, ReadNextBatch(reader.get()));
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(first->length(), 2);
 
-        ASSERT_NOK_WITH_MSG(
-            ConfigureReader(reader.get(), test_case.projection, nullptr, test_case.selection),
-            test_case.error);
-        ASSERT_OK_AND_ASSIGN(uint64_t row, reader->GetPreviousBatchFileRowId(0));
-        ASSERT_EQ(row, uint64_t{1});
-        ASSERT_OK_AND_ASSIGN(row, reader->GetPreviousBatchFileRowId(1));
-        ASSERT_EQ(row, uint64_t{3});
-        ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> remaining,
-                             CollectNativeRowIds(std::move(reader)));
-        ASSERT_EQ(remaining, (std::vector<uint64_t>{4, 5}));
-    }
+    const auto invalid_schema =
+        arrow::schema({schema->field(0), arrow::field("extra", arrow::utf8())});
+    ASSERT_NOK_WITH_MSG(
+        ConfigureReader(reader.get(), invalid_schema, nullptr, RoaringBitmap32::From({0})),
+        "Field 'extra' not found or duplicate in src schema");
+    ASSERT_OK_AND_ASSIGN(uint64_t row, reader->GetPreviousBatchFileRowId(0));
+    ASSERT_EQ(row, uint64_t{1});
+    ASSERT_OK_AND_ASSIGN(row, reader->GetPreviousBatchFileRowId(1));
+    ASSERT_EQ(row, uint64_t{3});
+    ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> remaining, CollectNativeRowIds(std::move(reader)));
+    ASSERT_EQ(remaining, (std::vector<uint64_t>{4, 5}));
 }
 
-TEST_F(VortexFileFormatTest, FilterDoesNotOverwriteAFileColumnNamedRowIdx) {
+TEST_F(VortexFileFormatTest, SelectionAndFilterPreserveFileColumnNamedRowIdx) {
     const auto schema = arrow::schema({arrow::field("id", arrow::int32(), false),
-                                       arrow::field("_row_idx", arrow::int64(), false)});
-    auto data = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
-                                                          R"([[0,100],[1,101],[2,102],[3,103]])")
+                                       arrow::field("_row_idx", arrow::int64(), false),
+                                       arrow::field("_row_idx_0", arrow::int64(), false)});
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(
+                    arrow::struct_(schema->fields()),
+                    R"([[0,100,200],[1,101,201],[2,102,202],[3,103,203]])")
                     .ValueOrDie();
     const std::string path = PathUtil::JoinPath(directory_->Str(), "row-idx-column.vortex");
     ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/2));
-    const auto predicate =
-        PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(static_cast<int32_t>(3)));
-    const auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
-    ASSERT_NE(filter, nullptr);
+    const auto predicate = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(int32_t{3}));
+    const auto selection = RoaringBitmap32::From({1, 3});
     for (const auto& read_schema : {schema, arrow::schema({schema->field(0)})}) {
         SCOPED_TRACE(read_schema->ToString());
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
-        ASSERT_OK(
-            ConfigureReader(reader.get(), read_schema, predicate, RoaringBitmap32::From({1, 3})));
-        std::vector<uint64_t> scanned_rows;
-        std::vector<uint64_t> matched_rows;
-        while (true) {
-            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> array, ReadNextBatch(reader.get()));
-            if (array == nullptr) {
-                break;
-            }
-            ASSERT_TRUE(array->ValidateFull().ok());
-            ASSERT_TRUE(array->type()->Equals(arrow::struct_(read_schema->fields())));
-            const auto& values = checked_cast<const arrow::StructArray&>(*array);
-            const auto& ids = checked_cast<const arrow::Int32Array&>(*values.field(0));
-            ASSERT_OK_AND_ASSIGN(std::vector<char> mask, filter->Test(*array, arrow_pool_.get()));
-            for (int64_t i = 0; i < array->length(); ++i) {
-                ASSERT_OK_AND_ASSIGN(uint64_t physical_row,
-                                     reader->GetPreviousBatchFileRowId(static_cast<uint64_t>(i)));
-                scanned_rows.push_back(physical_row);
-                ASSERT_EQ(ids.Value(i), static_cast<int32_t>(physical_row));
-                if (read_schema->num_fields() == 2) {
-                    const auto& original_column =
-                        checked_cast<const arrow::Int64Array&>(*values.field(1));
-                    ASSERT_EQ(original_column.Value(i), 100 + static_cast<int64_t>(physical_row));
-                }
-                if (mask[i] != 0) {
-                    matched_rows.push_back(physical_row);
-                }
-            }
+        ASSERT_OK(ConfigureReader(reader.get(), read_schema, nullptr, selection));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> batch, ReadNextBatch(reader.get()));
+        ASSERT_NE(batch, nullptr);
+        ASSERT_OK_AND_ASSIGN(uint64_t row, reader->GetPreviousBatchFileRowId(0));
+        ASSERT_EQ(row, uint64_t{1});
+
+        ASSERT_OK(ConfigureReader(reader.get(), read_schema, predicate, selection));
+        ASSERT_OK_AND_ASSIGN(batch, ReadNextBatch(reader.get()));
+        ASSERT_NE(batch, nullptr);
+        ASSERT_TRUE(batch->ValidateFull().ok());
+        ASSERT_EQ(batch->length(), 1);
+        ASSERT_TRUE(batch->type()->Equals(arrow::struct_(read_schema->fields())));
+        ASSERT_OK_AND_ASSIGN(row, reader->GetPreviousBatchFileRowId(0));
+        ASSERT_EQ(row, uint64_t{3});
+        if (read_schema == schema) {
+            ASSERT_TRUE(batch->Equals(data->Slice(3, 1)));
         }
-        // The stored _row_idx prevents native filtering even when it is not projected.
-        ASSERT_EQ(scanned_rows, (std::vector<uint64_t>{1, 3}));
-        ASSERT_EQ(matched_rows, (std::vector<uint64_t>{3}));
+        ASSERT_OK_AND_ASSIGN(batch, ReadNextBatch(reader.get()));
+        ASSERT_EQ(batch, nullptr);
     }
 }
 

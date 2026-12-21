@@ -525,6 +525,16 @@ struct PAIMON_EXPORT Options {
     /// When unset, payloads are packed. Java readers can read the aligned V1 and V2 containers.
     static const char FILE_INDEX_PAYLOAD_ALIGNMENT[];
 
+    /// "precise-file-index.limit-per-file" - C++ precise reads only. Optional maximum number of
+    /// exact matches returned per data file. Incompatible with VectorSearch and FullTextSearch.
+    /// Unset means no additional limit.
+    static const char PRECISE_FILE_INDEX_LIMIT_PER_FILE[];
+
+    /// "precise-file-index.window-size" - C++ precise reads only. Positive number of physical
+    /// rows per file-index query window. Requires "precise-file-index.limit-per-file" and defaults
+    /// to its value.
+    static const char PRECISE_FILE_INDEX_WINDOW_SIZE[];
+
     /// "data-file.external-paths" - The external paths where the data of this table will be
     /// written, multiple elements separated by commas.
     static const char DATA_FILE_EXTERNAL_PATHS[];
@@ -555,6 +565,12 @@ struct PAIMON_EXPORT Options {
     /// "data-evolution.enabled" - Whether enable data evolution for row tracking table. Default
     /// value is "false".
     static const char DATA_EVOLUTION_ENABLED[];
+    /// "data-evolution.nested-field.enabled" - Enable sub-field updates for nested columns.
+    /// Paimon C++ only supports the default value "false".
+    static const char DATA_EVOLUTION_NESTED_FIELD_ENABLED[];
+    /// "data-evolution.write-cols-optimization.enabled" - Omit write columns from file metadata
+    /// when a data file contains all non-dedicated columns. C++ only supports the default "false".
+    static const char DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED[];
     /// "partition.legacy-name" - The legacy partition name is using `ToString` for all types. If
     /// false, using casting to string for all types. Default value is "true".
     static const char PARTITION_GENERATE_LEGACY_NAME[];

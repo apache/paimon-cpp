@@ -28,6 +28,7 @@
 #include "fmt/format.h"
 #include "paimon/common/utils/math.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/common/utils/string_utils.h"
 
 namespace paimon {
 
@@ -294,7 +295,7 @@ ObjectStoreFileSystem::ObjectStoreFileSystem(std::string scheme,
 ObjectStoreFileSystem::ObjectStoreFileSystem(std::string scheme,
                                              std::shared_ptr<ObjectStoreClient> client,
                                              int64_t read_ahead_memory_limit)
-    : scheme_(std::move(scheme)),
+    : scheme_(StringUtils::ToLowerCase(scheme)),
       client_(std::move(client)),
       read_ahead_limiter_(std::make_shared<ReadAheadMemoryLimiter>(read_ahead_memory_limit)) {}
 

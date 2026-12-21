@@ -241,6 +241,8 @@ class PAIMON_EXPORT CoreOptions {
     bool NeedLookup() const;
     bool PrepareCommitWaitCompaction() const;
     bool FileIndexReadEnabled() const;
+    std::optional<int32_t> GetPreciseFileIndexLimitPerFile() const;
+    std::optional<int32_t> GetPreciseFileIndexWindowSize() const;
     bool FileIndexWriteEnabled() const;
     int64_t FileIndexInManifestThreshold() const;
     int32_t FileIndexFormatVersion() const;
@@ -273,6 +275,8 @@ class PAIMON_EXPORT CoreOptions {
     bool RowTrackingEnabled() const;
     bool RowTrackingPartitionGroupOnCommit() const;
     bool DataEvolutionEnabled() const;
+    bool DataEvolutionNestedFieldEnabled() const;
+    bool DataEvolutionWriteColsOptimizationEnabled() const;
 
     bool LegacyPartitionNameEnabled() const;
 

@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <vector>
+#include <string>
 
 #include "arrow/type_fwd.h"
 #include "paimon/format/vortex/vortex_defs.h"
@@ -30,6 +30,8 @@
 #include "paimon/format/vortex/vortex_ffi_util.h"
 #include "paimon/format/vortex/vortex_io_callbacks.h"
 #include "paimon/format/vortex/vortex_predicate_converter.h"
+#include "paimon/memory/bytes.h"
+#include "paimon/memory/memory_pool.h"
 #include "paimon/reader/file_batch_reader.h"
 #include "paimon/result.h"
 
@@ -55,7 +57,8 @@ class VortexFileBatchReader : public FileBatchReader {
     static Result<std::unique_ptr<VortexFileBatchReader>> Create(
         const std::shared_ptr<InputStream>& input, int32_t batch_size,
         const VortexPredicateOptions& predicate_options,
-        const VortexIoCoalesceOptions& coalesce_options,
+        const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
+        const std::shared_ptr<MemoryPool>& pool,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     ~VortexFileBatchReader() override;
@@ -75,61 +78,36 @@ class VortexFileBatchReader : public FileBatchReader {
     }
 
  private:
-    // Bitmap selection owns the smaller side and maps selected ranks to physical rows.
-    class SelectionState {
-     public:
-        static Result<SelectionState> Create(const std::optional<RoaringBitmap32>& bitmap,
-                                             uint64_t total_rows);
-
-        bool IsEmpty() const {
-            return has_selection_ && selected_row_count_ == 0;
-        }
-        uint64_t SelectedRowCount() const {
-            return selected_row_count_;
-        }
-        uint64_t IndexCount() const {
-            return indices_.size();
-        }
-        void ApplyToScan(vx_scan_options* options) const;
-        Result<uint64_t> GetPhysicalRowId(uint64_t selected_rank) const;
-
-     private:
-        bool has_selection_ = false;
-        bool excludes_ = false;
-        uint64_t selected_row_count_ = 0;
-        std::vector<uint64_t> indices_;
-    };
-
-    // Track output positions and retain native row ids when a pushed filter removes rows.
+    // Filters and bitmap selections both require the original physical row indices.
     class RowPositionState {
      public:
         void Reset() {
             *this = RowPositionState{};
         }
-        void EnableFilterRowIds() {
-            has_filter_ = true;
-        }
+        VxExpressionPtr AppendRowIndex(const arrow::Schema& file_schema,
+                                       const vx_expression* projection);
         void SetEof() {
             previous_batch_row_count_ = 0;
         }
         Status CaptureRowIndices(const std::shared_ptr<arrow::Array>& array);
         void RecordBatch(uint64_t row_count);
-        Result<uint64_t> GetPhysicalRowId(uint64_t batch_row_id,
-                                          const SelectionState& selection) const;
+        Result<uint64_t> GetPhysicalRowId(uint64_t batch_row_id) const;
 
      private:
         uint64_t rows_emitted_ = 0;
         uint64_t previous_first_row_ = std::numeric_limits<uint64_t>::max();
         uint64_t previous_batch_row_count_ = 0;
-        bool has_filter_ = false;
+        std::string row_idx_name_;
         std::shared_ptr<arrow::Array> previous_batch_row_idx_;
     };
 
     VortexFileBatchReader(const std::shared_ptr<InputStream>& input, int32_t batch_size,
+                          uint32_t prefetch_workers,
                           std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
                           VxDataSourcePtr data_source, VxScanPtr scan,
                           const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
                           const VortexPredicateOptions& predicate_options,
+                          const std::shared_ptr<MemoryPool>& pool,
                           const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     /// Pull the next Arrow array from the current partition stream, opening the next partition's
@@ -151,6 +129,7 @@ class VortexFileBatchReader : public FileBatchReader {
     // through input_context_, and the Arrow stream must be released while session_ is alive.
     std::shared_ptr<InputStream> input_;
     int32_t batch_size_;
+    uint32_t prefetch_workers_;
     std::shared_ptr<VortexInputContext> input_context_;
     VxSessionPtr session_;
     VxDataSourcePtr data_source_;
@@ -166,7 +145,9 @@ class VortexFileBatchReader : public FileBatchReader {
     std::shared_ptr<arrow::Array> current_batch_;
     int64_t current_batch_offset_ = 0;
 
-    SelectionState selection_;
+    std::shared_ptr<MemoryPool> pool_;
+    PAIMON_UNIQUE_PTR<Bytes> selection_bytes_;
+    bool empty_selection_ = false;
     RowPositionState row_position_;
 
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;

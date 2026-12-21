@@ -1,0 +1,31 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "item_id",
+    "type" : "BIGINT"
+  }, {
+    "id" : 1,
+    "name" : "category",
+    "type" : "STRING"
+  }, {
+    "id" : 2,
+    "name" : "embedding",
+    "type" : {
+      "type" : "ARRAY",
+      "element" : "FLOAT"
+    }
+  } ],
+  "highestFieldId" : 2,
+  "partitionKeys" : [ ],
+  "primaryKeys" : [ ],
+  "options" : {
+    "data-evolution.enabled" : "true",
+    "bucket" : "-1",
+    "manifest.format" : "avro",
+    "file.format" : "parquet",
+    "row-tracking.enabled" : "true"
+  },
+  "timeMillis" : 1796784034177
+}

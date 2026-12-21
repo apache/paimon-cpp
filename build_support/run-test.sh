@@ -80,6 +80,8 @@ function setup_sanitizers() {
   TSAN_OPTIONS="$TSAN_OPTIONS history_size=7"
   TSAN_OPTIONS="$TSAN_OPTIONS disable_coredump=0"
   TSAN_OPTIONS="$TSAN_OPTIONS abort_on_error=1"
+  # Match suppressions on raw symbols to retain Rust crate names. c++filt formats the log.
+  TSAN_OPTIONS="$TSAN_OPTIONS demangle=0"
   export TSAN_OPTIONS
 
   UBSAN_OPTIONS="$UBSAN_OPTIONS print_stacktrace=1"

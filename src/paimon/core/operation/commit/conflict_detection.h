@@ -30,6 +30,7 @@
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/utils/linked_hash_map.h"
 #include "paimon/common/utils/range_helper.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/status.h"
@@ -65,7 +66,8 @@ class ConflictDetection {
                               row_id_column_conflict_checker,
                           const Snapshot::CommitKind& commit_kind) const;
 
-    void SetRowIdCheckFromSnapshot(const std::optional<int64_t>& row_id_check_from_snapshot);
+    /// A message baseline applies only to this commit and its retries.
+    ScopeGuard UseMessageBaseline(const std::optional<int64_t>& baseline);
 
     bool HasRowIdCheckFromSnapshot() const;
 
@@ -145,6 +147,9 @@ class ConflictDetection {
         const std::optional<std::shared_ptr<RowIdColumnConflictChecker>>&
             row_id_column_conflict_checker) const;
 
+    Status CheckCentroidSourceChanges(const Snapshot& latest_snapshot,
+                                      const std::vector<IndexManifestEntry>& index_entries) const;
+
     Status CheckGlobalIndexRowIdExistence(
         const std::vector<ManifestEntry>& base_entries,
         const std::vector<IndexManifestEntry>& delta_index_entries) const;
@@ -162,6 +167,7 @@ class ConflictDetection {
     std::shared_ptr<FileStorePathFactory> path_factory_;
     std::string commit_user_;
     std::string table_name_;
+    // Partition -> presence marker for a completed bucket-count check.
     mutable LinkedHashMap<BinaryRow, bool> same_bucket_checked_partitions_;
 };
 

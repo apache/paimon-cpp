@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "paimon/common/index/index_reader_utils.h"
+#include "paimon/common/index/index_result_utils.h"
 #include "paimon/core/realtime/index/realtime_index_set.h"
 #include "paimon/macros.h"
 #include "paimon/predicate/compound_predicate.h"
@@ -74,7 +75,7 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexEvaluator::EvaluateCom
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeIndexResult> evaluated,
                                Evaluate(indexes, child, offset_range, pool));
         PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> child_rows,
-                               IndexReaderUtils::GetScalarRows(evaluated));
+                               IndexResultUtils::GetUnscoredRows(evaluated));
         is_exact = is_exact && evaluated->IsExact();
         if (!child_rows) {
             if (function == Function::Type::OR) {

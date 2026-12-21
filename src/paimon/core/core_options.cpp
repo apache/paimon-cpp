@@ -165,8 +165,9 @@ class ConfigParser {
             std::string default_fs_identifier,
             OptionsUtils::GetValueFromMap<std::string>(config_map_, Options::FILE_SYSTEM, "local"));
         default_fs_identifier = StringUtils::ToLowerCase(default_fs_identifier);
-        *value = std::make_shared<ResolvingFileSystem>(fs_scheme_to_identifier_map,
-                                                       default_fs_identifier, config_map_);
+        PAIMON_ASSIGN_OR_RAISE(
+            *value, ResolvingFileSystem::Create(fs_scheme_to_identifier_map, default_fs_identifier,
+                                                config_map_));
         return Status::OK();
     }
 
@@ -372,6 +373,8 @@ struct CoreOptions::Impl {
     int64_t file_index_in_manifest_threshold = 500;
     int32_t file_index_format_version = 1;
     std::optional<int32_t> file_index_payload_alignment;
+    std::optional<int32_t> precise_file_index_limit_per_file;
+    std::optional<int32_t> precise_file_index_window_size;
     int64_t write_buffer_size = 256 * 1024 * 1024;
     int64_t commit_timeout = std::numeric_limits<int64_t>::max();
     int64_t commit_min_retry_wait = 10;
@@ -504,6 +507,8 @@ struct CoreOptions::Impl {
     bool row_tracking_enabled = false;
     bool row_tracking_partition_group_on_commit = true;
     bool data_evolution_enabled = false;
+    bool data_evolution_nested_field_enabled = false;
+    bool data_evolution_write_cols_optimization_enabled = false;
     bool variant_infer_shredding_schema = false;
     bool blob_view_resolve_enabled = true;
     bool blob_as_descriptor = false;
@@ -622,6 +627,11 @@ struct CoreOptions::Impl {
         // Parse data-evolution.enabled - whether to enable data evolution for row tracking
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DATA_EVOLUTION_ENABLED, &data_evolution_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED,
+                                                &data_evolution_nested_field_enabled));
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED,
+                               &data_evolution_write_cols_optimization_enabled));
         // Parse bucket-function - bucket function type, default "DEFAULT"
         PAIMON_RETURN_NOT_OK(parser.ParseBucketFunctionType(&bucket_function_type));
         // Parse blob-field - column names to store as blob type, comma separated
@@ -958,6 +968,10 @@ struct CoreOptions::Impl {
             parser.Parse<bool>(Options::FILE_INDEX_READ_ENABLED, &file_index_read_enabled));
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::FILE_INDEX_WRITE_ENABLED, &file_index_write_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::PRECISE_FILE_INDEX_LIMIT_PER_FILE,
+                                                   &precise_file_index_limit_per_file));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::PRECISE_FILE_INDEX_WINDOW_SIZE,
+                                                   &precise_file_index_window_size));
         // Parse index-file-in-data-file-dir - whether index file in data file directory
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::INDEX_FILE_IN_DATA_FILE_DIR, &index_file_in_data_file_dir));
@@ -1908,6 +1922,17 @@ bool CoreOptions::FileIndexReadEnabled() const {
     return impl_->file_index_read_enabled;
 }
 
+std::optional<int32_t> CoreOptions::GetPreciseFileIndexLimitPerFile() const {
+    return impl_->precise_file_index_limit_per_file;
+}
+
+std::optional<int32_t> CoreOptions::GetPreciseFileIndexWindowSize() const {
+    if (impl_->precise_file_index_window_size) {
+        return impl_->precise_file_index_window_size;
+    }
+    return GetPreciseFileIndexLimitPerFile();
+}
+
 bool CoreOptions::FileIndexWriteEnabled() const {
     return impl_->file_index_write_enabled;
 }
@@ -1997,6 +2022,14 @@ bool CoreOptions::RowTrackingPartitionGroupOnCommit() const {
 
 bool CoreOptions::DataEvolutionEnabled() const {
     return impl_->data_evolution_enabled;
+}
+
+bool CoreOptions::DataEvolutionNestedFieldEnabled() const {
+    return impl_->data_evolution_nested_field_enabled;
+}
+
+bool CoreOptions::DataEvolutionWriteColsOptimizationEnabled() const {
+    return impl_->data_evolution_write_cols_optimization_enabled;
 }
 
 bool CoreOptions::LegacyPartitionNameEnabled() const {

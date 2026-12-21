@@ -29,6 +29,8 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr::write;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -41,18 +43,28 @@ use futures::TryStreamExt;
 use futures::channel::mpsc;
 use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
+use vortex::array::Array;
+use vortex::array::ArrayParts;
 use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
+use vortex::array::IntoArray;
+use vortex::array::RecursiveCanonical;
 use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::buffer::Alignment;
 use vortex::buffer::ByteBufferMut;
 use vortex::dtype::DType;
+use vortex::dtype::FieldPath;
+use vortex::editions::EditionSessionExt;
+use vortex::encodings::zstd::ZstdBuffers;
+use vortex::encodings::zstd::editions::ZSTD_2026_02;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::file::OpenOptionsSessionExt;
+use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::WriteSummary;
@@ -67,6 +79,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::layout::scan::multi::MultiLayoutDataSource;
 use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
 
 use crate::data_source::vx_data_source;
 use crate::dtype::vx_dtype;
@@ -375,10 +388,128 @@ pub struct vx_callback_sink {
     dtype: DType,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum vx_column_compression {
+    ADAPTIVE = 0,
+    NONE = 1,
+    ZSTD = 2,
+}
+
+/// Top-level column overrides, in the same order as the sink schema.
+#[repr(C)]
+pub struct vx_column_write_options {
+    data_block_target_bytes: u64,
+    row_block_size: u32,
+    compression_level: i32,
+    compression: vx_column_compression,
+    has_override: bool,
+    zone_statistics_enabled: bool,
+    file_statistics_enabled: bool,
+}
+
+fn uncompressed(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    Ok(chunk
+        .clone()
+        .execute::<RecursiveCanonical>(ctx)?
+        .0
+        .into_array())
+}
+
+// ZstdBuffers compresses the node's own serialized buffers. Nested arrays can store
+// their payload in children (for example list elements), so encode those slots too.
+fn zstd_buffers(
+    chunk: &ArrayRef,
+    level: i32,
+    session: &vortex::session::VortexSession,
+) -> VortexResult<ArrayRef> {
+    let compressed = ZstdBuffers::compress(chunk, level, session)?;
+    if compressed.slots().is_empty() {
+        return Ok(compressed.into_array());
+    }
+    let mut slots = vortex::array::ArraySlots::new();
+    for slot in compressed.slots() {
+        slots.push(
+            slot.as_ref()
+                .map(|child| zstd_buffers(child, level, session))
+                .transpose()?,
+        );
+    }
+    Ok(Array::try_from_parts(ArrayParts::new(
+        ZstdBuffers,
+        compressed.dtype().clone(),
+        compressed.len(),
+        compressed.data().clone(),
+        slots,
+    ))?
+    .into_array())
+}
+
+fn build_write_options(
+    session: &vortex::session::VortexSession,
+    dtype: &DType,
+    columns: &[vx_column_write_options],
+) -> VortexResult<VortexWriteOptions> {
+    if columns
+        .iter()
+        .any(|c| c.compression == vx_column_compression::ZSTD)
+    {
+        session.enable_edition(ZSTD_2026_02)?;
+    }
+    let mut options = session.write_options();
+    let mut builder = WriteStrategyBuilder::from_session(session);
+    if !columns.is_empty() {
+        let fields = dtype
+            .as_struct_fields_opt()
+            .ok_or_else(|| vortex_err!("column write options require a struct dtype"))?;
+        vortex_ensure!(
+            fields.names().len() == columns.len(),
+            "column option count mismatch"
+        );
+        for (name, column) in fields.names().iter().zip(columns) {
+            if !column.file_statistics_enabled {
+                options =
+                    options.with_field_file_statistics(FieldPath::from_name(name.clone()), vec![]);
+            }
+            if !column.has_override {
+                continue;
+            }
+            vortex_ensure!(
+                column.row_block_size > 0 && column.data_block_target_bytes > 0,
+                "column block sizes must be positive"
+            );
+            let mut field = WriteStrategyBuilder::from_session(session)
+                .with_row_block_size(column.row_block_size as usize)
+                .with_data_block_target_bytes(Some(column.data_block_target_bytes));
+            field = match column.compression {
+                vx_column_compression::ADAPTIVE => field,
+                vx_column_compression::NONE => field.with_compressor(uncompressed),
+                vx_column_compression::ZSTD => {
+                    let level = column.compression_level;
+                    field.with_probe_compressor(uncompressed).with_compressor(
+                        move |chunk: &ArrayRef, ctx: &mut ExecutionCtx| {
+                            let canonical = uncompressed(chunk, ctx)?;
+                            zstd_buffers(&canonical, level, ctx.session())
+                        },
+                    )
+                }
+            };
+            builder = builder.with_field_writer(
+                FieldPath::from_name(name.clone()),
+                field.build_with_zone_statistics(column.zone_statistics_enabled),
+            );
+        }
+    }
+    Ok(options.with_strategy(builder.build()))
+}
+
 unsafe fn callback_sink_open(
     session: *const vx_session,
     callbacks: vx_output_callbacks,
     dtype: *const vx_dtype,
+    worker_threads: u32,
+    columns: *const vx_column_write_options,
+    column_count: usize,
 ) -> VortexResult<*mut vx_callback_sink> {
     // Take ownership before validation so errors also release the context.
     let target = Arc::new(CallbackTarget {
@@ -403,15 +534,18 @@ unsafe fn callback_sink_open(
     let (sink, rx) = mpsc::channel(4);
     let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
 
-    let strategy = WriteStrategyBuilder::from_session(session).build();
-    let writer_session = session.clone();
-    let writer = session.handle().spawn(async move {
-        writer_session
-            .write_options()
-            .with_strategy(strategy)
-            .write(write, array_stream)
-            .await
-    });
+    let columns = if column_count == 0 {
+        &[]
+    } else {
+        vortex_ensure!(!columns.is_null(), "null column write options");
+        // SAFETY: the caller keeps this array valid for the duration of sink open.
+        unsafe { std::slice::from_raw_parts(columns, column_count) }
+    };
+    let options = build_write_options(session, &dtype, columns)?;
+    ensure_runtime_workers(worker_threads as usize);
+    let writer = session
+        .handle()
+        .spawn(async move { options.write(write, array_stream).await });
 
     Ok(Box::into_raw(Box::new(vx_callback_sink {
         sink,
@@ -424,23 +558,35 @@ unsafe fn callback_sink_open(
 ///
 /// The callbacks (and the context they carry) are owned by the returned sink and released when it is
 /// closed or aborted, including when this call fails. Write errors are reported when the sink is
-/// closed, since the bytes are produced by a background task.
+/// closed, since the bytes are produced by a background task. Opening the sink grows the shared
+/// worker pool to `worker_threads` if needed.
 ///
 /// On error, returns NULL and sets "err".
 ///
 /// # Safety
 ///
 /// `session` and `dtype` must be valid. `callbacks.write_fn` must be non-null and valid for as long
-/// as the sink lives.
+/// as the sink lives. When `column_count` is positive, `columns` must point to that many
+/// initialized entries for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn vx_callback_sink_open(
     session: *const vx_session,
     callbacks: vx_output_callbacks,
     dtype: *const vx_dtype,
+    worker_threads: u32,
+    columns: *const vx_column_write_options,
+    column_count: usize,
     err: *mut *mut vx_error,
 ) -> *mut vx_callback_sink {
     try_or(err, std::ptr::null_mut(), || unsafe {
-        callback_sink_open(session, callbacks, dtype)
+        callback_sink_open(
+            session,
+            callbacks,
+            dtype,
+            worker_threads,
+            columns,
+            column_count,
+        )
     })
 }
 
@@ -520,73 +666,78 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_abort(sink: *mut vx_callback_si
     drop(unsafe { Box::from_raw(sink) });
 }
 
-/// Retain the compressed input chunk until its row slices have been consumed. In particular,
-/// never materialize all of a dictionary's repeated values before applying the host's row limit.
-struct BoundedArrayIterator<I> {
-    input: I,
-    current: Option<ArrayRef>,
-    offset: usize,
-    batch_size: usize,
-    finished: bool,
+/// Releasing the Arrow stream waits for an active conversion and discards the ready batch.
+struct PrefetchedBatches<I: Iterator> {
+    inner: I,
+    stopped: Arc<AtomicBool>,
 }
 
-impl<I: Iterator<Item = VortexResult<ArrayRef>>> BoundedArrayIterator<I> {
-    fn new(input: I, batch_size: usize) -> VortexResult<Self> {
-        vortex_ensure!(batch_size > 0, "Vortex Arrow batch size must be positive");
-        Ok(Self {
-            input,
-            current: None,
-            offset: 0,
-            batch_size,
-            finished: false,
-        })
+impl<I: Iterator> Iterator for PrefetchedBatches<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
     }
 }
 
-impl<I: Iterator<Item = VortexResult<ArrayRef>>> Iterator for BoundedArrayIterator<I> {
-    type Item = VortexResult<ArrayRef>;
+impl<I: Iterator> Drop for PrefetchedBatches<I> {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.inner.by_ref().for_each(drop);
+    }
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-        loop {
-            if let Some(chunk) = &self.current {
-                // Subtract first so even a caller-provided usize::MAX row limit cannot overflow.
-                let length = self.batch_size.min(chunk.len() - self.offset);
-                let end = self.offset + length;
-                let sliced = chunk.slice(self.offset..end);
-                self.offset = end;
-                if end == chunk.len() || sliced.is_err() {
-                    self.current = None;
-                    self.offset = 0;
-                }
-                if sliced.is_err() {
-                    self.finished = true;
-                }
-                return Some(sliced);
+fn ensure_runtime_workers(requested: usize) {
+    // Serialize the check and resize so concurrent requests cannot shrink the shared pool.
+    static RESIZE: Mutex<()> = Mutex::new(());
+    let _guard = RESIZE.lock().unwrap_or_else(|err| err.into_inner());
+    if requested > crate::POOL.worker_count() {
+        // Call Rust directly so the enclosing try_or can catch a worker spawn panic.
+        crate::POOL.set_workers(requested);
+    }
+}
+
+fn bounded_arrow_batches(
+    input: impl futures::Stream<Item = VortexResult<ArrayRef>> + Unpin + Send + 'static,
+    batch_size: usize,
+    convert: impl FnMut(ArrayRef) -> VortexResult<RecordBatch> + Send + 'static,
+) -> impl Iterator<Item = VortexResult<RecordBatch>> + Send {
+    // Keep the compressed input chunk until its last slice is consumed. Large dictionaries
+    // can exceed Arrow's offset limit if expanded before applying the host's row limit.
+    let slices = input
+        .map_ok(move |chunk| {
+            futures::stream::iter((0..chunk.len()).step_by(batch_size).map(move |start| {
+                chunk.slice(start..start.saturating_add(batch_size).min(chunk.len()))
+            }))
+        })
+        .try_flatten();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let batches = futures::stream::try_unfold(
+        (slices, convert, Arc::clone(&stopped)),
+        |(mut slices, mut convert, stopped)| async move {
+            if stopped.load(Ordering::Acquire) {
+                return Ok(None);
             }
-            match self.input.next() {
-                Some(Ok(chunk)) if chunk.is_empty() => continue,
-                Some(Ok(chunk)) => self.current = Some(chunk),
-                Some(Err(error)) => {
-                    self.finished = true;
-                    return Some(Err(error));
-                }
-                None => {
-                    self.finished = true;
-                    return None;
-                }
-            }
-        }
+            let Some(slice) = slices.try_next().await? else {
+                return Ok(None);
+            };
+            Ok(Some((convert(slice)?, (slices, convert, stopped))))
+        },
+    );
+
+    PrefetchedBatches {
+        inner: ffi_runtime().block_on_stream_prefetch(batches),
+        stopped,
     }
 }
 
 /// Scan a partition to standard Arrow arrays, slicing compressed chunks before conversion.
 ///
-/// Each exported batch contains at most `batch_size` rows. Conversion is lazy: requesting the
-/// next Arrow batch converts only its slice, not every slice of the current native chunk.
-/// This is a row limit, not a byte limit: each batch must still fit Arrow's Utf8/Binary offsets.
+/// Each batch contains at most `batch_size` rows and must fit Arrow's Utf8/Binary offsets.
+/// The stream keeps at most one converted batch ahead.
+///
+/// Vortex readers and writers share one worker pool. If it has fewer than `prefetch_workers`
+/// threads, Vortex grows it to that size. Passing zero uses any workers already in the pool.
 ///
 /// A non-null `partition` is consumed on success and failure, including a zero batch size. The
 /// caller must release a successful `stream` through the Arrow C stream release callback.
@@ -597,10 +748,11 @@ impl<I: Iterator<Item = VortexResult<ArrayRef>>> Iterator for BoundedArrayIterat
 /// a valid session handle. `stream` must be null or point to writable, uninitialized/released storage.
 /// On failure the stream storage is unchanged; error ownership follows the other Vortex FFI calls.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_partition_scan_arrow_with_batch_size(
+pub unsafe extern "C-unwind" fn vx_paimon_partition_scan_arrow(
     session: *const vx_session,
     partition: *mut vx_partition,
     batch_size: usize,
+    prefetch_workers: u32,
     stream: *mut FFI_ArrowArrayStream,
     err: *mut *mut vx_error,
 ) -> c_int {
@@ -620,24 +772,14 @@ pub unsafe extern "C-unwind" fn vx_partition_scan_arrow_with_batch_size(
             session.arrow().to_arrow_schema(array_stream.dtype())?,
         ));
         let target = Field::new_struct("", schema.fields().clone(), false);
-        let mut chunks =
-            BoundedArrayIterator::new(ffi_runtime().block_on_stream(array_stream), batch_size)?;
-        let mut failed = false;
-        let iter = std::iter::from_fn(move || {
-            if failed {
-                return None;
-            }
-            let chunk = chunks.next()?;
-            let result = (|| -> VortexResult<RecordBatch> {
-                let mut ctx = session.create_execution_ctx();
-                let arrow = session
-                    .arrow()
-                    .execute_arrow(chunk?, Some(&target), &mut ctx)?;
-                Ok(RecordBatch::from(arrow.as_struct().clone()))
-            })();
-            failed = result.is_err();
-            Some(result.map_err(|error| ArrowError::ExternalError(Box::new(error))))
+        ensure_runtime_workers(prefetch_workers as usize);
+        let batches = bounded_arrow_batches(array_stream, batch_size, move |slice| {
+            let mut ctx = session.create_execution_ctx();
+            let arrow = slice.execute_arrow(Some(&target), &mut ctx)?;
+            Ok(RecordBatch::from(arrow.as_struct().clone()))
         });
+        let iter =
+            batches.map(|batch| batch.map_err(|error| ArrowError::ExternalError(Box::new(error))));
         let reader = RecordBatchIteratorAdapter::new(iter, schema);
         unsafe { write(stream, FFI_ArrowArrayStream::new(Box::new(reader))) };
         Ok(0)
@@ -689,7 +831,6 @@ mod tests {
     use std::fs::File;
     use std::os::unix::fs::FileExt;
     use std::ptr;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -722,6 +863,202 @@ mod tests {
     use crate::sink::vx_array_sink_close;
     use crate::sink::vx_array_sink_open_file;
     use crate::sink::vx_array_sink_push;
+
+    #[test]
+    fn column_options_control_written_blocks() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::StructArray;
+        use vortex::layout::layouts::chunked::Chunked;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default().with_handle(ffi_runtime().handle());
+        let values = PrimitiveArray::from_iter(0..1024i64).into_array();
+        let rows =
+            StructArray::from_fields(&[("small", values.clone()), ("large", values)])?.into_array();
+        let columns = [
+            vx_column_write_options {
+                row_block_size: 16,
+                data_block_target_bytes: 128,
+                compression_level: 1,
+                compression: vx_column_compression::NONE,
+                has_override: true,
+                zone_statistics_enabled: true,
+                file_statistics_enabled: true,
+            },
+            vx_column_write_options {
+                row_block_size: 64,
+                data_block_target_bytes: 65536,
+                compression_level: 1,
+                compression: vx_column_compression::ZSTD,
+                has_override: true,
+                zone_statistics_enabled: true,
+                file_statistics_enabled: true,
+            },
+        ];
+        let options = build_write_options(&session, rows.dtype(), &columns)?;
+        let mut bytes = ByteBufferMut::empty();
+        let summary = ffi_runtime().block_on(options.write(&mut bytes, rows.to_array_stream()))?;
+        let root = summary.footer().layout();
+        let small = root.slot(1)?.unwrap();
+        let large = root.slot(2)?.unwrap();
+        // A zoned layout stores data in slot 0 and one statistics row per zone in slot 1.
+        assert_eq!(small.slot(1)?.unwrap().row_count(), 64);
+        assert_eq!(large.slot(1)?.unwrap().row_count(), 16);
+        let small_data = small.slot(0)?.unwrap();
+        let large_data = large.slot(0)?.unwrap();
+        assert!(small_data.is::<Chunked>());
+        assert!(!large_data.is::<Chunked>());
+        // Check the actual column payloads, excluding both zone-statistics segments.
+        let has_zstd_frame = |leaf: &vortex::layout::LayoutRef| {
+            let segment = &summary.footer().segment_map()[*leaf.segment_ids()[0] as usize];
+            let start = segment.offset as usize;
+            bytes[start..start + segment.length as usize]
+                .windows(4)
+                .any(|window| window == [0x28, 0xb5, 0x2f, 0xfd])
+        };
+        assert!(!has_zstd_frame(&small_data.slot(0)?.unwrap()));
+        assert!(has_zstd_frame(&large_data));
+        Ok(())
+    }
+
+    #[test]
+    fn file_and_zone_statistics_control_predicate_pruning_independently() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::StructArray;
+        use vortex::expr::{col, eq, lit};
+        use vortex::layout::scan::metrics::ScanUsage;
+        use vortex::layout::scan::split_by::SplitBy;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default().with_handle(ffi_runtime().handle());
+        // Two default-sized zones. Only the first contains 123, so the footer cannot prune.
+        let values = PrimitiveArray::from_iter(0..16384i32).into_array();
+        let rows = StructArray::from_fields(&[
+            ("default", values.clone()),
+            ("enabled", values.clone()),
+            ("no_zone", values.clone()),
+            ("no_file", values.clone()),
+            ("neither", values),
+        ])?
+        .into_array();
+        let column = |has_override, zone_statistics_enabled, file_statistics_enabled| {
+            vx_column_write_options {
+                row_block_size: 8192,
+                data_block_target_bytes: 1024 * 1024,
+                compression_level: 1,
+                compression: vx_column_compression::ADAPTIVE,
+                has_override,
+                zone_statistics_enabled,
+                file_statistics_enabled,
+            }
+        };
+        let columns = [
+            column(false, true, true),
+            column(true, true, true),
+            column(true, false, true),
+            column(false, true, false),
+            column(true, false, false),
+        ];
+        let options = build_write_options(&session, rows.dtype(), &columns)?;
+        ffi_runtime().block_on(async {
+            let mut bytes = ByteBufferMut::empty();
+            options.write(&mut bytes, rows.to_array_stream()).await?;
+            let file = session.open_options().open_buffer(bytes)?;
+            let stats = file.file_stats().unwrap();
+            for (field, has_file_stats, pruned) in [
+                ("default", true, 1),
+                ("enabled", true, 1),
+                ("no_zone", true, 0),
+                ("no_file", false, 1),
+                ("neither", false, 0),
+            ] {
+                let (entry, _) = stats.get_by_path(&FieldPath::from_name(field)).unwrap();
+                assert_eq!(!entry.is_empty(), has_file_stats, "{field}");
+                let outside = eq(col(field), lit(16384i32));
+                assert_eq!(file.can_prune(&outside)?, has_file_stats, "{field}");
+
+                let predicate = eq(col(field), lit(123i32));
+                assert!(!file.can_prune(&predicate)?);
+                for pruning_only in [false, true] {
+                    let usage = Arc::new(ScanUsage::default());
+                    let rows = file
+                        .scan()?
+                        .with_split_by(SplitBy::RowCount(8192))
+                        .with_filter(predicate.bind(file.dtype())?)
+                        .with_pruning_only(pruning_only)
+                        .with_usage(Arc::clone(&usage))
+                        .into_stream()?
+                        .try_fold(0, |rows, batch| async move { Ok(rows + batch.len()) })
+                        .await?;
+                    let counts = usage.snapshot();
+                    assert_eq!(counts.splits_attempted, 2, "{field}");
+                    assert_eq!(counts.splits_pruned, pruned, "{field}");
+                    if pruning_only {
+                        assert_eq!(rows as u64, (2 - pruned) * 8192, "{field}");
+                        assert_eq!(counts.splits_empty_after_predicate, 0, "{field}");
+                    } else {
+                        assert_eq!(rows, 1, "{field}");
+                        assert_eq!(counts.splits_empty_after_predicate, 1 - pruned, "{field}");
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_bounded_arrow_batch_lookahead() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let pool = ffi_runtime().new_pool();
+        pool.set_workers(1);
+        let (converted, observed) = mpsc::channel();
+        let chunk = PrimitiveArray::new(buffer![1i32, 2, 3, 4, 5], Validity::NonNullable);
+        let input = futures::stream::iter([Ok(chunk.into_array())]);
+        let mut batches = bounded_arrow_batches(input, 2, move |slice| {
+            let batch = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+            converted.send(slice.len()).unwrap();
+            Ok(batch)
+        });
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert_eq!(
+            observed.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        batches.next().unwrap().unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        // The last slice must not be converted when the consumer stops early.
+        drop(batches);
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn test_bounded_arrow_batch_error_ends_stream() {
+        let chunk = PrimitiveArray::new(buffer![1i32, 2, 3], Validity::NonNullable);
+        let input = futures::stream::iter([Ok(chunk.into_array())]);
+        let mut count = 0;
+        let mut batches = bounded_arrow_batches(input, 1, move |_| {
+            count += 1;
+            match count {
+                1 => Ok(RecordBatch::new_empty(Arc::new(
+                    arrow_schema::Schema::empty(),
+                ))),
+                2 => vortex_bail!("conversion failed"),
+                _ => panic!("converted a slice after an error"),
+            }
+        });
+        batches.next().unwrap().unwrap();
+        assert!(
+            batches
+                .next()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("conversion failed")
+        );
+        assert!(batches.next().is_none());
+    }
 
     #[test]
     fn test_arrow_export_failures_consume_partition() {
@@ -776,10 +1113,11 @@ mod tests {
                     })));
                 let mut stream = FFI_ArrowArrayStream::empty();
                 let mut error = ptr::null_mut();
-                let status = vx_partition_scan_arrow_with_batch_size(
+                let status = vx_paimon_partition_scan_arrow(
                     if null_session { ptr::null() } else { session },
                     partition,
                     batch_size,
+                    0,
                     if null_stream {
                         ptr::null_mut()
                     } else {
@@ -798,7 +1136,7 @@ mod tests {
                 vx_error_free(error);
                 assert_eq!(executions.load(Ordering::SeqCst), expected_executions);
                 assert_eq!(drops.load(Ordering::SeqCst), 1);
-                assert!(stream.release.is_none());
+                assert!(stream.release().is_none());
             }
             vx_session_free(session);
         }
@@ -942,6 +1280,9 @@ mod tests {
                     release_fn: Some(mark_released),
                 },
                 ptr::null(),
+                0,
+                ptr::null(),
+                0,
                 &raw mut error,
             );
             assert!(sink.is_null());
@@ -1024,6 +1365,9 @@ mod tests {
                     release_fn: Some(buffer_release),
                 },
                 vx_dtype_ptr,
+                0,
+                ptr::null(),
+                0,
                 &raw mut error,
             );
             assert!(error.is_null());

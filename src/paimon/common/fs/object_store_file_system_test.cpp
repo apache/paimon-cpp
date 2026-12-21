@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {
@@ -73,7 +74,7 @@ class MockObjectStoreClient : public ObjectStoreClient {
         }
         ListObjectsResult result;
         for (const auto& [key, value] : objects_) {
-            if (key.rfind(path.key, 0) == 0) {
+            if (StringUtils::StartsWith(key, path.key)) {
                 result.objects.push_back(
                     ObjectMetadata{key, static_cast<int64_t>(value.size()), 1});
             }
@@ -139,6 +140,24 @@ TEST(ObjectStoreFileSystemTest, TestExistsAndDirectoryStatus) {
     ASSERT_TRUE(status.IsDir());
     ASSERT_EQ("s3://bucket/dir/", status.GetPath());
     ASSERT_NOK_WITH_MSG(fs.Open("s3://bucket/dir"), "is a directory");
+}
+
+TEST(ObjectStoreFileSystemTest, TestCaseInsensitiveScheme) {
+    auto client = std::make_shared<MockObjectStoreClient>();
+    client->objects_["dir/file"] = "data";
+
+    ObjectStoreFileSystem fs("s3", client);
+    ASSERT_OK_AND_ASSIGN(bool exists_upper, fs.Exists("S3://bucket/dir/file"));
+    ASSERT_TRUE(exists_upper);
+    ASSERT_OK_AND_ASSIGN(FileStatus status, fs.GetFileStatus("S3://bucket/dir/file"));
+    ASSERT_EQ("s3://bucket/dir/file", status.GetPath());
+    ASSERT_NOK_WITH_MSG(fs.Exists("OSS://bucket/dir/file"), "path must use s3 scheme");
+
+    ObjectStoreFileSystem upper_fs("S3", client);
+    ASSERT_OK_AND_ASSIGN(bool exists_lower, upper_fs.Exists("s3://bucket/dir/file"));
+    ASSERT_TRUE(exists_lower);
+    ASSERT_OK_AND_ASSIGN(FileStatus upper_status, upper_fs.GetFileStatus("S3://bucket/dir/file"));
+    ASSERT_EQ("s3://bucket/dir/file", upper_status.GetPath());
 }
 
 TEST(ObjectStoreFileSystemTest, TestHeadErrorIsNotMasked) {

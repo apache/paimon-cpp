@@ -41,13 +41,11 @@
 #include "paimon/format/vortex/vortex_predicate_converter.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/utils/roaring_bitmap32.h"
+#include "paimon/utils/roaring_bitmap64.h"
 
 namespace paimon::vortex {
 
 namespace {
-
-// Must match the physical row index column appended by vortex-ffi scan.rs.
-constexpr char kRowIdxColumn[] = "_row_idx";
 
 // Validate field references without changing read-side types or metadata. Type conversion
 // remains the responsibility of AlignToReadSchema.
@@ -86,109 +84,30 @@ Status ValidateReadFieldReferences(const std::shared_ptr<arrow::DataType>& file_
 
 }  // namespace
 
-Result<VortexFileBatchReader::SelectionState> VortexFileBatchReader::SelectionState::Create(
-    const std::optional<RoaringBitmap32>& bitmap, uint64_t total_rows) {
-    SelectionState state;
-    state.has_selection_ = bitmap.has_value();
-    state.selected_row_count_ = total_rows;
-    if (bitmap) {
-        const int32_t cardinality = bitmap->Cardinality();
-        if (cardinality < 0 || static_cast<uint64_t>(cardinality) > total_rows) {
-            return Status::Invalid("Vortex selection cardinality exceeds the file row count");
-        }
-        state.selected_row_count_ = static_cast<uint64_t>(cardinality);
-        state.excludes_ = state.selected_row_count_ > total_rows / 2;
-
-        // Seek to the first invalid row without enumerating a dense selection. Bitmap values
-        // above INT32_MAX appear as negative int32_t values and remain invalid for this reader.
-        const uint64_t max_bitmap_row = std::numeric_limits<int32_t>::max();
-        const auto first_invalid_row = static_cast<int32_t>(std::min(total_rows, max_bitmap_row));
-        const auto end = bitmap->End();
-        auto invalid_row = bitmap->EqualOrLarger(first_invalid_row);
-        if (total_rows > max_bitmap_row && invalid_row != end &&
-            *invalid_row == std::numeric_limits<int32_t>::max()) {
-            ++invalid_row;
-        }
-        if (invalid_row != end) {
-            return Status::Invalid(fmt::format("Vortex selected row {} is out of range {}",
-                                               static_cast<uint64_t>(*invalid_row), total_rows));
-        }
-        if (state.selected_row_count_ == total_rows) {
-            return state;
-        }
-
-        state.indices_.reserve(static_cast<size_t>(
-            state.excludes_ ? total_rows - state.selected_row_count_ : state.selected_row_count_));
-        if (state.excludes_) {
-            RoaringBitmap32 excluded;
-            excluded.AddRange(0, static_cast<int32_t>(std::min(total_rows, max_bitmap_row)));
-            if (total_rows > max_bitmap_row) {
-                excluded.Add(std::numeric_limits<int32_t>::max());
-            }
-            excluded -= *bitmap;
-            const auto excluded_end = excluded.End();
-            for (auto iter = excluded.Begin(); iter != excluded_end; ++iter) {
-                state.indices_.push_back(static_cast<uint64_t>(*iter));
-            }
-            // Rows beyond the bitmap's nonnegative int32_t domain are all excluded.
-            for (uint64_t row = max_bitmap_row + 1; row < total_rows; ++row) {
-                state.indices_.push_back(row);
-            }
-        } else {
-            for (auto iter = bitmap->Begin(); iter != end; ++iter) {
-                state.indices_.push_back(static_cast<uint64_t>(*iter));
-            }
-        }
+VxExpressionPtr VortexFileBatchReader::RowPositionState::AppendRowIndex(
+    const arrow::Schema& file_schema, const vx_expression* projection) {
+    row_idx_name_ = "_row_idx";
+    for (int32_t i = 0; !file_schema.GetAllFieldIndices(row_idx_name_).empty(); ++i) {
+        row_idx_name_ = fmt::format("_row_idx_{}", i);
     }
-    return state;
-}
 
-void VortexFileBatchReader::SelectionState::ApplyToScan(vx_scan_options* options) const {
-    // A dense bitmap sends excluded rows; all-selected uses the default INCLUDE_ALL mode.
-    if (has_selection_ && !indices_.empty()) {
-        options->selection.idx = indices_.data();
-        options->selection.idx_len = indices_.size();
-        options->selection.include =
-            excludes_ ? VX_SELECTION_EXCLUDE_RANGE : VX_SELECTION_INCLUDE_RANGE;
-    }
-}
-
-Result<uint64_t> VortexFileBatchReader::SelectionState::GetPhysicalRowId(
-    uint64_t selected_rank) const {
-    // Ordered scans emit selected rows in physical order, regardless of which side is stored.
-    if (has_selection_) {
-        if (selected_rank >= selected_row_count_) {
-            return Status::Invalid(fmt::format("emitted row offset {} exceeds selection size {}",
-                                               selected_rank, selected_row_count_));
-        }
-        if (!excludes_) {
-            return indices_[selected_rank];
-        }
-        // For excluded row i, excluded[i] - i is the number of selected rows before it.
-        // Count exclusions at or before this selected rank without expanding a row mapping.
-        size_t begin = 0;
-        size_t end = indices_.size();
-        while (begin < end) {
-            const size_t middle = begin + (end - begin) / 2;
-            if (indices_[middle] - middle <= selected_rank) {
-                begin = middle + 1;
-            } else {
-                end = middle;
-            }
-        }
-        return selected_rank + begin;
-    }
-    return selected_rank;
+    // Merge a non-nullable struct so the physical row index is the last projected field.
+    const vx_view name{row_idx_name_.data(), row_idx_name_.size()};
+    VxExpressionPtr row_idx(vx_expression_row_idx());
+    const vx_expression* row = row_idx.get();
+    VxExpressionPtr packed(vx_expression_pack(&name, &row, 1, /*is_nullable=*/false));
+    const vx_expression* parts[] = {projection, packed.get()};
+    return VxExpressionPtr(vx_expression_merge(parts, 2));
 }
 
 Status VortexFileBatchReader::RowPositionState::CaptureRowIndices(
     const std::shared_ptr<arrow::Array>& array) {
-    if (has_filter_) {
+    if (!row_idx_name_.empty()) {
         // Capture physical row indices before AlignToReadSchema removes the hidden column.
         const auto& struct_type = checked_cast<const arrow::StructType&>(*array->type());
         const int32_t row_idx_pos = struct_type.num_fields() - 1;
-        if (row_idx_pos < 0 || struct_type.field(row_idx_pos)->name() != kRowIdxColumn) {
-            return Status::Invalid("Vortex scan did not append the _row_idx column");
+        if (row_idx_pos < 0 || struct_type.field(row_idx_pos)->name() != row_idx_name_) {
+            return Status::Invalid("Vortex scan did not append the row index column");
         }
         previous_batch_row_idx_ =
             checked_cast<const arrow::StructArray&>(*array).field(row_idx_pos);
@@ -203,7 +122,7 @@ void VortexFileBatchReader::RowPositionState::RecordBatch(uint64_t row_count) {
 }
 
 Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
-    uint64_t batch_row_id, const SelectionState& selection) const {
+    uint64_t batch_row_id) const {
     if (previous_batch_row_count_ == 0) {
         return Status::Invalid(previous_first_row_ == std::numeric_limits<uint64_t>::max()
                                    ? "no Vortex batch has been read yet"
@@ -213,33 +132,29 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
         return Status::Invalid(fmt::format("batch row id {} is out of range {}", batch_row_id,
                                            previous_batch_row_count_));
     }
-    // The hidden column accounts for both filtering and selection; emitted offsets do not.
-    if (has_filter_) {
-        if (previous_batch_row_idx_ == nullptr ||
-            batch_row_id >= static_cast<uint64_t>(previous_batch_row_idx_->length())) {
-            return Status::Invalid(
-                fmt::format("Vortex filter row index unavailable for row {}", batch_row_id));
-        }
+    if (previous_batch_row_idx_ != nullptr) {
         return checked_cast<const arrow::UInt64Array&>(*previous_batch_row_idx_)
             .Value(static_cast<int64_t>(batch_row_id));
     }
-    return selection.GetPhysicalRowId(previous_first_row_ + batch_row_id);
+    return previous_first_row_ + batch_row_id;
 }
 
 VortexFileBatchReader::VortexFileBatchReader(
-    const std::shared_ptr<InputStream>& input, int32_t batch_size,
+    const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
     std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
     VxDataSourcePtr data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
     uint64_t total_rows, const VortexPredicateOptions& predicate_options,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
+    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : input_(input),
       batch_size_(batch_size),
+      prefetch_workers_(prefetch_workers),
       input_context_(std::move(input_context)),
       session_(std::move(session)),
       data_source_(std::move(data_source)),
       scan_(std::move(scan)),
       file_schema_(file_schema),
       total_rows_(total_rows),
+      pool_(pool),
       arrow_pool_(arrow_pool),
       predicate_options_(predicate_options),
       metrics_(std::make_shared<MetricsImpl>()) {}
@@ -247,11 +162,11 @@ VortexFileBatchReader::VortexFileBatchReader(
 Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
     const std::shared_ptr<InputStream>& input, int32_t batch_size,
     const VortexPredicateOptions& predicate_options,
-    const VortexIoCoalesceOptions& coalesce_options,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
-    if (input == nullptr || arrow_pool == nullptr || batch_size <= 0) {
+    const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
+    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
+    if (input == nullptr || pool == nullptr || arrow_pool == nullptr || batch_size <= 0) {
         return Status::Invalid(
-            "Vortex reader requires non-null input and Arrow memory pool, and positive batch size");
+            "Vortex reader requires non-null input and memory pools, and positive batch size");
     }
     PAIMON_ASSIGN_OR_RAISE(int64_t signed_length, input->Length());
     PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(signed_length, "Vortex input length"));
@@ -284,9 +199,10 @@ Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
 
     // The scan is created lazily on first read (and re-created by SetReadSchema), since a Vortex
     // scan may be consumed only once.
-    return std::unique_ptr<VortexFileBatchReader>(new VortexFileBatchReader(
-        input, batch_size, std::move(input_context), std::move(session), std::move(data_source),
-        VxScanPtr(), file_schema, total_rows, predicate_options, arrow_pool));
+    return std::unique_ptr<VortexFileBatchReader>(
+        new VortexFileBatchReader(input, batch_size, prefetch_workers, std::move(input_context),
+                                  std::move(session), std::move(data_source), VxScanPtr(),
+                                  file_schema, total_rows, predicate_options, pool, arrow_pool));
 }
 
 VortexFileBatchReader::~VortexFileBatchReader() {
@@ -299,45 +215,44 @@ Status VortexFileBatchReader::CreateScan() {
     // which would misalign the physical row positions NextBatch assigns.
     vx_scan_options options{};
     options.ordered = true;
-    // The scan clones the projection, so these expressions need only outlive scan creation.
-    VxExpressionPtr root;
     VxExpressionPtr projection;
-    std::vector<vx_view> name_views;
     if (read_schema_ != nullptr) {
+        // TODO(jinli.zjw): Push nested field projections into Vortex. We currently select
+        // whole top-level structs and drop unrequested children in AlignArrayToReadType.
+        std::vector<vx_view> name_views;
         name_views.reserve(read_schema_->num_fields());
         // The schema owns these names; Vortex copies them when creating the projection.
         for (const std::shared_ptr<arrow::Field>& field : read_schema_->fields()) {
             name_views.push_back(vx_view{field->name().data(), field->name().size()});
         }
-        root = VxExpressionPtr(vx_expression_root());
+        VxExpressionPtr root(vx_expression_root());
         projection =
             VxExpressionPtr(vx_expression_select(name_views.data(), name_views.size(), root.get()));
-        options.projection = projection.get();
     }
-    selection_.ApplyToScan(&options);
-    // Filtering drops rows; include_row_idx preserves their original physical positions.
-    // The scan clones the filter, so it can be freed after scan creation.
-    VxExpressionPtr filter;
-    // SetReadSchema validates requested fields against the file schema, so checking the
-    // file alone also protects the hidden index from collisions with requested fields.
-    const bool has_row_idx_column = !file_schema_->GetAllFieldIndices(kRowIdxColumn).empty();
-    if (!has_row_idx_column) {
-        PAIMON_ASSIGN_OR_RAISE(filter, VortexPredicateConverter::Convert(
-                                           predicate_filter_, file_schema_, predicate_options_));
+    if (selection_bytes_) {
+        options.selection.include = VX_SELECTION_INCLUDE_ROARING;
+        options.selection.roaring_bitmap =
+            vx_view{selection_bytes_->data(), selection_bytes_->size()};
     }
-    if (filter != nullptr) {
-        options.filter = filter.get();
-        options.include_row_idx = true;
-        row_position_.EnableFilterRowIds();
+    PAIMON_ASSIGN_OR_RAISE(
+        VxExpressionPtr filter,
+        VortexPredicateConverter::Convert(predicate_filter_, file_schema_, predicate_options_));
+    options.filter = filter.get();
+    options.pruning_only = filter && !predicate_options_.row_filter_enabled;
+    if (filter || selection_bytes_) {
+        projection = row_position_.AppendRowIndex(*file_schema_, projection.get());
     }
+    options.projection = projection.get();
     VxScanPtr scan(vx_data_source_scan(data_source_.get(), &options, /*estimate=*/nullptr, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("create Vortex scan", error));
+    // Vortex owns the deserialized bitmap once the scan has been created.
+    selection_bytes_.reset();
     scan_ = std::move(scan);
     return Status::OK();
 }
 
 Result<bool> VortexFileBatchReader::OpenNextPartitionStream() {
-    if (selection_.IsEmpty()) {
+    if (empty_selection_) {
         return false;
     }
     if (scan_ == nullptr) {
@@ -352,9 +267,9 @@ Result<bool> VortexFileBatchReader::OpenNextPartitionStream() {
     }
     // Arrow stream export consumes the partition (even on error), so release ownership here.
     ::ArrowArrayStream stream{};
-    if (vx_partition_scan_arrow_with_batch_size(session_.get(), partition.release(),
-                                                static_cast<size_t>(batch_size_), &stream,
-                                                &error) != 0) {
+    if (vx_paimon_partition_scan_arrow(session_.get(), partition.release(),
+                                       static_cast<size_t>(batch_size_), prefetch_workers_, &stream,
+                                       &error) != 0) {
         return VortexFfiError("scan Vortex partition to Arrow", error);
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(current_reader_, arrow::ImportRecordBatchReader(&stream));
@@ -455,8 +370,6 @@ Status VortexFileBatchReader::SetReadSchema(
     if (read_schema == nullptr) {
         return Status::Invalid("Vortex read schema is nullptr");
     }
-    PAIMON_ASSIGN_OR_RAISE(SelectionState selection,
-                           SelectionState::Create(selection_bitmap, total_rows_));
     // Leave the active scan and its row mapping unchanged if validation or import fails.
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> imported_read_schema,
                                       arrow::ImportSchema(read_schema));
@@ -467,17 +380,23 @@ Status VortexFileBatchReader::SetReadSchema(
     // Recreate the single-use scan on the next read with the new projection and predicates.
     read_schema_ = std::move(imported_read_schema);
     predicate_filter_ = std::dynamic_pointer_cast<PredicateFilter>(predicate);
-    selection_ = std::move(selection);
+    empty_selection_ = selection_bitmap && selection_bitmap->IsEmpty();
+    selection_bytes_.reset();
+    if (selection_bitmap && !empty_selection_) {
+        // Vortex expects a serialized Roaring64 bitmap.
+        selection_bytes_ = RoaringBitmap64(*selection_bitmap).Serialize(pool_.get());
+    }
     current_reader_.reset();
     current_batch_.reset();
     current_batch_offset_ = 0;
     scan_.reset();
+    input_context_->ClearCallbackStatus();
     row_position_.Reset();
     return Status::OK();
 }
 
 Result<uint64_t> VortexFileBatchReader::GetPreviousBatchFileRowId(uint64_t batch_row_id) const {
-    return row_position_.GetPhysicalRowId(batch_row_id, selection_);
+    return row_position_.GetPhysicalRowId(batch_row_id);
 }
 
 Result<uint64_t> VortexFileBatchReader::GetNumberOfRows() const {
@@ -501,7 +420,7 @@ void VortexFileBatchReader::CloseInternal() {
     current_reader_.reset();
     current_batch_.reset();
     scan_.reset();
-    selection_ = SelectionState{};
+    selection_bytes_.reset();
     row_position_.Reset();
     data_source_.reset();
     session_.reset();

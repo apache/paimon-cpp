@@ -88,23 +88,21 @@ class FileStoreCommitImpl : public FileStoreCommit {
 
     static Status ValidateCommitOptions(const CoreOptions& options);
 
-    FileStoreCommitImpl(const std::shared_ptr<MemoryPool>& pool,
-                        const std::shared_ptr<Executor>& executor,
-                        const std::shared_ptr<arrow::Schema>& schema, const std::string& root_path,
-                        const std::string& commit_user, const CoreOptions& options,
-                        const std::shared_ptr<FileStorePathFactory>& path_factory,
-                        std::unique_ptr<BinaryRowPartitionComputer> partition_computer,
-                        const std::shared_ptr<SnapshotManager>& snapshot_manager,
-                        const std::shared_ptr<SnapshotCommit>& snapshot_commit,
-                        bool ignore_empty_commit, bool append_commit_check_conflict,
-                        const std::shared_ptr<TableSchema>& table_schema,
-                        SchemaIdLoader schema_id_loader,
-                        const std::shared_ptr<ManifestFile>& manifest_file,
-                        const std::shared_ptr<ManifestList>& manifest_list,
-                        const std::shared_ptr<IndexManifestFile>& index_manifest_file,
-                        const std::shared_ptr<ExpireSnapshots>& expire_snapshots,
-                        const std::shared_ptr<SchemaManager>& schema_manager,
-                        CommitScanner::ScanSupplier scan_supplier);
+    FileStoreCommitImpl(
+        const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<Executor>& executor,
+        const std::shared_ptr<arrow::Schema>& schema, const std::string& root_path,
+        const std::string& commit_user, const CoreOptions& options,
+        const std::shared_ptr<FileStorePathFactory>& path_factory,
+        std::unique_ptr<BinaryRowPartitionComputer> partition_computer,
+        const std::shared_ptr<SnapshotManager>& snapshot_manager,
+        const std::shared_ptr<SnapshotCommit>& snapshot_commit, bool ignore_empty_commit,
+        bool append_commit_check_conflict, const std::shared_ptr<TableSchema>& table_schema,
+        SchemaIdLoader schema_id_loader, const std::shared_ptr<ManifestFile>& manifest_file,
+        const std::shared_ptr<ManifestList>& manifest_list,
+        const std::shared_ptr<IndexManifestFile>& index_manifest_file,
+        const std::shared_ptr<ExpireSnapshots>& expire_snapshots,
+        const std::shared_ptr<SchemaManager>& schema_manager,
+        CommitScanner::ScanSupplier scan_supplier, bool require_published_schemas = false);
     ~FileStoreCommitImpl() override;
 
     Status Commit(const std::vector<std::shared_ptr<CommitMessage>>& commit_messages,
@@ -142,8 +140,6 @@ class FileStoreCommitImpl : public FileStoreCommit {
     Status Abort(const std::vector<std::shared_ptr<CommitMessage>>& commit_messages) override;
 
     Result<bool> RollbackToAsLatest(int64_t target_snapshot_id) override;
-
-    FileStoreCommit& RowIdCheckConflict(std::optional<int64_t> row_id_check_from_snapshot) override;
 
     std::shared_ptr<Metrics> GetCommitMetrics() const override {
         return metrics_;
@@ -247,6 +243,11 @@ class FileStoreCommitImpl : public FileStoreCommit {
     Status CheckRowIdSchemasArePublished(
         const std::vector<std::shared_ptr<DataFileMeta>>& delta_files) const;
 
+    /// Requires schemas referenced by newly added files to exist in the table directory.
+    Status CheckReferencedSchemasArePublished(
+        const std::vector<ManifestEntry>& delta_files,
+        const std::vector<ManifestEntry>& changelog_files) const;
+
     std::string CommitTargetSuffix() const;
 
     static std::string FormatBaseSnapshotUuid(const std::optional<Snapshot>& snapshot);
@@ -307,6 +308,7 @@ class FileStoreCommitImpl : public FileStoreCommit {
     BucketMode bucket_mode_ = BucketMode::BUCKET_UNAWARE;
     std::shared_ptr<TableSchema> table_schema_;
     SchemaIdLoader schema_id_loader_;
+    bool require_published_schemas_ = false;
     std::shared_ptr<CommitScanner> commit_scanner_;
     ConflictDetection conflict_detection_;
 

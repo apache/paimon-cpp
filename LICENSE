@@ -438,20 +438,13 @@ This product includes code from Vortex.
 
 * Callback I/O sink utilities in crates/vortex_callback_io/callback_io.rs
   (adapted from vortex-ffi/src/sink.rs)
-* Upstream source patches in cmake_modules/vortex.diff and
-  cmake_modules/vortex-0.93.0-enable-edition.diff
+* Upstream source patches in
+  * cmake_modules/vortex.diff
+  * cmake_modules/vortex_pr_13227.diff
+  * cmake_modules/vortex_pr_13228.diff
 
 Copyright the Vortex contributors
 Home page: https://github.com/vortex-data/vortex
-License: https://www.apache.org/licenses/LICENSE-2.0
-
---------------------------------------------------------------------------------
-
-This product includes code from Alibaba Cloud OSS SDK for C++ V2 0.1.2.
-
-* Upstream source patch in cmake_modules/oss_sdk_v2.diff
-
-Home page: https://github.com/aliyun/alibabacloud-oss-cpp-sdk-v2
 License: https://www.apache.org/licenses/LICENSE-2.0
 
 --------------------------------------------------------------------------------

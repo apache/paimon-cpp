@@ -71,6 +71,7 @@
 #include "paimon/read_context.h"
 #include "paimon/status.h"
 #include "paimon/table/source/data_split.h"
+#include "paimon/testing/mock/mock_file_batch_reader.h"
 #include "paimon/testing/mock/mock_search_file_index.h"
 #include "paimon/testing/utils/binary_row_generator.h"
 #include "paimon/testing/utils/counting_cache_test_utils.h"
@@ -939,7 +940,7 @@ TEST_F(RawFileSplitReadTest, TestVectorSearchScoreProjection) {
     ASSERT_OK_AND_ASSIGN(result, ReadResultCollector::CollectResult(std::move(reader)));
     ASSERT_TRUE(result->Equals(expected));
     ASSERT_EQ(*open_count, 1);
-    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 4);
+    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 2);
     ASSERT_EQ(cache->SupplierCallCount(CacheKind::INDEX_READER), 0);
 
     ReadContextBuilder without_score_builder(path);
@@ -965,7 +966,7 @@ TEST_F(RawFileSplitReadTest, TestVectorSearchScoreProjection) {
                     .ok());
     ASSERT_TRUE(without_score_result->Equals(without_score_expected));
     ASSERT_EQ(*open_count, 2);
-    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 4);
+    ASSERT_EQ(cache->GetCount(CacheKind::INDEX_READER), 2);
 }
 
 TEST_F(RawFileSplitReadTest, TestVectorSearchFiltersDeletionVectorBeforeTopK) {
@@ -1335,6 +1336,36 @@ TEST_F(RawFileSplitReadTest, TestMatch) {
         ASSERT_TRUE(match_result);
     }
     ASSERT_NOK(split_read->Match(nullptr, /*force_keep_delete=*/false));
+}
+
+TEST_F(RawFileSplitReadTest, Bitmap32DeletionVectorFlipRowCountLimit) {
+    class LargeFileReader : public MockFileBatchReader {
+     public:
+        using MockFileBatchReader::MockFileBatchReader;
+        Result<uint64_t> GetNumberOfRows() const override {
+            return num_rows;
+        }
+        uint64_t num_rows = 0;
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto split_read, CreateCountingRead(std::make_shared<LocalFileSystem>()));
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(PrepareDataSplits().front());
+    auto schema = arrow::schema({arrow::field("f0", arrow::int32())});
+    auto factory = [](const std::string&) -> Result<std::shared_ptr<DeletionVector>> {
+        return std::make_shared<BitmapDeletionVector>(RoaringBitmap32::From({0}));
+    };
+    auto create_reader = [&](uint64_t num_rows) {
+        auto source = std::make_unique<LargeFileReader>(
+            /*data=*/nullptr, arrow::struct_(schema->fields()), /*read_batch_size=*/1);
+        source->num_rows = num_rows;
+        return split_read->ApplyIndexAndDvReaderIfNeeded(
+            std::move(source), split->DataFiles().front(), schema, schema, /*predicate=*/nullptr,
+            factory, std::nullopt, /*data_file_path_factory=*/nullptr, /*file_index_options=*/{});
+    };
+    constexpr uint64_t max_rows = RoaringBitmap32::MAX_VALUE;
+    ASSERT_OK_AND_ASSIGN(auto reader, create_reader(max_rows));
+    ASSERT_TRUE(reader);
+    ASSERT_NOK_WITH_MSG(create_reader(max_rows + 1), "Cannot flip Bitmap32 deletion vector");
 }
 
 TEST_F(RawFileSplitReadTest, TestBitmap64DeletionVectorFallback) {

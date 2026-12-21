@@ -48,7 +48,7 @@
 namespace paimon {
 class MemoryPool;
 
-const int32_t CommitMessageSerializer::CURRENT_VERSION = 13;
+const int32_t CommitMessageSerializer::CURRENT_VERSION = 14;
 
 CommitMessageSerializer::CommitMessageSerializer(const std::shared_ptr<MemoryPool>& pool)
     : memory_pool_(pool),
@@ -101,6 +101,11 @@ Status CommitMessageSerializer::Serialize(const std::shared_ptr<CommitMessage>& 
         message->GetCompactIncrement().NewIndexFiles(), out));
     PAIMON_RETURN_NOT_OK(index_entry_serializer_->SerializeList(
         message->GetCompactIncrement().DeletedIndexFiles(), out));
+    const auto snapshot = message->CheckFromSnapshot();
+    out->WriteValue<bool>(snapshot.has_value());
+    if (snapshot) {
+        out->WriteValue<int64_t>(*snapshot);
+    }
 
     return Status::OK();
 }
@@ -166,13 +171,21 @@ Result<std::shared_ptr<CommitMessage>> CommitMessageSerializer::Deserialize(
                                index_entry_serializer->DeserializeList(in));
         PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<IndexFileMeta>> deleted_compact_index,
                                index_entry_serializer->DeserializeList(in));
+        std::optional<int64_t> snapshot;
+        if (version >= 14) {
+            PAIMON_ASSIGN_OR_RAISE(bool present, in->ReadValue<bool>());
+            if (present) {
+                PAIMON_ASSIGN_OR_RAISE(snapshot, in->ReadValue<int64_t>());
+            }
+        }
         return std::make_shared<CommitMessageImpl>(
             partition, bucket, total_buckets,
             DataIncrement(std::move(new_files), std::move(deleted_files),
                           std::move(changelog_files), std::move(new_data_index),
                           std::move(deleted_data_index)),
             CompactIncrement(std::move(before), std::move(after), std::move(changelog),
-                             std::move(new_compact_index), std::move(deleted_compact_index)));
+                             std::move(new_compact_index), std::move(deleted_compact_index)),
+            snapshot);
     }
     // data increment
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<DataFileMeta>> new_files,
@@ -211,7 +224,7 @@ Result<std::shared_ptr<CommitMessage>> CommitMessageSerializer::Deserialize(
 
 Result<std::shared_ptr<CommitMessage>> CommitMessageSerializer::Deserialize(int32_t version,
                                                                             DataInputStream* in) {
-    if (version == CURRENT_VERSION) {
+    if (version == 13 || version == CURRENT_VERSION) {
         return Deserialize(version, data_file_serializer_.get(), index_entry_serializer_.get(), in);
     } else if (version == 12) {
         auto data_file_meta_write_cols_legacy_serializer =

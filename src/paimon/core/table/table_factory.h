@@ -18,14 +18,18 @@
 
 #pragma once
 #include <memory>
+#include <optional>
 
 #include "paimon/result.h"
 namespace paimon {
+class Catalog;
+class Identifier;
 class Table;
 class ScanContext;
 class ReadContext;
 class WriteContext;
 class CommitContext;
+struct TableRegistrationMetadata;
 /// Compatibility loading for the existing static operator factories.
 class TableFactory {
  public:
@@ -36,5 +40,11 @@ class TableFactory {
     static Result<std::shared_ptr<Table>> Create(const ReadContext* context);
     static Result<std::shared_ptr<Table>> Create(const WriteContext* context);
     static Result<std::shared_ptr<Table>> Create(const CommitContext* context);
+
+ private:
+    static void AttachPrefetchedRegistrationMetadata(
+        const std::shared_ptr<Table>& table, const std::shared_ptr<Catalog>& catalog,
+        const std::optional<Identifier>& catalog_identifier,
+        const std::optional<TableRegistrationMetadata>& registration_metadata);
 };
 }  // namespace paimon

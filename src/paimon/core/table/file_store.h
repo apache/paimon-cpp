@@ -44,6 +44,7 @@ class ManifestFile;
 class ManifestList;
 class SnapshotManager;
 class SchemaManager;
+class VersionManagedCatalog;
 
 /// Managed-table storage configuration and component factories using resolved options.
 class FileStore {
@@ -68,7 +69,7 @@ class FileStore {
         const std::vector<std::string>& partition_keys, const std::string& file_format_identifier,
         const std::shared_ptr<MemoryPool>& memory_pool) const;
     Result<std::shared_ptr<SnapshotManager>> NewSnapshotManager(
-        const std::shared_ptr<Catalog>& catalog,
+        const std::shared_ptr<Catalog>& catalog, VersionManagedCatalog* snapshot_catalog,
         const std::optional<Identifier>& catalog_identifier) const;
     Result<std::shared_ptr<ManifestList>> NewManifestList(
         const std::shared_ptr<FileStorePathFactory>& path_factory,

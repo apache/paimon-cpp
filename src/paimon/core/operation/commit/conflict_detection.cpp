@@ -37,6 +37,8 @@
 #include "paimon/common/utils/range_helper.h"
 #include "paimon/common/utils/vector_store_utils.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
+#include "paimon/core/global_index/centroid_index_meta.h"
+#include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/manifest/file_entry.h"
 #include "paimon/core/manifest/file_kind.h"
 #include "paimon/core/manifest/index_manifest_file.h"
@@ -63,6 +65,7 @@ bool IsDedicatedStorageFile(const std::string& file_name) {
     return BlobUtils::IsBlobFile(file_name) || VectorStoreUtils::IsVectorStoreFile(file_name);
 }
 
+// Identifies the partition and bucket whose data files must cover an index's row ID range.
 struct PartitionBucketKey {
     BinaryRow partition;
     int32_t bucket;
@@ -98,9 +101,9 @@ ConflictDetection::ConflictDetection(std::shared_ptr<TableSchema> table_schema,
       commit_user_(commit_user),
       table_name_(table_name) {}
 
-void ConflictDetection::SetRowIdCheckFromSnapshot(
-    const std::optional<int64_t>& row_id_check_from_snapshot) {
-    row_id_check_from_snapshot_ = row_id_check_from_snapshot;
+ScopeGuard ConflictDetection::UseMessageBaseline(const std::optional<int64_t>& baseline) {
+    row_id_check_from_snapshot_ = baseline;
+    return ScopeGuard([this]() { row_id_check_from_snapshot_.reset(); });
 }
 
 bool ConflictDetection::HasRowIdCheckFromSnapshot() const {
@@ -148,6 +151,7 @@ Status ConflictDetection::CheckConflicts(
     }
     PAIMON_RETURN_NOT_OK(CheckRowIdRangeConflicts(commit_kind, merged_entries));
     PAIMON_RETURN_NOT_OK(CheckGlobalIndexRowIdExistence(base_entries, delta_index_entries));
+    PAIMON_RETURN_NOT_OK(CheckCentroidSourceChanges(latest_snapshot, delta_index_entries));
     PAIMON_RETURN_NOT_OK(CheckForRowIdFromSnapshot(
         latest_snapshot, delta_entries, delta_index_entries, row_id_column_conflict_checker));
     return Status::OK();
@@ -197,7 +201,7 @@ Status ConflictDetection::CheckBucketKeepSame(
         return Status::OK();
     }
 
-    // total buckets within the same partition should remain the same
+    // Partition -> first observed bucket count, which subsequent entries must match.
     std::unordered_map<BinaryRow, int32_t> total_buckets;
     for (const ManifestEntry& entry : all_entries) {
         if (entry.TotalBuckets() <= 0) {
@@ -390,7 +394,7 @@ Status ConflictDetection::CheckKeyRange(const std::vector<ManifestEntry>& merged
                            FieldsComparator::Create(trimmed_primary_key_fields,
                                                     options_.SequenceFieldSortOrderIsAscending()));
 
-    // group entries by partitions, buckets and levels
+    // (Partition, bucket, level) -> entries whose key ranges are checked together.
     std::unordered_map<std::tuple<BinaryRow, int32_t, int32_t>, std::vector<ManifestEntry>> levels;
     for (const auto& entry : merged_entries) {
         if (!(entry.Kind() == FileKind::Add())) {
@@ -632,10 +636,6 @@ Status ConflictDetection::CheckForRowIdFromSnapshot(
         return Status::OK();
     }
 
-    if (row_id_check_from_snapshot_.value() > latest_snapshot.Id()) {
-        return Status::OK();
-    }
-
     // The latest snapshot may only exist in the catalog. Reuse the one this attempt is based on.
     PAIMON_ASSIGN_OR_RAISE(
         Snapshot check_snapshot,
@@ -646,14 +646,14 @@ Status ConflictDetection::CheckForRowIdFromSnapshot(
         return Status::Invalid(fmt::format("Next row id cannot be null for snapshot {}.",
                                            row_id_check_from_snapshot_.value()));
     }
+    if (*row_id_check_from_snapshot_ >= latest_snapshot.Id()) {
+        return Status::OK();
+    }
     int64_t check_next_row_id = check_snapshot.NextRowId().value();
 
     int64_t from_snapshot_id = row_id_check_from_snapshot_.value() + 1;
     if (from_snapshot_id < Snapshot::FIRST_SNAPSHOT_ID) {
         from_snapshot_id = Snapshot::FIRST_SNAPSHOT_ID;
-    }
-    if (from_snapshot_id > latest_snapshot.Id()) {
-        return Status::OK();
     }
 
     std::vector<BinaryRow> changed_partitions =
@@ -678,7 +678,7 @@ Status ConflictDetection::CheckForRowIdFromSnapshot(
             std::vector<ManifestEntry> history_entries,
             commit_scanner_->ReadIncrementalEntries(snapshot, changed_partitions));
         for (const ManifestEntry& history_entry : history_entries) {
-            if (!(history_entry.Kind() == FileKind::Add()) || !history_entry.File()->first_row_id ||
+            if (!history_entry.File()->first_row_id ||
                 changed_partition_set.find(history_entry.Partition()) ==
                     changed_partition_set.end()) {
                 continue;
@@ -702,6 +702,193 @@ Status ConflictDetection::CheckForRowIdFromSnapshot(
     return Status::OK();
 }
 
+namespace {
+// Partition -> indexed field ID -> inclusive row ID ranges covered by the index.
+using PartitionFieldRanges = std::unordered_map<BinaryRow, std::map<int32_t, std::vector<Range>>>;
+// Baseline snapshot ID -> row ID ranges to check after that snapshot, grouped by partition and
+// field.
+using RouterBaselines = std::map<int64_t, PartitionFieldRanges>;
+
+Result<RouterBaselines> CollectRouterBaselines(const std::vector<IndexManifestEntry>& entries,
+                                               const std::optional<int64_t>& check_snapshot) {
+    // Within a partition: (bucket, index type, ordered indexed field IDs, starting row ID).
+    using RouterKey = std::tuple<int32_t, std::string, std::vector<int32_t>, int64_t>;
+    auto key = [](const IndexManifestEntry& entry, const GlobalIndexMeta& meta) -> RouterKey {
+        return {entry.bucket, entry.index_file->IndexType(), meta.IndexedFieldIds(),
+                meta.row_range_start};
+    };
+    // Partition -> router key -> inclusive ending row ID before removal.
+    std::unordered_map<BinaryRow, std::map<RouterKey, int64_t>> removed;
+    std::vector<const IndexManifestEntry*> added;
+    for (const auto& entry : entries) {
+        const auto& meta = entry.index_file->GetGlobalIndexMeta();
+        if (!meta || !CentroidIndexMeta::IsWrapped(meta->index_meta)) {
+            continue;
+        }
+        PAIMON_ASSIGN_OR_RAISE(CentroidIndexMeta descriptor,
+                               CentroidIndexMeta::File(*meta->index_meta));
+        if (descriptor.role == CentroidIndexMeta::kRouter) {
+            if (entry.kind == FileKind::Add()) {
+                added.push_back(&entry);
+            } else if (check_snapshot && entry.kind == FileKind::Delete()) {
+                removed[entry.partition][key(entry, *meta)] = meta->row_range_end;
+            }
+        }
+    }
+
+    RouterBaselines baselines;
+    for (const auto* entry : added) {
+        const auto& meta = *entry->index_file->GetGlobalIndexMeta();
+        std::optional<int64_t> baseline;
+        auto partition = removed.find(entry->partition);
+        if (partition != removed.end()) {
+            auto previous = partition->second.find(key(*entry, meta));
+            if (previous != partition->second.end() && previous->second < meta.row_range_end) {
+                // The retained router records the original build snapshot, not the extension plan.
+                baseline = check_snapshot;
+            }
+        }
+        if (!baseline) {
+            PAIMON_ASSIGN_OR_RAISE(DataEvolutionIndexSourceMeta source,
+                                   DataEvolutionIndexSourceMeta::FromIndexFile(*entry->index_file));
+            baseline = source.ScanSnapshotId();
+        }
+        auto& fields = baselines[*baseline][entry->partition];
+        for (int32_t id : meta.IndexedFieldIds()) {
+            fields[id].emplace_back(meta.row_range_start, meta.row_range_end);
+        }
+    }
+    return baselines;
+}
+
+std::unordered_set<int32_t> SourceFileFieldIds(const TableSchema& schema,
+                                               const CoreOptions& options,
+                                               const DataFileMeta& file) {
+    std::unordered_set<int32_t> ids;
+    if (file.write_cols) {
+        // Top-level field name in the source file's schema -> field ID.
+        std::unordered_map<std::string, int32_t> by_name;
+        for (const auto& field : schema.Fields()) {
+            by_name.emplace(field.Name(), field.Id());
+        }
+        for (const auto& name : *file.write_cols) {
+            auto field = by_name.find(name);
+            if (field == by_name.end() && options.DataEvolutionNestedFieldEnabled()) {
+                const auto dot = name.find('.');
+                if (dot != std::string::npos && dot > 0) {
+                    field = by_name.find(name.substr(0, dot));
+                }
+            }
+            if (field != by_name.end()) {
+                ids.insert(field->second);
+            }
+        }
+        return ids;
+    }
+
+    // A missing write-cols list denotes the full schema in older files. With compact
+    // write-cols metadata it denotes the columns stored in the normal data file.
+    const bool omit_dedicated =
+        options.DataEvolutionEnabled() && options.DataEvolutionWriteColsOptimizationEnabled();
+    const auto inline_blobs = options.GetBlobInlineFields();
+    for (const auto& field : schema.Fields()) {
+        if (omit_dedicated &&
+            ((BlobUtils::IsAnyBlobField(field.ArrowField()) &&
+              std::find(inline_blobs.begin(), inline_blobs.end(), field.Name()) ==
+                  inline_blobs.end()) ||
+             (options.GetVectorFileFormat() &&
+              field.ArrowField()->type()->id() == arrow::Type::FIXED_SIZE_LIST))) {
+            continue;
+        }
+        ids.insert(field.Id());
+    }
+    return ids;
+}
+}  // namespace
+
+Status ConflictDetection::CheckCentroidSourceChanges(
+    const Snapshot& latest_snapshot, const std::vector<IndexManifestEntry>& index_entries) const {
+    // TODO(xinyu.lxy): Revisit freshness for vector-only centroid indexes together with Java.
+    // An indexed vector update committed after the index, or in the same commit as the index,
+    // can leave queries ranking rows by their old vectors.
+    if (!options_.DataEvolutionEnabled() || index_entries.empty()) {
+        return Status::OK();
+    }
+    PAIMON_ASSIGN_OR_RAISE(RouterBaselines baselines,
+                           CollectRouterBaselines(index_entries, row_id_check_from_snapshot_));
+    if (baselines.empty()) {
+        return Status::OK();
+    }
+
+    // Partition -> indexed field ID -> row ID ranges to check in the current snapshot.
+    std::unordered_map<BinaryRow, std::map<int32_t, RowRangeIndex>> active;
+    std::vector<BinaryRow> partitions;
+    // Source file schema ID -> schema and parsed options used to resolve its write columns.
+    std::map<int64_t, std::pair<std::shared_ptr<TableSchema>, CoreOptions>> schemas;
+    // (Source file schema ID, optional list of write-column names from the file metadata).
+    using FileColumns = std::pair<int64_t, std::optional<std::vector<std::string>>>;
+    // FileColumns -> resolved IDs of the top-level fields written by the file.
+    std::map<FileColumns, std::unordered_set<int32_t>> file_fields;
+    // Activate each range after its own baseline, reading each intervening snapshot once.
+    for (int64_t base = baselines.begin()->first; base < latest_snapshot.Id(); ++base) {
+        auto starting = baselines.find(base);
+        if (starting != baselines.end()) {
+            for (auto& [partition, fields] : starting->second) {
+                auto [part, inserted] = active.try_emplace(partition);
+                if (inserted) {
+                    partitions.push_back(partition);
+                }
+                for (auto& [id, ranges] : fields) {
+                    auto previous = part->second.find(id);
+                    if (previous != part->second.end()) {
+                        const auto& existing = previous->second.Ranges();
+                        ranges.insert(ranges.end(), existing.begin(), existing.end());
+                    }
+                    PAIMON_ASSIGN_OR_RAISE(RowRangeIndex index, RowRangeIndex::Create(ranges));
+                    part->second.insert_or_assign(id, std::move(index));
+                }
+            }
+        }
+        PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot, base + 1 == latest_snapshot.Id()
+                                                      ? Result<Snapshot>(latest_snapshot)
+                                                      : snapshot_manager_->LoadSnapshot(base + 1));
+        PAIMON_ASSIGN_OR_RAISE(std::vector<ManifestEntry> changes,
+                               commit_scanner_->ReadIncrementalEntries(snapshot, partitions));
+        for (const auto& change : changes) {
+            const auto& file = *change.File();
+            auto partition = active.find(change.Partition());
+            if (!file.first_row_id || partition == active.end()) {
+                continue;
+            }
+            PAIMON_ASSIGN_OR_RAISE(Range range, file.NonNullRowIdRange());
+            for (const auto& [field_id, index] : partition->second) {
+                if (!index.Intersects(range.from, range.to)) {
+                    continue;
+                }
+                auto [written, inserted] =
+                    file_fields.try_emplace({file.schema_id, file.write_cols});
+                if (inserted) {
+                    auto& [schema, source_options] = schemas[file.schema_id];
+                    if (!schema) {
+                        PAIMON_ASSIGN_OR_RAISE(schema, commit_scanner_->ReadSchema(file.schema_id));
+                        PAIMON_ASSIGN_OR_RAISE(
+                            source_options,
+                            CoreOptions::FromMap(schema->Options(), options_.GetFileSystem()));
+                    }
+                    written->second = SourceFileFieldIds(*schema, source_options, file);
+                }
+                if (written->second.count(field_id)) {
+                    return Status::Invalid(fmt::format(
+                        "Centroid index source rows changed in snapshot {} (file {}, field {}). "
+                        "Rebuild the index against the latest snapshot.",
+                        snapshot.Id(), file.file_name, field_id));
+                }
+            }
+        }
+    }
+    return Status::OK();
+}
+
 Status ConflictDetection::CheckGlobalIndexRowIdExistence(
     const std::vector<ManifestEntry>& base_entries,
     const std::vector<IndexManifestEntry>& delta_index_entries) const {
@@ -721,6 +908,7 @@ Status ConflictDetection::CheckGlobalIndexRowIdExistence(
         return Status::OK();
     }
 
+    // (Partition, bucket) -> inclusive row ID ranges of the current data files.
     std::unordered_map<PartitionBucketKey, std::vector<Range>, PartitionBucketKeyHash>
         data_ranges_by_group;
     for (const ManifestEntry& base_entry : base_entries) {
@@ -734,6 +922,7 @@ Status ConflictDetection::CheckGlobalIndexRowIdExistence(
             first_row_id, last_row_id);
     }
 
+    // (Partition, bucket) -> merged ranges used to check global index coverage.
     std::unordered_map<PartitionBucketKey, RowRangeIndex, PartitionBucketKeyHash>
         range_index_by_group;
     range_index_by_group.reserve(data_ranges_by_group.size());
