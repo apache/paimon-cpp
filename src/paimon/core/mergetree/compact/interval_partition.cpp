@@ -79,6 +79,7 @@ std::vector<SortedRun> IntervalPartition::Partition(
         return right_result > 0;
     };
 
+    // TODO(xinyu.lxy): Keep run indices in the heap to avoid repeatedly copying growing runs.
     std::priority_queue<std::vector<std::shared_ptr<DataFileMeta>>,
                         std::vector<std::vector<std::shared_ptr<DataFileMeta>>>,
                         decltype(comparator)>

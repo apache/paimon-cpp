@@ -20,7 +20,9 @@
 #include "paimon/table/source/split_read_descriptor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -39,6 +41,7 @@
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/path_util.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/deletionvectors/bitmap64_deletion_vector.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/core/deletionvectors/deletion_file_writer.h"
@@ -47,6 +50,7 @@
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
+#include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/defs.h"
 #include "paimon/fs/local/local_file_system.h"
@@ -58,9 +62,11 @@
 #include "paimon/realtime/realtime_context.h"
 #include "paimon/scan_context.h"
 #include "paimon/table/source/plan.h"
+#include "paimon/table/source/table_read.h"
 #include "paimon/table/source/table_scan.h"
 #include "paimon/testing/mock/mock_index_path_factory.h"
 #include "paimon/testing/utils/binary_row_generator.h"
+#include "paimon/testing/utils/blocking_file_system.h"
 #include "paimon/testing/utils/counting_reader_file_system.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -73,7 +79,8 @@ using Selection = RowSelection::Type;
 class TestFileReaderCapabilities : public FileReaderCapabilities {
  public:
     bool SupportsMerge(const MergeSpec& spec) const override {
-        return accepted_engine == spec.GetMergeEngine();
+        return accepted_engine == spec.GetMergeEngine() &&
+               (!spec.UseLookupMerge() || supports_lookup_merge);
     }
 
     bool SupportsFile(const FileReadDescriptor& file) const override {
@@ -81,6 +88,7 @@ class TestFileReaderCapabilities : public FileReaderCapabilities {
     }
 
     std::optional<MergeEngine> accepted_engine;
+    bool supports_lookup_merge = false;
     std::string rejected_file;
 };
 
@@ -105,9 +113,15 @@ void CheckSelection(const FileReadDescriptor& file, Selection type,
                     const std::vector<int64_t>& positions) {
     ASSERT_OK_AND_ASSIGN(RowSelection selection, file.ReadRowSelection());
     ASSERT_EQ(type, selection.type);
-    ASSERT_EQ(static_cast<int64_t>(positions.size()), selection.bitmap.Cardinality());
+    if (type == Selection::ALL || type == Selection::NONE) {
+        ASSERT_FALSE(selection.bitmap.has_value());
+        ASSERT_TRUE(positions.empty());
+        return;
+    }
+    ASSERT_TRUE(selection.bitmap.has_value());
+    ASSERT_EQ(static_cast<int64_t>(positions.size()), selection.bitmap->Cardinality());
     for (int64_t position : positions) {
-        ASSERT_TRUE(selection.bitmap.Contains(position)) << position;
+        ASSERT_TRUE(selection.bitmap->Contains(position)) << position;
     }
 }
 
@@ -146,13 +160,20 @@ class SplitReadDescriptorTest : public ::testing::Test {
         ASSERT_FALSE(splits_.empty());
     }
 
-    Result<SplitReadDescriptor> Describe(const std::shared_ptr<Split>& split,
-                                         ReadContextBuilder* builder) const {
+    Result<std::unique_ptr<SplitReadDescriptorBuilder>> CreateBuilder(
+        ReadContextBuilder* builder) const {
         if (schema_json_) {
             builder->SetTableSchema(*schema_json_);
         }
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReadContext> context, builder->Finish());
-        return SplitReadDescriptor::Create(split, std::move(context), capabilities_);
+        return SplitReadDescriptorBuilder::Create(std::move(context));
+    }
+
+    Result<SplitReadDescriptor> Describe(const std::shared_ptr<Split>& split,
+                                         ReadContextBuilder* builder) const {
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<SplitReadDescriptorBuilder> descriptor_builder,
+                               CreateBuilder(builder));
+        return descriptor_builder->Build(split, capabilities_);
     }
 
     Result<SplitReadDescriptor> Describe(const std::shared_ptr<Split>& split) const {
@@ -385,15 +406,14 @@ TEST_F(SplitReadDescriptorTest, CastRequiresTableReadOnlyWhenProjected) {
 
 TEST_F(SplitReadDescriptorTest, PrimaryKeyRawWithoutDeletionVector) {
     ASSERT_NO_FATAL_FAILURE(LoadTable("pk_table_scan_and_read_first_row"));
+    ReadContextBuilder builder(path_);
+    builder.SetReadFieldNames({"f3"});
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
     for (const auto& split : splits_) {
         ASSERT_TRUE(split->RawConvertible());
         ASSERT_TRUE(split->DeletionFiles().empty());
-        ReadContextBuilder builder(path_);
-        builder.SetReadFieldNames({"f3"});
-        ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
-        ASSERT_OK_AND_ASSIGN(
-            auto descriptor,
-            SplitReadDescriptor::Create(split, std::move(context), FileReaderCapabilities{}));
+        ASSERT_OK_AND_ASSIGN(auto descriptor,
+                             descriptor_builder->Build(split, FileReaderCapabilities{}));
         ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
         ASSERT_EQ(nullptr, descriptor.GetMergeReadInfo());
         ASSERT_EQ(split->DataFiles().size(), descriptor.Files().size());
@@ -413,22 +433,20 @@ TEST_F(SplitReadDescriptorTest, MergeSchemaAndCapabilities) {
                            [](const auto& split) { return !split->RawConvertible(); });
     ASSERT_NE(splits_.end(), it);
     const auto& split = *it;
-    ReadContextBuilder default_builder(path_);
-    default_builder.SetTableSchema(*schema_json_);
-    ASSERT_OK_AND_ASSIGN(auto context, default_builder.Finish());
-    CheckFallback(SplitReadDescriptor::Create(split, std::move(context), FileReaderCapabilities{}));
-
     capabilities_.accepted_engine = MergeEngine::DEDUPLICATE;
     ReadContextBuilder builder(path_);
     builder.SetReadFieldNames({"v0", "k1", "s1", "p1"})
         .AddOption(Options::SEQUENCE_FIELD_SORT_ORDER, "descending");
-    ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split, &builder));
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
+    CheckFallback(descriptor_builder->Build(split, FileReaderCapabilities{}));
+    ASSERT_OK_AND_ASSIGN(auto descriptor, descriptor_builder->Build(split, capabilities_));
     ASSERT_EQ(ReadType::MERGE_FILE, descriptor.GetReadType());
     const auto* merge = descriptor.GetMergeReadInfo();
     ASSERT_NE(nullptr, merge);
     const auto& spec = merge->merge_spec;
     ASSERT_EQ(MergeEngine::DEDUPLICATE, spec.GetMergeEngine());
     ASSERT_FALSE(spec.IgnoreDelete());
+    ASSERT_FALSE(spec.UseLookupMerge());
     ASSERT_FALSE(spec.HasDeletionVector());
     ASSERT_EQ(SortOrder::DESCENDING, spec.GetSequenceFieldSortOrder());
     ASSERT_OK_AND_ASSIGN(auto keys, ImportSchema(spec.GetPrimaryKeySchema()));
@@ -456,6 +474,36 @@ TEST_F(SplitReadDescriptorTest, MergeSchemaAndCapabilities) {
                             {Source::FILE, 4},
                             {Source::FILE, 0},
                             {Source::FILE, 1}});
+    }
+}
+
+TEST_F(SplitReadDescriptorTest, ForceLookupWithoutDeletionVector) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("pk_table_with_mor", /*schema_id=*/0));
+    std::vector<std::shared_ptr<DataFileMeta>> files;
+    for (int32_t level : {0, 1, 2}) {
+        auto file = std::make_shared<DataFileMeta>(*splits_.front()->DataFiles().front());
+        file->file_name = "level-" + std::to_string(level) + ".parquet";
+        file->level = level;
+        files.push_back(std::move(file));
+    }
+    ASSERT_OK_AND_ASSIGN(auto split,
+                         SplitWithFiles(std::move(files)).RawConvertible(false).Build());
+    ReadContextBuilder builder(path_);
+    builder.AddOption(Options::FORCE_LOOKUP, "true");
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
+    capabilities_.accepted_engine = MergeEngine::DEDUPLICATE;
+    CheckFallback(descriptor_builder->Build(split, capabilities_));
+
+    capabilities_.supports_lookup_merge = true;
+    ASSERT_OK_AND_ASSIGN(auto descriptor, descriptor_builder->Build(split, capabilities_));
+    ASSERT_EQ(ReadType::MERGE_FILE, descriptor.GetReadType());
+    ASSERT_NE(nullptr, descriptor.GetMergeReadInfo());
+    const auto& spec = descriptor.GetMergeReadInfo()->merge_spec;
+    ASSERT_TRUE(spec.UseLookupMerge());
+    ASSERT_FALSE(spec.HasDeletionVector());
+    ASSERT_EQ(3u, descriptor.Files().size());
+    for (int32_t level : {0, 1, 2}) {
+        ASSERT_EQ(level, descriptor.Files()[level].FileMeta().level);
     }
 }
 
@@ -493,6 +541,7 @@ TEST_F(SplitReadDescriptorTest, MergeEngineOptIn) {
         ASSERT_EQ(ReadType::MERGE_FILE, descriptor.GetReadType());
         ASSERT_NE(nullptr, descriptor.GetMergeReadInfo());
         ASSERT_EQ(engine, descriptor.GetMergeReadInfo()->merge_spec.GetMergeEngine());
+        ASSERT_FALSE(descriptor.GetMergeReadInfo()->merge_spec.UseLookupMerge());
     }
 }
 
@@ -627,7 +676,7 @@ TEST_F(SplitReadDescriptorTest, SameSchemaFilesUseTheirOwnIndex) {
 }
 
 TEST_F(SplitReadDescriptorTest, BitmapAndDeletionVector) {
-    size_t masked_index;
+    size_t masked_index = 0;
     ASSERT_NO_FATAL_FAILURE(LoadBitmapDvTable(&masked_index));
     const auto& split = splits_.front();
     // The bitmap for Alice contains positions 0 and 7. The DV removes Alice at 0 and Lucy at 4.
@@ -650,17 +699,19 @@ TEST_F(SplitReadDescriptorTest, BitmapAndDeletionVector) {
     CheckSelection(deleted.Files()[masked_index], Selection::NONE, {});
 }
 
-TEST_F(SplitReadDescriptorTest, LazySelectionAfterReleasingSplit) {
-    size_t masked_index;
+TEST_F(SplitReadDescriptorTest, LazySelectionAfterReleasingBuilderAndSplit) {
+    size_t masked_index = 0;
     ASSERT_NO_FATAL_FAILURE(LoadBitmapDvTable(&masked_index));
     auto fs = std::make_shared<CountingReaderFileSystem>(
         splits_.front()->DeletionFiles()[masked_index]->path);
     ReadContextBuilder alice(path_);
     alice.WithFileSystem(fs).SetPredicate(PredicateBuilder::Equal(
         1, "f0", FieldType::STRING, Literal(FieldType::STRING, "Alice", 5)));
-    ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(splits_.front(), &alice));
+    ASSERT_OK_AND_ASSIGN(auto builder, CreateBuilder(&alice));
+    ASSERT_OK_AND_ASSIGN(auto descriptor, builder->Build(splits_.front(), capabilities_));
     ASSERT_EQ(0u, fs->counts->opens.load());
     ASSERT_LT(masked_index, descriptor.Files().size());
+    builder.reset();
     splits_.clear();
     auto moved = std::move(descriptor);
     CheckSelection(moved.Files()[masked_index], Selection::INCLUDE, {7});
@@ -668,7 +719,7 @@ TEST_F(SplitReadDescriptorTest, LazySelectionAfterReleasingSplit) {
 }
 
 TEST_F(SplitReadDescriptorTest, MergeWithDeletionVector) {
-    size_t masked_index;
+    size_t masked_index = 0;
     ASSERT_NO_FATAL_FAILURE(LoadBitmapDvTable(&masked_index));
     const auto& raw = *splits_.front();
     // Legacy raw-convertible files can lack the embedded delete count.
@@ -679,12 +730,124 @@ TEST_F(SplitReadDescriptorTest, MergeWithDeletionVector) {
                                          .WithDataDeletionFiles({raw.DeletionFiles()[masked_index]})
                                          .Build());
     capabilities_.accepted_engine = MergeEngine::DEDUPLICATE;
+    CheckFallback(Describe(split));
+    capabilities_.supports_lookup_merge = true;
     ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split));
     ASSERT_EQ(ReadType::MERGE_FILE, descriptor.GetReadType());
     ASSERT_NE(nullptr, descriptor.GetMergeReadInfo());
+    ASSERT_TRUE(descriptor.GetMergeReadInfo()->merge_spec.UseLookupMerge());
     ASSERT_TRUE(descriptor.GetMergeReadInfo()->merge_spec.HasDeletionVector());
     ASSERT_EQ(1u, descriptor.Files().size());
     CheckSelection(descriptor.Files()[0], Selection::EXCLUDE, {0, 4});
+}
+
+TEST_F(SplitReadDescriptorTest, ReuseBuilderAcrossRawMergeAndFallback) {
+    size_t masked_index = 0;
+    ASSERT_NO_FATAL_FAILURE(LoadBitmapDvTable(&masked_index));
+    const auto& raw = splits_.front();
+    auto file = std::make_shared<DataFileMeta>(*raw->DataFiles()[masked_index]);
+    file->delete_row_count.reset();
+    ASSERT_OK_AND_ASSIGN(auto merge,
+                         SplitWithFiles({file})
+                             .RawConvertible(true)
+                             .WithDataDeletionFiles({raw->DeletionFiles()[masked_index]})
+                             .Build());
+    ReadContextBuilder builder(path_);
+    builder.SetReadFieldNames({"f0"});
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
+    capabilities_.accepted_engine = MergeEngine::DEDUPLICATE;
+    capabilities_.supports_lookup_merge = true;
+    // The same writer schema and predicate policy require different physical columns.
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_OK_AND_ASSIGN(auto direct, descriptor_builder->Build(raw, capabilities_));
+        ASSERT_EQ(ReadType::RAW_FILE, direct.GetReadType());
+        ASSERT_LT(masked_index, direct.Files().size());
+        ASSERT_OK_AND_ASSIGN(auto raw_schema,
+                             ImportSchema(direct.Files()[masked_index].GetFileReadSchema()));
+        ASSERT_EQ(std::vector<std::string>({"f0"}), raw_schema->field_names());
+        CheckMapping(direct.Files()[masked_index], {{Source::FILE, 0}});
+
+        CheckFallback(descriptor_builder->Build(merge, FileReaderCapabilities{}));
+        ASSERT_OK_AND_ASSIGN(auto merged, descriptor_builder->Build(merge, capabilities_));
+        ASSERT_EQ(ReadType::MERGE_FILE, merged.GetReadType());
+        ASSERT_EQ(1u, merged.Files().size());
+        ASSERT_OK_AND_ASSIGN(auto merge_schema,
+                             ImportSchema(merged.Files()[0].GetFileReadSchema()));
+        ASSERT_EQ(std::vector<std::string>({"_SEQUENCE_NUMBER", "_VALUE_KIND", "key", "f0"}),
+                  merge_schema->field_names());
+        CheckMapping(merged.Files()[0],
+                     {{Source::FILE, 3}, {Source::FILE, 2}, {Source::FILE, 0}, {Source::FILE, 1}});
+    }
+}
+
+TEST_F(SplitReadDescriptorTest, ConcurrentBuildDuringSchemaRead) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap_alter_table"));
+    std::map<int64_t, std::shared_ptr<DataFileMeta>> files;
+    for (const auto& split : splits_) {
+        for (const auto& file : split->DataFiles()) {
+            files.emplace(file->schema_id, file);
+        }
+    }
+    ASSERT_TRUE(files.count(0));
+    ASSERT_TRUE(files.count(1));
+    ASSERT_OK_AND_ASSIGN(auto historical, SplitWithFiles({files.at(0)}).Build());
+    ASSERT_OK_AND_ASSIGN(auto current, SplitWithFiles({files.at(1)}).Build());
+    auto fs = std::make_shared<BlockingFileSystem>(std::make_shared<LocalFileSystem>());
+    ReadContextBuilder builder(path_);
+    builder.WithFileSystem(fs).SetReadFieldNames({"f5"});
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
+    const auto& shared_builder = *descriptor_builder;
+
+    // A blocked schema read must not prevent another projection from being built.
+    auto gate = fs->BlockNext(BlockingFileSystem::Operation::OPEN, "");
+    auto blocked = std::async(std::launch::async,
+                              [&] { return shared_builder.Build(historical, capabilities_); });
+    std::future<Result<SplitReadDescriptor>> concurrent;
+    ScopeGuard release([&] { gate->Release(); });
+    ASSERT_TRUE(gate->WaitForArrival());
+    concurrent = std::async(std::launch::async,
+                            [&] { return shared_builder.Build(current, capabilities_); });
+    ASSERT_EQ(std::future_status::ready, concurrent.wait_for(std::chrono::seconds(5)));
+    gate->Release();
+    release.Release();
+
+    ASSERT_OK_AND_ASSIGN(auto old_descriptor, blocked.get());
+    ASSERT_OK_AND_ASSIGN(auto new_descriptor, concurrent.get());
+    ASSERT_EQ(1u, old_descriptor.Files().size());
+    ASSERT_EQ(1u, new_descriptor.Files().size());
+    CheckMapping(old_descriptor.Files()[0], {{Source::NULL_VALUE, -1}});
+    CheckMapping(new_descriptor.Files()[0], {{Source::FILE, 0}});
+}
+
+TEST_F(SplitReadDescriptorTest, ConcurrentBuildWithDifferentCapabilities) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("pk_table_partial_update"));
+    const auto& split = splits_.front();
+    ASSERT_EQ(2u, split->DataFiles().size());
+    ReadContextBuilder builder(path_);
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
+    capabilities_.accepted_engine = MergeEngine::PARTIAL_UPDATE;
+    auto rejected = capabilities_;
+    rejected.rejected_file = split->DataFiles()[1]->file_name;
+
+    std::vector<std::future<Result<SplitReadDescriptor>>> builds;
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    for (int i = 0; i < 8; ++i) {
+        builds.push_back(std::async(std::launch::async, [&, ready, i] {
+            ready.wait();
+            return descriptor_builder->Build(split, i % 2 == 0 ? capabilities_ : rejected);
+        }));
+    }
+    start.set_value();
+    for (size_t i = 0; i < builds.size(); ++i) {
+        if (i % 2 != 0) {
+            CheckFallback(builds[i].get());
+            continue;
+        }
+        ASSERT_OK_AND_ASSIGN(auto descriptor, builds[i].get());
+        ASSERT_EQ(ReadType::MERGE_FILE, descriptor.GetReadType());
+        ASSERT_EQ(2u, descriptor.Files().size());
+    }
 }
 
 TEST_F(SplitReadDescriptorTest, SharedDeletionVectorFile) {
@@ -774,6 +937,43 @@ TEST_F(SplitReadDescriptorTest, RejectingSecondFileDiscardsEntireSplit) {
     ASSERT_EQ(2u, accepted.Files().size());
     capabilities_.rejected_file = split->DataFiles()[1]->file_name;
     CheckFallback(Describe(split));
+}
+
+TEST_F(SplitReadDescriptorTest, EmptyFileSelectsNoRowsWithoutIndexes) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    auto file = std::make_shared<DataFileMeta>(*splits_.front()->DataFiles().front());
+    file->row_count = 0;
+    file->embedded_index.reset();
+    ASSERT_OK_AND_ASSIGN(auto split, SplitWithFiles({file}).Build());
+    ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split));
+    ASSERT_EQ(1u, descriptor.Files().size());
+    CheckSelection(descriptor.Files()[0], Selection::NONE, {});
+}
+
+TEST_F(SplitReadDescriptorTest, PostponeBucketRequiresTableRead) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("pk_table_partial_update"));
+    const auto& source = *splits_.front();
+    capabilities_.accepted_engine = MergeEngine::PARTIAL_UPDATE;
+    DataSplitImpl::Builder builder(source.Partition(), BucketModeDefine::POSTPONE_BUCKET,
+                                   PathUtil::JoinPath(path_, "bucket-postpone"),
+                                   {source.DataFiles().front()});
+    ASSERT_OK_AND_ASSIGN(auto split, builder.RawConvertible(false).Build());
+    CheckFallback(Describe(split));
+}
+
+TEST_F(SplitReadDescriptorTest, InvalidRealtimeOptionsMatchTableRead) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    auto make_context = [&]() {
+        ReadContextBuilder builder(path_);
+        builder.AddOption(Options::REALTIME_ENABLED, "false")
+            .AddOption(Options::REALTIME_SPILL_ENABLED, "true");
+        return builder.Finish();
+    };
+    ASSERT_OK_AND_ASSIGN(auto table_context, make_context());
+    ASSERT_OK_AND_ASSIGN(auto descriptor_context, make_context());
+    ASSERT_NOK_WITH_MSG(TableRead::Create(std::move(table_context)), "realtime.spill-enabled");
+    ASSERT_NOK_WITH_MSG(SplitReadDescriptorBuilder::Create(std::move(descriptor_context)),
+                        "realtime.spill-enabled");
 }
 
 TEST_F(SplitReadDescriptorTest, UnsupportedSplitKinds) {

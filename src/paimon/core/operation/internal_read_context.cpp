@@ -46,6 +46,7 @@
 #include "paimon/core/realtime/realtime_utils.h"
 #include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/schema/schema_manager.h"
+#include "paimon/core/schema/schema_validation.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/predicate/compound_predicate.h"
@@ -557,6 +558,11 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateForTable
     const std::map<std::string, std::string>& fs_scheme_map) {
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<InternalReadContext> result,
                            CreateFromCoreOptions(context, schema, std::move(options)));
+    const auto& core_options = result->GetCoreOptions();
+    if (result->GetRealtimeContext() && !core_options.RealtimeEnabled()) {
+        return Status::Invalid("real-time read requires realtime.enabled=true");
+    }
+    PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateRealtime(*schema, core_options));
     result->path_ = root_path;
     result->fs_scheme_map_ = fs_scheme_map;
     return result;

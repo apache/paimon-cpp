@@ -656,10 +656,6 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::CreateTableRead(
     const auto& core_options = internal_context->GetCoreOptions();
     FileStore file_store(root_path_, core_options);
     const auto& table_schema = internal_context->GetTableSchema();
-    if (internal_context->GetRealtimeContext() && !core_options.RealtimeEnabled()) {
-        return Status::Invalid("real-time read requires realtime.enabled=true");
-    }
-    PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateRealtime(*table_schema, core_options));
     auto arrow_schema = table_schema->LogicalArrowSchema();
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<FileStorePathFactory> path_factory,

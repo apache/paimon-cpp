@@ -58,7 +58,6 @@
 #include "paimon/core/utils/file_store_path_factory.h"
 #include "paimon/core/utils/primary_key_table_utils.h"
 #include "paimon/memory/memory_pool.h"
-#include "paimon/options/merge_engine.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/reader/file_batch_reader.h"
 #include "paimon/table/source/data_split.h"
@@ -473,8 +472,7 @@ MergeFileSplitRead::CreateMergeFunctionWrapper(const CoreOptions& core_options,
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<MergeFunction> merge_function,
                            PrimaryKeyTableUtils::CreateMergeFunction(
                                value_schema, table_schema->PrimaryKeys(), core_options, pool));
-    if (core_options.NeedLookup() && core_options.GetMergeEngine() != MergeEngine::FIRST_ROW) {
-        // don't wrap first row, it is already OK
+    if (core_options.GetLookupStrategy().UseLookupMerge()) {
         merge_function = std::make_unique<LookupMergeFunction>(std::move(merge_function));
     }
     return std::make_shared<ReducerMergeFunctionWrapper>(std::move(merge_function));

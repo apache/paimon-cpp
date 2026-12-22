@@ -274,9 +274,9 @@ TEST(Bitmap64DeletionVectorTest, RejectMalformedRecords) {
     DataInputStream invalid_magic_in(invalid_magic_input);
     ASSERT_NOK_WITH_MSG(DeletionVector::Read(&invalid_magic_in, length, pool.get()),
                         "Invalid magic number");
-    // A complete frame containing only magic and CRC has no bitmap payload.
-    char magic_only[] = {0, 0, 0, 4, static_cast<char>(0xD1), static_cast<char>(0xD3), 0x39, 0x64,
-                         0, 0, 0, 0};
+    // A complete frame containing only magic and a valid CRC has no bitmap payload.
+    char magic_only[] = {0,    0,    0,    4,    static_cast<char>(0xD1), static_cast<char>(0xD3),
+                         0x39, 0x64, 0x74, 0x38, static_cast<char>(0xA2), 0x72};
     auto magic_only_input = std::make_shared<ByteArrayInputStream>(magic_only, sizeof(magic_only));
     DataInputStream magic_only_in(magic_only_input);
     ASSERT_NOK_WITH_MSG(DeletionVector::Read(&magic_only_in, sizeof(magic_only), pool.get()),

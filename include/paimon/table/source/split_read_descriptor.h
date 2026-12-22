@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,9 @@ class PAIMON_EXPORT MergeSpec final {
     Result<std::unique_ptr<::ArrowSchema>> GetSequenceFieldSchema() const;
     SortOrder GetSequenceFieldSortOrder() const;
     bool IgnoreDelete() const;
+    /// Before merging each key, retain all level-0 records and only the first record
+    /// at the smallest positive file level, if any. FileMeta().level supplies the level.
+    bool UseLookupMerge() const;
     bool HasDeletionVector() const;
 
  private:
@@ -93,12 +97,6 @@ class PAIMON_EXPORT SplitReadDescriptor final {
     /// TABLE_READ exposes no files. MERGE_FILE requires merging complete sections.
     enum class ReadType { TABLE_READ, RAW_FILE, MERGE_FILE };
 
-    /// Accepts a scanned or deserialized split and consumes its matching read context.
-    /// Keep the split and rebuild the same context for a TableRead fallback.
-    static Result<SplitReadDescriptor> Create(const std::shared_ptr<Split>& split,
-                                              std::unique_ptr<ReadContext> read_context,
-                                              const FileReaderCapabilities& capabilities);
-
     ~SplitReadDescriptor();
     SplitReadDescriptor(SplitReadDescriptor&&) noexcept;
     SplitReadDescriptor& operator=(SplitReadDescriptor&&) noexcept;
@@ -131,10 +129,10 @@ struct PAIMON_EXPORT FieldReadInfo {
 struct PAIMON_EXPORT RowSelection {
     enum class Type { ALL, NONE, INCLUDE, EXCLUDE };
 
-    /// Original zero-based file positions, before any Parquet pruning.
-    /// ALL and NONE carry an empty bitmap.
     Type type;
-    RoaringBitmap64 bitmap;
+    /// Present only for INCLUDE and EXCLUDE. Positions are zero-based
+    /// row indices in the original data file.
+    std::optional<RoaringBitmap64> bitmap;
 };
 
 class PAIMON_EXPORT FileReadDescriptor final {
@@ -176,5 +174,28 @@ struct PAIMON_EXPORT Section {
 struct PAIMON_EXPORT MergeReadInfo {
     MergeSpec merge_spec;
     std::vector<Section> sections;
+};
+
+/// Reuses table metadata and projections across splits of a single batch read.
+class PAIMON_EXPORT SplitReadDescriptorBuilder final {
+ public:
+    /// Consumes the request. Rebuild an equivalent ReadContext for a TableRead fallback.
+    static Result<std::unique_ptr<SplitReadDescriptorBuilder>> Create(
+        std::unique_ptr<ReadContext> read_context);
+    ~SplitReadDescriptorBuilder();
+
+    /// Describe a scanned or deserialized split from this read. Build() may be called
+    /// concurrently on the same builder. In that case, the file systems and memory
+    /// pool used by the builder, including those supplied through ReadContext, must
+    /// be thread-safe. A capabilities instance shared across calls must also be
+    /// thread-safe. Capabilities are borrowed only for this call.
+    /// Returned descriptors can outlive both the builder and the split.
+    Result<SplitReadDescriptor> Build(const std::shared_ptr<Split>& split,
+                                      const FileReaderCapabilities& capabilities) const;
+
+ private:
+    struct Impl;
+    explicit SplitReadDescriptorBuilder(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
 };
 }  // namespace paimon

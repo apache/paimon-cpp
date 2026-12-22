@@ -50,6 +50,7 @@ struct MergeSpec::Impl {
     std::shared_ptr<arrow::Schema> sequence_field_schema;
     SortOrder sequence_field_sort_order;
     bool ignore_delete;
+    bool use_lookup_merge;
     bool has_deletion_vector;
 };
 

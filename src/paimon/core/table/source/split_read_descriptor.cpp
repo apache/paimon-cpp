@@ -19,6 +19,7 @@
 
 #include "paimon/table/source/split_read_descriptor.h"
 
+#include <optional>
 #include <utility>
 
 #include "arrow/c/abi.h"
@@ -54,6 +55,7 @@ Result<RoaringBitmap64> ReadDeletedRows(const FileSystem* fs, const DeletionFile
     if (const auto* bitmap = dynamic_cast<const BitmapDeletionVector*>(dv.get())) {
         rows = *bitmap->GetBitmap();
     } else {
+        // TODO(xinyu.lxy): Benchmark converting DV64 by bitmap container for dense deletions.
         PAIMON_RETURN_NOT_OK(dv->ForEachDeletedPosition([&](int64_t pos) {
             if (pos >= 0 && pos < row_count) {
                 rows.Add(pos);
@@ -125,6 +127,10 @@ bool MergeSpec::IgnoreDelete() const {
     return impl_->ignore_delete;
 }
 
+bool MergeSpec::UseLookupMerge() const {
+    return impl_->use_lookup_merge;
+}
+
 bool MergeSpec::HasDeletionVector() const {
     return impl_->has_deletion_vector;
 }
@@ -152,7 +158,10 @@ const Predicate* FileReadDescriptor::GetPushDownPredicate() const {
 Result<RowSelection> FileReadDescriptor::ReadRowSelection() const {
     using Type = RowSelection::Type;
     const auto& file = *impl_;
-    RoaringBitmap64 deleted;
+    if (!file.deletion_file && !file.file_index_predicate) {
+        return RowSelection{file.meta.row_count == 0 ? Type::NONE : Type::ALL, std::nullopt};
+    }
+    std::optional<RoaringBitmap64> deleted;
     if (file.deletion_file) {
         PAIMON_ASSIGN_OR_RAISE(deleted, ReadDeletedRows(file.fs.get(), *file.deletion_file,
                                                         file.meta.row_count, file.pool.get()));
@@ -168,7 +177,7 @@ Result<RowSelection> FileReadDescriptor::ReadRowSelection() const {
                                evaluator->Evaluate(file.file_index_predicate));
         PAIMON_ASSIGN_OR_RAISE(bool remain, result->IsRemain());
         if (!remain) {
-            return RowSelection{Type::NONE, {}};
+            return RowSelection{Type::NONE, std::nullopt};
         }
         if (auto* bitmap = dynamic_cast<BitmapIndexResult*>(result.get())) {
             PAIMON_ASSIGN_OR_RAISE(const RoaringBitmap32* positions, bitmap->GetBitmap());
@@ -176,19 +185,21 @@ Result<RowSelection> FileReadDescriptor::ReadRowSelection() const {
             if (candidates.EqualOrLarger(file.meta.row_count) != candidates.End()) {
                 return Status::Invalid("File index position out of bounds: ", file.meta.file_path);
             }
-            candidates -= deleted;
+            if (deleted) {
+                candidates -= *deleted;
+            }
             if (candidates.IsEmpty()) {
-                return RowSelection{Type::NONE, {}};
+                return RowSelection{Type::NONE, std::nullopt};
             }
             return RowSelection{Type::INCLUDE, std::move(candidates)};
         }
     }
     // Preserve a sparse mask rather than materializing the complement of a large file.
-    if (deleted.Cardinality() == file.meta.row_count) {
-        return RowSelection{Type::NONE, {}};
+    if (file.meta.row_count == 0 || (deleted && deleted->Cardinality() == file.meta.row_count)) {
+        return RowSelection{Type::NONE, std::nullopt};
     }
-    if (deleted.IsEmpty()) {
-        return RowSelection{Type::ALL, {}};
+    if (!deleted || deleted->IsEmpty()) {
+        return RowSelection{Type::ALL, std::nullopt};
     }
     return RowSelection{Type::EXCLUDE, std::move(deleted)};
 }

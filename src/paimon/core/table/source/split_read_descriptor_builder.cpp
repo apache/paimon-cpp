@@ -21,8 +21,11 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -48,6 +51,7 @@
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/schema_validation.h"
 #include "paimon/core/schema/table_schema.h"
+#include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/table/file_store.h"
 #include "paimon/core/table/file_store_table.h"
 #include "paimon/core/table/source/data_split_impl.h"
@@ -147,8 +151,7 @@ Result<std::vector<Section>> BuildSections(
     return sections;
 }
 
-// Files with the same writer schema can share a projection when their sections allow
-// the same predicate pushdown.
+// A projection depends on the writer schema, the effective read schema and predicate pushdown.
 struct Projection {
     std::shared_ptr<arrow::Schema> file_read_schema;
     std::vector<FieldReadInfo> field_mapping;
@@ -189,34 +192,40 @@ std::unique_ptr<Projection> BuildFieldProjection(const FieldMapping& field_mappi
 
 }  // namespace
 
-class SplitReadDescriptorBuilder {
- public:
-    SplitReadDescriptorBuilder(const InternalReadContext& read_context,
-                               const std::shared_ptr<SchemaManager>& schema_manager,
-                               const std::shared_ptr<FileStorePathFactory>& path_factory,
-                               const FileReaderCapabilities& capabilities)
-        : read_context_(read_context),
-          table_schema_(*read_context.GetTableSchema()),
-          options_(read_context.GetCoreOptions()),
+struct SplitReadDescriptorBuilder::Impl {
+    Impl(std::unique_ptr<InternalReadContext> read_context,
+         const std::shared_ptr<SchemaManager>& schema_manager,
+         const std::shared_ptr<FileStorePathFactory>& path_factory,
+         std::vector<DataField> partition_fields)
+        : read_context_(std::move(read_context)),
+          table_schema_(*read_context_->GetTableSchema()),
+          options_(read_context_->GetCoreOptions()),
           schema_manager_(schema_manager),
           path_factory_(path_factory),
-          capabilities_(capabilities) {}
+          partition_fields_(std::move(partition_fields)) {}
+
+    static Result<std::unique_ptr<Impl>> Create(std::unique_ptr<ReadContext> read_context);
 
     static SplitReadDescriptor Fallback() {
         return SplitReadDescriptor(std::make_unique<SplitReadDescriptor::Impl>());
     }
 
-    Result<SplitReadDescriptor> Build(const DataSplitImpl& data_split);
+    Result<SplitReadDescriptor> Build(const DataSplitImpl& data_split,
+                                      const FileReaderCapabilities& capabilities) const;
 
  private:
     Result<bool> SupportsReadSchema(const std::shared_ptr<arrow::Schema>& read_schema) const;
     Result<bool> BuildFileDescriptors(const DataSplitImpl& data_split,
-                                      SplitReadDescriptor::Impl* split_descriptor);
-    Result<std::unique_ptr<MergeReadInfo>> BuildMergeReadInfo(const DataSplitImpl& data_split);
-    Result<std::shared_ptr<arrow::Schema>> BuildMergeReadSchema() const;
+                                      const FileReaderCapabilities& capabilities,
+                                      SplitReadDescriptor::Impl* split_descriptor) const;
+    Result<std::unique_ptr<MergeReadInfo>> BuildMergeReadInfo(
+        const DataSplitImpl& data_split, const std::vector<DataField>& trimmed_primary_key_fields,
+        const FileReaderCapabilities& capabilities) const;
+    Result<std::shared_ptr<arrow::Schema>> BuildMergeReadSchema(
+        const std::vector<DataField>& trimmed_primary_key_fields) const;
     Result<const Projection*> GetProjection(int64_t schema_id,
-                                            const std::shared_ptr<arrow::Schema>& read_schema,
-                                            bool only_filter_key);
+                                            const SplitReadDescriptor::Impl& split_descriptor,
+                                            bool only_filter_key) const;
     Result<std::unique_ptr<Projection>> CreateProjection(
         const TableSchema& write_schema, const std::shared_ptr<arrow::Schema>& read_schema,
         bool only_filter_key) const;
@@ -224,57 +233,81 @@ class SplitReadDescriptorBuilder {
                                      const std::shared_ptr<Predicate>& non_partition_filter,
                                      Projection* projection) const;
     Result<std::unique_ptr<FileReadDescriptor::Impl>> BuildFileDescriptor(
-        const std::shared_ptr<arrow::Schema>& read_schema, bool only_filter_key,
+        const SplitReadDescriptor::Impl& split_descriptor, bool only_filter_key,
         const std::shared_ptr<DataFileMeta>& data_file,
         const std::optional<DeletionFile>& deletion_file,
-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory);
+        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const;
 
-    const InternalReadContext& read_context_;
+    std::unique_ptr<InternalReadContext> read_context_;
     const TableSchema& table_schema_;
     const CoreOptions& options_;
     std::shared_ptr<SchemaManager> schema_manager_;
     std::shared_ptr<FileStorePathFactory> path_factory_;
-    const FileReaderCapabilities& capabilities_;
-    std::map<std::pair<int64_t, bool>, std::unique_ptr<Projection>> projections_;
+    std::vector<DataField> partition_fields_;
+    // Entries are immutable and never erased, so pointers remain valid after unlocking.
+    mutable std::shared_mutex projection_mutex_;
+    mutable std::map<std::tuple<int64_t, ReadType, bool>, std::unique_ptr<const Projection>>
+        projections_;
 };
 
-Result<SplitReadDescriptor> SplitReadDescriptor::Create(
-    const std::shared_ptr<Split>& split, std::unique_ptr<ReadContext> read_context,
-    const FileReaderCapabilities& capabilities) {
-    if (!split || !read_context) {
-        return Status::Invalid("Split and read context must not be null");
+SplitReadDescriptorBuilder::SplitReadDescriptorBuilder(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+SplitReadDescriptorBuilder::~SplitReadDescriptorBuilder() = default;
+
+Result<std::unique_ptr<SplitReadDescriptorBuilder>> SplitReadDescriptorBuilder::Create(
+    std::unique_ptr<ReadContext> read_context) {
+    if (!read_context) {
+        return Status::Invalid("Read context must not be null");
     }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<Impl> impl, Impl::Create(std::move(read_context)));
+    return std::unique_ptr<SplitReadDescriptorBuilder>(
+        new SplitReadDescriptorBuilder(std::move(impl)));
+}
+
+Result<SplitReadDescriptor> SplitReadDescriptorBuilder::Build(
+    const std::shared_ptr<Split>& split, const FileReaderCapabilities& capabilities) const {
+    if (!split) {
+        return Status::Invalid("Split must not be null");
+    }
+    auto data_split = std::dynamic_pointer_cast<DataSplitImpl>(split);
+    if (!impl_ || !data_split || data_split->IsStreaming() || !data_split->BeforeFiles().empty() ||
+        data_split->Bucket() == BucketModeDefine::POSTPONE_BUCKET) {
+        return Impl::Fallback();
+    }
+    return impl_->Build(*data_split, capabilities);
+}
+
+// A null implementation routes every split of an unsupported request to TableRead.
+Result<std::unique_ptr<SplitReadDescriptorBuilder::Impl>> SplitReadDescriptorBuilder::Impl::Create(
+    std::unique_ptr<ReadContext> read_context) {
     if (read_context->GetRealtimeContext() || read_context->HasVectorOrFullTextSearch() ||
         read_context->GetFormatTable() || read_context->EnablePreciseFileIndexEvaluate() ||
         read_context->EnableLateMaterializing() ||
         PredicateUtils::ContainsFullTextMatch(read_context->GetPredicate())) {
-        return SplitReadDescriptorBuilder::Fallback();
-    }
-    auto data_split = std::dynamic_pointer_cast<DataSplitImpl>(split);
-    if (!data_split || data_split->IsStreaming() || !data_split->BeforeFiles().empty()) {
-        return SplitReadDescriptorBuilder::Fallback();
+        return std::unique_ptr<Impl>();
     }
 
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Table> table, TableFactory::Create(read_context.get()));
     auto file_store_table = std::dynamic_pointer_cast<FileStoreTable>(table);
     if (!file_store_table) {
-        return SplitReadDescriptorBuilder::Fallback();
+        return std::unique_ptr<Impl>();
     }
     auto table_schema = std::dynamic_pointer_cast<TableSchema>(file_store_table->GetSchema());
     if (!table_schema) {
-        return SplitReadDescriptorBuilder::Fallback();
+        return std::unique_ptr<Impl>();
     }
     PAIMON_ASSIGN_OR_RAISE(bool query_auth_enabled,
                            SchemaValidation::QueryAuthReadEnabled(table_schema->Options(),
                                                                   read_context->GetOptions()));
     if (query_auth_enabled) {
-        return SplitReadDescriptorBuilder::Fallback();
+        return std::unique_ptr<Impl>();
     }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<InternalReadContext> internal_read_context,
                            file_store_table->CreateInternalReadContext(std::move(read_context)));
     const auto& options = internal_read_context->GetCoreOptions();
     if (options.DataEvolutionEnabled() || options.GetScanFallbackBranch()) {
-        return SplitReadDescriptorBuilder::Fallback();
+        return std::unique_ptr<Impl>();
     }
     FileStore file_store(internal_read_context->GetPath(), options);
     PAIMON_ASSIGN_OR_RAISE(
@@ -282,12 +315,20 @@ Result<SplitReadDescriptor> SplitReadDescriptor::Create(
         file_store.NewPathFactory(table_schema->LogicalArrowSchema(), table_schema->PartitionKeys(),
                                   options.GetFileFormat()->Identifier(),
                                   internal_read_context->GetMemoryPool()));
-    SplitReadDescriptorBuilder descriptor_builder(
-        *internal_read_context, file_store.GetSchemaManager(), path_factory, capabilities);
-    return descriptor_builder.Build(*data_split);
+    PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> partition_fields,
+                           table_schema->GetFields(table_schema->PartitionKeys()));
+    for (const auto& field : partition_fields) {
+        if (ArrowSchemaValidator::IsNestedType(field.Type()) ||
+            BlobUtils::IsBlobField(field.ArrowField())) {
+            return std::unique_ptr<Impl>();
+        }
+    }
+    return std::make_unique<Impl>(std::move(internal_read_context), file_store.GetSchemaManager(),
+                                  path_factory, std::move(partition_fields));
 }
 
-Result<SplitReadDescriptor> SplitReadDescriptorBuilder::Build(const DataSplitImpl& data_split) {
+Result<SplitReadDescriptor> SplitReadDescriptorBuilder::Impl::Build(
+    const DataSplitImpl& data_split, const FileReaderCapabilities& capabilities) const {
     PAIMON_ASSIGN_OR_RAISE(bool supported_files, SupportsDataFiles(data_split));
     if (!supported_files) {
         return Fallback();
@@ -297,15 +338,20 @@ Result<SplitReadDescriptor> SplitReadDescriptorBuilder::Build(const DataSplitImp
     if (!data_split.DataFiles().empty() && !table_schema_.PrimaryKeys().empty() &&
         !PrimaryKeyTableUtils::CanReadRaw(data_split, /*is_indexed_split=*/false,
                                           /*force_keep_delete=*/false)) {
-        PAIMON_ASSIGN_OR_RAISE(split_descriptor->merge_read_info, BuildMergeReadInfo(data_split));
+        PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
+                               table_schema_.TrimmedPrimaryKeyFields());
+        PAIMON_ASSIGN_OR_RAISE(
+            split_descriptor->merge_read_info,
+            BuildMergeReadInfo(data_split, trimmed_primary_key_fields, capabilities));
         if (!split_descriptor->merge_read_info) {
             return Fallback();
         }
         split_descriptor->read_type = ReadType::MERGE_FILE;
-        PAIMON_ASSIGN_OR_RAISE(split_descriptor->read_schema, BuildMergeReadSchema());
+        PAIMON_ASSIGN_OR_RAISE(split_descriptor->read_schema,
+                               BuildMergeReadSchema(trimmed_primary_key_fields));
     } else {
         split_descriptor->read_type = ReadType::RAW_FILE;
-        split_descriptor->read_schema = read_context_.GetReadSchema();
+        split_descriptor->read_schema = read_context_->GetReadSchema();
     }
 
     PAIMON_ASSIGN_OR_RAISE(bool supported_schema,
@@ -313,19 +359,11 @@ Result<SplitReadDescriptor> SplitReadDescriptorBuilder::Build(const DataSplitImp
     if (!supported_schema) {
         return Fallback();
     }
-    PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> partition_fields,
-                           table_schema_.GetFields(table_schema_.PartitionKeys()));
-    for (const auto& field : partition_fields) {
-        if (ArrowSchemaValidator::IsNestedType(field.Type()) ||
-            BlobUtils::IsBlobField(field.ArrowField())) {
-            return Fallback();
-        }
-    }
     PAIMON_ASSIGN_OR_RAISE(split_descriptor->partition,
-                           ReadPartition(table_schema_, partition_fields, data_split.Partition()));
+                           ReadPartition(table_schema_, partition_fields_, data_split.Partition()));
 
     PAIMON_ASSIGN_OR_RAISE(bool files_built,
-                           BuildFileDescriptors(data_split, split_descriptor.get()));
+                           BuildFileDescriptors(data_split, capabilities, split_descriptor.get()));
     if (!files_built) {
         // Never expose part of a split, including files prepared before this one.
         return Fallback();
@@ -333,7 +371,7 @@ Result<SplitReadDescriptor> SplitReadDescriptorBuilder::Build(const DataSplitImp
     return SplitReadDescriptor(std::move(split_descriptor));
 }
 
-Result<bool> SplitReadDescriptorBuilder::SupportsReadSchema(
+Result<bool> SplitReadDescriptorBuilder::Impl::SupportsReadSchema(
     const std::shared_ptr<arrow::Schema>& read_schema) const {
     const bool is_primary_key_table = !table_schema_.PrimaryKeys().empty();
     auto table_arrow_schema = table_schema_.LogicalArrowSchema();
@@ -371,15 +409,16 @@ Result<bool> SplitReadDescriptorBuilder::SupportsReadSchema(
     return !has_nested_projection;
 }
 
-Result<bool> SplitReadDescriptorBuilder::BuildFileDescriptors(
-    const DataSplitImpl& data_split, SplitReadDescriptor::Impl* split_descriptor) {
+Result<bool> SplitReadDescriptorBuilder::Impl::BuildFileDescriptors(
+    const DataSplitImpl& data_split, const FileReaderCapabilities& capabilities,
+    SplitReadDescriptor::Impl* split_descriptor) const {
     const auto& files = data_split.DataFiles();
     const auto& deletion_files = data_split.DeletionFiles();
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<DataFilePathFactory> data_file_path_factory,
         path_factory_->CreateDataFilePathFactory(data_split.Partition(), data_split.Bucket()));
     std::vector<bool> only_filter_key(files.size(), false);
-    if (split_descriptor->merge_read_info && read_context_.GetPredicate()) {
+    if (split_descriptor->merge_read_info && read_context_->GetPredicate()) {
         for (const auto& section : split_descriptor->merge_read_info->sections) {
             if (section.sorted_runs.size() <= 1) {
                 continue;
@@ -394,15 +433,14 @@ Result<bool> SplitReadDescriptorBuilder::BuildFileDescriptors(
     split_descriptor->files.reserve(files.size());
     for (size_t i = 0; i < files.size(); ++i) {
         const auto deletion_file = deletion_files.empty() ? std::nullopt : deletion_files[i];
-        PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<FileReadDescriptor::Impl> file_descriptor_impl,
-            BuildFileDescriptor(split_descriptor->read_schema, only_filter_key[i], files[i],
-                                deletion_file, data_file_path_factory));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileReadDescriptor::Impl> file_descriptor_impl,
+                               BuildFileDescriptor(*split_descriptor, only_filter_key[i], files[i],
+                                                   deletion_file, data_file_path_factory));
         if (!file_descriptor_impl) {
             return false;
         }
         FileReadDescriptor file_descriptor(std::move(file_descriptor_impl));
-        if (!capabilities_.SupportsFile(file_descriptor)) {
+        if (!capabilities.SupportsFile(file_descriptor)) {
             return false;
         }
         split_descriptor->files.push_back(std::move(file_descriptor));
@@ -410,26 +448,26 @@ Result<bool> SplitReadDescriptorBuilder::BuildFileDescriptors(
     return true;
 }
 
-Result<std::unique_ptr<MergeReadInfo>> SplitReadDescriptorBuilder::BuildMergeReadInfo(
-    const DataSplitImpl& data_split) {
+Result<std::unique_ptr<MergeReadInfo>> SplitReadDescriptorBuilder::Impl::BuildMergeReadInfo(
+    const DataSplitImpl& data_split, const std::vector<DataField>& trimmed_primary_key_fields,
+    const FileReaderCapabilities& capabilities) const {
+    PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> sequence_fields,
+                           table_schema_.GetFields(options_.GetSequenceField()));
     const auto& deletion_files = data_split.DeletionFiles();
-    PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
-                           table_schema_.TrimmedPrimaryKeyFields());
     auto merge_spec_impl = std::make_unique<MergeSpec::Impl>();
     merge_spec_impl->merge_engine = options_.GetMergeEngine();
     merge_spec_impl->primary_key_schema =
         DataField::ConvertDataFieldsToArrowSchema(trimmed_primary_key_fields);
-    PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> sequence_fields,
-                           table_schema_.GetFields(options_.GetSequenceField()));
     merge_spec_impl->sequence_field_schema =
         DataField::ConvertDataFieldsToArrowSchema(sequence_fields);
     merge_spec_impl->sequence_field_sort_order = options_.GetSequenceFieldSortOrder();
     merge_spec_impl->ignore_delete = options_.IgnoreDelete();
+    merge_spec_impl->use_lookup_merge = options_.GetLookupStrategy().UseLookupMerge();
     merge_spec_impl->has_deletion_vector =
         std::any_of(deletion_files.begin(), deletion_files.end(),
                     [](const auto& deletion_file) { return deletion_file.has_value(); });
     MergeSpec merge_spec(std::move(merge_spec_impl));
-    if (!capabilities_.SupportsMerge(merge_spec)) {
+    if (!capabilities.SupportsMerge(merge_spec)) {
         return std::unique_ptr<MergeReadInfo>();
     }
     PAIMON_ASSIGN_OR_RAISE(std::vector<Section> sections,
@@ -438,33 +476,41 @@ Result<std::unique_ptr<MergeReadInfo>> SplitReadDescriptorBuilder::BuildMergeRea
         MergeReadInfo{std::move(merge_spec), std::move(sections)});
 }
 
-Result<const Projection*> SplitReadDescriptorBuilder::GetProjection(
-    int64_t schema_id, const std::shared_ptr<arrow::Schema>& read_schema, bool only_filter_key) {
-    const auto cache_key = std::make_pair(schema_id, only_filter_key);
-    auto it = projections_.find(cache_key);
-    if (it == projections_.end()) {
-        auto write_schema = read_context_.GetTableSchema();
-        if (write_schema->Id() != schema_id) {
-            PAIMON_ASSIGN_OR_RAISE(write_schema, schema_manager_->ReadSchema(schema_id));
-            if (!write_schema || write_schema->Id() != schema_id) {
-                return Status::Invalid("Unexpected writer schema ID");
-            }
+Result<const Projection*> SplitReadDescriptorBuilder::Impl::GetProjection(
+    int64_t schema_id, const SplitReadDescriptor::Impl& split_descriptor,
+    bool only_filter_key) const {
+    const auto cache_key = std::make_tuple(schema_id, split_descriptor.read_type, only_filter_key);
+    {
+        std::shared_lock<std::shared_mutex> lock(projection_mutex_);
+        auto it = projections_.find(cache_key);
+        if (it != projections_.end()) {
+            return it->second.get();
         }
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<Projection> projection,
-                               CreateProjection(*write_schema, read_schema, only_filter_key));
-        it = projections_.emplace(cache_key, std::move(projection)).first;
     }
-    return it->second.get();
+
+    // Keep schema I/O and projection construction outside the cache lock.
+    auto write_schema = read_context_->GetTableSchema();
+    if (write_schema->Id() != schema_id) {
+        PAIMON_ASSIGN_OR_RAISE(write_schema, schema_manager_->ReadSchema(schema_id));
+        if (!write_schema || write_schema->Id() != schema_id) {
+            return Status::Invalid("Unexpected writer schema ID");
+        }
+    }
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<Projection> projection,
+        CreateProjection(*write_schema, split_descriptor.read_schema, only_filter_key));
+    std::unique_lock<std::shared_mutex> lock(projection_mutex_);
+    return projections_.try_emplace(cache_key, std::move(projection)).first->second.get();
 }
 
-Result<std::unique_ptr<Projection>> SplitReadDescriptorBuilder::CreateProjection(
+Result<std::unique_ptr<Projection>> SplitReadDescriptorBuilder::Impl::CreateProjection(
     const TableSchema& write_schema, const std::shared_ptr<arrow::Schema>& read_schema,
     bool only_filter_key) const {
     if (write_schema.PartitionKeys() != table_schema_.PartitionKeys() ||
         write_schema.PrimaryKeys() != table_schema_.PrimaryKeys()) {
         return std::unique_ptr<Projection>();
     }
-    auto read_predicate = read_context_.GetPredicate();
+    auto read_predicate = read_context_->GetPredicate();
     if (only_filter_key) {
         PAIMON_ASSIGN_OR_RAISE(read_predicate, PrimaryKeyTableUtils::ExtractKeyPredicate(
                                                    table_schema_, read_predicate));
@@ -488,13 +534,12 @@ Result<std::unique_ptr<Projection>> SplitReadDescriptorBuilder::CreateProjection
     return projection;
 }
 
-Result<std::shared_ptr<arrow::Schema>> SplitReadDescriptorBuilder::BuildMergeReadSchema() const {
-    auto read_schema = read_context_.GetReadSchema();
+Result<std::shared_ptr<arrow::Schema>> SplitReadDescriptorBuilder::Impl::BuildMergeReadSchema(
+    const std::vector<DataField>& trimmed_primary_key_fields) const {
+    auto read_schema = read_context_->GetReadSchema();
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> required_fields,
                            DataField::ConvertArrowSchemaToDataFields(read_schema));
     // Keep requested columns in place and append missing merge inputs in logical order.
-    PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
-                           table_schema_.TrimmedPrimaryKeyFields());
     for (const auto& primary_key_field : trimmed_primary_key_fields) {
         if (read_schema->GetFieldIndex(primary_key_field.Name()) < 0) {
             required_fields.push_back(primary_key_field);
@@ -515,7 +560,7 @@ Result<std::shared_ptr<arrow::Schema>> SplitReadDescriptorBuilder::BuildMergeRea
     return arrow::schema(std::move(fields), read_schema->metadata());
 }
 
-Status SplitReadDescriptorBuilder::BuildProjectionPredicates(
+Status SplitReadDescriptorBuilder::Impl::BuildProjectionPredicates(
     const TableSchema& write_schema, const std::shared_ptr<Predicate>& non_partition_filter,
     Projection* projection) const {
     // FieldMapping rewrites names and literals for historical schemas. Rebase the
@@ -544,11 +589,12 @@ Status SplitReadDescriptorBuilder::BuildProjectionPredicates(
     return Status::OK();
 }
 
-Result<std::unique_ptr<FileReadDescriptor::Impl>> SplitReadDescriptorBuilder::BuildFileDescriptor(
-    const std::shared_ptr<arrow::Schema>& read_schema, bool only_filter_key,
+Result<std::unique_ptr<FileReadDescriptor::Impl>>
+SplitReadDescriptorBuilder::Impl::BuildFileDescriptor(
+    const SplitReadDescriptor::Impl& split_descriptor, bool only_filter_key,
     const std::shared_ptr<DataFileMeta>& data_file,
     const std::optional<DeletionFile>& deletion_file,
-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) {
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const {
     PAIMON_ASSIGN_OR_RAISE(std::string file_format, data_file->FileFormat());
     if (deletion_file &&
         (deletion_file->path.empty() || deletion_file->offset < 0 || deletion_file->length <= 0 ||
@@ -557,7 +603,7 @@ Result<std::unique_ptr<FileReadDescriptor::Impl>> SplitReadDescriptorBuilder::Bu
         return Status::Invalid("Invalid deletion file metadata: ", data_file->file_name);
     }
     PAIMON_ASSIGN_OR_RAISE(const Projection* projection,
-                           GetProjection(data_file->schema_id, read_schema, only_filter_key));
+                           GetProjection(data_file->schema_id, split_descriptor, only_filter_key));
     if (!projection) {
         return std::unique_ptr<FileReadDescriptor::Impl>();
     }
@@ -568,7 +614,7 @@ Result<std::unique_ptr<FileReadDescriptor::Impl>> SplitReadDescriptorBuilder::Bu
     file_descriptor->field_mapping = projection->field_mapping;
     file_descriptor->push_down_predicate = projection->push_down_predicate;
     file_descriptor->deletion_file = deletion_file;
-    file_descriptor->pool = read_context_.GetMemoryPool();
+    file_descriptor->pool = read_context_->GetMemoryPool();
     file_descriptor->fs = options_.GetFileSystem();
     if (projection->file_index_predicate) {
         file_descriptor->file_index_predicate = projection->file_index_predicate;
