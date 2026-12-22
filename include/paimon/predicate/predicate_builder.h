@@ -178,7 +178,8 @@ class PAIMON_EXPORT PredicateBuilder {
 
     /// Create a like predicate (field like literal).
     ///
-    /// Tests whether the field value like the provided literal value.
+    /// Tests whether the field value matches the provided SQL LIKE pattern. Simple patterns
+    /// without `_` or `\` may be optimized to `Equal`, `StartsWith`, `EndsWith`, or `Contains`.
     static Result<std::shared_ptr<Predicate>> Like(int32_t field_index,
                                                    const std::string& field_name,
                                                    const FieldType& field_type,

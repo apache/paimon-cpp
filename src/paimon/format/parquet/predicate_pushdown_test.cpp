@@ -223,12 +223,18 @@ TEST_F(PredicatePushdownTest, TestIntDoubleData) {
         CheckResult(read_schema, predicate, /*expected_array=*/nullptr);
     }
     {
-        // f2 in [1,2,3] but has small predicate node limit, has data
+        // One IN predicate fits the limit regardless of the number of literals.
         auto predicate =
             PredicateBuilder::In(/*field_index=*/2, /*field_name=*/"f2", FieldType::BIGINT,
                                  {BigIntLiteral(1), BigIntLiteral(2), BigIntLiteral(3)});
-        CheckResult(read_schema, predicate, expected_array,
+        CheckResult(read_schema, predicate, /*expected_array=*/nullptr,
                     /*predicate_node_count_limit=*/1);
+        ASSERT_OK_AND_ASSIGN(auto compound,
+                             PredicateBuilder::And({predicate, PredicateBuilder::IsNotNull(
+                                                                   2, "f2", FieldType::BIGINT)}));
+        CheckResult(read_schema, compound, expected_array, /*predicate_node_count_limit=*/2);
+        CheckResult(read_schema, compound, /*expected_array=*/nullptr,
+                    /*predicate_node_count_limit=*/3);
     }
     {
         // f2 not in [1,2,3], has data
@@ -364,11 +370,24 @@ TEST_F(PredicatePushdownTest, TestStringData) {
         CheckResult(read_schema, predicate, /*expected_array=*/expected_array);
     }
     {
-        // f0 like 'me', has data
         ASSERT_OK_AND_ASSIGN(const auto predicate,
                              PredicateBuilder::Like(
                                  /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                                  Literal(FieldType::STRING, "me", 2)));
+        CheckResult(read_schema, predicate, /*expected_array=*/nullptr);
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(const auto predicate,
+                             PredicateBuilder::Like(
+                                 /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
+                                 Literal(FieldType::STRING, "camera", 6)));
+        CheckResult(read_schema, predicate, /*expected_array=*/expected_array);
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(const auto predicate,
+                             PredicateBuilder::Like(
+                                 /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
+                                 Literal(FieldType::STRING, "c_m%", 4)));
         CheckResult(read_schema, predicate, /*expected_array=*/expected_array);
     }
 }
@@ -458,6 +477,13 @@ TEST_F(PredicatePushdownTest, TestSignedZeroRowGroupPruning) {
     auto predicate = PredicateBuilder::GreaterThan(
         /*field_index=*/0, /*field_name=*/"value", FieldType::DOUBLE, Literal(-0.0));
     CheckResult(arrow::schema({value_field}), predicate, data);
+    for (double zero : {-0.0, 0.0}) {
+        const std::vector<Literal> literals = {Literal(zero), Literal(1.0)};
+        CheckResult(arrow::schema({value_field}),
+                    PredicateBuilder::In(0, "value", FieldType::DOUBLE, literals), data);
+        CheckResult(arrow::schema({value_field}),
+                    PredicateBuilder::NotIn(0, "value", FieldType::DOUBLE, literals), data);
+    }
 }
 
 TEST_F(PredicatePushdownTest, TestFiniteGreaterThanStillPrunesRowGroup) {

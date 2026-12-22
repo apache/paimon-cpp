@@ -29,7 +29,10 @@ class BitmapGlobalIndexResultTest : public ::testing::Test {
 
     class FakeGlobalIndexResult : public GlobalIndexResult {
      public:
-        explicit FakeGlobalIndexResult(const std::vector<int64_t>& values) : values_(values) {}
+        explicit FakeGlobalIndexResult(const std::vector<int64_t>& values)
+            : FakeGlobalIndexResult(values, /*is_exact=*/false) {}
+        FakeGlobalIndexResult(const std::vector<int64_t>& values, bool is_exact)
+            : values_(values), is_exact_(is_exact) {}
         class Iterator : public GlobalIndexResult::Iterator {
          public:
             Iterator(const std::vector<int64_t>* values,
@@ -60,16 +63,21 @@ class BitmapGlobalIndexResultTest : public ::testing::Test {
             return values_.empty();
         }
 
+        bool IsExact() const override {
+            return is_exact_;
+        }
+
         Result<std::shared_ptr<GlobalIndexResult>> AddOffset(int64_t offset) override {
             std::vector<int64_t> values = values_;
             for (auto& value : values) {
                 value += offset;
             }
-            return std::make_shared<FakeGlobalIndexResult>(values);
+            return std::make_shared<FakeGlobalIndexResult>(values, is_exact_);
         }
 
      private:
         std::vector<int64_t> values_;
+        bool is_exact_ = false;
     };
 };
 TEST_F(BitmapGlobalIndexResultTest, TestIterator) {
@@ -263,5 +271,68 @@ TEST_F(BitmapGlobalIndexResultTest, TestAddOffset) {
         ASSERT_OK_AND_ASSIGN(auto result_with_offset, result->AddOffset(10));
         ASSERT_EQ(result_with_offset->ToString(), "{}");
     }
+}
+
+TEST_F(BitmapGlobalIndexResultTest, TestIsExactPropagation) {
+    auto default_result = std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From({1, 2}));
+    ASSERT_FALSE(default_result->IsExact());
+
+    auto exact_left =
+        std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From({1, 2}), /*is_exact=*/true);
+    auto exact_right =
+        std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From({2, 3}), /*is_exact=*/true);
+    auto inexact_right = std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From({2, 3}),
+                                                                   /*is_exact=*/false);
+    ASSERT_TRUE(exact_left->IsExact());
+    ASSERT_FALSE(inexact_right->IsExact());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> exact_and,
+                         exact_left->And(exact_right));
+    ASSERT_TRUE(exact_and->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> mixed_and,
+                         exact_left->And(inexact_right));
+    ASSERT_FALSE(mixed_and->IsExact());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> exact_or, exact_left->Or(exact_right));
+    ASSERT_TRUE(exact_or->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> mixed_or,
+                         exact_left->Or(inexact_right));
+    ASSERT_FALSE(mixed_or->IsExact());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> exact_offset,
+                         exact_left->AddOffset(10));
+    ASSERT_TRUE(exact_offset->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> inexact_offset,
+                         inexact_right->AddOffset(10));
+    ASSERT_FALSE(inexact_offset->IsExact());
+
+    auto from_ranges_default = BitmapGlobalIndexResult::FromRanges({Range(0, 2)});
+    ASSERT_FALSE(from_ranges_default->IsExact());
+    auto from_ranges_exact = BitmapGlobalIndexResult::FromRanges({Range(0, 2)}, /*is_exact=*/true);
+    ASSERT_TRUE(from_ranges_exact->IsExact());
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<BitmapGlobalIndexResult> created_exact,
+                         BitmapGlobalIndexResult::Create(
+                             []() -> Result<RoaringBitmap64> { return RoaringBitmap64::From({4}); },
+                             /*is_exact=*/true));
+    ASSERT_TRUE(created_exact->IsExact());
+
+    auto fake_inexact = std::make_shared<FakeGlobalIndexResult>(std::vector<int64_t>{1, 2});
+    ASSERT_FALSE(fake_inexact->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> base_and,
+                         exact_left->And(fake_inexact));
+    ASSERT_FALSE(base_and->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> base_or, exact_left->Or(fake_inexact));
+    ASSERT_FALSE(base_or->IsExact());
+
+    auto fake_exact =
+        std::make_shared<FakeGlobalIndexResult>(std::vector<int64_t>{2, 3}, /*is_exact=*/true);
+    ASSERT_TRUE(fake_exact->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> base_exact_and,
+                         exact_left->And(fake_exact));
+    ASSERT_TRUE(base_exact_and->IsExact());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> base_exact_or,
+                         exact_left->Or(fake_exact));
+    ASSERT_TRUE(base_exact_or->IsExact());
 }
 }  // namespace paimon::test

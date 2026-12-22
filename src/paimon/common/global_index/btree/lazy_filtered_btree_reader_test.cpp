@@ -227,18 +227,23 @@ TEST_F(LazyFilteredBTreeReaderTest, TestFullMatch) {
     std::shared_ptr<LazyFilteredBTreeReader> reader =
         CreateReader(/*executor=*/nullptr, /*fallback_scan_max_size=*/0);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> equal, reader->VisitEqual(Literal(5)));
+    ASSERT_TRUE(equal->IsExact());
     CheckResult(equal, {0, 1, 2, 3, 4});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> less_than,
                          reader->VisitLessThan(Literal(6)));
+    ASSERT_TRUE(less_than->IsExact());
     CheckResult(less_than, {0, 1, 2, 3, 4});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> less_or_equal,
                          reader->VisitLessOrEqual(Literal(5)));
+    ASSERT_TRUE(less_or_equal->IsExact());
     CheckResult(less_or_equal, {0, 1, 2, 3, 4});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> greater_than,
                          reader->VisitGreaterThan(Literal(4)));
+    ASSERT_TRUE(greater_than->IsExact());
     CheckResult(greater_than, {0, 1, 2, 3, 4});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> greater_or_equal,
                          reader->VisitGreaterOrEqual(Literal(5)));
+    ASSERT_TRUE(greater_or_equal->IsExact());
     CheckResult(greater_or_equal, {0, 1, 2, 3, 4});
 
     std::vector<Range> row_ranges = {Range(1, 3)};
@@ -246,6 +251,7 @@ TEST_F(LazyFilteredBTreeReaderTest, TestFullMatch) {
         CreateReader(row_ranges, /*executor=*/nullptr, /*fallback_scan_max_size=*/0);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> filtered,
                          filtered_reader->VisitLessThan(Literal(6)));
+    ASSERT_TRUE(filtered->IsExact());
     CheckResult(filtered, {1, 2, 3});
 }
 

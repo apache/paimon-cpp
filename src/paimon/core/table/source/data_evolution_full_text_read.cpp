@@ -54,7 +54,6 @@
 #include "paimon/core/table/source/raw_full_text_read_impl.h"
 #include "paimon/core/table/source/raw_full_text_search_split_impl.h"
 #include "paimon/core/utils/branch_manager.h"
-#include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/global_index/bitmap_scored_global_index_result.h"
 #include "paimon/global_index/global_index_io_meta.h"
 #include "paimon/global_index/global_indexer.h"
@@ -74,20 +73,6 @@ Logger* FullTextReadLogger() {
 /// every split. A wider span trims the live rows instead.
 constexpr int64_t kMaxExpandedSearchRows = static_cast<int64_t>(1) << 32;
 constexpr size_t kMaxReportedRanges = 3;
-
-Result<RoaringBitmap64> ToBitmap(const std::shared_ptr<GlobalIndexResult>& result) {
-    if (auto bitmap_result = std::dynamic_pointer_cast<BitmapGlobalIndexResult>(result)) {
-        PAIMON_ASSIGN_OR_RAISE(const RoaringBitmap64* bitmap, bitmap_result->GetBitmap());
-        return *bitmap;
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<GlobalIndexResult::Iterator> iterator,
-                           result->CreateIterator());
-    RoaringBitmap64 bitmap;
-    while (iterator->HasNext()) {
-        bitmap.Add(iterator->Next());
-    }
-    return bitmap;
-}
 
 std::string Describe(const IndexFullTextSearchSplitImpl& split) {
     std::vector<std::string> file_names;
@@ -122,7 +107,8 @@ Result<std::vector<Range>> ScalarIndexCoverage(
         if (inserted) {
             PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<GlobalIndexer> indexer,
                                    GlobalIndexerFactory::Get(type->first, options.ToMap()));
-            type->second = indexer && !indexer->SupportsFullTextSearch();
+            type->second =
+                indexer && !indexer->SupportsFullTextSearch() && !indexer->SupportsVectorSearch();
         }
         if (type->second) {
             readable_files.push_back(file);
@@ -143,15 +129,84 @@ Status ExcludeRawRanges(const RowRangeIndex& raw_rows,
             split.reset();
         } else if (remaining != split->SearchRowRanges()) {
             PAIMON_ASSIGN_OR_RAISE(
-                split, IndexFullTextSearchSplitImpl::Create(
-                           split->SnapshotId(), split->ColumnName(), split->RowRangeStart(),
-                           split->RowRangeEnd(), split->FullTextIndexFiles(), std::move(remaining),
-                           split->ScalarIndexFiles(), split->SchemaId()));
+                split,
+                IndexFullTextSearchSplitImpl::Create(
+                    split->SnapshotId(), split->ColumnName(), split->RowRangeStart(),
+                    split->RowRangeEnd(), split->FullTextIndexFiles(), std::move(remaining),
+                    split->ScalarIndexFiles(), split->SchemaId(), split->SnapshotSchemaId()));
         }
     }
     index_splits->erase(std::remove(index_splits->begin(), index_splits->end(), nullptr),
                         index_splits->end());
     return Status::OK();
+}
+Status RestoreSchemaOptions(const TableSchema& schema,
+                            const std::map<std::string, std::string>& option_overrides,
+                            std::initializer_list<std::initializer_list<const char*>> key_groups,
+                            CoreOptions* options) {
+    auto merged = options->ToMap();
+    for (std::initializer_list<const char*> keys : key_groups) {
+        if (std::any_of(keys.begin(), keys.end(),
+                        [&](const char* key) { return option_overrides.count(key) > 0; })) {
+            continue;
+        }
+        for (const char* key : keys) {
+            merged.erase(key);
+            auto entry = schema.Options().find(key);
+            if (entry != schema.Options().end()) {
+                merged.insert(*entry);
+            }
+        }
+    }
+    if (merged != options->ToMap()) {
+        PAIMON_ASSIGN_OR_RAISE(CoreOptions bound,
+                               CoreOptions::FromMap(merged, options->GetFileSystem()));
+        bound.WithCache(options->GetCache());
+        *options = bound;
+    }
+    return Status::OK();
+}
+
+Result<bool> CanConfirmDeletionVectorsNeverEnabled(
+    const SchemaManager& schemas, const std::map<std::string, std::string>& option_overrides,
+    const std::shared_ptr<FileSystem>& fs) {
+    Result<std::vector<int64_t>> ids_or = schemas.ListAllIds();
+    if (!ids_or.ok()) {
+        if (ids_or.status().IsNotExist()) {
+            return false;
+        }
+        return ids_or.status();
+    }
+    std::vector<int64_t> ids = std::move(ids_or).value();
+    if (ids.empty()) {
+        return false;
+    }
+    std::sort(ids.begin(), ids.end());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != TableSchema::FIRST_SCHEMA_ID + static_cast<int64_t>(i)) {
+            return false;
+        }
+    }
+    for (int64_t id : ids) {
+        Result<std::shared_ptr<TableSchema>> schema_or = schemas.ReadSchema(id);
+        if (!schema_or.ok()) {
+            if (schema_or.status().IsNotExist()) {
+                return false;
+            }
+            return schema_or.status();
+        }
+        const std::shared_ptr<TableSchema>& schema = schema_or.value();
+        if (!SchemaValidation::RejectQueryAuth(*schema, option_overrides, "Full-text search")
+                 .ok()) {
+            return false;
+        }
+        PAIMON_ASSIGN_OR_RAISE(CoreOptions schema_options,
+                               CoreOptions::FromMap(schema->Options(), fs));
+        if (schema_options.DeletionVectorsEnabled()) {
+            return false;
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -203,32 +258,29 @@ Result<std::unique_ptr<DataEvolutionFullTextRead>> DataEvolutionFullTextRead::Cr
 Status DataEvolutionFullTextRead::BindSchemaOptions(
     const TableSchema& schema, const std::map<std::string, std::string>& option_overrides,
     CoreOptions* options) {
-    PAIMON_RETURN_NOT_OK(
-        SchemaValidation::RejectQueryAuth(schema, option_overrides, "Full-text search"));
-    auto merged = options->ToMap();
-    auto restore = [&](std::initializer_list<const char*> keys) {
-        if (std::any_of(keys.begin(), keys.end(),
-                        [&](const char* key) { return option_overrides.count(key) > 0; })) {
-            return;
-        }
-        for (const char* key : keys) {
-            merged.erase(key);
-            auto entry = schema.Options().find(key);
-            if (entry != schema.Options().end()) {
-                merged.insert(*entry);
-            }
-        }
-    };
-    restore({Options::BLOB_FIELD});
-    restore({Options::BLOB_DESCRIPTOR_FIELD, Options::FALLBACK_BLOB_DESCRIPTOR_FIELD});
-    restore({Options::BLOB_VIEW_FIELD});
-    if (merged != options->ToMap()) {
-        PAIMON_ASSIGN_OR_RAISE(CoreOptions bound,
-                               CoreOptions::FromMap(merged, options->GetFileSystem()));
-        bound.WithCache(options->GetCache());
-        *options = bound;
-    }
-    return Status::OK();
+    return BindSchemaOptions(schema, option_overrides, options, "Full-text search");
+}
+
+Status DataEvolutionFullTextRead::BindSchemaOptions(
+    const TableSchema& schema, const std::map<std::string, std::string>& option_overrides,
+    CoreOptions* options, const char* search) {
+    PAIMON_RETURN_NOT_OK(SchemaValidation::RejectQueryAuth(schema, option_overrides, search));
+    return RestoreSchemaOptions(
+        schema, option_overrides,
+        {{Options::BLOB_FIELD},
+         {Options::BLOB_DESCRIPTOR_FIELD, Options::FALLBACK_BLOB_DESCRIPTOR_FIELD},
+         {Options::BLOB_VIEW_FIELD},
+         {Options::DELETION_VECTORS_ENABLED},
+         {Options::DELETION_VECTOR_BITMAP64}},
+        options);
+}
+
+Status DataEvolutionFullTextRead::BindDeletionVectorOptions(
+    const TableSchema& schema, const std::map<std::string, std::string>& option_overrides,
+    CoreOptions* options) {
+    return RestoreSchemaOptions(
+        schema, option_overrides,
+        {{Options::DELETION_VECTORS_ENABLED}, {Options::DELETION_VECTOR_BITMAP64}}, options);
 }
 
 std::optional<RoaringBitmap64> DataEvolutionFullTextRead::IncludeRowIds(
@@ -264,13 +316,14 @@ std::optional<RoaringBitmap64> DataEvolutionFullTextRead::IncludeRowIds(
 
 Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::LiveRows(
     const std::vector<std::shared_ptr<IndexFullTextSearchSplitImpl>>& index_splits,
-    int64_t snapshot_id) const {
+    int64_t snapshot_id, const std::optional<Snapshot>& planned_snapshot) const {
     if (index_splits.empty() || !options_.DeletionVectorsEnabled() ||
         !options_.RowTrackingEnabled()) {
         return std::optional<RoaringBitmap64>();
     }
-    PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot,
-                           FilteredRowIdReader::LoadSnapshot(options_, root_path_, snapshot_id));
+    PAIMON_ASSIGN_OR_RAISE(
+        Snapshot snapshot,
+        FilteredRowIdReader::LoadSnapshot(options_, root_path_, snapshot_id, planned_snapshot));
     PAIMON_ASSIGN_OR_RAISE(RowRangeIndex search_rows,
                            RowRangeIndex::Create(CollectSearchRanges(index_splits)));
     return GlobalIndexLiveRowFilter::LiveRows(root_path_, table_schema_, snapshot,
@@ -280,7 +333,8 @@ Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::LiveRows(
 
 Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::MatchedRows(
     const std::vector<std::shared_ptr<IndexFullTextSearchSplitImpl>>& index_splits,
-    int64_t snapshot_id, const std::optional<RoaringBitmap64>& live_rows) const {
+    int64_t snapshot_id, const std::optional<Snapshot>& planned_snapshot,
+    const std::optional<RoaringBitmap64>& live_rows) const {
     if (!filter_ || index_splits.empty() || (live_rows && live_rows->IsEmpty())) {
         return std::optional<RoaringBitmap64>();
     }
@@ -291,34 +345,65 @@ Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::MatchedRows(
             files_by_name.emplace(file->FileName(), file);
         }
     }
+    const std::string branch = BranchManager::NormalizeBranch(options_.GetBranch());
+    SchemaManager schema_manager(options_.GetFileSystem(), root_path_, branch);
+    std::map<int64_t, std::shared_ptr<TableSchema>> schema_cache;
     std::vector<std::shared_ptr<IndexFileMeta>> scalar_index_files;
     scalar_index_files.reserve(files_by_name.size());
+    GlobalIndexScanImpl::SkippedScalarIndexSummary skipped_scalar_summary;
     for (const auto& [file_name, file] : files_by_name) {
+        if (options_.DataEvolutionEnabled()) {
+            PAIMON_ASSIGN_OR_RAISE(bool compatible,
+                                   GlobalIndexScanImpl::IsIndexFileSchemaCompatible(
+                                       *file, *table_schema_, &schema_manager, &schema_cache));
+            if (!compatible) {
+                skipped_scalar_summary.Record(*file, *table_schema_);
+                continue;
+            }
+        }
         scalar_index_files.push_back(file);
     }
+    if (skipped_scalar_summary.file_count > 0) {
+        PAIMON_LOG_WARN(FullTextReadLogger(),
+                        "Full-text search on column '%s' of table %s branch '%s' in snapshot %ld "
+                        "skipped %zu schema-incompatible scalar prefilter index file(s) (%s, "
+                        "target schema %ld).",
+                        text_field_.Name().c_str(), root_path_.c_str(), branch.c_str(), snapshot_id,
+                        skipped_scalar_summary.file_count,
+                        skipped_scalar_summary.FormatDetails().c_str(), table_schema_->Id());
+    }
 
-    const GlobalIndexSearchMode search_mode = options_.GetScalarIndexSearchMode();
-    std::vector<Range> search_ranges;
+    const GlobalIndexSearchMode search_mode = options_.GetScalarIndexPrefilterSearchMode();
+    const std::vector<Range> search_ranges =
+        Range::SortAndMergeOverlap(CollectSearchRanges(index_splits), true);
+    if (search_ranges.empty()) {
+        return std::optional<RoaringBitmap64>(RoaringBitmap64());
+    }
+    auto has_eligible_row = [&live_rows](const std::vector<Range>& ranges) {
+        return std::any_of(ranges.begin(), ranges.end(), [&live_rows](const Range& range) {
+            if (!live_rows) {
+                return true;
+            }
+            auto first = live_rows->EqualOrLarger(range.from);
+            return first != live_rows->End() && *first <= range.to;
+        });
+    };
+    if (!has_eligible_row(search_ranges)) {
+        return std::optional<RoaringBitmap64>(RoaringBitmap64());
+    }
     std::vector<Range> unindexed_ranges;
     bool use_scalar_indexes = !scalar_index_files.empty();
     if (search_mode != GlobalIndexSearchMode::FAST) {
-        search_ranges = Range::SortAndMergeOverlap(CollectSearchRanges(index_splits), true);
         PAIMON_ASSIGN_OR_RAISE(std::set<int32_t> filter_field_ids,
                                GlobalIndexEvaluatorImpl::CollectFieldIds(*table_schema_, filter_));
         PAIMON_ASSIGN_OR_RAISE(std::vector<Range> indexed_ranges,
                                ScalarIndexCoverage(scalar_index_files, filter_field_ids, options_));
         const std::vector<Range> covered = Range::And(search_ranges, indexed_ranges);
-        use_scalar_indexes =
-            std::any_of(covered.begin(), covered.end(), [&live_rows](const Range& range) {
-                if (!live_rows) {
-                    return true;
-                }
-                auto first = live_rows->EqualOrLarger(range.from);
-                return first != live_rows->End() && *first <= range.to;
-            });
+        use_scalar_indexes = has_eligible_row(covered);
         if (use_scalar_indexes && covered != search_ranges) {
-            PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot, FilteredRowIdReader::LoadSnapshot(
-                                                          options_, root_path_, snapshot_id));
+            PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot,
+                                   FilteredRowIdReader::LoadSnapshot(
+                                       options_, root_path_, snapshot_id, planned_snapshot));
             auto data_ranges = [&]() {
                 return GlobalIndexLiveRowFilter::DataRowRanges(root_path_, table_schema_, snapshot,
                                                                partition_filter_, options_,
@@ -331,15 +416,33 @@ Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::MatchedRows(
         }
     }
 
+    std::vector<Range> decided_ranges = search_ranges;
+    if (!unindexed_ranges.empty()) {
+        PAIMON_ASSIGN_OR_RAISE(RowRangeIndex unindexed_index,
+                               RowRangeIndex::Create(unindexed_ranges));
+        decided_ranges =
+            DataEvolutionGlobalIndexCoverage::ExcludeRanges(search_ranges, unindexed_index);
+    }
+
     std::optional<GlobalIndexEvaluatorImpl::Evaluation> evaluation;
-    if (use_scalar_indexes) {
+    if (use_scalar_indexes && has_eligible_row(decided_ranges)) {
+        PAIMON_ASSIGN_OR_RAISE(RowRangeIndex decided_row_ranges,
+                               RowRangeIndex::Create(decided_ranges));
         std::unique_ptr<GlobalIndexScanImpl> index_scan =
             GlobalIndexScanImpl::CreateForScalarFilters(
                 table_schema_, options_, index_path_factory_, scalar_index_files, executor_, pool_);
-        PAIMON_ASSIGN_OR_RAISE(evaluation, index_scan->ScanWithCoverage(filter_));
+        const RoaringBitmap64* live_bitmap = live_rows ? &live_rows.value() : nullptr;
+        Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> eval_result =
+            index_scan->ScanWithCoverage(filter_, decided_row_ranges, live_bitmap);
+        if (!eval_result.ok()) {
+            return eval_result.status().WithMessage(
+                fmt::format("Scalar prefilter failed for snapshot {}: {}", snapshot_id,
+                            eval_result.status().message()));
+        }
+        evaluation = std::move(eval_result).value();
     }
     FilteredRowIdReader row_id_reader(root_path_, table_schema_, options_, partition_filter_,
-                                      filter_, snapshot_id, executor_, pool_);
+                                      filter_, snapshot_id, executor_, pool_, planned_snapshot);
     auto read_matches = [&](const std::vector<Range>& ranges) -> Result<RoaringBitmap64> {
         PAIMON_ASSIGN_OR_RAISE(RowRangeIndex rows, RowRangeIndex::Create(ranges));
         PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 matches, row_id_reader.MatchingRowIds(rows));
@@ -353,58 +456,22 @@ Result<std::optional<RoaringBitmap64>> DataEvolutionFullTextRead::MatchedRows(
             PAIMON_LOG_WARN(
                 FullTextReadLogger(),
                 "Full-text search on table %s in snapshot %ld excluded indexed rows because no "
-                "scalar global index can evaluate the row filter %s in fast mode. Build a scalar "
-                "index on the filtered columns or set %s to full or detail.",
-                root_path_.c_str(), snapshot_id, filter_->ToString().c_str(),
-                Options::SCALAR_INDEX_SEARCH_MODE);
+                "scalar global index can evaluate the row filter on columns %s in fast mode. "
+                "Build a scalar index on the filtered columns or set %s (or %s) to full or detail.",
+                root_path_.c_str(), snapshot_id,
+                FilteredRowIdReader::DescribeFilterFields(filter_).c_str(),
+                Options::SCALAR_INDEX_PREFILTER_SEARCH_MODE, Options::SCALAR_INDEX_SEARCH_MODE);
             return std::optional<RoaringBitmap64>(RoaringBitmap64());
         }
         PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 matches, read_matches(search_ranges));
         return std::optional<RoaringBitmap64>(std::move(matches));
     }
-    PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 index_rows, ToBitmap(evaluation->result));
-    if (live_rows) {
-        index_rows &= live_rows.value();
-    }
-    for (const Range& range : unindexed_ranges) {
-        if (range.to == RoaringBitmap64::MAX_VALUE) {
-            index_rows.RemoveRange(range.from, range.to);
-            index_rows -= RoaringBitmap64::From({range.to});
-        } else {
-            index_rows.RemoveRange(range.from, range.to + 1);
-        }
-    }
-    PAIMON_ASSIGN_OR_RAISE(
-        bool exact,
-        FilteredRowIdReader::IsExact(*table_schema_, filter_, evaluation->contributing_field_ids));
-    if (!exact) {
-        RoaringBitmap64 candidates;
-        for (const auto& split : index_splits) {
-            std::optional<RoaringBitmap64> split_rows = IncludeRowIds(*split, &index_rows);
-            if (split_rows) {
-                candidates |= split_rows.value();
-            } else {
-                candidates |=
-                    GlobalIndexUtils::RowIdsOf(Range(split->RowRangeStart(), split->RowRangeEnd()));
-            }
-        }
-        if (candidates.IsEmpty()) {
-            index_rows = std::move(candidates);
-        } else if (!options_.GlobalIndexFilterRefineFromData()) {
-            PAIMON_LOG_WARN(FullTextReadLogger(),
-                            "The scalar global index can only answer the row filter %s on table "
-                            "%s in snapshot %ld with candidates, and %s is false, so those %ld "
-                            "rows are excluded from the search; the result may hold fewer rows "
-                            "than requested. Set the option to true to verify the candidates "
-                            "against the data, or build an index that answers the predicate "
-                            "exactly.",
-                            filter_->ToString().c_str(), root_path_.c_str(), snapshot_id,
-                            Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA,
-                            candidates.Cardinality());
-            index_rows = RoaringBitmap64();
-        } else {
-            PAIMON_ASSIGN_OR_RAISE(index_rows, row_id_reader.MatchingRowIds(std::move(candidates)));
-        }
+    PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 index_rows,
+                           GlobalIndexUtils::ToBitmap(evaluation->result));
+    if (!FilteredRowIdReader::IsExact(*evaluation)) {
+        PAIMON_ASSIGN_OR_RAISE(
+            index_rows, row_id_reader.RefineCandidates(std::move(index_rows),
+                                                       options_.GlobalIndexFilterRefineFromData()));
     }
     if (!unindexed_ranges.empty()) {
         PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 unindexed_matches, read_matches(unindexed_ranges));
@@ -481,14 +548,22 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Sear
 
 Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Read(
     const std::vector<std::shared_ptr<FullTextSearchSplit>>& splits) {
+    return Read(splits, std::nullopt);
+}
+
+Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Read(
+    const std::vector<std::shared_ptr<FullTextSearchSplit>>& splits,
+    const std::optional<Snapshot>& planned_snapshot) {
     std::vector<std::shared_ptr<IndexFullTextSearchSplitImpl>> index_splits;
     index_splits.reserve(splits.size());
     std::string raw_index_type;
     std::vector<Range> raw_ranges;
     std::optional<int64_t> snapshot_id;
     std::optional<int64_t> schema_id;
+    std::optional<int64_t> snapshot_schema_id;
     auto check_split = [&](const std::string& column_name, int64_t split_snapshot_id,
-                           std::optional<int64_t> split_schema_id) -> Status {
+                           std::optional<int64_t> split_schema_id,
+                           std::optional<int64_t> split_snapshot_schema_id) -> Status {
         if (column_name != text_field_.Name()) {
             return Status::Invalid(fmt::format(
                 "a split of column {} cannot be read by a full-text search of column {}",
@@ -509,12 +584,21 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Read
             }
             schema_id = split_schema_id;
         }
+        if (split_snapshot_schema_id) {
+            if (snapshot_schema_id && snapshot_schema_id != split_snapshot_schema_id) {
+                return Status::Invalid(fmt::format(
+                    "full-text search splits planned with snapshot schemas {} and {} cannot be "
+                    "read together",
+                    *snapshot_schema_id, *split_snapshot_schema_id));
+            }
+            snapshot_schema_id = split_snapshot_schema_id;
+        }
         return Status::OK();
     };
     for (const auto& split : splits) {
         if (auto raw_split = std::dynamic_pointer_cast<RawFullTextSearchSplitImpl>(split)) {
             PAIMON_RETURN_NOT_OK(check_split(raw_split->ColumnName(), raw_split->SnapshotId(),
-                                             raw_split->SchemaId()));
+                                             raw_split->SchemaId(), std::nullopt));
             if (raw_split->FieldId() != text_field_.Id()) {
                 return Status::Invalid(fmt::format(
                     "a raw split of column {} was planned for field id {}, but the column now has "
@@ -538,7 +622,7 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Read
                 "invalid full-text search split, cannot cast to an index or raw split");
         }
         PAIMON_RETURN_NOT_OK(check_split(index_split->ColumnName(), index_split->SnapshotId(),
-                                         index_split->SchemaId()));
+                                         index_split->SchemaId(), index_split->SnapshotSchemaId()));
         // A column of the same name may have replaced the planned one, so match field ids too.
         const GlobalIndexMeta& meta =
             index_split->FullTextIndexFiles().front()->GetGlobalIndexMeta().value();
@@ -555,15 +639,18 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Read
             std::make_shared<BitmapScoredGlobalIndexResult>(RoaringBitmap64(),
                                                             std::vector<float>()));
     }
+    if (planned_snapshot && planned_snapshot->Id() != *snapshot_id) {
+        return Status::Invalid("full-text search splits do not refer to the planned snapshot");
+    }
 
     PAIMON_ASSIGN_OR_RAISE(RowRangeIndex raw_rows, RowRangeIndex::Create(raw_ranges));
     if (!raw_ranges.empty()) {
         PAIMON_RETURN_NOT_OK(ExcludeRawRanges(raw_rows, &index_splits));
     }
-    if (schema_id && *schema_id != table_schema_->Id()) {
-        SchemaManager schemas(options_.GetFileSystem(), root_path_,
-                              BranchManager::NormalizeBranch(options_.GetBranch()));
-        DataEvolutionFullTextRead planned_read(*this);
+    DataEvolutionFullTextRead planned_read(*this);
+    SchemaManager schemas(options_.GetFileSystem(), root_path_,
+                          BranchManager::NormalizeBranch(options_.GetBranch()));
+    if (schema_id && *schema_id != planned_read.table_schema_->Id()) {
         PAIMON_ASSIGN_OR_RAISE(planned_read.table_schema_, schemas.ReadSchema(*schema_id));
         PAIMON_RETURN_NOT_OK(BindSchemaOptions(*planned_read.table_schema_, option_overrides_,
                                                &planned_read.options_));
@@ -575,23 +662,66 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Read
                 "now has field id {}",
                 text_field_.Name(), *schema_id, planned_read.text_field_.Id(), text_field_.Id()));
         }
-        return planned_read.SearchSplits(index_splits, *snapshot_id, raw_rows, raw_index_type);
     }
-    return SearchSplits(index_splits, *snapshot_id, raw_rows, raw_index_type);
+    std::optional<Snapshot> effective_snapshot = planned_snapshot;
+    const bool has_dv_enabled_override =
+        option_overrides_.count(Options::DELETION_VECTORS_ENABLED) > 0;
+    // Skip snapshot schema lookup only when deletion vectors are explicitly disabled, or both
+    // deletion-vectors.enabled and deletion-vectors.bitmap64 are explicitly overridden. Setting
+    // deletion-vectors.enabled=true alone still requires the snapshot schema for bitmap64.
+    const bool can_skip_dv_schema_lookup =
+        (has_dv_enabled_override && !planned_read.options_.DeletionVectorsEnabled()) ||
+        (has_dv_enabled_override && option_overrides_.count(Options::DELETION_VECTOR_BITMAP64) > 0);
+    if (!can_skip_dv_schema_lookup) {
+        std::optional<int64_t> effective_snapshot_schema_id = snapshot_schema_id;
+        if (!effective_snapshot_schema_id) {
+            Result<Snapshot> loaded_snapshot = FilteredRowIdReader::LoadSnapshot(
+                planned_read.options_, root_path_, *snapshot_id, effective_snapshot);
+            if (loaded_snapshot.ok()) {
+                effective_snapshot = std::move(loaded_snapshot).value();
+                effective_snapshot_schema_id = effective_snapshot->SchemaId();
+            } else if (!loaded_snapshot.status().IsNotExist()) {
+                return loaded_snapshot.status();
+            } else if (!planned_read.options_.DeletionVectorsEnabled()) {
+                PAIMON_ASSIGN_OR_RAISE(
+                    bool dv_never_enabled,
+                    CanConfirmDeletionVectorsNeverEnabled(schemas, option_overrides_,
+                                                          planned_read.options_.GetFileSystem()));
+                if (!dv_never_enabled) {
+                    return Status::NotExist(fmt::format(
+                        "snapshot {} that the search was planned from no longer exists; cannot "
+                        "verify deletion-vector settings for planning schema {}",
+                        *snapshot_id, planned_read.table_schema_->Id()));
+                }
+            }
+        }
+        if (effective_snapshot_schema_id &&
+            *effective_snapshot_schema_id != planned_read.table_schema_->Id()) {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> snapshot_schema,
+                                   schemas.ReadSchema(*effective_snapshot_schema_id));
+            PAIMON_RETURN_NOT_OK(SchemaValidation::RejectQueryAuth(
+                *snapshot_schema, option_overrides_, "Full-text search"));
+            PAIMON_RETURN_NOT_OK(BindDeletionVectorOptions(*snapshot_schema, option_overrides_,
+                                                           &planned_read.options_));
+        }
+    }
+    return planned_read.SearchSplits(index_splits, *snapshot_id, effective_snapshot, raw_rows,
+                                     raw_index_type);
 }
 
 Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::SearchSplits(
     const std::vector<std::shared_ptr<IndexFullTextSearchSplitImpl>>& index_splits,
-    int64_t snapshot_id, const RowRangeIndex& raw_rows, const std::string& raw_index_type) const {
+    int64_t snapshot_id, const std::optional<Snapshot>& planned_snapshot,
+    const RowRangeIndex& raw_rows, const std::string& raw_index_type) const {
     if (filter_) {
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
             *table_schema_->LogicalArrowSchema(), filter_));
     }
     // Keep data reads on the caller: they can submit work to the same executor as the shards.
     PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> live_rows,
-                           LiveRows(index_splits, snapshot_id));
+                           LiveRows(index_splits, snapshot_id, planned_snapshot));
     PAIMON_ASSIGN_OR_RAISE(std::optional<RoaringBitmap64> matched_rows,
-                           MatchedRows(index_splits, snapshot_id, live_rows));
+                           MatchedRows(index_splits, snapshot_id, planned_snapshot, live_rows));
     const std::optional<RoaringBitmap64>& eligible_rows = matched_rows ? matched_rows : live_rows;
     using SearchResult = Result<std::shared_ptr<ScoredGlobalIndexResult>>;
     std::vector<std::function<SearchResult()>> searches;
@@ -635,7 +765,7 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Sear
     if (!raw_rows.Ranges().empty()) {
         RawFullTextReadImpl raw_read(root_path_, table_schema_, options_, partition_filter_,
                                      filter_, text_field_, query_, limit_, executor_, pool_);
-        raw_result = raw_read.Search(snapshot_id, raw_index_type, raw_rows);
+        raw_result = raw_read.Search(snapshot_id, planned_snapshot, raw_index_type, raw_rows);
     }
     if (!futures.empty()) {
         results = CollectAll(futures);
@@ -663,5 +793,4 @@ Result<std::shared_ptr<ScoredGlobalIndexResult>> DataEvolutionFullTextRead::Sear
     }
     return ScoredGlobalIndexResultUtils::MergeTopK(scored_results, limit_);
 }
-
 }  // namespace paimon

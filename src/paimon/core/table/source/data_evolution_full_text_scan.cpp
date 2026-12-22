@@ -40,6 +40,7 @@
 #include "paimon/core/index/index_file_handler.h"
 #include "paimon/core/manifest/index_manifest_entry.h"
 #include "paimon/core/manifest/index_manifest_file.h"
+#include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/index_full_text_search_split_impl.h"
 #include "paimon/core/table/source/raw_full_text_search_split_impl.h"
@@ -50,6 +51,7 @@
 #include "paimon/global_index/global_indexer.h"
 #include "paimon/global_index/global_indexer_factory.h"
 #include "paimon/global_index/lucene/lucene_defs.h"
+#include "paimon/logging.h"
 #include "paimon/utils/row_range_index.h"
 
 namespace paimon {
@@ -286,9 +288,13 @@ Result<std::shared_ptr<FullTextScan::Plan>> DataEvolutionFullTextScan::CreatePla
     PAIMON_ASSIGN_OR_RAISE(std::vector<IndexManifestEntry> entries,
                            index_file_handler.Scan(snapshot.value(), filter));
 
+    const std::string branch = BranchManager::NormalizeBranch(options_.GetBranch());
+    SchemaManager schema_manager(options_.GetFileSystem(), root_path_, branch);
+    std::map<int64_t, std::shared_ptr<TableSchema>> schema_cache;
     std::map<std::string, std::unique_ptr<GlobalIndexer>> indexers;
     std::vector<std::shared_ptr<IndexFileMeta>> full_text_index_files;
     std::vector<std::shared_ptr<IndexFileMeta>> scalar_index_files;
+    GlobalIndexScanImpl::SkippedScalarIndexSummary skipped_scalar_summary;
     for (const auto& entry : entries) {
         const std::string& index_type = entry.index_file->IndexType();
         const GlobalIndexMeta& meta = entry.index_file->GetGlobalIndexMeta().value();
@@ -306,10 +312,30 @@ Result<std::shared_ptr<FullTextScan::Plan>> DataEvolutionFullTextScan::CreatePla
                 full_text_index_files.push_back(entry.index_file);
             }
         }
-        if (indexer &&
+        if (indexer && !indexer->SupportsVectorSearch() &&
             IsScalarPreFilterFile(meta, filter_field_ids, indexer->SupportsFullTextSearch())) {
+            if (options_.DataEvolutionEnabled()) {
+                PAIMON_ASSIGN_OR_RAISE(
+                    bool compatible,
+                    GlobalIndexScanImpl::IsIndexFileSchemaCompatible(
+                        *entry.index_file, *table_schema_, &schema_manager, &schema_cache));
+                if (!compatible) {
+                    skipped_scalar_summary.Record(*entry.index_file, *table_schema_);
+                    continue;
+                }
+            }
             scalar_index_files.push_back(entry.index_file);
         }
+    }
+    if (skipped_scalar_summary.file_count > 0) {
+        static auto logger = Logger::GetLogger("DataEvolutionFullTextScan");
+        PAIMON_LOG_WARN(logger,
+                        "Full-text search on column '%s' of table %s branch '%s' in snapshot %ld "
+                        "skipped %zu schema-incompatible scalar prefilter index file(s) (%s, "
+                        "target schema %ld).",
+                        text_field_.Name().c_str(), root_path_.c_str(), branch.c_str(),
+                        snapshot->Id(), skipped_scalar_summary.file_count,
+                        skipped_scalar_summary.FormatDetails().c_str(), table_schema_->Id());
     }
 
     std::vector<std::shared_ptr<FullTextSearchSplit>> splits;
@@ -330,12 +356,12 @@ Result<std::shared_ptr<FullTextScan::Plan>> DataEvolutionFullTextScan::CreatePla
                 continue;
             }
         }
-        PAIMON_ASSIGN_OR_RAISE(
-            std::shared_ptr<IndexFullTextSearchSplitImpl> split,
-            IndexFullTextSearchSplitImpl::Create(
-                snapshot->Id(), text_field_.Name(), selection.file_range.from,
-                selection.file_range.to, std::move(selection.files),
-                std::move(selection.search_ranges), scalar_index_files, table_schema_->Id()));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexFullTextSearchSplitImpl> split,
+                               IndexFullTextSearchSplitImpl::Create(
+                                   snapshot->Id(), text_field_.Name(), selection.file_range.from,
+                                   selection.file_range.to, std::move(selection.files),
+                                   std::move(selection.search_ranges), scalar_index_files,
+                                   table_schema_->Id(), snapshot->SchemaId()));
         splits.push_back(std::move(split));
     }
     if (raw_split) {

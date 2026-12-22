@@ -439,9 +439,20 @@ TEST_F(PrimaryKeySortedIndexScanTest, GroupAndQueryAreSharedAcrossSourceFiles) {
             const PkSortedIndexGroup& group) -> Result<std::shared_ptr<GlobalIndexReader>> {
         return std::make_shared<StubGlobalIndexReader>(positions, equal_call_count);
     };
-    ASSERT_OK(PrimaryKeySortedIndexScan::Evaluate(plan, table_schema_, PriceEqual(10), definitions_,
-                                                  reader_factory));
+    ASSERT_OK_AND_ASSIGN(PrimaryKeySortedIndexScan::EvaluatedPlan evaluated,
+                         PrimaryKeySortedIndexScan::Evaluate(plan, table_schema_, PriceEqual(10),
+                                                             definitions_, reader_factory));
     ASSERT_EQ(1, *equal_call_count);
+    ASSERT_EQ(2, evaluated.Files().size());
+    ASSERT_TRUE(evaluated.Files()[0].IndexResult() != nullptr);
+    ASSERT_FALSE(evaluated.Files()[0].IndexResult()->IsExact());
+
+    ASSERT_OK_AND_ASSIGN(PrimaryKeySortedIndexScan::EvaluatedPlan exact_evaluated,
+                         PrimaryKeySortedIndexScan::Evaluate(plan, table_schema_, PriceEqual(10),
+                                                             definitions_, PayloadReaderFactory()));
+    ASSERT_EQ(2, exact_evaluated.Files().size());
+    ASSERT_TRUE(exact_evaluated.Files()[0].IndexResult() != nullptr);
+    ASSERT_TRUE(exact_evaluated.Files()[0].IndexResult()->IsExact());
 }
 
 TEST_F(PrimaryKeySortedIndexScanTest, RetiredSourcesPreserveGroupOrdinalOffsets) {

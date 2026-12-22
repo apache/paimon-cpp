@@ -199,6 +199,21 @@ TEST_F(FullTextSearchSplitTest, TestSerializeRoundTrip) {
     ASSERT_EQ(bytes, bytes_of_version("00000003") + FromHex("00000000"
                                                             "0000000000000005"));
 
+    ASSERT_OK_AND_ASSIGN(split, IndexFullTextSearchSplitImpl::Create(
+                                    7, "content", 100, 199, files, split->SearchRowRanges(), {}, 5,
+                                    /*snapshot_schema_id=*/3));
+    ASSERT_OK_AND_ASSIGN(bytes, FullTextSearchSplit::Serialize(split, pool_));
+    ASSERT_EQ(bytes, bytes_of_version("00000004") + FromHex("00000000"
+                                                            "0000000000000005"
+                                                            "0000000000000003"));
+    ASSERT_OK_AND_ASSIGN(result,
+                         FullTextSearchSplit::Deserialize(bytes.data(), bytes.size(), pool_));
+    auto version_4_impl = std::dynamic_pointer_cast<IndexFullTextSearchSplitImpl>(result);
+    ASSERT_TRUE(version_4_impl);
+    ASSERT_EQ(*version_4_impl, *split) << version_4_impl->ToString() << " vs " << split->ToString();
+    ASSERT_EQ(version_4_impl->SchemaId(), 5);
+    ASSERT_EQ(version_4_impl->SnapshotSchemaId(), 3);
+
     std::string longest_column(std::numeric_limits<uint16_t>::max(), 'c');
     ASSERT_OK_AND_ASSIGN(split,
                          IndexFullTextSearchSplitImpl::Create(
@@ -282,10 +297,24 @@ TEST_F(FullTextSearchSplitTest, TestDeserializeRejectsInvalidBytes) {
         std::string unsupported = ToBytes(&out, pool_);
         ASSERT_NOK_WITH_MSG(
             FullTextSearchSplit::Deserialize(unsupported.data(), unsupported.size(), pool_),
-            "unsupported IndexFullTextSearchSplit version: 4");
+            "unsupported IndexFullTextSearchSplit version: 5");
     }
     ASSERT_NOK_WITH_MSG(FullTextSearchSplit::Serialize(nullptr, pool_),
                         "cannot cast to an index or raw split");
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<IndexFullTextSearchSplitImpl> v4_split,
+        IndexFullTextSearchSplitImpl::Create(/*snapshot_id=*/1, "f0", 0, 9, files, {Range(0, 9)},
+                                             {}, /*schema_id=*/2, /*snapshot_schema_id=*/1));
+    ASSERT_OK_AND_ASSIGN(std::string v4_bytes, FullTextSearchSplit::Serialize(v4_split, pool_));
+    ASSERT_NOK_WITH_MSG(
+        FullTextSearchSplit::Deserialize(v4_bytes.data(), v4_bytes.size() - 1, pool_),
+        "boundary check failed");
+    std::string negative_snapshot_schema = v4_bytes;
+    negative_snapshot_schema.replace(negative_snapshot_schema.size() - sizeof(int64_t),
+                                     sizeof(int64_t), FromHex("FFFFFFFFFFFFFFFF"));
+    ASSERT_NOK_WITH_MSG(FullTextSearchSplit::Deserialize(negative_snapshot_schema.data(),
+                                                         negative_snapshot_schema.size(), pool_),
+                        "non-negative snapshot schema id");
 }
 
 TEST_F(FullTextSearchSplitTest, TestDeserializeRejectsCorruptFileLayout) {
@@ -423,6 +452,12 @@ TEST_F(FullTextSearchSplitTest, TestCreateValidatesArguments) {
     ASSERT_NOK_WITH_MSG(
         IndexFullTextSearchSplitImpl::Create(1, "f0", 10, 19, files, {Range(10, 19)}, {}, -1),
         "non-negative schema id");
+    ASSERT_NOK_WITH_MSG(IndexFullTextSearchSplitImpl::Create(1, "f0", 10, 19, files,
+                                                             {Range(10, 19)}, {}, std::nullopt, 0),
+                        "requires a planning schema id");
+    ASSERT_NOK_WITH_MSG(
+        IndexFullTextSearchSplitImpl::Create(1, "f0", 10, 19, files, {Range(10, 19)}, {}, 1, -1),
+        "non-negative snapshot schema id");
     ASSERT_NOK_WITH_MSG(create({}, {Range(10, 19)}), "at least one index file");
     ASSERT_NOK_WITH_MSG(create(files, {}), "at least one search row range");
     ASSERT_NOK_WITH_MSG(create(files, {Range(9, 19)}), "outside physical index range [10, 19]");

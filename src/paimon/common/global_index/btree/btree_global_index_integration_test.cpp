@@ -198,12 +198,14 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
     // --- VisitIsNull ---
     {
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitIsNull());
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {2, 5, 11});
     }
 
     // --- VisitIsNotNull ---
     {
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitIsNotNull());
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6, 7, 8, 9, 10});
     }
 
@@ -212,21 +214,25 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // Equal to 1 -> rows 0,1
         Literal literal_1(1);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitEqual(literal_1));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1});
 
         // Equal to 3 -> row 6
         Literal literal_3(3);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitEqual(literal_3));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {6});
 
         // Equal to 5 -> rows 8,9,10
         Literal literal_5(5);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitEqual(literal_5));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {8, 9, 10});
 
         // Equal to 99 (not present) -> empty
         Literal literal_99(99);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitEqual(literal_99));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
     }
 
@@ -235,9 +241,11 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // NotEqual to 3 -> all non-null except row 6
         Literal literal_3(3);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitNotEqual(literal_3));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 7, 8, 9, 10});
 
         ASSERT_OK_AND_ASSIGN(result, reader->VisitNotEqual(Literal(FieldType::INT)));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
     }
 
@@ -246,11 +254,13 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // LessThan 3 -> values 1,2 -> rows 0,1,3,4
         Literal literal_3(3);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitLessThan(literal_3));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4});
 
         // LessThan 1 -> empty (no value < 1)
         Literal literal_1(1);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitLessThan(literal_1));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
     }
 
@@ -259,6 +269,7 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // LessOrEqual 3 -> values 1,2,3 -> rows 0,1,3,4,6
         Literal literal_3(3);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitLessOrEqual(literal_3));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6});
     }
 
@@ -267,16 +278,19 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // GreaterThan 3 -> values 4,5 -> rows 7,8,9,10
         Literal literal_3(3);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitGreaterThan(literal_3));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {7, 8, 9, 10});
 
         // GreaterThan 5 -> empty (no value > 5)
         Literal literal_5(5);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitGreaterThan(literal_5));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
 
         // GreaterThan 1 (min_key) -> skip entries with value==1 via from_inclusive=false
         Literal literal_1(1);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitGreaterThan(literal_1));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {3, 4, 6, 7, 8, 9, 10});
     }
 
@@ -285,6 +299,7 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // GreaterOrEqual 3 -> values 3,4,5 -> rows 6,7,8,9,10
         Literal literal_3(3);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitGreaterOrEqual(literal_3));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {6, 7, 8, 9, 10});
     }
 
@@ -293,16 +308,19 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // In {1, 4} -> rows 0,1,7
         std::vector<Literal> in_literals = {Literal(1), Literal(4)};
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitIn(in_literals));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 7});
 
         // SQL IN ignores NULL literals.
         std::vector<Literal> in_with_null = {Literal(1), Literal(FieldType::INT), Literal(4)};
         ASSERT_OK_AND_ASSIGN(result, reader->VisitIn(in_with_null));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 7});
 
         // In {99} (not present) -> empty
         std::vector<Literal> in_missing = {Literal(99)};
         ASSERT_OK_AND_ASSIGN(result, reader->VisitIn(in_missing));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
     }
 
@@ -311,10 +329,12 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         // NotIn {1, 5} -> all non-null except rows 0,1,8,9,10 -> rows 3,4,6,7
         std::vector<Literal> not_in_literals = {Literal(1), Literal(5)};
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitNotIn(not_in_literals));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {3, 4, 6, 7});
 
         std::vector<Literal> not_in_with_null = {Literal(1), Literal(FieldType::INT)};
         ASSERT_OK_AND_ASSIGN(result, reader->VisitNotIn(not_in_with_null));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
     }
 
@@ -352,21 +372,27 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadIntData) {
         ASSERT_TRUE(btree_reader);
 
         ASSERT_OK_AND_ASSIGN(auto result, btree_reader->VisitIsNotNull());
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {1, 3, 4, 6, 7, 8, 10});
 
         ASSERT_OK_AND_ASSIGN(result, btree_reader->VisitNotEqual(Literal(1)));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {3, 4, 6, 7, 8, 10});
         ASSERT_OK_AND_ASSIGN(result, btree_reader->VisitNotEqual(Literal(99)));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {1, 3, 4, 6, 7, 8, 10});
 
         ASSERT_OK_AND_ASSIGN(result,
                              btree_reader->VisitNotIn({Literal(1), Literal(5), Literal(99)}));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {3, 4, 6, 7});
         ASSERT_OK_AND_ASSIGN(result, btree_reader->VisitNotIn({}));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {1, 3, 4, 6, 7, 8, 10});
 
         // A non-string prefix falls back to all non-null rows within the row-id filter.
         ASSERT_OK_AND_ASSIGN(result, btree_reader->VisitStartsWith(Literal(1)));
+        ASSERT_FALSE(result->IsExact());
         CheckResult(result, {1, 3, 4, 6, 7, 8, 10});
     }
 }
@@ -495,27 +521,32 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadStringData) {
         // StartsWith "ap" -> "apple","apricot" -> rows 0,1
         Literal lit_ap(FieldType::STRING, "ap", 2);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitStartsWith(lit_ap));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1});
 
         // StartsWith "bl" -> "blueberry" -> row 4
         Literal lit_bl(FieldType::STRING, "bl", 2);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitStartsWith(lit_bl));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {4});
 
         // StartsWith "z" -> no match
         Literal lit_z(FieldType::STRING, "z", 1);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitStartsWith(lit_z));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
 
         // StartsWith "" (empty prefix) -> all non-null rows
         Literal lit_empty(FieldType::STRING, "", 0);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitStartsWith(lit_empty));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6, 7, 8});
 
         // StartsWith "\xFF\xFF" (all 0xFF bytes, overflow branch) -> no match
         std::string xff_prefix = "\xFF\xFF";
         Literal lit_xff(FieldType::STRING, xff_prefix.data(), xff_prefix.size());
         ASSERT_OK_AND_ASSIGN(result, reader->VisitStartsWith(lit_xff));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {});
     }
 
@@ -523,6 +554,7 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadStringData) {
     {
         Literal lit_ry(FieldType::STRING, "ry", 2);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitEndsWith(lit_ry));
+        ASSERT_FALSE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6, 7, 8});
     }
 
@@ -530,6 +562,7 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadStringData) {
     {
         Literal lit_an(FieldType::STRING, "an", 2);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitContains(lit_an));
+        ASSERT_FALSE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6, 7, 8});
     }
 
@@ -538,16 +571,24 @@ TEST_P(BTreeGlobalIndexIntegrationTest, WriteAndReadStringData) {
         // "ap%" is a prefix pattern -> delegates to VisitStartsWith("ap") -> rows 0,1
         Literal lit_ap_pct(FieldType::STRING, "ap%", 3);
         ASSERT_OK_AND_ASSIGN(auto result, reader->VisitLike(lit_ap_pct));
+        ASSERT_TRUE(result->IsExact());
         CheckResult(result, {0, 1});
 
         // "%erry" is not a prefix pattern -> falls back to AllNonNullRows
         Literal lit_suffix(FieldType::STRING, "%erry", 5);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitLike(lit_suffix));
+        ASSERT_FALSE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6, 7, 8});
 
         // "b_nana" contains '_' before '%' -> falls back to AllNonNullRows
         Literal lit_underscore(FieldType::STRING, "b_nana", 6);
         ASSERT_OK_AND_ASSIGN(result, reader->VisitLike(lit_underscore));
+        ASSERT_FALSE(result->IsExact());
+        CheckResult(result, {0, 1, 3, 4, 6, 7, 8});
+
+        Literal lit_escaped(FieldType::STRING, "ap\\%", 4);
+        ASSERT_OK_AND_ASSIGN(result, reader->VisitLike(lit_escaped));
+        ASSERT_FALSE(result->IsExact());
         CheckResult(result, {0, 1, 3, 4, 6, 7, 8});
     }
 }

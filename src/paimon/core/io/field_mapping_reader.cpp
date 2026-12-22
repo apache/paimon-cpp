@@ -163,19 +163,13 @@ Result<std::shared_ptr<arrow::Array>> FieldMappingReader::CastNonPartitionArrayI
     return arrow_array;
 }
 
-Status FieldMappingReader::SetReadSchema(::ArrowSchema* read_schema,
-                                         const std::shared_ptr<Predicate>& predicate,
-                                         const std::optional<RoaringBitmap32>& selection_bitmap) {
-    if (read_schema != nullptr || predicate != nullptr) {
-        return Status::Invalid(
-            "FieldMappingReader requires null schema and predicate to reset selection");
-    }
+Status FieldMappingReader::ResetSelection(const RoaringBitmap32& selection) {
     auto physical_read_schema =
         DataField::ConvertDataFieldsToArrowSchema(non_partition_info_.non_partition_data_schema);
     ::ArrowSchema c_read_schema;
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*physical_read_schema, &c_read_schema));
     return reader_->SetReadSchema(&c_read_schema, non_partition_info_.non_partition_filter,
-                                  selection_bitmap);
+                                  selection);
 }
 
 Result<BatchReader::ReadBatchWithBitmap> FieldMappingReader::NextBatchWithBitmap() {

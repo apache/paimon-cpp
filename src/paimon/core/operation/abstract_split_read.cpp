@@ -414,7 +414,7 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReade
                                        options_.GetFileSystem(), executor_, pool_, arrow_pool_);
 }
 
-Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingReader(
+Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappingReader(
     const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
     const BinaryRow& partition, std::unique_ptr<ReaderBuilder> reader_builder,
     const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
@@ -540,15 +540,12 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
     }
     if (!final_reader) {
         // file is skipped by index or dv
-        return std::unique_ptr<FileBatchReader>();
+        return std::unique_ptr<FieldMappingReader>();
     }
 
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingReader> mapping_reader,
-                           FieldMappingReader::Create(
-                               field_mapping_builder->GetReadFieldCount(), std::move(final_reader),
-                               partition, std::move(field_mapping),
-                               std::move(skip_map_selected_keys_filter_field_ids), arrow_pool_));
-    return std::unique_ptr<FileBatchReader>(std::move(mapping_reader));
+    return FieldMappingReader::Create(
+        field_mapping_builder->GetReadFieldCount(), std::move(final_reader), partition,
+        std::move(field_mapping), std::move(skip_map_selected_keys_filter_field_ids), arrow_pool_);
 }
 
 Result<std::pair<std::unique_ptr<FileBatchReader>, std::set<int32_t>>>

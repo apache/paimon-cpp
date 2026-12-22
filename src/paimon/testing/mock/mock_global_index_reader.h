@@ -77,6 +77,10 @@ class MockGlobalIndexReader : public GlobalIndexReader {
         thread_safe_ = thread_safe;
     }
 
+    void SetExact(bool is_exact) {
+        is_exact_ = is_exact;
+    }
+
     /// Counts how many times any Visit* method was invoked. Useful to assert all readers
     /// are exercised by UnionGlobalIndexReader.
     int InvocationCount() const {
@@ -180,6 +184,22 @@ class MockGlobalIndexReader : public GlobalIndexReader {
         return "fake";
     }
 
+ protected:
+    Result<std::shared_ptr<GlobalIndexResult>> MakeResult(bool is_exact) {
+        invocation_count_++;
+        if (throw_exception_) {
+            throw std::runtime_error(exception_message_);
+        }
+        if (return_error_) {
+            return Status::Invalid(error_message_);
+        }
+        if (return_nullptr_) {
+            return std::shared_ptr<GlobalIndexResult>(nullptr);
+        }
+        return std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From(default_result_),
+                                                         is_exact);
+    }
+
  private:
     Result<std::shared_ptr<ScoredGlobalIndexResult>> MakeScoredResult() {
         invocation_count_++;
@@ -199,17 +219,7 @@ class MockGlobalIndexReader : public GlobalIndexReader {
     }
 
     Result<std::shared_ptr<GlobalIndexResult>> MakeResult() {
-        invocation_count_++;
-        if (throw_exception_) {
-            throw std::runtime_error(exception_message_);
-        }
-        if (return_error_) {
-            return Status::Invalid(error_message_);
-        }
-        if (return_nullptr_) {
-            return std::shared_ptr<GlobalIndexResult>(nullptr);
-        }
-        return std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64::From(default_result_));
+        return MakeResult(is_exact_);
     }
 
  private:
@@ -221,6 +231,7 @@ class MockGlobalIndexReader : public GlobalIndexReader {
     bool return_nullptr_ = false;
     bool return_error_ = false;
     bool throw_exception_ = false;
+    bool is_exact_ = true;
     std::string error_message_;
     std::string exception_message_;
     std::vector<int64_t> scored_row_ids_;

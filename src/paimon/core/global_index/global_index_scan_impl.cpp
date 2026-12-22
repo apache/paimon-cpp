@@ -28,6 +28,8 @@
 
 #include "arrow/c/bridge.h"
 #include "arrow/c/helpers.h"
+#include "fmt/format.h"
+#include "fmt/ranges.h"
 #include "paimon/common/global_index/offset_global_index_reader.h"
 #include "paimon/common/global_index/union_global_index_reader.h"
 #include "paimon/common/predicate/predicate_validator.h"
@@ -35,18 +37,55 @@
 #include "paimon/core/global_index/centroid_index_meta.h"
 #include "paimon/core/global_index/global_index_evaluator_impl.h"
 #include "paimon/core/global_index/global_index_live_row_filter.h"
+#include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/index/index_file_handler.h"
 #include "paimon/core/table/bucket_mode.h"
+#include "paimon/core/utils/branch_manager.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/global_index/global_indexer.h"
 #include "paimon/global_index/global_indexer_factory.h"
+#include "paimon/logging.h"
 #include "paimon/predicate/predicate_utils.h"
 
 namespace paimon {
+void GlobalIndexScanImpl::SkippedScalarIndexSummary::Record(const IndexFileMeta& file,
+                                                            const TableSchema& target_schema) {
+    ++file_count;
+    const std::optional<GlobalIndexMeta>& meta = file.GetGlobalIndexMeta();
+    if (meta) {
+        Result<DataField> field = target_schema.GetField(meta->index_field_id);
+        fields.insert(field.ok() ? field.value().Name()
+                                 : fmt::format("field_id={}", meta->index_field_id));
+    }
+    Result<DataEvolutionIndexSourceMeta> source_meta =
+        DataEvolutionIndexSourceMeta::FromIndexFile(file);
+    if (source_meta.ok() &&
+        source_meta.value().SourceSchemaId() != DataEvolutionIndexSourceMeta::kUnknownSchemaId) {
+        source_schema_ids.insert(source_meta.value().SourceSchemaId());
+    } else {
+        has_unknown_source_schema = true;
+    }
+}
+
+std::string GlobalIndexScanImpl::SkippedScalarIndexSummary::FormatDetails() const {
+    std::vector<std::string> sources;
+    sources.reserve(source_schema_ids.size() + (has_unknown_source_schema ? 1 : 0));
+    for (int64_t id : source_schema_ids) {
+        sources.push_back(std::to_string(id));
+    }
+    if (has_unknown_source_schema) {
+        sources.emplace_back("unknown");
+    }
+    return fmt::format("fields=[{}], source schemas=[{}]", fmt::join(fields, ", "),
+                       fmt::join(sources, ", "));
+}
+
 GlobalIndexScanImpl::GlobalIndexScanImpl(
     const std::shared_ptr<TableSchema>& table_schema, const CoreOptions& options,
     const std::shared_ptr<IndexPathFactory>& path_factory, IndexMetaMap&& index_metas,
-    CentroidGroups&& centroid_groups, LiveRowsLoader load_live_rows,
+    CentroidGroups&& centroid_groups,
+    std::map<int32_t, std::vector<Range>>&& incompatible_scalar_ranges,
+    SkippedScalarIndexSummary&& skipped_scalar_summary, LiveRowsLoader load_live_rows,
     const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool)
     : pool_(pool),
       table_schema_(table_schema),
@@ -55,6 +94,8 @@ GlobalIndexScanImpl::GlobalIndexScanImpl(
           options.GetFileSystem(), path_factory, /*checkpoint_path_factory=*/nullptr)),
       index_metas_(std::move(index_metas)),
       centroid_groups_(std::move(centroid_groups)),
+      incompatible_scalar_ranges_(std::move(incompatible_scalar_ranges)),
+      skipped_scalar_summary_(std::move(skipped_scalar_summary)),
       load_live_rows_(std::move(load_live_rows)),
       executor_(executor) {}
 
@@ -83,6 +124,15 @@ Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
     const Snapshot& snapshot, const std::shared_ptr<PredicateFilter>& partitions,
     const CoreOptions& options, const std::shared_ptr<Executor>& executor,
     const std::shared_ptr<MemoryPool>& pool) {
+    return Create(root_path, table_schema, snapshot, partitions, options, executor, pool,
+                  /*log_skipped_incompatible_files=*/true);
+}
+
+Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
+    const std::string& root_path, const std::shared_ptr<TableSchema>& table_schema,
+    const Snapshot& snapshot, const std::shared_ptr<PredicateFilter>& partitions,
+    const CoreOptions& options, const std::shared_ptr<Executor>& executor,
+    const std::shared_ptr<MemoryPool>& pool, bool log_skipped_incompatible_files) {
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Executor> final_executor,
                            GetOrCreateExecutor(executor, options));
     auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(table_schema->Fields());
@@ -131,6 +181,12 @@ Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
     };
     PAIMON_ASSIGN_OR_RAISE(std::vector<IndexManifestEntry> entries,
                            index_file_handler->Scan(snapshot, filter));
+    const std::string branch = BranchManager::NormalizeBranch(options.GetBranch());
+    SchemaManager schema_manager(options.GetFileSystem(), root_path, branch);
+    std::map<int64_t, std::shared_ptr<TableSchema>> schema_cache;
+    std::map<std::string, std::unique_ptr<GlobalIndexer>> indexers;
+    std::map<int32_t, std::vector<Range>> incompatible_scalar_ranges;
+    SkippedScalarIndexSummary skipped_scalar_summary;
     IndexMetaMap index_metas;
     CentroidGroups centroid_groups;
     for (const auto& entry : entries) {
@@ -154,9 +210,39 @@ Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
             PAIMON_RETURN_NOT_OK(AddCentroidFile(index_file_meta, key, &centroid_groups));
             continue;
         }
+        if (options.DataEvolutionEnabled()) {
+            const std::string& index_type = index_file_meta->IndexType();
+            auto iter = indexers.find(index_type);
+            if (iter == indexers.end()) {
+                PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<GlobalIndexer> indexer,
+                                       GlobalIndexerFactory::Get(index_type, options.ToMap()));
+                iter = indexers.emplace(index_type, std::move(indexer)).first;
+            }
+            const GlobalIndexer* indexer = iter->second.get();
+            if (indexer && !indexer->SupportsFullTextSearch() && !indexer->SupportsVectorSearch()) {
+                PAIMON_ASSIGN_OR_RAISE(bool compatible,
+                                       IsIndexFileSchemaCompatible(*index_file_meta, *table_schema,
+                                                                   &schema_manager, &schema_cache));
+                if (!compatible) {
+                    incompatible_scalar_ranges[index_meta->index_field_id].emplace_back(
+                        index_meta->row_range_start, index_meta->row_range_end);
+                    skipped_scalar_summary.Record(*index_file_meta, *table_schema);
+                    continue;
+                }
+            }
+        }
         Range range(index_meta->row_range_start, index_meta->row_range_end);
         index_metas[index_meta->index_field_id][index_file_meta->IndexType()][range].push_back(
             index_file_meta);
+    }
+    if (log_skipped_incompatible_files && skipped_scalar_summary.file_count > 0) {
+        static auto logger = Logger::GetLogger("GlobalIndexScanImpl");
+        PAIMON_LOG_WARN(
+            logger,
+            "Skipped %zu schema-incompatible scalar index file(s) on table %s branch '%s' in "
+            "snapshot %ld (%s, target schema %ld).",
+            skipped_scalar_summary.file_count, root_path.c_str(), branch.c_str(), snapshot.Id(),
+            skipped_scalar_summary.FormatDetails().c_str(), table_schema->Id());
     }
     // Full-text and vector searches rank only the rows live in the snapshot the index is read from.
     LiveRowsLoader load_live_rows;
@@ -183,6 +269,7 @@ Result<std::unique_ptr<GlobalIndexScanImpl>> GlobalIndexScanImpl::Create(
     }
     return std::unique_ptr<GlobalIndexScanImpl>(new GlobalIndexScanImpl(
         table_schema, options, path_factory, std::move(index_metas), std::move(centroid_groups),
+        std::move(incompatible_scalar_ranges), std::move(skipped_scalar_summary),
         std::move(load_live_rows), final_executor, pool));
 }
 
@@ -203,9 +290,9 @@ std::unique_ptr<GlobalIndexScanImpl> GlobalIndexScanImpl::CreateForScalarFilters
         index_metas[index_meta->index_field_id][index_file->IndexType()][range].push_back(
             index_file);
     }
-    return std::unique_ptr<GlobalIndexScanImpl>(
-        new GlobalIndexScanImpl(table_schema, options, path_factory, std::move(index_metas),
-                                CentroidGroups{}, LiveRowsLoader(), executor, pool));
+    return std::unique_ptr<GlobalIndexScanImpl>(new GlobalIndexScanImpl(
+        table_schema, options, path_factory, std::move(index_metas), CentroidGroups{}, {},
+        SkippedScalarIndexSummary{}, LiveRowsLoader(), executor, pool));
 }
 
 Result<std::shared_ptr<GlobalIndexEvaluator>> GlobalIndexScanImpl::GetOrCreateIndexEvaluator() {
@@ -219,6 +306,96 @@ Result<std::shared_ptr<GlobalIndexEvaluator>> GlobalIndexScanImpl::GetOrCreateIn
     evaluator_ = std::make_shared<GlobalIndexEvaluatorImpl>(table_schema_, create_index_readers);
     return evaluator_;
 }
+
+Result<bool> GlobalIndexScanImpl::IsIndexFileSchemaCompatible(
+    const IndexFileMeta& index_file, const TableSchema& target_schema,
+    SchemaManager* schema_manager, std::map<int64_t, std::shared_ptr<TableSchema>>* schema_cache) {
+    const std::optional<GlobalIndexMeta>& meta = index_file.GetGlobalIndexMeta();
+    if (!meta) {
+        return false;
+    }
+    auto all_fields_exist = [&]() -> bool {
+        if (!target_schema.GetField(meta->index_field_id).ok()) {
+            return false;
+        }
+        if (meta->extra_field_ids) {
+            for (int32_t extra_field_id : *meta->extra_field_ids) {
+                if (!target_schema.GetField(extra_field_id).ok()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    if (!meta->source_meta || !DataEvolutionIndexSourceMeta::IsDataEvolutionMeta(
+                                  meta->source_meta->data(), meta->source_meta->size())) {
+        return all_fields_exist();
+    }
+    Result<DataEvolutionIndexSourceMeta> source_meta_result =
+        DataEvolutionIndexSourceMeta::FromIndexFile(index_file);
+    if (!source_meta_result.ok()) {
+        return false;
+    }
+    const int64_t source_schema_id = source_meta_result.value().SourceSchemaId();
+    if (source_schema_id == DataEvolutionIndexSourceMeta::kUnknownSchemaId ||
+        source_schema_id == target_schema.Id()) {
+        return all_fields_exist();
+    }
+    auto iter = schema_cache->find(source_schema_id);
+    if (iter == schema_cache->end()) {
+        Result<std::shared_ptr<TableSchema>> loaded = schema_manager->ReadSchema(source_schema_id);
+        if (!loaded.ok()) {
+            if (loaded.status().IsNotExist()) {
+                schema_cache->emplace(source_schema_id, nullptr);
+                return false;
+            }
+            return loaded.status();
+        }
+        iter = schema_cache->emplace(source_schema_id, std::move(loaded).value()).first;
+    }
+    if (!iter->second) {
+        return false;
+    }
+    const TableSchema& source_schema = *iter->second;
+    auto check_field = [&](int32_t field_id) -> bool {
+        Result<DataField> source_field = source_schema.GetField(field_id);
+        Result<DataField> target_field = target_schema.GetField(field_id);
+        if (!source_field.ok() || !target_field.ok()) {
+            return false;
+        }
+        return source_field.value().Type()->Equals(*target_field.value().Type());
+    };
+    if (!check_field(meta->index_field_id)) {
+        return false;
+    }
+    if (meta->extra_field_ids) {
+        for (int32_t extra_field_id : *meta->extra_field_ids) {
+            if (!check_field(extra_field_id)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+namespace {
+bool HasLiveRowInRanges(const RoaringBitmap64& live_rows, const std::vector<Range>& ranges) {
+    for (const Range& range : ranges) {
+        auto first = live_rows.EqualOrLarger(range.from);
+        if (first != live_rows.End() && *first <= range.to) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Status WrapScalarReadError(const Status& status, const std::string& field_name,
+                           const Range& range) {
+    return status.WithMessage(
+        fmt::format("Scalar index read failed for column '{}' over rows [{}, {}]: {}", field_name,
+                    range.from, range.to, status.message()));
+}
+}  // namespace
 
 Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexScanImpl::CreateReaders(
     int32_t field_id, const std::optional<RowRangeIndex>& row_range_index) const {
@@ -260,12 +437,12 @@ Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexScanImpl::Cre
             return Status::NotImplemented("Use centroid routing to open this index");
         }
     }
+    std::vector<std::shared_ptr<GlobalIndexReader>> readers;
     auto field_iter = index_metas_.find(field.Id());
     if (field_iter == index_metas_.end()) {
-        return std::vector<std::shared_ptr<GlobalIndexReader>>();
+        return readers;
     }
     const auto& index_type_to_metas = field_iter->second;
-    std::vector<std::shared_ptr<GlobalIndexReader>> readers;
     readers.reserve(index_type ? 1 : index_type_to_metas.size());
     for (const auto& [current_index_type, range_to_metas] : index_type_to_metas) {
         if (index_type && current_index_type != index_type.value()) {
@@ -276,10 +453,10 @@ Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexScanImpl::Cre
         if (!indexer) {
             continue;
         }
-        std::vector<std::shared_ptr<GlobalIndexReader>> union_readers;
+        std::vector<std::shared_ptr<GlobalIndexReader>> shard_readers;
         std::vector<Range> row_ranges;
         std::vector<std::optional<Range>> search_ranges;
-        union_readers.reserve(range_to_metas.size());
+        shard_readers.reserve(range_to_metas.size());
         row_ranges.reserve(range_to_metas.size());
         search_ranges.reserve(range_to_metas.size());
         // Assign each full-text row to one reader before requesting per-reader top-k: a row is
@@ -306,46 +483,135 @@ Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexScanImpl::Cre
                                                    intersected_range.to - range.from);
                 }
             }
-            auto arrow_field = DataField::ConvertDataFieldToArrowField(field);
-            auto arrow_schema = arrow::schema({arrow_field});
-
-            ArrowSchema c_arrow_schema;
-            PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*arrow_schema, &c_arrow_schema));
             auto index_io_metas = ToGlobalIndexIOMetas(metas);
-            ScopeGuard guard([&]() { ArrowSchemaRelease(&c_arrow_schema); });
             PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<GlobalIndexReader> index_reader,
-                indexer->CreateReader(&c_arrow_schema, index_file_manager_, index_io_metas,
-                                      range.Count(), local_row_ranges, pool_));
-            union_readers.push_back(std::make_shared<OffsetGlobalIndexReader>(
-                std::move(index_reader), range.from, range.to));
+                std::shared_ptr<GlobalIndexReader> shard_reader,
+                OpenShardReader(field, *indexer, range, index_io_metas, local_row_ranges));
+            shard_readers.push_back(std::move(shard_reader));
             row_ranges.push_back(range);
             search_ranges.push_back(search_range);
         }
-        if (union_readers.empty()) {
+        if (shard_readers.empty()) {
             continue;
         }
         if (load_live_rows_) {
-            // As Java `AbstractDataEvolutionVectorRead#preFilters` does, load only the live rows of
-            // the indexed row ranges, so Data Evolution tables skip the deletion vectors of other
-            // data files.
-            PAIMON_ASSIGN_OR_RAISE(RowRangeIndex indexed_row_ranges,
-                                   RowRangeIndex::Create(row_ranges));
+            PAIMON_ASSIGN_OR_RAISE(RowRangeIndex ranges, RowRangeIndex::Create(row_ranges));
             LiveRowGlobalIndexReader::LiveRowsSupplier live_rows_supplier =
                 LiveRowGlobalIndexReader::CacheLiveRows(
-                    [load_live_rows = load_live_rows_, indexed_row_ranges]() {
-                        return load_live_rows(indexed_row_ranges);
+                    [load_live_rows = load_live_rows_, ranges = std::move(ranges)]() {
+                        return load_live_rows(ranges);
                     });
             readers.push_back(LiveRowGlobalIndexReader::CreateUnion(
-                std::move(union_readers), std::move(row_ranges), std::move(search_ranges),
+                std::move(shard_readers), std::move(row_ranges), std::move(search_ranges),
                 executor_, live_rows_supplier));
         } else {
             readers.push_back(std::make_shared<UnionGlobalIndexReader>(
-                std::move(union_readers), std::move(row_ranges), std::move(search_ranges),
+                std::move(shard_readers), std::move(row_ranges), std::move(search_ranges),
                 executor_));
         }
     }
     return readers;
+}
+
+Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexScanImpl::CreateScalarReaders(
+    const DataField& field, const std::optional<RowRangeIndex>& row_range_index,
+    const RoaringBitmap64* live_rows) const {
+    std::vector<std::shared_ptr<GlobalIndexReader>> readers;
+    auto field_iter = index_metas_.find(field.Id());
+    if (field_iter == index_metas_.end()) {
+        return readers;
+    }
+    const auto& index_type_to_metas = field_iter->second;
+    readers.reserve(index_type_to_metas.size());
+    for (const auto& [current_index_type, range_to_metas] : index_type_to_metas) {
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<GlobalIndexer> indexer,
+                               GlobalIndexerFactory::Get(current_index_type, options_.ToMap()));
+        if (!indexer || indexer->SupportsFullTextSearch() || indexer->SupportsVectorSearch()) {
+            continue;
+        }
+        std::vector<std::shared_ptr<GlobalIndexReader>> shard_readers;
+        std::vector<Range> row_ranges;
+        std::vector<std::optional<Range>> search_ranges;
+        shard_readers.reserve(range_to_metas.size());
+        row_ranges.reserve(range_to_metas.size());
+        search_ranges.reserve(range_to_metas.size());
+        for (const auto& [range, metas] : range_to_metas) {
+            if (row_range_index && !row_range_index->Intersects(range.from, range.to)) {
+                continue;
+            }
+            std::optional<std::vector<Range>> local_row_ranges;
+            if (row_range_index) {
+                std::vector<Range> intersected_ranges =
+                    row_range_index->IntersectedRanges(range.from, range.to);
+                if (live_rows && !HasLiveRowInRanges(*live_rows, intersected_ranges)) {
+                    continue;
+                }
+                local_row_ranges.emplace();
+                local_row_ranges->reserve(intersected_ranges.size());
+                for (const Range& intersected_range : intersected_ranges) {
+                    local_row_ranges->emplace_back(intersected_range.from - range.from,
+                                                   intersected_range.to - range.from);
+                }
+            } else if (live_rows && !HasLiveRowInRanges(*live_rows, {range})) {
+                continue;
+            }
+            std::vector<std::shared_ptr<IndexFileMeta>> single_field_metas;
+            single_field_metas.reserve(metas.size());
+            for (const auto& meta : metas) {
+                const auto& global = meta->GetGlobalIndexMeta().value();
+                if (!global.extra_field_ids || global.extra_field_ids->empty()) {
+                    single_field_metas.push_back(meta);
+                }
+            }
+            if (single_field_metas.empty()) {
+                continue;
+            }
+            auto index_io_metas = ToGlobalIndexIOMetas(single_field_metas);
+            Result<std::shared_ptr<GlobalIndexReader>> reader_result =
+                OpenShardReader(field, *indexer, range, index_io_metas, local_row_ranges);
+            if (!reader_result.ok()) {
+                return WrapScalarReadError(reader_result.status(), field.Name(), range);
+            }
+            shard_readers.push_back(std::move(reader_result).value());
+            row_ranges.push_back(range);
+            search_ranges.emplace_back(range);
+        }
+        if (shard_readers.empty()) {
+            continue;
+        }
+        auto union_reader = std::make_shared<UnionGlobalIndexReader>(
+            std::move(shard_readers), std::move(row_ranges), std::move(search_ranges), executor_);
+        union_reader->SetErrorWrapper(
+            [field_name = field.Name()](const Status& status, const Range& range) {
+                return WrapScalarReadError(status, field_name, range);
+            });
+        readers.push_back(std::move(union_reader));
+    }
+    return readers;
+}
+
+Result<std::shared_ptr<GlobalIndexReader>> GlobalIndexScanImpl::OpenShardReader(
+    const DataField& field, const GlobalIndexer& indexer,
+    const std::shared_ptr<GlobalIndexFileManager>& index_file_manager, const Range& range,
+    const std::vector<GlobalIndexIOMeta>& files,
+    const std::optional<std::vector<Range>>& local_row_ranges,
+    const std::shared_ptr<MemoryPool>& pool) {
+    auto arrow_schema = arrow::schema({DataField::ConvertDataFieldToArrowField(field)});
+    ArrowSchema c_arrow_schema;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*arrow_schema, &c_arrow_schema));
+    ScopeGuard guard([&]() { ArrowSchemaRelease(&c_arrow_schema); });
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexReader> reader,
+                           indexer.CreateReader(&c_arrow_schema, index_file_manager, files,
+                                                range.Count(), local_row_ranges, pool));
+    return std::make_shared<OffsetGlobalIndexReader>(std::move(reader), range.from, range.to);
+}
+
+Result<std::shared_ptr<GlobalIndexReader>> GlobalIndexScanImpl::OpenShardReader(
+    const DataField& field, const GlobalIndexer& indexer, const Range& range,
+    const std::vector<GlobalIndexIOMeta>& files,
+    const std::optional<std::vector<Range>>& local_row_ranges) const {
+    return OpenShardReader(field, indexer, index_file_manager_, range, files, local_row_ranges,
+                           pool_);
 }
 
 std::vector<GlobalIndexIOMeta> GlobalIndexScanImpl::ToGlobalIndexIOMetas(
@@ -375,7 +641,7 @@ Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexScanImpl::Scan(
     PAIMON_RETURN_NOT_OK(
         PredicateValidator::ValidatePredicateFieldNames(field_names, /*allowed_system_fields=*/{}));
     PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
-        *DataField::ConvertDataFieldsToArrowSchema(table_schema_->Fields()), predicate));
+        *table_schema_->LogicalArrowSchema(), predicate));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexEvaluator> evaluator,
                            GetOrCreateIndexEvaluator());
     return evaluator->Evaluate(predicate);
@@ -383,13 +649,21 @@ Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexScanImpl::Scan(
 
 Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> GlobalIndexScanImpl::ScanWithCoverage(
     const std::shared_ptr<Predicate>& predicate) const {
+    return ScanWithCoverage(predicate, std::nullopt, nullptr);
+}
+
+Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> GlobalIndexScanImpl::ScanWithCoverage(
+    const std::shared_ptr<Predicate>& predicate, const std::optional<RowRangeIndex>& row_ranges,
+    const RoaringBitmap64* live_rows) const {
     PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
-        *DataField::ConvertDataFieldsToArrowSchema(table_schema_->Fields()), predicate));
+        *table_schema_->LogicalArrowSchema(), predicate));
     GlobalIndexEvaluatorImpl evaluator(
         table_schema_,
-        [this](int32_t field_id) -> Result<std::vector<std::shared_ptr<GlobalIndexReader>>> {
+        [this, &row_ranges,
+         live_rows](int32_t field_id) -> Result<std::vector<std::shared_ptr<GlobalIndexReader>>> {
+            PAIMON_ASSIGN_OR_RAISE(DataField field, table_schema_->GetField(field_id));
             PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<GlobalIndexReader>> readers,
-                                   CreateReaders(field_id, /*row_range_index=*/std::nullopt));
+                                   CreateScalarReaders(field, row_ranges, live_rows));
             if (readers.size() <= 1) {
                 return readers;
             }
@@ -401,7 +675,7 @@ Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> GlobalIndexScanImpl:
                                                          /*executor=*/nullptr)};
             return union_reader;
         });
-    return evaluator.EvaluateWithContributingFields(predicate);
+    return evaluator.EvaluateWithExactness(predicate, row_ranges, live_rows);
 }
 
 }  // namespace paimon
