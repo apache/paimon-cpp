@@ -38,6 +38,29 @@ if(_PAIMON_OPENSSL_ROOTS)
     set(_PAIMON_OPENSSL_FIND_ARGS HINTS ${_PAIMON_OPENSSL_ROOTS} NO_DEFAULT_PATH)
 endif()
 
+# Invalidate FindOpenSSL cache entries when key discovery inputs change on reconfigure.
+set(_PAIMON_OPENSSL_DISCOVERY_KEY
+    "${OPENSSL_USE_STATIC_LIBS}|${OpenSSL_ROOT}|${OPENSSL_ROOT_DIR}|${OpenSSL_DIR}|${PAIMON_PACKAGE_PREFIX}"
+)
+if(DEFINED _PAIMON_OPENSSL_LAST_DISCOVERY_KEY
+   AND NOT _PAIMON_OPENSSL_LAST_DISCOVERY_KEY STREQUAL "${_PAIMON_OPENSSL_DISCOVERY_KEY}")
+    foreach(_var
+            OPENSSL_INCLUDE_DIR
+            OPENSSL_SSL_LIBRARY
+            OPENSSL_CRYPTO_LIBRARY
+            OPENSSL_LIBRARIES
+            OPENSSL_CRYPTO_LIBRARIES
+            OPENSSL_SSL_LIBRARIES
+            OPENSSL_VERSION)
+        unset(${_var} CACHE)
+    endforeach()
+    unset(_var)
+endif()
+set(_PAIMON_OPENSSL_LAST_DISCOVERY_KEY
+    "${_PAIMON_OPENSSL_DISCOVERY_KEY}"
+    CACHE INTERNAL "Last discovery inputs used by FindOpenSSLAlt")
+unset(_PAIMON_OPENSSL_DISCOVERY_KEY)
+
 include(FindPackageUtils)
 
 function(_paimon_openssl_target_location OUT_LOC_VAR OUT_TARGET_VAR TARGET_NAME)
@@ -138,46 +161,67 @@ function(_paimon_openssl_extract_version OUT_VAR INCLUDE_DIR)
         PARENT_SCOPE)
 endfunction()
 
+set(_PAIMON_OPENSSL_FROM_FIND_PACKAGE FALSE)
 set(_PAIMON_OPENSSL_FAILURE_REASON "")
 
 if(NOT _PAIMON_OPENSSL_ROOTS)
     find_package(OpenSSL ${_PAIMON_OPENSSL_MIN_VERSION} QUIET)
+    if((OpenSSL_FOUND OR OPENSSL_FOUND)
+       AND TARGET OpenSSL::SSL
+       AND TARGET OpenSSL::Crypto)
+        set(_PAIMON_OPENSSL_FROM_FIND_PACKAGE TRUE)
+        paimon_find_target_headers(PAIMON_OPENSSL_INCLUDE_DIR
+                                   OpenSSL::Crypto
+                                   NAMES
+                                   openssl/ssl.h
+                                   HINTS
+                                   ${OPENSSL_INCLUDE_DIR})
+        if(NOT PAIMON_OPENSSL_INCLUDE_DIR AND OPENSSL_INCLUDE_DIR)
+            set(PAIMON_OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}")
+        endif()
+        _paimon_openssl_target_location(PAIMON_OPENSSL_SSL_LIBRARY
+                                        PAIMON_OPENSSL_SSL_FILE_TARGET OpenSSL::SSL)
+        if(NOT PAIMON_OPENSSL_SSL_LIBRARY AND OPENSSL_SSL_LIBRARY)
+            set(PAIMON_OPENSSL_SSL_LIBRARY "${OPENSSL_SSL_LIBRARY}")
+        endif()
+        _paimon_openssl_target_location(PAIMON_OPENSSL_CRYPTO_LIBRARY
+                                        PAIMON_OPENSSL_CRYPTO_FILE_TARGET OpenSSL::Crypto)
+        if(NOT PAIMON_OPENSSL_CRYPTO_LIBRARY AND OPENSSL_CRYPTO_LIBRARY)
+            set(PAIMON_OPENSSL_CRYPTO_LIBRARY "${OPENSSL_CRYPTO_LIBRARY}")
+        endif()
+    endif()
+else()
+    find_path(PAIMON_OPENSSL_INCLUDE_DIR
+              NAMES openssl/ssl.h ${_PAIMON_OPENSSL_FIND_ARGS}
+              PATH_SUFFIXES include NO_CACHE)
+    set(_PAIMON_SSL_LIB_NAMES ssl libssl)
+    set(_PAIMON_CRYPTO_LIB_NAMES crypto libcrypto)
+    if(OPENSSL_USE_STATIC_LIBS AND UNIX)
+        list(PREPEND _PAIMON_SSL_LIB_NAMES
+             "${CMAKE_STATIC_LIBRARY_PREFIX}ssl${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        list(PREPEND _PAIMON_CRYPTO_LIB_NAMES
+             "${CMAKE_STATIC_LIBRARY_PREFIX}crypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
+    find_library(PAIMON_OPENSSL_SSL_LIBRARY
+                 NAMES ${_PAIMON_SSL_LIB_NAMES} ${_PAIMON_OPENSSL_FIND_ARGS}
+                 PATH_SUFFIXES lib lib64 NO_CACHE)
+    find_library(PAIMON_OPENSSL_CRYPTO_LIBRARY
+                 NAMES ${_PAIMON_CRYPTO_LIB_NAMES} ${_PAIMON_OPENSSL_FIND_ARGS}
+                 PATH_SUFFIXES lib lib64 NO_CACHE)
+    unset(_PAIMON_SSL_LIB_NAMES)
+    unset(_PAIMON_CRYPTO_LIB_NAMES)
 endif()
 
-if(NOT _PAIMON_OPENSSL_ROOTS
-   AND (OpenSSL_FOUND OR OPENSSL_FOUND)
-   AND TARGET OpenSSL::SSL
-   AND TARGET OpenSSL::Crypto)
-    paimon_find_target_headers(PAIMON_OPENSSL_INCLUDE_DIR
-                               OpenSSL::Crypto
-                               NAMES
-                               openssl/ssl.h
-                               HINTS
-                               ${OPENSSL_INCLUDE_DIR})
-    if(NOT PAIMON_OPENSSL_INCLUDE_DIR AND OPENSSL_INCLUDE_DIR)
-        set(PAIMON_OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}")
-    endif()
-
-    _paimon_openssl_target_location(PAIMON_OPENSSL_SSL_LIBRARY
-                                    PAIMON_OPENSSL_SSL_FILE_TARGET OpenSSL::SSL)
-    if(NOT PAIMON_OPENSSL_SSL_LIBRARY AND OPENSSL_SSL_LIBRARY)
-        set(PAIMON_OPENSSL_SSL_LIBRARY "${OPENSSL_SSL_LIBRARY}")
-    endif()
-
-    _paimon_openssl_target_location(PAIMON_OPENSSL_CRYPTO_LIBRARY
-                                    PAIMON_OPENSSL_CRYPTO_FILE_TARGET OpenSSL::Crypto)
-    if(NOT PAIMON_OPENSSL_CRYPTO_LIBRARY AND OPENSSL_CRYPTO_LIBRARY)
-        set(PAIMON_OPENSSL_CRYPTO_LIBRARY "${OPENSSL_CRYPTO_LIBRARY}")
-    endif()
-
+if(PAIMON_OPENSSL_INCLUDE_DIR)
     _paimon_openssl_extract_version(PAIMON_OPENSSL_VERSION
                                     "${PAIMON_OPENSSL_INCLUDE_DIR}")
-    if(NOT PAIMON_OPENSSL_VERSION AND OPENSSL_VERSION)
+    if(NOT PAIMON_OPENSSL_VERSION
+       AND _PAIMON_OPENSSL_FROM_FIND_PACKAGE
+       AND OPENSSL_VERSION)
         set(PAIMON_OPENSSL_VERSION "${OPENSSL_VERSION}")
     endif()
-    if(PAIMON_OPENSSL_INCLUDE_DIR
-       AND (NOT PAIMON_OPENSSL_VERSION OR PAIMON_OPENSSL_VERSION VERSION_LESS
-                                          "${_PAIMON_OPENSSL_MIN_VERSION}"))
+    if(NOT PAIMON_OPENSSL_VERSION OR PAIMON_OPENSSL_VERSION VERSION_LESS
+                                     "${_PAIMON_OPENSSL_MIN_VERSION}")
         set(_PAIMON_OPENSSL_FAILURE_REASON
             "OpenSSL version '${PAIMON_OPENSSL_VERSION}' in '${PAIMON_OPENSSL_INCLUDE_DIR}' is older than required ${_PAIMON_OPENSSL_MIN_VERSION}"
         )
@@ -187,24 +231,35 @@ if(NOT _PAIMON_OPENSSL_ROOTS
         unset(PAIMON_OPENSSL_SSL_FILE_TARGET)
         unset(PAIMON_OPENSSL_CRYPTO_FILE_TARGET)
     endif()
+endif()
 
-    include(FindPackageHandleStandardArgs)
-    if(_PAIMON_OPENSSL_FAILURE_REASON)
-        find_package_handle_standard_args(
-            OpenSSLAlt
-            REQUIRED_VARS PAIMON_OPENSSL_INCLUDE_DIR
-                          PAIMON_OPENSSL_SSL_LIBRARY
-                          PAIMON_OPENSSL_CRYPTO_LIBRARY
-                          REASON_FAILURE_MESSAGE
-                          "${_PAIMON_OPENSSL_FAILURE_REASON}")
-    else()
-        find_package_handle_standard_args(
-            OpenSSLAlt
-            REQUIRED_VARS PAIMON_OPENSSL_INCLUDE_DIR PAIMON_OPENSSL_SSL_LIBRARY
-                          PAIMON_OPENSSL_CRYPTO_LIBRARY)
+include(FindPackageHandleStandardArgs)
+if(_PAIMON_OPENSSL_FAILURE_REASON)
+    find_package_handle_standard_args(
+        OpenSSLAlt
+        REQUIRED_VARS PAIMON_OPENSSL_INCLUDE_DIR
+                      PAIMON_OPENSSL_SSL_LIBRARY
+                      PAIMON_OPENSSL_CRYPTO_LIBRARY
+                      REASON_FAILURE_MESSAGE
+                      "${_PAIMON_OPENSSL_FAILURE_REASON}")
+else()
+    find_package_handle_standard_args(
+        OpenSSLAlt REQUIRED_VARS PAIMON_OPENSSL_INCLUDE_DIR PAIMON_OPENSSL_SSL_LIBRARY
+                                 PAIMON_OPENSSL_CRYPTO_LIBRARY)
+endif()
+
+if(OpenSSLAlt_FOUND)
+    string(REGEX REPLACE "[/\\\\]+$" "" _paimon_ossl_inc_clean
+                         "${PAIMON_OPENSSL_INCLUDE_DIR}")
+    get_filename_component(_paimon_ossl_inc_leaf "${_paimon_ossl_inc_clean}" NAME)
+    if(_paimon_ossl_inc_leaf STREQUAL "include")
+        get_filename_component(PAIMON_OPENSSL_ROOT_DIR "${_paimon_ossl_inc_clean}"
+                               DIRECTORY)
     endif()
+    unset(_paimon_ossl_inc_clean)
+    unset(_paimon_ossl_inc_leaf)
 
-    if(OpenSSLAlt_FOUND)
+    if(_PAIMON_OPENSSL_FROM_FIND_PACKAGE)
         if(NOT TARGET paimon_openssl_crypto)
             add_library(paimon_openssl_crypto INTERFACE IMPORTED GLOBAL)
             set_target_properties(paimon_openssl_crypto
@@ -219,61 +274,8 @@ if(NOT _PAIMON_OPENSSL_ROOTS
                                              "${PAIMON_OPENSSL_INCLUDE_DIR}")
             target_link_libraries(paimon_openssl_ssl INTERFACE OpenSSL::SSL)
         endif()
-    endif()
-else()
-    find_path(PAIMON_OPENSSL_INCLUDE_DIR
-              NAMES openssl/ssl.h ${_PAIMON_OPENSSL_FIND_ARGS}
-              PATH_SUFFIXES include NO_CACHE)
-    set(_PAIMON_SSL_LIB_NAMES ssl libssl)
-    set(_PAIMON_CRYPTO_LIB_NAMES crypto libcrypto)
-    if(NOT PAIMON_DEPENDENCY_USE_SHARED AND UNIX)
-        list(PREPEND _PAIMON_SSL_LIB_NAMES
-             "${CMAKE_STATIC_LIBRARY_PREFIX}ssl${CMAKE_STATIC_LIBRARY_SUFFIX}")
-        list(PREPEND _PAIMON_CRYPTO_LIB_NAMES
-             "${CMAKE_STATIC_LIBRARY_PREFIX}crypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    endif()
-    find_library(PAIMON_OPENSSL_SSL_LIBRARY
-                 NAMES ${_PAIMON_SSL_LIB_NAMES} ${_PAIMON_OPENSSL_FIND_ARGS}
-                 PATH_SUFFIXES lib lib64 NO_CACHE)
-    find_library(PAIMON_OPENSSL_CRYPTO_LIBRARY
-                 NAMES ${_PAIMON_CRYPTO_LIB_NAMES} ${_PAIMON_OPENSSL_FIND_ARGS}
-                 PATH_SUFFIXES lib lib64 NO_CACHE)
-
-    if(PAIMON_OPENSSL_INCLUDE_DIR)
-        _paimon_openssl_extract_version(PAIMON_OPENSSL_VERSION
-                                        "${PAIMON_OPENSSL_INCLUDE_DIR}")
-        if(NOT PAIMON_OPENSSL_VERSION OR PAIMON_OPENSSL_VERSION VERSION_LESS
-                                         "${_PAIMON_OPENSSL_MIN_VERSION}")
-            set(_PAIMON_OPENSSL_FAILURE_REASON
-                "OpenSSL version '${PAIMON_OPENSSL_VERSION}' in '${PAIMON_OPENSSL_INCLUDE_DIR}' is older than required ${_PAIMON_OPENSSL_MIN_VERSION}"
-            )
-            unset(PAIMON_OPENSSL_INCLUDE_DIR)
-            unset(PAIMON_OPENSSL_SSL_LIBRARY)
-            unset(PAIMON_OPENSSL_CRYPTO_LIBRARY)
-        endif()
-    endif()
-
-    include(FindPackageHandleStandardArgs)
-    if(_PAIMON_OPENSSL_FAILURE_REASON)
-        find_package_handle_standard_args(
-            OpenSSLAlt
-            REQUIRED_VARS PAIMON_OPENSSL_INCLUDE_DIR
-                          PAIMON_OPENSSL_SSL_LIBRARY
-                          PAIMON_OPENSSL_CRYPTO_LIBRARY
-                          REASON_FAILURE_MESSAGE
-                          "${_PAIMON_OPENSSL_FAILURE_REASON}")
     else()
-        find_package_handle_standard_args(
-            OpenSSLAlt
-            REQUIRED_VARS PAIMON_OPENSSL_INCLUDE_DIR PAIMON_OPENSSL_SSL_LIBRARY
-                          PAIMON_OPENSSL_CRYPTO_LIBRARY)
-    endif()
-
-    if(OpenSSLAlt_FOUND)
         find_package(Threads REQUIRED)
-        if(_PAIMON_OPENSSL_ROOTS)
-            list(GET _PAIMON_OPENSSL_ROOTS 0 PAIMON_OPENSSL_ROOT_DIR)
-        endif()
         if(NOT TARGET paimon_openssl_crypto)
             add_library(paimon_openssl_crypto UNKNOWN IMPORTED GLOBAL)
             set_target_properties(paimon_openssl_crypto
@@ -296,11 +298,10 @@ else()
         set(PAIMON_OPENSSL_CRYPTO_FILE_TARGET paimon_openssl_crypto)
         set(PAIMON_OPENSSL_SSL_FILE_TARGET paimon_openssl_ssl)
     endif()
-    unset(_PAIMON_SSL_LIB_NAMES)
-    unset(_PAIMON_CRYPTO_LIB_NAMES)
 endif()
 
 unset(_PAIMON_OPENSSL_FAILURE_REASON)
 unset(_PAIMON_OPENSSL_FIND_ARGS)
+unset(_PAIMON_OPENSSL_FROM_FIND_PACKAGE)
 unset(_PAIMON_OPENSSL_MIN_VERSION)
 unset(_PAIMON_OPENSSL_ROOTS)

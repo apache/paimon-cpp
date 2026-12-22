@@ -25,26 +25,58 @@ set(_PAIMON_CURL_ROOTS ${CURL_ROOT} ${PAIMON_PACKAGE_PREFIX})
 list(REMOVE_ITEM _PAIMON_CURL_ROOTS "")
 set(_PAIMON_CURL_FIND_ARGS)
 set(_PAIMON_CURL_NO_DEFAULT_PATH)
+
+# Distinguish an explicit user-supplied CURL_DIR from one auto-cached by a
+# previous configure so we invalidate stale caches cleanly without discarding
+# explicit caller overrides.
+set(_PAIMON_CURL_EXPLICIT_DIR FALSE)
+if(CURL_DIR AND NOT CURL_DIR MATCHES "-NOTFOUND$")
+    if(DEFINED _PAIMON_CURL_AUTO_DIR AND CURL_DIR STREQUAL "${_PAIMON_CURL_AUTO_DIR}")
+        if(_PAIMON_CURL_ROOTS)
+            set(_paimon_curl_dir_in_roots FALSE)
+            foreach(_r IN LISTS _PAIMON_CURL_ROOTS)
+                cmake_path(IS_PREFIX
+                           _r
+                           "${CURL_DIR}"
+                           NORMALIZE
+                           _is_prefix)
+                if(_is_prefix)
+                    set(_paimon_curl_dir_in_roots TRUE)
+                    break()
+                endif()
+            endforeach()
+            if(NOT _paimon_curl_dir_in_roots)
+                unset(CURL_DIR CACHE)
+                unset(_PAIMON_CURL_AUTO_DIR CACHE)
+            endif()
+            unset(_paimon_curl_dir_in_roots)
+            unset(_is_prefix)
+            unset(_r)
+        endif()
+    else()
+        set(_PAIMON_CURL_EXPLICIT_DIR TRUE)
+    endif()
+endif()
+
 if(_PAIMON_CURL_ROOTS)
     set(_PAIMON_CURL_FIND_ARGS HINTS ${_PAIMON_CURL_ROOTS} NO_DEFAULT_PATH)
     set(_PAIMON_CURL_NO_DEFAULT_PATH NO_DEFAULT_PATH)
-    if(CURL_DIR)
-        set(_paimon_curl_dir_in_roots FALSE)
-        foreach(_r IN LISTS _PAIMON_CURL_ROOTS)
-            string(FIND "${CURL_DIR}" "${_r}" _pos)
-            if(_pos EQUAL 0)
-                set(_paimon_curl_dir_in_roots TRUE)
-                break()
-            endif()
-        endforeach()
-        if(NOT _paimon_curl_dir_in_roots)
-            unset(CURL_DIR CACHE)
-        endif()
-        unset(_paimon_curl_dir_in_roots)
-        unset(_pos)
-        unset(_r)
-    endif()
 endif()
+
+set(_PAIMON_CURL_DISCOVERY_KEY
+    "${CURL_ROOT}|${CURL_NO_CURL_CMAKE}|${PAIMON_PACKAGE_PREFIX}|${PAIMON_DEPENDENCY_USE_SHARED}"
+)
+if(DEFINED _PAIMON_CURL_LAST_DISCOVERY_KEY AND NOT _PAIMON_CURL_LAST_DISCOVERY_KEY
+                                               STREQUAL "${_PAIMON_CURL_DISCOVERY_KEY}")
+    foreach(_var CURL_INCLUDE_DIR CURL_LIBRARY_RELEASE CURL_LIBRARY_DEBUG)
+        unset(${_var} CACHE)
+    endforeach()
+    unset(_var)
+endif()
+set(_PAIMON_CURL_LAST_DISCOVERY_KEY
+    "${_PAIMON_CURL_DISCOVERY_KEY}"
+    CACHE INTERNAL "Last discovery inputs used by FindCURLAlt")
+unset(_PAIMON_CURL_DISCOVERY_KEY)
 
 include(FindPackageUtils)
 
@@ -116,54 +148,40 @@ endfunction()
 
 function(_paimon_curl_target_deps_valid OUT_VAR TARGET_NAME)
     set(_ok TRUE)
-    if(TARGET "${TARGET_NAME}")
-        set(_resolved "${TARGET_NAME}")
-        get_target_property(_aliased "${_resolved}" ALIASED_TARGET)
+    set(_queue "${TARGET_NAME}")
+    set(_visited "")
+    while(_queue AND _ok)
+        list(POP_FRONT _queue _cur)
+        if(NOT TARGET "${_cur}")
+            set(_ok FALSE)
+            break()
+        endif()
+        get_target_property(_aliased "${_cur}" ALIASED_TARGET)
         while(_aliased AND NOT _aliased MATCHES "-NOTFOUND$")
-            set(_resolved "${_aliased}")
-            get_target_property(_aliased "${_resolved}" ALIASED_TARGET)
+            set(_cur "${_aliased}")
+            get_target_property(_aliased "${_cur}" ALIASED_TARGET)
         endwhile()
-        get_target_property(_deps "${_resolved}" INTERFACE_LINK_LIBRARIES)
+        if("${_cur}" IN_LIST _visited)
+            continue()
+        endif()
+        list(APPEND _visited "${_cur}")
+        get_target_property(_deps "${_cur}" INTERFACE_LINK_LIBRARIES)
         if(_deps AND NOT _deps MATCHES "-NOTFOUND$")
-            foreach(_dep IN LISTS _deps)
-                set(_item "${_dep}")
-                if(_item MATCHES "^\\$<LINK_ONLY:([^>]+)>$")
-                    set(_item "${CMAKE_MATCH_1}")
-                endif()
-                if(_item MATCHES "^[A-Za-z0-9_.+-]+::[A-Za-z0-9_.+-]+$" AND NOT TARGET
-                                                                            "${_item}")
+            string(REGEX MATCHALL "[A-Za-z0-9_.+-]+::[A-Za-z0-9_.+-]+" _ns_targets
+                         "${_deps}")
+            foreach(_tok IN LISTS _ns_targets)
+                if(NOT TARGET "${_tok}")
                     set(_ok FALSE)
                     break()
                 endif()
+                if(NOT "${_tok}" IN_LIST _visited)
+                    list(APPEND _queue "${_tok}")
+                endif()
             endforeach()
         endif()
-    else()
-        set(_ok FALSE)
-    endif()
+    endwhile()
     set(${OUT_VAR}
         "${_ok}"
-        PARENT_SCOPE)
-endfunction()
-
-function(_paimon_curl_target_has_link_libs OUT_VAR TARGET_NAME)
-    set(_has FALSE)
-    if(TARGET "${TARGET_NAME}")
-        set(_resolved "${TARGET_NAME}")
-        get_target_property(_aliased "${_resolved}" ALIASED_TARGET)
-        while(_aliased AND NOT _aliased MATCHES "-NOTFOUND$")
-            set(_resolved "${_aliased}")
-            get_target_property(_aliased "${_resolved}" ALIASED_TARGET)
-        endwhile()
-        foreach(_prop INTERFACE_LINK_LIBRARIES IMPORTED_LINK_INTERFACE_LIBRARIES)
-            get_target_property(_val "${_resolved}" "${_prop}")
-            if(_val AND NOT _val MATCHES "-NOTFOUND$")
-                set(_has TRUE)
-                break()
-            endif()
-        endforeach()
-    endif()
-    set(${OUT_VAR}
-        "${_has}"
         PARENT_SCOPE)
 endfunction()
 
@@ -302,7 +320,19 @@ endif()
 set(_PAIMON_CURL_TARGET)
 set(_PAIMON_CURL_FROM_CONFIG FALSE)
 if(NOT CURL_LIBRARY AND NOT CURL_NO_CURL_CMAKE)
+    set(_paimon_curl_had_dir FALSE)
+    if(CURL_DIR AND NOT CURL_DIR MATCHES "-NOTFOUND$")
+        set(_paimon_curl_had_dir TRUE)
+    endif()
     find_package(CURL CONFIG QUIET ${_PAIMON_CURL_FIND_ARGS})
+    if(NOT _paimon_curl_had_dir
+       AND CURL_DIR
+       AND NOT CURL_DIR MATCHES "-NOTFOUND$")
+        set(_PAIMON_CURL_AUTO_DIR
+            "${CURL_DIR}"
+            CACHE INTERNAL "CURL_DIR auto-discovered by FindCURLAlt")
+    endif()
+    unset(_paimon_curl_had_dir)
     if(CURL_FOUND)
         foreach(_target IN LISTS _PAIMON_CURL_TARGETS)
             if(TARGET ${_target})
@@ -317,8 +347,10 @@ if(NOT CURL_LIBRARY AND NOT CURL_NO_CURL_CMAKE)
     endif()
 endif()
 
+# Honor an explicit CURL_DIR without silently falling back to host system paths.
 if(NOT _PAIMON_CURL_TARGET
    AND NOT _PAIMON_CURL_ROOTS
+   AND NOT _PAIMON_CURL_EXPLICIT_DIR
    AND NOT CURL_LIBRARY)
     find_package(CURL MODULE QUIET)
     if(CURL_FOUND AND TARGET CURL::libcurl)
@@ -364,81 +396,11 @@ if(_PAIMON_CURL_TARGET)
         endif()
         unset(_paimon_curl_cfg)
     endif()
-
-    if(PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
-        set(_paimon_curl_has_deps FALSE)
-        if(_PAIMON_CURL_FROM_CONFIG)
-            _paimon_curl_target_has_link_libs(_paimon_curl_has_deps
-                                              ${_PAIMON_CURL_TARGET})
-        endif()
-        if(NOT _paimon_curl_has_deps)
-            _paimon_curl_find_static_deps(_PAIMON_CURL_STATIC_DEPS
-                                          _PAIMON_CURL_STATIC_LIB_DIRS
-                                          _paimon_curl_static_ok "${PAIMON_CURL_LIBRARY}")
-            if(NOT _paimon_curl_static_ok)
-                set(_PAIMON_CURL_FAILURE_REASON
-                    "Static libcurl '${PAIMON_CURL_LIBRARY}' has no CMake target link dependencies or pkg-config static metadata"
-                )
-                unset(PAIMON_CURL_LIBRARY)
-                unset(PAIMON_CURL_FILE_TARGET)
-            endif()
-        endif()
+elseif(NOT _PAIMON_CURL_EXPLICIT_DIR)
+    set(_PAIMON_CURL_INC_HINTS)
+    if(NOT _PAIMON_CURL_ROOTS)
+        list(APPEND _PAIMON_CURL_INC_HINTS ${CURL_INCLUDE_DIRS} ${CURL_INCLUDE_DIR})
     endif()
-
-    include(FindPackageHandleStandardArgs)
-    if(_PAIMON_CURL_FAILURE_REASON)
-        find_package_handle_standard_args(
-            CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR PAIMON_CURL_LIBRARY
-                                  REASON_FAILURE_MESSAGE "${_PAIMON_CURL_FAILURE_REASON}")
-    else()
-        find_package_handle_standard_args(CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR
-                                                                PAIMON_CURL_LIBRARY)
-    endif()
-
-    if(CURLAlt_FOUND AND NOT TARGET paimon_curl)
-        if(NOT _PAIMON_CURL_FROM_CONFIG AND PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
-            add_library(paimon_curl UNKNOWN IMPORTED GLOBAL)
-            set_target_properties(paimon_curl
-                                  PROPERTIES IMPORTED_LOCATION "${PAIMON_CURL_LIBRARY}"
-                                             INTERFACE_INCLUDE_DIRECTORIES
-                                             "${PAIMON_CURL_INCLUDE_DIR}")
-            set_property(TARGET paimon_curl
-                         APPEND
-                         PROPERTY INTERFACE_COMPILE_DEFINITIONS CURL_STATICLIB)
-            if(_PAIMON_CURL_STATIC_LIB_DIRS)
-                set_property(TARGET paimon_curl
-                             APPEND
-                             PROPERTY INTERFACE_LINK_DIRECTORIES
-                                      ${_PAIMON_CURL_STATIC_LIB_DIRS})
-            endif()
-            if(_PAIMON_CURL_STATIC_DEPS)
-                target_link_libraries(paimon_curl INTERFACE ${_PAIMON_CURL_STATIC_DEPS})
-            endif()
-            set(PAIMON_CURL_FILE_TARGET paimon_curl)
-        else()
-            add_library(paimon_curl INTERFACE IMPORTED GLOBAL)
-            set_target_properties(paimon_curl PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
-                                                         "${PAIMON_CURL_INCLUDE_DIR}")
-            target_link_libraries(paimon_curl INTERFACE ${_PAIMON_CURL_TARGET})
-            if(PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
-                set_property(TARGET paimon_curl
-                             APPEND
-                             PROPERTY INTERFACE_COMPILE_DEFINITIONS CURL_STATICLIB)
-                if(_PAIMON_CURL_STATIC_LIB_DIRS)
-                    set_property(TARGET paimon_curl
-                                 APPEND
-                                 PROPERTY INTERFACE_LINK_DIRECTORIES
-                                          ${_PAIMON_CURL_STATIC_LIB_DIRS})
-                endif()
-                if(_PAIMON_CURL_STATIC_DEPS)
-                    target_link_libraries(paimon_curl
-                                          INTERFACE ${_PAIMON_CURL_STATIC_DEPS})
-                endif()
-            endif()
-        endif()
-    endif()
-else()
-    set(_PAIMON_CURL_INC_HINTS ${CURL_INCLUDE_DIRS} ${CURL_INCLUDE_DIR})
     if(CURL_LIBRARY AND EXISTS "${CURL_LIBRARY}")
         get_filename_component(_paimon_curl_lib_dir "${CURL_LIBRARY}" DIRECTORY)
         get_filename_component(_paimon_curl_lib_prefix "${_paimon_curl_lib_dir}"
@@ -461,67 +423,92 @@ else()
     if(CURL_LIBRARY AND EXISTS "${CURL_LIBRARY}")
         set(PAIMON_CURL_LIBRARY "${CURL_LIBRARY}")
     else()
-        set(_PAIMON_CURL_LIB_NAMES curl libcurl)
-        if(NOT PAIMON_DEPENDENCY_USE_SHARED AND UNIX)
-            list(PREPEND _PAIMON_CURL_LIB_NAMES
-                 "${CMAKE_STATIC_LIBRARY_PREFIX}curl${CMAKE_STATIC_LIBRARY_SUFFIX}")
-        endif()
         find_library(PAIMON_CURL_LIBRARY
-                     NAMES ${_PAIMON_CURL_LIB_NAMES}
+                     NAMES curl libcurl
                      HINTS ${PC_curl_LIBRARY_DIRS} ${_PAIMON_CURL_ROOTS}
                      PATH_SUFFIXES lib lib64 NO_CACHE ${_PAIMON_CURL_NO_DEFAULT_PATH})
-        unset(_PAIMON_CURL_LIB_NAMES)
     endif()
+    unset(_PAIMON_CURL_INC_HINTS)
+endif()
 
-    if(PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
+if(PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
+    set(_paimon_curl_has_deps FALSE)
+    if(_PAIMON_CURL_FROM_CONFIG AND _PAIMON_CURL_TARGET)
+        set(_resolved_curl "${_PAIMON_CURL_TARGET}")
+        get_target_property(_aliased "${_resolved_curl}" ALIASED_TARGET)
+        while(_aliased AND NOT _aliased MATCHES "-NOTFOUND$")
+            set(_resolved_curl "${_aliased}")
+            get_target_property(_aliased "${_resolved_curl}" ALIASED_TARGET)
+        endwhile()
+        foreach(_prop INTERFACE_LINK_LIBRARIES IMPORTED_LINK_INTERFACE_LIBRARIES)
+            get_target_property(_val "${_resolved_curl}" "${_prop}")
+            if(_val AND NOT _val MATCHES "-NOTFOUND$")
+                set(_paimon_curl_has_deps TRUE)
+                break()
+            endif()
+        endforeach()
+        unset(_resolved_curl)
+        unset(_aliased)
+        unset(_prop)
+        unset(_val)
+    endif()
+    if(NOT _paimon_curl_has_deps)
         _paimon_curl_find_static_deps(_PAIMON_CURL_STATIC_DEPS
                                       _PAIMON_CURL_STATIC_LIB_DIRS _paimon_curl_static_ok
                                       "${PAIMON_CURL_LIBRARY}")
         if(NOT _paimon_curl_static_ok)
             set(_PAIMON_CURL_FAILURE_REASON
-                "Static libcurl '${PAIMON_CURL_LIBRARY}' has no pkg-config static link metadata"
+                "Static libcurl '${PAIMON_CURL_LIBRARY}' has no CMake target link dependencies or pkg-config static metadata"
             )
             unset(PAIMON_CURL_LIBRARY)
+            unset(PAIMON_CURL_FILE_TARGET)
         endif()
     endif()
+    unset(_paimon_curl_has_deps)
+endif()
 
-    include(FindPackageHandleStandardArgs)
-    if(_PAIMON_CURL_FAILURE_REASON)
-        find_package_handle_standard_args(
-            CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR PAIMON_CURL_LIBRARY
-                                  REASON_FAILURE_MESSAGE "${_PAIMON_CURL_FAILURE_REASON}")
+include(FindPackageHandleStandardArgs)
+if(_PAIMON_CURL_FAILURE_REASON)
+    find_package_handle_standard_args(
+        CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR PAIMON_CURL_LIBRARY
+                              REASON_FAILURE_MESSAGE "${_PAIMON_CURL_FAILURE_REASON}")
+else()
+    find_package_handle_standard_args(CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR
+                                                            PAIMON_CURL_LIBRARY)
+endif()
+
+if(CURLAlt_FOUND AND NOT TARGET paimon_curl)
+    if(_PAIMON_CURL_TARGET AND (_PAIMON_CURL_FROM_CONFIG OR NOT PAIMON_CURL_LIBRARY
+                                                            MATCHES "\\.(a|lib)$"))
+        add_library(paimon_curl INTERFACE IMPORTED GLOBAL)
+        set_target_properties(paimon_curl PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
+                                                     "${PAIMON_CURL_INCLUDE_DIR}")
+        target_link_libraries(paimon_curl INTERFACE ${_PAIMON_CURL_TARGET})
     else()
-        find_package_handle_standard_args(CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR
-                                                                PAIMON_CURL_LIBRARY)
-    endif()
-
-    if(CURLAlt_FOUND AND NOT TARGET paimon_curl)
         add_library(paimon_curl UNKNOWN IMPORTED GLOBAL)
         set_target_properties(paimon_curl
                               PROPERTIES IMPORTED_LOCATION "${PAIMON_CURL_LIBRARY}"
                                          INTERFACE_INCLUDE_DIRECTORIES
                                          "${PAIMON_CURL_INCLUDE_DIR}")
-        if(PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
-            set_property(TARGET paimon_curl
-                         APPEND
-                         PROPERTY INTERFACE_COMPILE_DEFINITIONS CURL_STATICLIB)
-            if(_PAIMON_CURL_STATIC_LIB_DIRS)
-                set_property(TARGET paimon_curl
-                             APPEND
-                             PROPERTY INTERFACE_LINK_DIRECTORIES
-                                      ${_PAIMON_CURL_STATIC_LIB_DIRS})
-            endif()
-            if(_PAIMON_CURL_STATIC_DEPS)
-                target_link_libraries(paimon_curl INTERFACE ${_PAIMON_CURL_STATIC_DEPS})
-            endif()
-        endif()
-    endif()
-    if(CURLAlt_FOUND)
         set(PAIMON_CURL_FILE_TARGET paimon_curl)
     endif()
-    unset(_PAIMON_CURL_INC_HINTS)
+    if(PAIMON_CURL_LIBRARY MATCHES "\\.(a|lib)$")
+        set_property(TARGET paimon_curl
+                     APPEND
+                     PROPERTY INTERFACE_COMPILE_DEFINITIONS CURL_STATICLIB)
+        if(_PAIMON_CURL_STATIC_LIB_DIRS)
+            set_property(TARGET paimon_curl
+                         APPEND
+                         PROPERTY INTERFACE_LINK_DIRECTORIES
+                                  ${_PAIMON_CURL_STATIC_LIB_DIRS})
+        endif()
+        if(_PAIMON_CURL_STATIC_DEPS)
+            target_link_libraries(paimon_curl INTERFACE ${_PAIMON_CURL_STATIC_DEPS})
+        endif()
+    endif()
 endif()
 
+unset(_PAIMON_CURL_EXPLICIT_DIR)
 unset(_PAIMON_CURL_FAILURE_REASON)
 unset(_PAIMON_CURL_FIND_ARGS)
 unset(_PAIMON_CURL_FROM_CONFIG)
