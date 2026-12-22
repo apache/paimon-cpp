@@ -35,7 +35,7 @@ namespace paimon::test {
 TEST(PredicateUtilsTest, TestFullTextMatchFieldUtilities) {
     auto match = std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
     auto scalar = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(7));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({scalar, text}));

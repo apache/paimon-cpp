@@ -1091,7 +1091,8 @@ TEST_F(HybridSearchBuilderTest, EmptyTableAndValidation) {
                         "memory pool is null pointer");
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> ft_match,
-        PredicateBuilder::FullTextMatch(2, std::make_shared<FullTextMatch>("content", "lake")));
+        PredicateBuilder::FullTextMatch(2, FieldType::STRING,
+                                        std::make_shared<FullTextMatch>("content", "lake")));
     ASSERT_NOK_WITH_MSG(HybridSearchBuilder(path_)
                             .WithFilter(ft_match)
                             .SetLimit(1)

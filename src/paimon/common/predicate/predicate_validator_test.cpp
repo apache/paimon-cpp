@@ -34,13 +34,23 @@ class Schema;
 }  // namespace arrow
 
 namespace paimon::test {
-TEST(PredicateValidatorTest, TestFullTextMatchRequiresStringField) {
+TEST(PredicateValidatorTest, TestFullTextMatchRequiresStringOrBinaryField) {
     auto schema =
         arrow::schema({arrow::field("id", arrow::int32()), arrow::field("text", arrow::utf8())});
     auto match = std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
     ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, text));
+    auto binary_schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("text", arrow::binary())});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> binary,
+                         PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
+    ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*binary_schema, binary));
+    ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*binary_schema, text),
+                        "schema type binary mismatches predicate field type STRING");
+    ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*schema, binary),
+                        "schema type string mismatches predicate field type BINARY");
+
     auto missing = arrow::schema({arrow::field("id", arrow::int32())});
     ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*missing, text),
                         "field text does not exist in schema");
@@ -56,11 +66,13 @@ TEST(PredicateValidatorTest, TestFullTextMatchAllowsOrAndRepeatedFields) {
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> apple,
         PredicateBuilder::FullTextMatch(
-            1, std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})")));
+            1, FieldType::STRING,
+            std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})")));
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> orange,
         PredicateBuilder::FullTextMatch(
-            1, std::make_shared<FullTextMatch>("text", R"({"match":{"query":"orange"}})")));
+            1, FieldType::STRING,
+            std::make_shared<FullTextMatch>("text", R"({"match":{"query":"orange"}})")));
     auto scalar = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(7));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> conjunction,
                          PredicateBuilder::And({apple, orange}));

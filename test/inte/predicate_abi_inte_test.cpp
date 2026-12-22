@@ -80,7 +80,7 @@ TEST(PredicateAbiInteTest, LeafPredicateCastsAcrossModule) {
 TEST(PredicateAbiInteTest, FullTextMatchCastsToLeafAcrossModule) {
     auto match = std::make_shared<FullTextMatch>("body", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(0, match));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, match));
     auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate);
     ASSERT_TRUE(leaf);
     ASSERT_EQ(leaf->FieldIndex(), 0);

@@ -48,7 +48,11 @@ namespace paimon {
 enum class FieldType;
 
 Result<std::shared_ptr<Predicate>> PredicateBuilder::FullTextMatch(
-    int32_t field_index, const std::shared_ptr<paimon::FullTextMatch>& match) {
+    int32_t field_index, const FieldType& field_type,
+    const std::shared_ptr<paimon::FullTextMatch>& match) {
+    if (field_type != FieldType::STRING && field_type != FieldType::BINARY) {
+        return Status::Invalid("FullTextMatch field type must be STRING or BINARY");
+    }
     if (!match) {
         return Status::Invalid("FullTextMatch request must not be null");
     }
@@ -58,7 +62,7 @@ Result<std::shared_ptr<Predicate>> PredicateBuilder::FullTextMatch(
     if (match->query.empty()) {
         return Status::Invalid("FullTextMatch query must not be empty");
     }
-    return std::make_shared<FullTextMatchPredicate>(field_index, match);
+    return std::make_shared<FullTextMatchPredicate>(field_index, field_type, match);
 }
 
 // TODO(xinyu.lxy): predicate field_index use index in read schema now, but java paimon use index

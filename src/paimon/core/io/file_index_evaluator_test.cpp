@@ -777,7 +777,8 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
         evaluator->GetSearchReader("title", FileIndexReader::SearchType::FULL_TEXT_SEARCH));
     ASSERT_TRUE(statistics_->executions.empty());
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(
-                                             1, std::make_shared<FullTextMatch>("title", "apple")));
+                                             1, FieldType::STRING,
+                                             std::make_shared<FullTextMatch>("title", "apple")));
     auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate);
     ASSERT_TRUE(leaf);
     ASSERT_OK_AND_ASSIGN(auto estimate, evaluator->EstimateSelectivity(leaf));
@@ -804,8 +805,9 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
     ASSERT_TRUE(statistics_->executions.back().needs_scores);
     ASSERT_EQ(statistics_->executions.size(), 3);
 
-    ASSERT_OK_AND_ASSIGN(auto pear, PredicateBuilder::FullTextMatch(
-                                        1, std::make_shared<FullTextMatch>("title", "pear")));
+    ASSERT_OK_AND_ASSIGN(
+        auto pear, PredicateBuilder::FullTextMatch(
+                       1, FieldType::STRING, std::make_shared<FullTextMatch>("title", "pear")));
     ASSERT_OK_AND_ASSIGN(auto conjunction, PredicateBuilder::And({predicate, pear}));
     ASSERT_OK_AND_ASSIGN(result, evaluator->Evaluate(conjunction));
     CheckResult(result, {2});
@@ -822,7 +824,8 @@ TEST_P(FileIndexSearchEvaluatorTest, TestSessionReturnsQueryScores) {
     ASSERT_OK_AND_ASSIGN(
         auto restricted,
         PredicateBuilder::FullTextMatch(
-            1, std::make_shared<FullTextMatch>("title", "apple", RoaringBitmap64::From({1, 3}))));
+            1, FieldType::STRING,
+            std::make_shared<FullTextMatch>("title", "apple", RoaringBitmap64::From({1, 3}))));
     auto restricted_leaf = std::dynamic_pointer_cast<LeafPredicate>(restricted);
     ASSERT_TRUE(restricted_leaf);
     ASSERT_OK_AND_ASSIGN(result, evaluator->QueryLeaf(restricted_leaf, false, nullptr));
@@ -1060,9 +1063,9 @@ TEST_P(FileIndexSearchEvaluatorTest, TestPreservesReaderResultAndExactness) {
                                    /*cache=*/nullptr, pool_));
     auto scalar = std::dynamic_pointer_cast<LeafPredicate>(
         PredicateBuilder::Equal(1, "title", FieldType::STRING, Literal(FieldType::STRING, "a", 1)));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> predicate,
-        PredicateBuilder::FullTextMatch(1, std::make_shared<FullTextMatch>("title", "a")));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                         PredicateBuilder::FullTextMatch(
+                             1, FieldType::STRING, std::make_shared<FullTextMatch>("title", "a")));
     auto full_text = std::dynamic_pointer_cast<LeafPredicate>(predicate);
     ASSERT_TRUE(scalar);
     ASSERT_TRUE(full_text);
@@ -1200,7 +1203,8 @@ TEST_P(FileIndexSearchEvaluatorTest, TestEmptySearchIndexPreservesCapabilityAndS
         evaluator->GetSearchReader("embedding", FileIndexReader::SearchType::FULL_TEXT_MATCH),
         "No File Index reader supports");
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::FullTextMatch(
-                                             1, std::make_shared<FullTextMatch>("title", "apple")));
+                                             1, FieldType::STRING,
+                                             std::make_shared<FullTextMatch>("title", "apple")));
     auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate);
     ASSERT_TRUE(leaf);
     ASSERT_OK_AND_ASSIGN(auto result, evaluator->QueryLeaf(leaf, true, nullptr));

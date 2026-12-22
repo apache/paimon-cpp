@@ -175,7 +175,8 @@ TEST(TableReadTest, TestReadWithSpecifiedInvalidSchema) {
 
 TEST(TableReadTest, TestFullTextMatchReadEntryAndScoreValidation) {
     auto match = std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"apple"}})");
-    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(/*field_index=*/0, match));
+    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(/*field_index=*/0,
+                                                                         FieldType::STRING, match));
     auto scalar = PredicateBuilder::Equal(/*field_index=*/1, "f1", FieldType::INT, Literal(1));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({scalar, full_text}));
     const std::string table_path = paimon::test::GetDataDir() + "/orc/append_09.db/append_09";
@@ -203,6 +204,48 @@ TEST(TableReadTest, TestFullTextMatchReadEntryAndScoreValidation) {
                                         : TableRead::Create(std::move(context)),
                             "Score-producing FullTextMatch cannot appear under OR");
     }
+}
+
+TEST(TableReadTest, TestFullTextMatchOnBinaryColumn) {
+    const std::string path =
+        GetDataDir() + "/parquet/append_dictionary_binary.db/append_dictionary_binary";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
+                         ScanContextBuilder(path).Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
+                         TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+    ASSERT_EQ(plan->Splits().size(), 1);
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits()[0]);
+    ASSERT_TRUE(split);
+    ASSERT_EQ(split->DataFiles().size(), 1);
+    const std::string query = R"({"match":{"query":"alpha"}})";
+    ASSERT_OK_AND_ASSIGN(split->DataFiles()[0]->embedded_index,
+                         MockSearchFileIndex::MakeQueryIndex(
+                             "payload", MockSearchFileIndex::FULL_TEXT_IDENTIFIER,
+                             {{query, {{{3, 0.75f}, {0, 0.25f}}}}}, GetDefaultPool()));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> predicate,
+        PredicateBuilder::FullTextMatch(0, FieldType::BINARY,
+                                        std::make_shared<FullTextMatch>("payload", query)));
+    ReadContextBuilder builder(path);
+    builder.EnablePreciseFileIndexEvaluate(true)
+        .SetReadFieldNames({"payload", "_payload_INDEX_SCORE"})
+        .SetPredicate(predicate);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> context, builder.Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read, TableRead::Create(std::move(context)));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader, read->CreateReader(split));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                         ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_TRUE(actual);
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(
+        arrow::struct_({arrow::field("_VALUE_KIND", arrow::int8()),
+                        arrow::field("payload", arrow::binary()),
+                        arrow::field("_payload_INDEX_SCORE", arrow::float32())}),
+        R"([[0,"alpha",0.25],[0,"alpha",0.75]])");
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    ASSERT_TRUE(actual->Equals(std::make_shared<arrow::ChunkedArray>(expected.ValueOrDie())))
+        << actual->ToString();
 }
 
 TEST(TableReadTest, TestPerFieldScoreReadEntry) {
@@ -258,7 +301,7 @@ TEST(TableReadTest, TestMixedFilePredicateProducesScoresThroughPublicReadEntry) 
     ASSERT_TRUE(selected_split);
     auto match = std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"names"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(2, match));
+                         PredicateBuilder::FullTextMatch(2, FieldType::STRING, match));
     auto scalar = PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(13.0));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({text, scalar}));
