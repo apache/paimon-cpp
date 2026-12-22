@@ -76,8 +76,6 @@
 namespace paimon {
 namespace {
 
-constexpr char kDeletionVectorsMergeOnRead[] = "deletion-vectors.merge-on-read";
-
 bool ContainsBlobField(const std::shared_ptr<arrow::Field>& field) {
     if (BlobUtils::IsBlobField(field)) {
         return true;
@@ -417,6 +415,10 @@ Status SchemaValidation::ValidateSupportedOptions(const CoreOptions& options) {
             fmt::format("Paimon C++ only supports {}=false",
                         Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED));
     }
+    if (options.PkClusteringOverrideEnabled()) {
+        return Status::NotImplemented(
+            fmt::format("Paimon C++ only supports {}=false", Options::PK_CLUSTERING_OVERRIDE));
+    }
     return Status::OK();
 }
 
@@ -651,10 +653,7 @@ Status SchemaValidation::ValidatePrimaryKeyBTreeIndexes(const TableSchema& schem
                         "(bucket > 0 or bucket = -2), but bucket is {}.",
                         options.GetBucket()));
     }
-    PAIMON_ASSIGN_OR_RAISE(
-        bool deletion_vectors_merge_on_read,
-        OptionsUtils::GetValueFromMap<bool>(schema.Options(), kDeletionVectorsMergeOnRead, false));
-    if (deletion_vectors_merge_on_read) {
+    if (options.DeletionVectorsMergeOnRead()) {
         return Status::Invalid(
             "Primary-key BTree indexes require deletion-vectors.merge-on-read = false.");
     }

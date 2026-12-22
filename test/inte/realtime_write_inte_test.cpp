@@ -5931,6 +5931,42 @@ TEST_F(RealtimeWriteInteTest, TestPkDvRealtimeReadUsesEmbeddedAndExternalBitmapI
     ASSERT_OK(PrepareAndClose(external_writer.get()));
 }
 
+TEST_F(RealtimeWriteInteTest, TestPkDvMergeOnReadIsScopedToRealtimeScan) {
+    options_[Options::FILE_FORMAT] = "parquet";
+    options_[Options::DELETION_VECTORS_ENABLED] = "true";
+    options_[Options::DELETION_VECTORS_MERGE_ON_READ] = "false";
+    CreatePkTable();
+    ASSERT_OK_AND_ASSIGN(auto realtime_context, RealtimeContext::Create());
+    ASSERT_OK_AND_ASSIGN(auto writer, CreateRealtimeWriter(realtime_context));
+    const std::vector<Row> expected = {{1, "one", "p0"}, {2, "two", "p0"}};
+    ASSERT_OK_AND_ASSIGN(auto batch, MakeBatch(expected, /*partitioned=*/false));
+    ASSERT_OK(writer->Write(std::move(batch)));
+    ASSERT_OK_AND_ASSIGN(auto progress, writer->PrepareCommitWithProgress(/*commit_identifier=*/0));
+    ASSERT_OK_AND_ASSIGN(int64_t snapshot_id, Commit(progress, /*commit_identifier=*/0));
+    ASSERT_OK(writer->RefreshCommittedSnapshot(snapshot_id));
+
+    // Realtime scans must see the committed L0 file even with MOR explicitly disabled.
+    ASSERT_OK_AND_ASSIGN(auto rows, ReadRows());
+    ASSERT_TRUE(rows.empty());
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows(realtime_context));
+    ASSERT_EQ(rows, expected);
+    const std::string payload = "two";
+    auto predicate =
+        PredicateBuilder::Equal(1, "payload", FieldType::STRING,
+                                Literal(FieldType::STRING, payload.data(), payload.size()));
+    ASSERT_OK_AND_ASSIGN(auto plan, CreatePlan(realtime_context, predicate));
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows(plan, realtime_context, predicate,
+                                        /*enable_predicate_filter=*/true));
+    ASSERT_EQ(rows, (std::vector<Row>{{2, "two", "p0"}}));
+
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows());
+    ASSERT_TRUE(rows.empty());
+    options_[Options::DELETION_VECTORS_MERGE_ON_READ] = "true";
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows());
+    ASSERT_EQ(rows, expected);
+    ASSERT_OK(writer->Close());
+}
+
 TEST_F(RealtimeWriteInteTest, TestPkDvPredicateAcrossHighLevelLevel0AndMemory) {
     options_[Options::FILE_FORMAT] = "parquet";
     options_[Options::DELETION_VECTORS_ENABLED] = "true";

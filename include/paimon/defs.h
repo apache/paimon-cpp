@@ -441,10 +441,15 @@ struct PAIMON_EXPORT Options {
     /// a table is never compacted.
     static const char DELETION_VECTORS_ENABLED[];
 
+    /// "deletion-vectors.merge-on-read" - Include uncompacted level-0 files in batch scans of
+    /// primary-key tables with deletion vectors by merging records at read time. This may increase
+    /// read cost. Streaming scans and changelog production are unaffected. Default value is false.
+    static const char DELETION_VECTORS_MERGE_ON_READ[];
+
     /// "pk-clustering-override" - Enables clustering by non-primary key fields. When set to true,
     /// the physical sort order of data files is determined by the configured 'clustering.columns'
     /// instead of the primary key, optimizing query performance for non-PK columns.
-    /// Default value is false. The C++ commit path does not support this mode.
+    /// Default value is false. Paimon C++ currently only supports false.
     static const char PK_CLUSTERING_OVERRIDE[];
 
     /// "deletion-vector.index-file.target-size" - The target size of deletion vector index file.

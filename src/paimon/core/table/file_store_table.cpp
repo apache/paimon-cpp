@@ -528,11 +528,20 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
 Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
     const std::shared_ptr<ScanContext>& context, bool query_auth_applied) const {
     PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(context, "scan"));
-    if (context->GetRealtimeContext()) {
+    const bool realtime_scan = context->GetRealtimeContext() != nullptr;
+    if (realtime_scan) {
         PAIMON_RETURN_NOT_OK(RealtimeUtils::ValidateBranch(CurrentBranch()));
     }
     std::shared_ptr<TableSchema> table_schema = checked_pointer_cast<TableSchema>(schema_);
-    const auto& read_options = context->GetOptions();
+    const bool pk_table = !table_schema->PrimaryKeys().empty();
+    const bool realtime_pk_scan = pk_table && realtime_scan;
+    std::map<std::string, std::string> realtime_options;
+    if (realtime_pk_scan) {
+        // Committed L0 records must remain visible after they leave the in-memory view.
+        realtime_options = context->GetOptions();
+        realtime_options[Options::DELETION_VECTORS_MERGE_ON_READ] = "true";
+    }
+    const auto& read_options = realtime_pk_scan ? realtime_options : context->GetOptions();
     PAIMON_ASSIGN_OR_RAISE(bool query_auth, SchemaValidation::QueryAuthReadEnabled(
                                                 table_schema->Options(), read_options));
     PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(read_options));
@@ -566,7 +575,7 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
         ValidateRealtimeScan(*table_schema, core_options, *context, read_optimized));
     if (core_options.GetBucket() == -1) {
         // Batch scans use the actual buckets recorded in the manifest.
-        if (!table_schema->PrimaryKeys().empty() && context->IsStreamingMode()) {
+        if (pk_table && context->IsStreamingMode()) {
             return Status::NotImplemented(
                 fmt::format("do not support pk table bucket={} in streaming scan process",
                             core_options.GetBucket()));
@@ -612,7 +621,6 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
                                        path_factory, context->GetMemoryPool()));
     auto snapshot_reader = std::make_shared<SnapshotReader>(
         file_store_scan, path_factory, std::move(split_generator), std::move(index_file_handler));
-    const bool pk_table = !table_schema->PrimaryKeys().empty();
     if (read_optimized && pk_table && context->IsStreamingMode()) {
         return Status::NotImplemented(
             "read-optimized system table does not support streaming scan for primary key table");
@@ -620,10 +628,10 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
     if (context->IsStreamingMode()) {
         return std::make_unique<DataTableStreamScan>(core_options, snapshot_reader);
     }
-    auto batch_scan = std::make_unique<DataTableBatchScan>(
-        /*pk_table=*/pk_table, core_options, snapshot_reader, read_optimized, context->GetLimit(),
-        /*realtime_pk_scan=*/pk_table && context->GetRealtimeContext() != nullptr);
-    if (context->GetRealtimeContext()) {
+    auto batch_scan =
+        std::make_unique<DataTableBatchScan>(pk_table, core_options, snapshot_reader,
+                                             read_optimized, context->GetLimit(), realtime_pk_scan);
+    if (realtime_scan) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<RealtimeContextImpl> realtime_context,
                                RealtimeContextImpl::Cast(context->GetRealtimeContext()));
         return std::make_unique<RealtimeTableScan>(
