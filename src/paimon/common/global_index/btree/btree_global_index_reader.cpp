@@ -70,7 +70,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitIsNotNul
     return BitmapGlobalIndexResult::Create(
         [reader = shared_from_this()]() -> Result<RoaringBitmap64> {
             return reader->AllNonNullRows();
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitIsNull() {
@@ -80,7 +81,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitIsNull()
                 return reader->null_bitmap_;
             }
             return RoaringBitmap64::And(reader->null_bitmap_, reader->row_id_filter_.value());
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitStartsWith(
@@ -95,7 +97,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitStartsWi
             return BitmapGlobalIndexResult::Create(
                 [reader = shared_from_this()]() -> Result<RoaringBitmap64> {
                     return reader->AllNonNullRows();
-                });
+                },
+                /*is_exact=*/true);
         }
 
         // Compute the exclusive upper bound for the prefix range.
@@ -119,7 +122,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitStartsWi
                  upper_bound = std::move(upper_bound)]() -> Result<RoaringBitmap64> {
                     return reader->RangeQuery(prefix, upper_bound, /*from_inclusive=*/true,
                                               /*to_inclusive=*/false);
-                });
+                },
+                /*is_exact=*/true);
         }
 
         // All bytes were 0xFF, use max_key_ as upper bound
@@ -127,13 +131,15 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitStartsWi
             [reader = shared_from_this(), prefix = prefix]() -> Result<RoaringBitmap64> {
                 return reader->RangeQuery(prefix, reader->max_key_, /*from_inclusive=*/true,
                                           /*to_inclusive=*/true);
-            });
+            },
+            /*is_exact=*/true);
     }
 
     return BitmapGlobalIndexResult::Create(
         [reader = shared_from_this()]() -> Result<RoaringBitmap64> {
             return reader->AllNonNullRows();
-        });
+        },
+        /*is_exact=*/false);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitEndsWith(
@@ -141,7 +147,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitEndsWith
     return BitmapGlobalIndexResult::Create(
         [reader = shared_from_this()]() -> Result<RoaringBitmap64> {
             return reader->AllNonNullRows();
-        });
+        },
+        /*is_exact=*/false);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitContains(
@@ -149,7 +156,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitContains
     return BitmapGlobalIndexResult::Create(
         [reader = shared_from_this()]() -> Result<RoaringBitmap64> {
             return reader->AllNonNullRows();
-        });
+        },
+        /*is_exact=*/false);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLike(
@@ -165,8 +173,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLike(
 
         size_t first_wildcard = pattern.find_first_of("_%");
 
-        if (first_wildcard != std::string::npos && pattern[first_wildcard] == '%' &&
-            first_wildcard == pattern.length() - 1) {
+        if (pattern.find('\\') == std::string::npos && first_wildcard != std::string::npos &&
+            pattern[first_wildcard] == '%' && first_wildcard == pattern.length() - 1) {
             is_prefix_pattern = true;
             prefix = pattern.substr(0, first_wildcard);
         }
@@ -179,7 +187,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLike(
     return BitmapGlobalIndexResult::Create(
         [reader = shared_from_this()]() -> Result<RoaringBitmap64> {
             return reader->AllNonNullRows();
-        });
+        },
+        /*is_exact=*/false);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLessThan(
@@ -188,7 +197,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLessThan
         [reader = shared_from_this(), literal = literal]() -> Result<RoaringBitmap64> {
             return reader->RangeQuery(reader->min_key_, literal, /*from_inclusive=*/true,
                                       /*to_inclusive=*/false);
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitGreaterOrEqual(
@@ -197,7 +207,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitGreaterO
         [reader = shared_from_this(), literal = literal]() -> Result<RoaringBitmap64> {
             return reader->RangeQuery(literal, reader->max_key_, /*from_inclusive=*/true,
                                       /*to_inclusive=*/true);
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitNotEqual(
@@ -210,7 +221,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitNotEqual
                                                       /*to_inclusive=*/true));
             result -= equal_result;
             return result;
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLessOrEqual(
@@ -219,7 +231,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitLessOrEq
         [reader = shared_from_this(), literal = literal]() -> Result<RoaringBitmap64> {
             return reader->RangeQuery(reader->min_key_, literal, /*from_inclusive=*/true,
                                       /*to_inclusive=*/true);
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitEqual(
@@ -227,7 +240,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitEqual(
     return BitmapGlobalIndexResult::Create(
         [reader = shared_from_this(), literal = literal]() -> Result<RoaringBitmap64> {
             return reader->PointQuery(literal);
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitGreaterThan(
@@ -236,7 +250,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitGreaterT
         [reader = shared_from_this(), literal = literal]() -> Result<RoaringBitmap64> {
             return reader->RangeQuery(literal, reader->max_key_, /*from_inclusive=*/false,
                                       /*to_inclusive=*/true);
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitIn(
@@ -253,7 +268,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitIn(
                 result |= literal_result;
             }
             return result;
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<RoaringBitmap64> BTreeGlobalIndexReader::PointQuery(const Literal& literal) {
@@ -287,7 +303,8 @@ Result<std::shared_ptr<GlobalIndexResult>> BTreeGlobalIndexReader::VisitNotIn(
             PAIMON_ASSIGN_OR_RAISE(const RoaringBitmap64* in_bitmap, typed_in_result->GetBitmap());
             result -= (*in_bitmap);
             return result;
-        });
+        },
+        /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<ScoredGlobalIndexResult>> BTreeGlobalIndexReader::VisitVectorSearch(

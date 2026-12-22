@@ -55,6 +55,13 @@ class PAIMON_EXPORT GlobalIndexResult : public std::enable_shared_from_this<Glob
     ///         - An error is returned if the implementation cannot inspect its state.
     virtual Result<bool> IsEmpty() const = 0;
 
+    /// Returns whether this result is an exact match set for the evaluated predicate.
+    /// Exact scalar results contain only matching rows; inexact results may contain candidates
+    /// that require verification against table data.
+    virtual bool IsExact() const {
+        return false;
+    }
+
     /// Creates a new iterator over the selected row ids.
     virtual Result<std::unique_ptr<Iterator>> CreateIterator() const = 0;
 

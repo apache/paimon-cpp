@@ -19,6 +19,7 @@
 
 #include "paimon/common/global_index/sorted_file_global_index_reader.h"
 
+#include <algorithm>
 #include <cassert>
 #include <future>
 #include <limits>
@@ -36,7 +37,7 @@ namespace paimon {
 namespace {
 
 std::shared_ptr<GlobalIndexResult> EmptyResult() {
-    return std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64());
+    return std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64(), /*is_exact=*/true);
 }
 
 }  // namespace
@@ -319,7 +320,10 @@ Result<std::shared_ptr<GlobalIndexResult>> SortedFileGlobalIndexReader::Compleme
         }
         return result;
     };
-    return BitmapGlobalIndexResult::Create(std::move(supplier));
+    bool is_exact = std::all_of(
+        excluded_results.begin(), excluded_results.end(),
+        [](const std::shared_ptr<GlobalIndexResult>& r) { return r != nullptr && r->IsExact(); });
+    return BitmapGlobalIndexResult::Create(std::move(supplier), is_exact);
 }
 
 bool SortedFileGlobalIndexReader::FallbackScanEnabled(

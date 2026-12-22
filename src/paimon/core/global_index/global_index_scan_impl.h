@@ -37,12 +37,15 @@
 #include "paimon/core/global_index/live_row_global_index_reader.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/index/index_path_factory.h"
+#include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/global_index/global_index_io_meta.h"
 #include "paimon/global_index/global_index_scan.h"
 
 namespace paimon {
+class GlobalIndexer;
+
 class GlobalIndexScanImpl : public GlobalIndexScan {
  public:
     static Result<std::unique_ptr<GlobalIndexScanImpl>> Create(
@@ -50,6 +53,12 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
         const Snapshot& snapshot, const std::shared_ptr<PredicateFilter>& partitions,
         const CoreOptions& options, const std::shared_ptr<Executor>& executor,
         const std::shared_ptr<MemoryPool>& pool);
+
+    static Result<std::unique_ptr<GlobalIndexScanImpl>> Create(
+        const std::string& root_path, const std::shared_ptr<TableSchema>& table_schema,
+        const Snapshot& snapshot, const std::shared_ptr<PredicateFilter>& partitions,
+        const CoreOptions& options, const std::shared_ptr<Executor>& executor,
+        const std::shared_ptr<MemoryPool>& pool, bool log_skipped_incompatible_files);
 
     /// Creates a scan of `index_files` alone, to pre-filter the rows of a search, as Java
     /// `DataEvolutionGlobalIndexScanner#createForScalarFilters` does. Files of multi-field indexes
@@ -65,6 +74,43 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
     static Result<std::shared_ptr<Executor>> GetOrCreateExecutor(
         const std::shared_ptr<Executor>& executor, const CoreOptions& options);
 
+    /// Returns whether a Data Evolution scalar `index_file` is compatible with `target_schema`
+    /// (aligned with Java `DataEvolutionIndexSchema#isCompatible`). Checks that every indexed
+    /// field still exists and, when `DataEvolutionIndexSourceMeta` records a source schema ID,
+    /// that each indexed field keeps the same type; returns false if the source metadata is
+    /// unrecognized or its historical schema file no longer exists.
+    static Result<bool> IsIndexFileSchemaCompatible(
+        const IndexFileMeta& index_file, const TableSchema& target_schema,
+        SchemaManager* schema_manager,
+        std::map<int64_t, std::shared_ptr<TableSchema>>* schema_cache);
+
+    /// Opens a shard reader for `field` over `range` and wraps it with `OffsetGlobalIndexReader`.
+    static Result<std::shared_ptr<GlobalIndexReader>> OpenShardReader(
+        const DataField& field, const GlobalIndexer& indexer,
+        const std::shared_ptr<GlobalIndexFileManager>& index_file_manager, const Range& range,
+        const std::vector<GlobalIndexIOMeta>& files,
+        const std::optional<std::vector<Range>>& local_row_ranges,
+        const std::shared_ptr<MemoryPool>& pool);
+
+    struct SkippedScalarIndexSummary {
+        size_t file_count = 0;
+        std::set<std::string> fields;
+        std::set<int64_t> source_schema_ids;
+        bool has_unknown_source_schema = false;
+
+        void Record(const IndexFileMeta& file, const TableSchema& target_schema);
+        std::string FormatDetails() const;
+    };
+
+    /// Field ID -> row ranges of Data Evolution scalar index files skipped as schema-incompatible.
+    const std::map<int32_t, std::vector<Range>>& IncompatibleScalarRanges() const {
+        return incompatible_scalar_ranges_;
+    }
+
+    const SkippedScalarIndexSummary& SkippedScalarSummary() const {
+        return skipped_scalar_summary_;
+    }
+
     Result<std::vector<CentroidIndexFields>> GetCentroidIndexFields(
         const std::string& field_name) const override;
     Result<std::vector<int32_t>> RouteCentroids(const CentroidIndexFields& index,
@@ -79,9 +125,14 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
     /// `DataEvolutionGlobalIndexScanner#scanWithCoverage` does. Unlike `Scan()`, the indexes of a
     /// field are read as one union: indexes of different types may cover different rows, so
     /// intersecting them would drop the rows that only one of them covers.
+    /// When provided, restricts scalar index files and branch evaluation to `row_ranges` and
+    /// `live_rows`.
     /// @return The evaluation, or nullopt if the indexes cannot evaluate the predicate.
     Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> ScanWithCoverage(
         const std::shared_ptr<Predicate>& predicate) const;
+    Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>> ScanWithCoverage(
+        const std::shared_ptr<Predicate>& predicate, const std::optional<RowRangeIndex>& row_ranges,
+        const RoaringBitmap64* live_rows) const;
 
     Result<std::vector<std::shared_ptr<GlobalIndexReader>>> CreateReaders(
         const std::string& field_name,
@@ -129,6 +180,8 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
                         const CoreOptions& options,
                         const std::shared_ptr<IndexPathFactory>& path_factory,
                         IndexMetaMap&& index_metas, CentroidGroups&& centroid_groups,
+                        std::map<int32_t, std::vector<Range>>&& incompatible_scalar_ranges,
+                        SkippedScalarIndexSummary&& skipped_scalar_summary,
                         LiveRowsLoader load_live_rows, const std::shared_ptr<Executor>& executor,
                         const std::shared_ptr<MemoryPool>& pool);
 
@@ -137,6 +190,13 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
     Result<std::vector<std::shared_ptr<GlobalIndexReader>>> CreateReaders(
         const DataField& field, const std::optional<std::string>& index_type,
         const std::optional<RowRangeIndex>& row_range_index) const;
+    Result<std::vector<std::shared_ptr<GlobalIndexReader>>> CreateScalarReaders(
+        const DataField& field, const std::optional<RowRangeIndex>& row_range_index,
+        const RoaringBitmap64* live_rows) const;
+    Result<std::shared_ptr<GlobalIndexReader>> OpenShardReader(
+        const DataField& field, const GlobalIndexer& indexer, const Range& range,
+        const std::vector<GlobalIndexIOMeta>& files,
+        const std::optional<std::vector<Range>>& local_row_ranges) const;
 
     std::vector<GlobalIndexIOMeta> ToGlobalIndexIOMetas(
         const std::vector<std::shared_ptr<IndexFileMeta>>& metas) const;
@@ -151,6 +211,8 @@ class GlobalIndexScanImpl : public GlobalIndexScan {
     std::shared_ptr<GlobalIndexFileManager> index_file_manager_;
     IndexMetaMap index_metas_;
     CentroidGroups centroid_groups_;
+    std::map<int32_t, std::vector<Range>> incompatible_scalar_ranges_;
+    SkippedScalarIndexSummary skipped_scalar_summary_;
     /// Loads the rows live in the scanned snapshot; empty when deletion vectors are disabled.
     LiveRowsLoader load_live_rows_;
     std::shared_ptr<Executor> executor_;

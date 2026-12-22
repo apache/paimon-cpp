@@ -1473,9 +1473,11 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "a.c", 3)));
+    auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::EQUAL);
     auto predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate);
-    ASSERT_EQ(predicate->Negate(), nullptr);
     // with internal row
     auto arrow_schema = arrow::schema(arrow::FieldVector({arrow::field("f0", arrow::utf8())}));
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"abc"})).value());
@@ -1499,7 +1501,11 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "a\\_c", 4)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::LIKE);
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
+    ASSERT_EQ(predicate->Negate(), nullptr);
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"a-c"})).value());
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"a_c"})).value());
 
@@ -1507,6 +1513,10 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "start%", 6)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::STARTS_WITH);
+    ASSERT_EQ(leaf->Literals()[0].GetValue<std::string>(), "start");
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"startX"})).value());
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"not_startX"})).value());
@@ -1515,6 +1525,10 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "%middle%", 8)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::CONTAINS);
+    ASSERT_EQ(leaf->Literals()[0].GetValue<std::string>(), "middle");
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"xxmiddleyy"})).value());
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"xxmidxdleyy"})).value());
@@ -1523,6 +1537,10 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "%end", 4)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::ENDS_WITH);
+    ASSERT_EQ(leaf->Literals()[0].GetValue<std::string>(), "end");
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"xxend"})).value());
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"xxendyy"})).value());
@@ -1531,6 +1549,10 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "equal", 5)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::EQUAL);
+    ASSERT_EQ(leaf->Literals()[0].GetValue<std::string>(), "equal");
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"equal"})).value());
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"equalxx"})).value());
@@ -1539,6 +1561,9 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "st_rt%", 6)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::LIKE);
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"startxx"})).value());
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"stbrtxx"})).value());
@@ -1548,9 +1573,23 @@ TEST_F(PredicateTest, TestLike) {
                          PredicateBuilder::Like(
                              /*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
                              Literal(FieldType::STRING, "abc%def%", 8)));
+    leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::LIKE);
     predicate = std::dynamic_pointer_cast<PredicateFilter>(predicate_base);
     ASSERT_TRUE(predicate->Test(arrow_schema, CreateStringRow({"abchahadefxx"})).value());
     ASSERT_FALSE(predicate->Test(arrow_schema, CreateStringRow({"abchahadafxx"})).value());
+
+    for (const Literal& non_optimizable :
+         {Literal(FieldType::STRING, "", 0), Literal(FieldType::STRING, "%", 1),
+          Literal(FieldType::STRING)}) {
+        ASSERT_OK_AND_ASSIGN(predicate_base,
+                             PredicateBuilder::Like(/*field_index=*/0, /*field_name=*/"f0",
+                                                    FieldType::STRING, non_optimizable));
+        leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate_base);
+        ASSERT_TRUE(leaf);
+        ASSERT_EQ(leaf->GetFunction().GetType(), Function::Type::LIKE);
+    }
 
     // with stats: Like base class always returns true for non-null stats
     ASSERT_TRUE(StringStatsCheck(*predicate, 3ll, {StringFieldStats("aaa", "zzz", 0ll)}));
