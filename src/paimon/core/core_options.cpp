@@ -36,7 +36,6 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/options/expire_config.h"
 #include "paimon/core/options/lookup_strategy.h"
-#include "paimon/core/options/sort_order.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/defs.h"
 #include "paimon/format/file_format.h"
@@ -1568,8 +1567,12 @@ const std::vector<std::string>& CoreOptions::GetSequenceField() const {
     return impl_->sequence_field;
 }
 
+SortOrder CoreOptions::GetSequenceFieldSortOrder() const {
+    return impl_->sequence_field_sort_order;
+}
+
 bool CoreOptions::SequenceFieldSortOrderIsAscending() const {
-    return impl_->sequence_field_sort_order == SortOrder::ASCENDING;
+    return GetSequenceFieldSortOrder() == SortOrder::ASCENDING;
 }
 
 MergeEngine CoreOptions::GetMergeEngine() const {

@@ -97,6 +97,10 @@ class FileStoreTable : public Table {
 
     Result<std::unique_ptr<TableRead>> NewRead(std::unique_ptr<ReadContext> context) const override;
 
+    /// Binds read options and file system routing after the caller handles query authorization.
+    Result<std::unique_ptr<InternalReadContext>> CreateInternalReadContext(
+        const std::shared_ptr<ReadContext>& read_context) const;
+
     Result<std::unique_ptr<FileStoreWrite>> NewWrite(
         std::unique_ptr<WriteContext> context) const override;
 

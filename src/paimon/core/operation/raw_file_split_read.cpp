@@ -40,6 +40,7 @@
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/utils/field_mapping.h"
 #include "paimon/core/utils/file_store_path_factory.h"
+#include "paimon/core/utils/primary_key_table_utils.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/reader/file_batch_reader.h"
 #include "paimon/status.h"
@@ -219,21 +220,7 @@ Result<bool> RawFileSplitRead::Match(const std::shared_ptr<Split>& split,
         // for append table, always return true
         return true;
     }
-    bool matched = !force_keep_delete && !split_impl->IsStreaming() &&
-                   (is_indexed || split_impl->RawConvertible());
-    if (matched) {
-        // for legacy version, we are not sure if there are delete rows, but in order to be
-        // compatible with the query acceleration of the OLAP engine, we have generated raw
-        // files.
-        // Here, for the sake of correctness, we still need to perform drop delete filtering.
-        for (const auto& file : split_impl->DataFiles()) {
-            if (file == nullptr || file->delete_row_count == std::nullopt ||
-                file->delete_row_count.value() != 0) {
-                return false;
-            }
-        }
-    }
-    return matched;
+    return PrimaryKeyTableUtils::CanReadRaw(*split_impl, is_indexed, force_keep_delete);
 }
 
 Result<std::unique_ptr<FileBatchReader>> RawFileSplitRead::CreatePreciseFileIndexReader(

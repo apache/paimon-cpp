@@ -673,6 +673,18 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::CreateTableRead(
                                      memory_pool, executor);
 }
 
+Result<std::unique_ptr<InternalReadContext>> FileStoreTable::CreateInternalReadContext(
+    const std::shared_ptr<ReadContext>& read_context) const {
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(read_context->GetOptions()));
+    std::map<std::string, std::string> fs_scheme_map;
+    PAIMON_ASSIGN_OR_RAISE(fs_scheme_map,
+                           ResolvingFileSystem::MergeSchemeMaps(
+                               fs_scheme_map_, read_context->GetFileSystemSchemeToIdentifierMap()));
+    return InternalReadContext::CreateForTable(read_context,
+                                               checked_pointer_cast<TableSchema>(schema_),
+                                               std::move(options), root_path_, fs_scheme_map);
+}
+
 Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
     std::unique_ptr<ReadContext> context) const {
     return NewRead(std::shared_ptr<ReadContext>(std::move(context)), false);
@@ -688,13 +700,13 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
     const auto& read_options = read_context->GetOptions();
     PAIMON_ASSIGN_OR_RAISE(bool query_auth, SchemaValidation::QueryAuthReadEnabled(
                                                 loaded_schema->Options(), read_options));
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(read_options));
     if (query_auth) {
         // The authorization scope and the bound data source must name the same table.
         PAIMON_RETURN_NOT_OK(CheckContextNamesThisTable(
             "read", read_context->GetPath(), read_context->GetIdentifier(), std::nullopt));
     }
     if (query_auth && !query_auth_applied) {
+        PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(read_options));
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<FileStoreTable> table,
             FileStoreTable::Create(std::make_unique<FileStore>(root_path_, options), loaded_schema,
@@ -705,13 +717,8 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
                 return table->NewRead(std::shared_ptr<ReadContext>(std::move(inner_context)), true);
             });
     }
-    const auto& read_scheme_map = read_context->GetFileSystemSchemeToIdentifierMap();
-    PAIMON_ASSIGN_OR_RAISE(auto fs_scheme_map,
-                           ResolvingFileSystem::MergeSchemeMaps(fs_scheme_map_, read_scheme_map));
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<InternalReadContext> internal_context,
-        InternalReadContext::CreateForTable(read_context, loaded_schema, std::move(options),
-                                            root_path_, fs_scheme_map));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InternalReadContext> internal_context,
+                           CreateInternalReadContext(read_context));
 
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableRead> table_read,
                            CreateTableRead(internal_context, read_context->GetMemoryPool(),
@@ -738,6 +745,7 @@ Result<std::unique_ptr<TableRead>> FileStoreTable::NewRead(
         CatalogUtils::FallbackBranchQueryAuthEnabled(
             read_context->GetCatalog(), read_context->GetIdentifier(), read_options,
             scan_fallback_branch.value(), file_system_, root_path_));
+    const auto& fs_scheme_map = internal_context->GetFileSystemSchemeToIdentifierMap();
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InternalReadContext> fallback_context,
                            InternalReadContext::CreateForFallbackBranch(
                                read_context, /*branch=*/scan_fallback_branch.value(), file_system_,

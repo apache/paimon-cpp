@@ -29,15 +29,21 @@
 #include "arrow/type.h"
 #include "fmt/format.h"
 #include "gtest/gtest.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/types/row_kind.h"
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/core/core_options.h"
+#include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/key_value.h"
 #include "paimon/core/mergetree/compact/merge_function.h"
 #include "paimon/core/schema/table_schema.h"
+#include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/defs.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/predicate/leaf_predicate.h"
+#include "paimon/predicate/literal.h"
+#include "paimon/predicate/predicate_builder.h"
 #include "paimon/status.h"
 #include "paimon/testing/utils/binary_row_generator.h"
 #include "paimon/testing/utils/key_value_checker.h"
@@ -57,6 +63,106 @@ std::shared_ptr<TableSchema> PkSchema(
 }
 
 }  // namespace
+
+TEST(PrimaryKeyTableUtilsTest, TestCanReadRaw) {
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<DataFileMeta> file,
+        DataFileMeta::ForAppend("data.parquet", 100, 2, SimpleStats::EmptyStats(), 0, 1, 0,
+                                /*file_source=*/std::nullopt, /*value_stats_cols=*/std::nullopt,
+                                /*external_path=*/std::nullopt, /*first_row_id=*/std::nullopt,
+                                /*write_cols=*/std::nullopt));
+    auto other_file = std::make_shared<DataFileMeta>(*file);
+    other_file->file_name = "other.parquet";
+    DataSplitImpl::Builder builder(BinaryRow::EmptyRow(), 0, "bucket-0", {file, other_file});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataSplitImpl> split, builder.Build());
+    ASSERT_FALSE(PrimaryKeyTableUtils::CanReadRaw(*split, /*is_indexed_split=*/false,
+                                                  /*force_keep_delete=*/false));
+    ASSERT_TRUE(PrimaryKeyTableUtils::CanReadRaw(*split, /*is_indexed_split=*/true,
+                                                 /*force_keep_delete=*/false));
+
+    ASSERT_OK_AND_ASSIGN(split, builder.RawConvertible(true).Build());
+    ASSERT_TRUE(PrimaryKeyTableUtils::CanReadRaw(*split, /*is_indexed_split=*/false,
+                                                 /*force_keep_delete=*/false));
+    ASSERT_FALSE(PrimaryKeyTableUtils::CanReadRaw(*split, /*is_indexed_split=*/false,
+                                                  /*force_keep_delete=*/true));
+    for (bool is_indexed_split : {false, true}) {
+        SCOPED_TRACE(is_indexed_split);
+        other_file->delete_row_count = 1;
+        ASSERT_FALSE(PrimaryKeyTableUtils::CanReadRaw(*split, is_indexed_split, false));
+        other_file->delete_row_count = std::nullopt;
+        ASSERT_FALSE(PrimaryKeyTableUtils::CanReadRaw(*split, is_indexed_split, false));
+    }
+    other_file->delete_row_count = 0;
+    ASSERT_OK_AND_ASSIGN(split, builder.IsStreaming(true).Build());
+    ASSERT_FALSE(PrimaryKeyTableUtils::CanReadRaw(*split, /*is_indexed_split=*/false,
+                                                  /*force_keep_delete=*/false));
+}
+
+TEST(PrimaryKeyTableUtilsTest, TestExtractKeyPredicate) {
+    auto schema =
+        arrow::schema({arrow::field("dt", arrow::int32()), arrow::field("id", arrow::int32()),
+                       arrow::field("tenant", arrow::int32()), arrow::field("v", arrow::int32())});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> table_schema,
+                         TableSchema::Create(0, schema, {"dt"}, {"dt", "tenant", "id"}, {}));
+    auto id = PredicateBuilder::Equal(1, "id", FieldType::INT, Literal(7));
+    auto value = PredicateBuilder::Equal(3, "v", FieldType::INT, Literal(10));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> mixed_or, PredicateBuilder::Or({id, value}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> key_predicate,
+                         PrimaryKeyTableUtils::ExtractKeyPredicate(*table_schema, mixed_or));
+    ASSERT_FALSE(key_predicate);
+
+    auto partition = PredicateBuilder::Equal(0, "dt", FieldType::INT, Literal(1));
+    auto tenant = PredicateBuilder::Equal(2, "tenant", FieldType::INT, Literal(2));
+    auto sequence = PredicateBuilder::Equal(4, SpecialFields::SequenceNumber().Name(),
+                                            FieldType::BIGINT, Literal(int64_t{3}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                         PredicateBuilder::And({partition, tenant, value, sequence}));
+    ASSERT_OK_AND_ASSIGN(key_predicate,
+                         PrimaryKeyTableUtils::ExtractKeyPredicate(*table_schema, predicate));
+    auto key_leaf = std::dynamic_pointer_cast<LeafPredicate>(key_predicate);
+    ASSERT_TRUE(key_leaf);
+    ASSERT_EQ("tenant", key_leaf->FieldName());
+    ASSERT_EQ(0, key_leaf->FieldIndex());
+}
+
+TEST(PrimaryKeyTableUtilsTest, TestCompleteSequenceFields) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int64()), arrow::field("v", arrow::int32()),
+                       arrow::field("seq1", arrow::int64()), arrow::field("seq2", arrow::int64())});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> table_schema,
+                         TableSchema::Create(0, schema, {}, {"id"}, {}));
+    ASSERT_OK_AND_ASSIGN(std::vector<DataField> read_fields,
+                         table_schema->GetFields({"v", "seq2"}));
+    ASSERT_OK_AND_ASSIGN(std::vector<DataField> expected,
+                         table_schema->GetFields({"v", "seq2", "seq1"}));
+    ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                         CoreOptions::FromMap({{Options::SEQUENCE_FIELD, "seq1,seq2"}}));
+    ASSERT_OK(PrimaryKeyTableUtils::CompleteSequenceFields(*table_schema, options, &read_fields));
+    ASSERT_EQ(expected, read_fields);
+
+    ASSERT_OK_AND_ASSIGN(CoreOptions missing,
+                         CoreOptions::FromMap({{Options::SEQUENCE_FIELD, "missing"}}));
+    ASSERT_NOK_WITH_MSG(
+        PrimaryKeyTableUtils::CompleteSequenceFields(*table_schema, missing, &read_fields),
+        "Get field missing failed");
+}
+
+TEST(PrimaryKeyTableUtilsTest, TestCompletePartialUpdateSequenceFields) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int64()), arrow::field("v1", arrow::int32()),
+                       arrow::field("v2", arrow::int32()), arrow::field("seq1", arrow::int64()),
+                       arrow::field("seq2", arrow::int64())});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> table_schema,
+                         TableSchema::Create(0, schema, {}, {"id"}, {}));
+    ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                         CoreOptions::FromMap({{Options::MERGE_ENGINE, "partial-update"},
+                                               {"fields.seq1.sequence-group", "v1"},
+                                               {"fields.seq2.sequence-group", "v2"}}));
+    ASSERT_OK_AND_ASSIGN(std::vector<DataField> read_fields, table_schema->GetFields({"v2"}));
+    ASSERT_OK_AND_ASSIGN(std::vector<DataField> expected, table_schema->GetFields({"v2", "seq2"}));
+    ASSERT_OK(PrimaryKeyTableUtils::CompleteSequenceFields(*table_schema, options, &read_fields));
+    ASSERT_EQ(expected, read_fields);
+}
 
 TEST(PrimaryKeyTableUtilsTest, TestSupportedRealtimeOptions) {
     const std::vector<std::map<std::string, std::string>> supported_options = {

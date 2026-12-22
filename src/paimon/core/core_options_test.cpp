@@ -135,6 +135,7 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_FALSE(expire_config.CleanEmptyDirectories());
     ASSERT_EQ(1 * 3600 * 1000L, expire_config.GetSnapshotTimeRetainMs());
     ASSERT_EQ(std::vector<std::string>(), core_options.GetSequenceField());
+    ASSERT_EQ(SortOrder::ASCENDING, core_options.GetSequenceFieldSortOrder());
     ASSERT_TRUE(core_options.SequenceFieldSortOrderIsAscending());
     ASSERT_EQ(MergeEngine::DEDUPLICATE, core_options.GetMergeEngine());
     ASSERT_EQ(SortEngine::LOSER_TREE, core_options.GetSortEngine());
@@ -460,6 +461,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(2 * 3600 * 1000L, expire_config.GetSnapshotTimeRetainMs());
     ASSERT_TRUE(expire_config.CleanEmptyDirectories());
     ASSERT_EQ(std::vector<std::string>({"f1", "f2", "f3"}), core_options.GetSequenceField());
+    ASSERT_EQ(SortOrder::DESCENDING, core_options.GetSequenceFieldSortOrder());
     ASSERT_FALSE(core_options.SequenceFieldSortOrderIsAscending());
     ASSERT_EQ(MergeEngine::PARTIAL_UPDATE, core_options.GetMergeEngine());
     ASSERT_EQ(SortEngine::MIN_HEAP, core_options.GetSortEngine());
@@ -1183,6 +1185,7 @@ TEST(CoreOptionsTest, TestNormalizeValueInCoreOption) {
     ASSERT_EQ(MergeEngine::FIRST_ROW, core_options.GetMergeEngine());
     ASSERT_EQ(SortEngine::MIN_HEAP, core_options.GetSortEngine());
     ASSERT_EQ(LookupCompactMode::GENTLE, core_options.GetLookupCompactMode());
+    ASSERT_EQ(SortOrder::ASCENDING, core_options.GetSequenceFieldSortOrder());
     ASSERT_TRUE(core_options.SequenceFieldSortOrderIsAscending());
     ASSERT_EQ(BucketFunctionType::MOD, core_options.GetBucketFunctionType());
 }
