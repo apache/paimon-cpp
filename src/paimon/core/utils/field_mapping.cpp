@@ -33,6 +33,7 @@
 #include "paimon/core/casting/casting_utils.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/defs.h"
+#include "paimon/predicate/full_text_match.h"
 #include "paimon/predicate/full_text_match_predicate.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
@@ -372,8 +373,11 @@ FieldMappingBuilder::ReconstructPredicateWithDataFields(
             return Status::Invalid(fmt::format(
                 "FullTextMatch field '{}' must have STRING or BINARY type", field.Name()));
         }
+        PAIMON_ASSIGN_OR_RAISE(FieldType field_type, FieldTypeUtils::ConvertToFieldType(type_id));
+        auto match = std::make_shared<FullTextMatch>(*full_text->GetFullTextMatch());
+        match->field_name = field.Name();
         return std::optional<std::shared_ptr<Predicate>>(
-            full_text->NewLeafPredicate(field.Name())->NewLeafPredicate(field_index));
+            std::make_shared<FullTextMatchPredicate>(field_index, field_type, match));
     } else if (auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicateImpl>(predicate)) {
         return ReconstructLeafPredicate(leaf_predicate, field_name_to_read_fields,
                                         field_id_to_data_fields);

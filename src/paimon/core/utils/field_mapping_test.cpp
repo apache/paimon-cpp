@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -112,44 +113,47 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     RoaringBitmap64 candidates;
     candidates.Add(3);
     candidates.Add(9);
-    auto match =
-        std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})", candidates);
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
-    std::map<std::string, DataField> read_fields = {
-        {"text", DataField(7, arrow::field("text", arrow::utf8()))}};
-    std::map<int32_t, std::pair<int32_t, DataField>> data_fields = {
-        {7, {3, DataField(7, arrow::field("old_text", arrow::utf8()))}}};
-    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<Predicate>> reconstructed,
-                         FieldMappingBuilder::ReconstructPredicateWithDataFields(
-                             predicate, read_fields, data_fields));
-    ASSERT_TRUE(reconstructed);
-    auto full_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(reconstructed.value());
-    ASSERT_TRUE(full_text);
-    ASSERT_EQ(full_text->FieldName(), "old_text");
-    ASSERT_EQ(full_text->FieldIndex(), 3);
-    ASSERT_EQ(full_text->GetFieldType(), FieldType::STRING);
-    ASSERT_EQ(full_text->GetFullTextMatch()->field_name, "old_text");
-    ASSERT_EQ(full_text->GetFullTextMatch()->query, match->query);
-    ASSERT_EQ(full_text->GetFullTextMatch()->include_row_ids, match->include_row_ids);
-    ASSERT_NE(full_text->GetFullTextMatch(), match);
-    ASSERT_EQ(match->field_name, "text");
-    auto original = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
-    ASSERT_EQ(original->FieldName(), "text");
-    ASSERT_EQ(original->FieldIndex(), 1);
+    std::map<FieldType, std::shared_ptr<arrow::DataType>> types = {
+        {FieldType::STRING, arrow::utf8()}, {FieldType::BINARY, arrow::binary()}};
+    for (const auto& [read_type, read_arrow_type] : types) {
+        auto match =
+            std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})", candidates);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                             PredicateBuilder::FullTextMatch(1, read_type, match));
+        auto original = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
+        ASSERT_TRUE(original);
+        for (const auto& [file_type, file_arrow_type] : types) {
+            ASSERT_OK_AND_ASSIGN(
+                std::optional<std::shared_ptr<Predicate>> reconstructed,
+                FieldMappingBuilder::ReconstructPredicateWithDataFields(
+                    predicate, {{"text", DataField(7, arrow::field("text", read_arrow_type))}},
+                    {{7, {3, DataField(7, arrow::field("old_text", file_arrow_type))}}}));
+            ASSERT_TRUE(reconstructed);
+            auto mapped = std::dynamic_pointer_cast<FullTextMatchPredicate>(*reconstructed);
+            ASSERT_TRUE(mapped);
+            ASSERT_EQ(mapped->FieldName(), "old_text");
+            ASSERT_EQ(mapped->FieldIndex(), 3);
+            ASSERT_EQ(mapped->GetFieldType(), file_type);
+            ASSERT_EQ(mapped->GetFullTextMatch()->field_name, "old_text");
+            ASSERT_EQ(mapped->GetFullTextMatch()->query, match->query);
+            ASSERT_EQ(mapped->GetFullTextMatch()->include_row_ids, candidates);
+            ASSERT_NE(mapped->GetFullTextMatch(), match);
+            ASSERT_EQ(match->field_name, "text");
+            ASSERT_EQ(original->FieldName(), "text");
+            ASSERT_EQ(original->FieldIndex(), 1);
+            ASSERT_EQ(original->GetFieldType(), read_type);
+        }
+    }
+}
 
-    ASSERT_OK_AND_ASSIGN(predicate, PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
-    read_fields = {{"text", DataField(7, arrow::field("text", arrow::binary()))}};
-    data_fields = {{7, {3, DataField(7, arrow::field("old_text", arrow::binary()))}}};
-    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<Predicate>> binary,
-                         FieldMappingBuilder::ReconstructPredicateWithDataFields(
-                             predicate, read_fields, data_fields));
-    ASSERT_TRUE(binary);
-    auto binary_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(binary.value());
-    ASSERT_TRUE(binary_text);
-    ASSERT_EQ(binary_text->GetFieldType(), FieldType::BINARY);
-    ASSERT_EQ(binary_text->FieldIndex(), 3);
-    ASSERT_EQ(*binary_text->GetFullTextMatch(), *full_text->GetFullTextMatch());
+TEST_F(FieldMappingTest, TestFullTextMatchInvalidField) {
+    auto match = std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})");
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                         PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
+    std::map<std::string, DataField> read_fields = {
+        {"text", DataField(7, arrow::field("text", arrow::binary()))}};
+    std::map<int32_t, std::pair<int32_t, DataField>> data_fields = {
+        {7, {3, DataField(7, arrow::field("old_text", arrow::binary()))}}};
 
     ASSERT_NOK_WITH_MSG(
         FieldMappingBuilder::ReconstructPredicateWithDataFields(predicate, {}, data_fields),
