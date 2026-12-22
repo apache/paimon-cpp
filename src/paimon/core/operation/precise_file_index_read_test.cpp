@@ -1427,7 +1427,7 @@ TEST_F(PreciseFileIndexReadTest, TestEvaluateWindowWithCompoundPredicate) {
     ASSERT_EQ(match->include_row_ids, RoaringBitmap64::From({1, 2}));
 }
 
-TEST_F(PreciseFileIndexReadTest, FallsBackToWholePredicateWithLimitAndDeletionVector) {
+TEST_F(PreciseFileIndexReadTest, EvaluatesUnindexedScalarInWindowsWithLimitAndDeletionVector) {
     ASSERT_OK_AND_ASSIGN(auto text, PredicateBuilder::FullTextMatch(
                                         0, std::make_shared<FullTextMatch>("f0", "all")));
     auto scalar = PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(12.5));
@@ -1450,9 +1450,9 @@ TEST_F(PreciseFileIndexReadTest, FallsBackToWholePredicateWithLimitAndDeletionVe
                        arrow::field("_f0_INDEX_SCORE", arrow::float32())},
                       R"([["Emily",13.1,0.5]])");
     ASSERT_EQ(statistics_->executions.size(), 2u);
-    ASSERT_TRUE(statistics_->executions[0].window);
-    ASSERT_FALSE(statistics_->executions[1].window);
-    ASSERT_EQ(statistics_->executions[1].include_row_ids, RoaringBitmap64::From({0, 1, 2}));
+    ASSERT_EQ(statistics_->executions[0].window, std::make_pair(0, 1));
+    ASSERT_EQ(statistics_->executions[1].window, std::make_pair(1, 2));
+    ASSERT_EQ(statistics_->executions[1].include_row_ids, RoaringBitmap64::From({1}));
     ASSERT_OK_AND_ASSIGN(result, ReadWithFileIndex(context, index, RoaringBitmap32::From({1}),
                                                    nullptr, std::vector<Range>{Range(1, 2)}));
     CheckSearchResult(result,
