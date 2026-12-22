@@ -22,12 +22,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "arrow/api.h"
 #include "arrow/array/concatenate.h"
 #include "arrow/c/bridge.h"
+#include "arrow/compute/api.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
@@ -40,6 +42,21 @@
 #include "paimon/predicate/vector_search.h"
 
 namespace paimon {
+
+namespace {
+
+Result<std::shared_ptr<arrow::Array>> TakeRows(const arrow::Array& values,
+                                               arrow::Int64Builder* indices,
+                                               arrow::MemoryPool* pool) {
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> rows, indices->Finish());
+    arrow::compute::ExecContext context(pool);
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+        std::shared_ptr<arrow::Array> result,
+        arrow::compute::Take(values, *rows, arrow::compute::TakeOptions::BoundsCheck(), &context));
+    return result;
+}
+
+}  // namespace
 
 std::unique_ptr<BatchReader> TopKBatchReader::ApplyTopkReaderIfNeeded(
     std::unique_ptr<BatchReader> reader, const InternalReadContext& context) {
@@ -93,26 +110,74 @@ void TopKBatchReader::Close() {
     output_.reset();
 }
 
-Status TopKBatchReader::CompactCandidates(std::vector<Candidate>* candidates) const {
-    if (candidates->empty()) {
+// All entries refer to the same batch. Keep their heap positions and assign local
+// row numbers in the selected array.
+Status TopKBatchReader::CompactBatch(const std::vector<Candidate*>& group) const {
+    const auto& values = group.front()->values;
+    if (static_cast<int64_t>(group.size()) == values->length()) {
         return Status::OK();
     }
-    arrow::ArrayVector rows;
-    rows.reserve(candidates->size());
-    for (const auto& candidate : *candidates) {
-        rows.push_back(candidate.values->Slice(candidate.row, 1));
+    arrow::Int64Builder indices(pool_.get());
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(indices.Reserve(group.size()));
+    for (const auto* candidate : group) {
+        indices.UnsafeAppend(candidate->row);
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> compact,
-                                      arrow::Concatenate(rows, pool_.get()));
-    for (size_t i = 0; i < candidates->size(); ++i) {
-        (*candidates)[i].values = compact;
-        (*candidates)[i].row = static_cast<int64_t>(i);
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> selected,
+                           TakeRows(*values, &indices, pool_.get()));
+    for (size_t i = 0; i < group.size(); ++i) {
+        group[i]->values = selected;
+        group[i]->row = static_cast<int64_t>(i);
     }
+    return Status::OK();
+}
+
+Status TopKBatchReader::CompactCandidates(std::vector<Candidate>* candidates) const {
+    // Keep rows local to each source batch until BuildOutput combines them in rank order.
+    std::unordered_map<const arrow::Array*, std::vector<Candidate*>> groups;
+    for (auto& candidate : *candidates) {
+        groups[candidate.values.get()].push_back(&candidate);
+    }
+
+    for (const auto& [_, group] : groups) {
+        PAIMON_RETURN_NOT_OK(CompactBatch(group));
+    }
+    return Status::OK();
+}
+
+Status TopKBatchReader::BuildOutput(std::vector<Candidate> candidates) {
+    // Ranked rows may interleave batches. Translate local rows to indices in the
+    // concatenation without changing the order of the sorted candidates.
+    arrow::ArrayVector batches;
+    arrow::Int64Builder indices(pool_.get());
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(indices.Reserve(candidates.size()));
+    std::unordered_map<const arrow::Array*, int64_t> offsets;
+    int64_t offset = 0;
+    for (const auto& candidate : candidates) {
+        auto [it, inserted] = offsets.try_emplace(candidate.values.get(), offset);
+        if (inserted) {
+            batches.push_back(candidate.values);
+            offset += candidate.values->length();
+        }
+        indices.UnsafeAppend(it->second + candidate.row);
+    }
+    // Release the heap before concatenation and the source batches before the final Take.
+    std::vector<Candidate>().swap(candidates);
+    std::shared_ptr<arrow::Array> values;
+    if (batches.size() == 1) {
+        values = std::move(batches.front());
+    } else {
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(values, arrow::Concatenate(batches, pool_.get()));
+        batches.clear();
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> sorted,
+                           TakeRows(*values, &indices, pool_.get()));
+    output_ = checked_pointer_cast<arrow::StructArray>(sorted);
     return Status::OK();
 }
 
 Status TopKBatchReader::ReadTopK() {
     std::vector<Candidate> candidates;
+    int64_t delta_rows = 0;
     uint64_t ordinal = 0;
     bool ascending = score_order_ == ScoreOrder::ASCENDING;
     auto better = [ascending](const Candidate& left, const Candidate& right) {
@@ -154,37 +219,51 @@ Status TopKBatchReader::ReadTopK() {
         if (!scores) {
             return Status::Invalid("TopK reader requires non-null float search scores");
         }
-        bool candidates_changed = false;
+        int64_t current_rows = 0;
         // Filtered rows may have null scores. Only valid rows participate in TopK.
         for (auto iter = bitmap.Begin(); iter != bitmap.End(); ++iter) {
             int64_t row = *iter;
             if (scores->IsNull(row)) {
                 return Status::Invalid("TopK reader requires non-null float search scores");
             }
-            const float score = scores->Value(row);
-            Candidate candidate{score, ordinal++, values, row};
+            Candidate candidate{scores->Value(row), ordinal++, values, row};
             if (candidates.size() < static_cast<size_t>(limit_)) {
                 candidates.push_back(std::move(candidate));
-                std::push_heap(candidates.begin(), candidates.end(), better);
-                candidates_changed = true;
+                ++current_rows;
             } else if (better(candidate, candidates.front())) {
+                // Replacing a row from this batch leaves its survivor count unchanged.
+                // Only evictions from earlier batches can leave stale rows in memory.
+                if (candidates.front().values != values) {
+                    ++current_rows;
+                    ++delta_rows;
+                }
                 std::pop_heap(candidates.begin(), candidates.end(), better);
                 candidates.back() = std::move(candidate);
-                std::push_heap(candidates.begin(), candidates.end(), better);
-                candidates_changed = true;
+            } else {
+                continue;
             }
+            std::push_heap(candidates.begin(), candidates.end(), better);
         }
-        if (candidates_changed) {
+        if (delta_rows >= limit_) {
             PAIMON_RETURN_NOT_OK(CompactCandidates(&candidates));
+            delta_rows = 0;
+        } else if (current_rows > 0 && current_rows < values->length()) {
+            // Avoid retaining filtered rows without copying any earlier batches.
+            std::vector<Candidate*> current;
+            current.reserve(current_rows);
+            for (auto& candidate : candidates) {
+                if (candidate.values == values) {
+                    current.push_back(&candidate);
+                }
+            }
+            PAIMON_RETURN_NOT_OK(CompactBatch(current));
         }
     }
     if (candidates.empty()) {
         return Status::OK();
     }
     std::sort(candidates.begin(), candidates.end(), better);
-    PAIMON_RETURN_NOT_OK(CompactCandidates(&candidates));
-    output_ = checked_pointer_cast<arrow::StructArray>(candidates.front().values);
-    return Status::OK();
+    return BuildOutput(std::move(candidates));
 }
 
 Result<BatchReader::ReadBatch> TopKBatchReader::ReadOutput() {
