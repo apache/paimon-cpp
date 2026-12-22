@@ -386,6 +386,36 @@ TEST(TableReadTest, TestRootTopKInterleavesRowsFromMultipleBatches) {
     }
 }
 
+TEST(TableReadTest, TestRootTopKReplacesRowsAfterMultiBatchCompaction) {
+    const std::string score_name = "_embedding_INDEX_SCORE";
+    auto type = arrow::struct_(
+        {arrow::field("id", arrow::utf8()), arrow::field(score_name, arrow::float32())});
+    // A and B fill the heap. C evicts scores 1-3 and D evicts 4-6, triggering compaction
+    // at K=6 with a1, a2 and b2 surviving from A and B. E then evicts a1 and d0.
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["a0",1], ["a1",7], ["a2",12],
+        ["b0",2], ["b1",3], ["b2",10],
+        ["c0",4], ["c1",5], ["c2",6],
+        ["d0",8], ["d1",11], ["d2",13],
+        ["e0",9], ["e1",14]
+    ])");
+    ASSERT_TRUE(data.ok()) << data.status().ToString();
+    auto input = std::make_unique<MockFileBatchReader>(data.ValueOrDie(), type, 3);
+    input->EnableRandomizeBatchSize(false);
+    auto reader = std::make_unique<TopKBatchReader>(
+        std::move(input), score_name, TopKBatchReader::ScoreOrder::DESCENDING, /*limit=*/6,
+        /*batch_size=*/3, arrow::schema(type->fields()), GetArrowPool(GetDefaultPool()));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                         ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_NE(nullptr, actual);
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["e1",14], ["d2",13], ["a2",12], ["d1",11], ["b2",10], ["e0",9]
+    ])");
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    ASSERT_TRUE(actual->Equals(std::make_shared<arrow::ChunkedArray>(expected.ValueOrDie())))
+        << actual->ToString();
+}
+
 TEST(TableReadTest, TestRootTopKCombinesDifferentFieldNullability) {
     const std::string score_name = "_embedding_INDEX_SCORE";
     auto pool = GetArrowPool(GetDefaultPool());

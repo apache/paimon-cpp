@@ -60,11 +60,11 @@ Result<std::shared_ptr<arrow::Array>> TakeRows(const arrow::Array& values,
 
 std::unique_ptr<BatchReader> TopKBatchReader::ApplyTopkReaderIfNeeded(
     std::unique_ptr<BatchReader> reader, const InternalReadContext& context) {
-    if (!context.HasVectorOrFullTextSearch()) {
-        return reader;
-    }
     const auto& vector_search = context.GetVectorSearch();
     const auto& full_text_search = context.GetFullTextSearch();
+    if (!vector_search && !full_text_search) {
+        return reader;
+    }
     std::string score_name = SpecialFields::IndexScoreFieldName(
         vector_search ? vector_search->field_name : full_text_search->field_name);
     int32_t limit = vector_search ? vector_search->limit : full_text_search->limit;
