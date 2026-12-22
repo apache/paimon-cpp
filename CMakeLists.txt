@@ -77,15 +77,6 @@ endif()
 if(PAIMON_ENABLE_REST)
     add_definitions(-DPAIMON_ENABLE_REST)
 endif()
-# libcurl supports the REST and S3 HTTP clients, the OSS SDK transport, and object store timestamps.
-if(PAIMON_ENABLE_OSS
-   OR PAIMON_ENABLE_S3
-   OR PAIMON_ENABLE_REST)
-    find_package(CURL REQUIRED)
-endif()
-if(PAIMON_ENABLE_REST)
-    find_package(OpenSSL 1.1.0 REQUIRED)
-endif()
 if(PAIMON_ENABLE_AVRO)
     add_definitions(-DPAIMON_ENABLE_AVRO)
 endif()

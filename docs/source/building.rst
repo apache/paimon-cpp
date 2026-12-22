@@ -237,9 +237,31 @@ The supported dependency source values are:
 
 You can override individual dependencies with ``<Dependency>_SOURCE``. The
 supported dependency set includes Arrow/Parquet, ORC, Protobuf, Avro, RE2, fmt,
-RapidJSON, TBB, glog, GoogleTest, and compression libraries. Arrow and ORC
-require project-specific patches, so their supported source values are
-``AUTO`` and ``BUNDLED``; ``AUTO`` resolves to bundled sources for them.
+RapidJSON, TBB, glog, GoogleTest, OpenSSL, libcurl (``CURL_SOURCE``), and
+compression libraries. Arrow and ORC require project-specific patches, so their
+supported source values are ``AUTO`` and ``BUNDLED``; ``AUTO`` resolves to
+bundled sources for them.
+
+For portable Linux shared builds that require symbol isolation from host
+OpenSSL and libcurl libraries, build both dependencies from bundled static
+PIC sources:
+
+.. code-block:: shell
+
+   cmake -B build \
+     -DPAIMON_ENABLE_REST=ON \
+     -DPAIMON_ENABLE_S3=ON \
+     -DPAIMON_ENABLE_OSS=ON \
+     -DOpenSSL_SOURCE=BUNDLED \
+     -DCURL_SOURCE=BUNDLED
+
+Bundled ``libcurl`` disables build-host CA path auto-detection
+(``CURL_CA_BUNDLE=none``, ``CURL_CA_PATH=none``) and enables
+``CURL_CA_FALLBACK=ON`` so portable artifacts do not fail if the build host's
+CA bundle path is absent on the target machine. Bundled ``OpenSSL`` defaults its
+trust store directory to ``/etc/ssl``; on systems where CA certificates live
+elsewhere, supply the runtime trust store through OpenSSL's standard
+``SSL_CERT_FILE`` or ``SSL_CERT_DIR`` environment variables.
 
 .. code-block:: shell
 

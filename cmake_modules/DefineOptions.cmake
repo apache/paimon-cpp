@@ -202,6 +202,18 @@ if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
                          AUTO
                          BUNDLED
                          SYSTEM)
+    define_option_string(OpenSSL_SOURCE
+                         "Dependency source for OpenSSL"
+                         ""
+                         AUTO
+                         BUNDLED
+                         SYSTEM)
+    define_option_string(CURL_SOURCE
+                         "Dependency source for libcurl"
+                         ""
+                         AUTO
+                         BUNDLED
+                         SYSTEM)
     define_option_string(RE2_SOURCE
                          "Dependency source for RE2"
                          ""
