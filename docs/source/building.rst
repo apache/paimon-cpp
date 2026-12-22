@@ -255,6 +255,14 @@ PIC sources:
      -DOpenSSL_SOURCE=BUNDLED \
      -DCURL_SOURCE=BUNDLED
 
+Bundled ``libcurl`` disables build-host CA path auto-detection
+(``CURL_CA_BUNDLE=none``, ``CURL_CA_PATH=none``) and enables
+``CURL_CA_FALLBACK=ON`` so portable artifacts do not fail if the build host's
+CA bundle path is absent on the target machine. Bundled ``OpenSSL`` defaults its
+trust store directory to ``/etc/ssl``; on systems where CA certificates live
+elsewhere, supply the runtime trust store through OpenSSL's standard
+``SSL_CERT_FILE`` or ``SSL_CERT_DIR`` environment variables.
+
 .. code-block:: shell
 
    cmake -B build \

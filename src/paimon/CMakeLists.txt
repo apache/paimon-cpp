@@ -213,11 +213,15 @@ set(PAIMON_COMMON_SRCS
     common/utils/string_utils.cpp
     common/utils/url_utils.cpp)
 
-# The shared HTTP client is used by both the object store file systems and the
-# rest catalog.
+# The shared HTTP client is used by S3 and the REST catalog, while OSS also
+# compiles object_store_file_system.cpp (whose header includes <curl/curl.h>).
 set(PAIMON_CURL_LINK_LIBS)
 if(PAIMON_ENABLE_S3 OR PAIMON_ENABLE_REST)
     list(APPEND PAIMON_COMMON_SRCS common/utils/http_client.cpp)
+endif()
+if(PAIMON_ENABLE_OSS
+   OR PAIMON_ENABLE_S3
+   OR PAIMON_ENABLE_REST)
     set(PAIMON_CURL_LINK_LIBS paimon_curl)
 endif()
 set(PAIMON_REST_LINK_LIBS)
@@ -1157,9 +1161,11 @@ if(PAIMON_BUILD_TESTS)
     endif()
 
     set(PAIMON_OBJECT_STORE_FS_TEST_SOURCES)
+    set(PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS)
     if(PAIMON_ENABLE_OSS OR PAIMON_ENABLE_S3)
         list(APPEND PAIMON_OBJECT_STORE_FS_TEST_SOURCES
              common/fs/object_store_file_system_test.cpp)
+        list(APPEND PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS paimon_curl)
     endif()
 
     add_paimon_test(fs_test
@@ -1174,6 +1180,7 @@ if(PAIMON_BUILD_TESTS)
                     paimon_shared
                     ${PAIMON_LOCAL_FILE_SYSTEM_STATIC_LINK_LIBS}
                     ${PAIMON_JINDO_FS_TEST_LINK_LIBS}
+                    ${PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS}
                     test_utils_static
                     ${GTEST_LINK_TOOLCHAIN}
                     EXTRA_INCLUDES

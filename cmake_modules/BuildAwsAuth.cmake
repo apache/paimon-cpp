@@ -31,6 +31,15 @@ function(paimon_add_s2n_project)
     set(S2N_CXX_FLAGS "${EP_CXX_FLAGS}")
     string(REPLACE "-Wdocumentation" "" S2N_C_FLAGS "${S2N_C_FLAGS}")
     string(REPLACE "-Wdocumentation" "" S2N_CXX_FLAGS "${S2N_CXX_FLAGS}")
+    set(_paimon_ssl_lib_arg "${PAIMON_OPENSSL_SSL_LIBRARY}")
+    if(PAIMON_OPENSSL_SSL_FILE_TARGET AND TARGET "${PAIMON_OPENSSL_SSL_FILE_TARGET}")
+        set(_paimon_ssl_lib_arg "$<TARGET_FILE:${PAIMON_OPENSSL_SSL_FILE_TARGET}>")
+    endif()
+    set(_paimon_crypto_lib_arg "${PAIMON_OPENSSL_CRYPTO_LIBRARY}")
+    if(PAIMON_OPENSSL_CRYPTO_FILE_TARGET AND TARGET
+                                             "${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}")
+        set(_paimon_crypto_lib_arg "$<TARGET_FILE:${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}>")
+    endif()
     set(S2N_CMAKE_ARGS
         ${EP_COMMON_CMAKE_ARGS}
         -DCMAKE_C_FLAGS=${S2N_C_FLAGS}
@@ -39,17 +48,19 @@ function(paimon_add_s2n_project)
         -DCMAKE_INSTALL_LIBDIR=${AWS_AUTH_INSTALL_LIBDIR}
         -DCMAKE_PREFIX_PATH=${AWS_AUTH_PREFIX}
         -DOPENSSL_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
-        -DOPENSSL_SSL_LIBRARY=${PAIMON_OPENSSL_SSL_LIBRARY}
-        -DOPENSSL_CRYPTO_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}
+        -DOPENSSL_SSL_LIBRARY=${_paimon_ssl_lib_arg}
+        -DOPENSSL_CRYPTO_LIBRARY=${_paimon_crypto_lib_arg}
         -Dcrypto_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
-        -Dcrypto_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}
+        -Dcrypto_LIBRARY=${_paimon_crypto_lib_arg}
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON
         -DS2N_INTERN_LIBCRYPTO=OFF)
     if(PAIMON_OPENSSL_ROOT_DIR)
-        list(APPEND S2N_CMAKE_ARGS -DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR})
+        list(APPEND S2N_CMAKE_ARGS -DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR}
+             -DOpenSSL_ROOT=${PAIMON_OPENSSL_ROOT_DIR})
     endif()
     if(PAIMON_OpenSSL_ACTUAL_SOURCE STREQUAL "BUNDLED")
-        list(APPEND S2N_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON)
+        list(APPEND S2N_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON
+             -DOpenSSL_DIR=${PAIMON_OPENSSL_ROOT_DIR}/lib/cmake/OpenSSL)
     endif()
     set(S2N_DEPENDS)
     if(PAIMON_OPENSSL_EP_TARGET)
@@ -82,19 +93,30 @@ function(paimon_add_aws_c_project
             "${THIRDPARTY_MIRROR_URL}https://github.com/awslabs/${NAME}/archive/refs/tags/${VERSION}.tar.gz"
         )
     endif()
+    set(_paimon_ssl_lib_arg "${PAIMON_OPENSSL_SSL_LIBRARY}")
+    if(PAIMON_OPENSSL_SSL_FILE_TARGET AND TARGET "${PAIMON_OPENSSL_SSL_FILE_TARGET}")
+        set(_paimon_ssl_lib_arg "$<TARGET_FILE:${PAIMON_OPENSSL_SSL_FILE_TARGET}>")
+    endif()
+    set(_paimon_crypto_lib_arg "${PAIMON_OPENSSL_CRYPTO_LIBRARY}")
+    if(PAIMON_OPENSSL_CRYPTO_FILE_TARGET AND TARGET
+                                             "${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}")
+        set(_paimon_crypto_lib_arg "$<TARGET_FILE:${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}>")
+    endif()
     set(AWS_PLATFORM_CMAKE_ARGS)
     list(APPEND
          AWS_PLATFORM_CMAKE_ARGS
          -DOPENSSL_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
-         -DOPENSSL_SSL_LIBRARY=${PAIMON_OPENSSL_SSL_LIBRARY}
-         -DOPENSSL_CRYPTO_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}
+         -DOPENSSL_SSL_LIBRARY=${_paimon_ssl_lib_arg}
+         -DOPENSSL_CRYPTO_LIBRARY=${_paimon_crypto_lib_arg}
          -Dcrypto_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}
-         -Dcrypto_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY})
+         -Dcrypto_LIBRARY=${_paimon_crypto_lib_arg})
     if(PAIMON_OPENSSL_ROOT_DIR)
-        list(APPEND AWS_PLATFORM_CMAKE_ARGS -DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR})
+        list(APPEND AWS_PLATFORM_CMAKE_ARGS -DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR}
+             -DOpenSSL_ROOT=${PAIMON_OPENSSL_ROOT_DIR})
     endif()
     if(PAIMON_OpenSSL_ACTUAL_SOURCE STREQUAL "BUNDLED")
-        list(APPEND AWS_PLATFORM_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON)
+        list(APPEND AWS_PLATFORM_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON
+             -DOpenSSL_DIR=${PAIMON_OPENSSL_ROOT_DIR}/lib/cmake/OpenSSL)
     endif()
     if(NAME STREQUAL "aws-c-cal")
         list(APPEND AWS_PLATFORM_CMAKE_ARGS -DUSE_OPENSSL=ON)

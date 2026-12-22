@@ -1733,10 +1733,6 @@ macro(build_openssl)
     set(PAIMON_OPENSSL_CRYPTO_LIBRARY
         "${OPENSSL_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}crypto${CMAKE_STATIC_LIBRARY_SUFFIX}"
     )
-    set(OPENSSL_ROOT_DIR "${PAIMON_OPENSSL_ROOT_DIR}")
-    set(OPENSSL_INCLUDE_DIR "${PAIMON_OPENSSL_INCLUDE_DIR}")
-    set(OPENSSL_SSL_LIBRARY "${PAIMON_OPENSSL_SSL_LIBRARY}")
-    set(OPENSSL_CRYPTO_LIBRARY "${PAIMON_OPENSSL_CRYPTO_LIBRARY}")
 
     set(OPENSSL_C_FLAGS "${EP_C_FLAGS}")
     if(APPLE AND CMAKE_OSX_SYSROOT)
@@ -1778,6 +1774,8 @@ macro(build_openssl)
     target_link_libraries(paimon_openssl_ssl INTERFACE paimon_openssl_crypto)
     add_dependencies(paimon_openssl_ssl openssl_ep)
 
+    set(PAIMON_OPENSSL_SSL_FILE_TARGET paimon_openssl_ssl)
+    set(PAIMON_OPENSSL_CRYPTO_FILE_TARGET paimon_openssl_crypto)
     set(PAIMON_OPENSSL_EP_TARGET openssl_ep)
     unset(_paimon_openssl_jobs)
 endmacro()
@@ -1795,6 +1793,17 @@ macro(build_curl)
         "${CURL_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}curl${CMAKE_STATIC_LIBRARY_SUFFIX}"
     )
 
+    set(_paimon_curl_ssl_lib_arg "${PAIMON_OPENSSL_SSL_LIBRARY}")
+    if(PAIMON_OPENSSL_SSL_FILE_TARGET AND TARGET "${PAIMON_OPENSSL_SSL_FILE_TARGET}")
+        set(_paimon_curl_ssl_lib_arg "$<TARGET_FILE:${PAIMON_OPENSSL_SSL_FILE_TARGET}>")
+    endif()
+    set(_paimon_curl_crypto_lib_arg "${PAIMON_OPENSSL_CRYPTO_LIBRARY}")
+    if(PAIMON_OPENSSL_CRYPTO_FILE_TARGET AND TARGET
+                                             "${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}")
+        set(_paimon_curl_crypto_lib_arg
+            "$<TARGET_FILE:${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}>")
+    endif()
+
     set(CURL_CMAKE_ARGS
         ${EP_COMMON_CMAKE_ARGS}
         "-DCMAKE_INSTALL_PREFIX=${CURL_PREFIX}"
@@ -1811,10 +1820,12 @@ macro(build_curl)
         -DENABLE_CURL_MANUAL=OFF
         -DCURL_USE_PKGCONFIG=OFF
         -DCURL_USE_OPENSSL=ON
+        -DCURL_CA_BUNDLE=none
+        -DCURL_CA_PATH=none
         -DCURL_CA_FALLBACK=ON
         "-DOPENSSL_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}"
-        "-DOPENSSL_SSL_LIBRARY=${PAIMON_OPENSSL_SSL_LIBRARY}"
-        "-DOPENSSL_CRYPTO_LIBRARY=${PAIMON_OPENSSL_CRYPTO_LIBRARY}"
+        "-DOPENSSL_SSL_LIBRARY=${_paimon_curl_ssl_lib_arg}"
+        "-DOPENSSL_CRYPTO_LIBRARY=${_paimon_curl_crypto_lib_arg}"
         -DCURL_ZLIB=OFF
         -DCURL_BROTLI=OFF
         -DCURL_ZSTD=OFF
@@ -1830,10 +1841,12 @@ macro(build_curl)
         -DCURL_DISABLE_LDAP=ON
         -DCURL_DISABLE_LDAPS=ON)
     if(PAIMON_OPENSSL_ROOT_DIR)
-        list(APPEND CURL_CMAKE_ARGS "-DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR}")
+        list(APPEND CURL_CMAKE_ARGS "-DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR}"
+             "-DOpenSSL_ROOT=${PAIMON_OPENSSL_ROOT_DIR}")
     endif()
     if(PAIMON_OpenSSL_ACTUAL_SOURCE STREQUAL "BUNDLED")
-        list(APPEND CURL_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON)
+        list(APPEND CURL_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON
+             "-DOpenSSL_DIR=${PAIMON_OPENSSL_ROOT_DIR}/lib/cmake/OpenSSL")
     endif()
 
     set(_paimon_curl_ep_depends)
@@ -1866,8 +1879,11 @@ macro(build_curl)
     endif()
     add_dependencies(paimon_curl curl_ep)
 
+    set(PAIMON_CURL_FILE_TARGET paimon_curl)
     set(PAIMON_CURL_EP_TARGET curl_ep)
     unset(_paimon_curl_ep_depends)
+    unset(_paimon_curl_ssl_lib_arg)
+    unset(_paimon_curl_crypto_lib_arg)
 endmacro()
 
 macro(build_oss_sdk_v2)
@@ -1901,14 +1917,20 @@ macro(build_oss_sdk_v2)
         -DUSE_SYSTEM_TINYXML2=OFF
         -DUSE_STD_EXPECTED=OFF
         -DENABLE_ENCRYPTION=OFF)
-    if(PAIMON_CURL_INCLUDE_DIR AND PAIMON_CURL_LIBRARY)
+    set(_paimon_oss_curl_lib_arg "${PAIMON_CURL_LIBRARY}")
+    if(PAIMON_CURL_FILE_TARGET AND TARGET "${PAIMON_CURL_FILE_TARGET}")
+        set(_paimon_oss_curl_lib_arg "$<TARGET_FILE:${PAIMON_CURL_FILE_TARGET}>")
+    endif()
+    if(PAIMON_CURL_INCLUDE_DIR AND _paimon_oss_curl_lib_arg)
         list(APPEND
              OSS_SDK_V2_CMAKE_ARGS
              -DCURL_NO_CURL_CMAKE=ON
              "-DCURL_INCLUDE_DIR=${PAIMON_CURL_INCLUDE_DIR}"
-             "-DCURL_LIBRARY=${PAIMON_CURL_LIBRARY}"
-             "-DCURL_LIBRARY_RELEASE=${PAIMON_CURL_LIBRARY}")
+             "-DCURL_LIBRARY=${_paimon_oss_curl_lib_arg}"
+             "-DCURL_LIBRARY_RELEASE=${_paimon_oss_curl_lib_arg}"
+             "-DCURL_LIBRARY_DEBUG=${_paimon_oss_curl_lib_arg}")
     endif()
+    unset(_paimon_oss_curl_lib_arg)
 
     set(_paimon_oss_ep_depends)
     if(PAIMON_CURL_EP_TARGET)

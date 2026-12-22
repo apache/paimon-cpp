@@ -43,6 +43,7 @@ if(PAIMON_ENABLE_S3)
                         ${AWS_AUTH_INCLUDE_DIR}
                         STATIC_LINK_LIBS
                         paimon_shared
+                        paimon_curl
                         test_utils_static
                         ${PAIMON_LOCAL_FILE_SYSTEM_STATIC_LINK_LIBS}
                         ${PAIMON_S3_FILE_SYSTEM_STATIC_LINK_LIBS}
