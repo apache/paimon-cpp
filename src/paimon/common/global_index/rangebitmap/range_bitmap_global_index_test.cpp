@@ -96,6 +96,7 @@ class RangeBitmapGlobalIndexTest : public ::testing::Test {
                      const std::vector<int64_t>& expected) const {
         auto typed_result = std::dynamic_pointer_cast<BitmapGlobalIndexResult>(result);
         ASSERT_TRUE(typed_result);
+        ASSERT_TRUE(typed_result->IsExact());
         ASSERT_OK_AND_ASSIGN(const RoaringBitmap64* bitmap, typed_result->GetBitmap());
         ASSERT_TRUE(bitmap);
         ASSERT_EQ(*(typed_result->GetBitmap().value()), RoaringBitmap64::From(expected))

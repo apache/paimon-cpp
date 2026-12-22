@@ -119,6 +119,7 @@ class LazyFilteredBitmapReaderTest : public ::testing::Test {
         std::shared_ptr<BitmapGlobalIndexResult> bitmap_result =
             std::dynamic_pointer_cast<BitmapGlobalIndexResult>(index_result);
         ASSERT_TRUE(bitmap_result);
+        ASSERT_TRUE(bitmap_result->IsExact());
         ASSERT_OK_AND_ASSIGN(const RoaringBitmap64* bitmap, bitmap_result->GetBitmap());
         ASSERT_EQ(RoaringBitmap64::From(expected), *bitmap);
     }

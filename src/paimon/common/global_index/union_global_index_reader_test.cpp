@@ -812,4 +812,162 @@ TEST_F(UnionGlobalIndexReaderTest, TestGetIndexTypeReturnsUnion) {
     ASSERT_EQ(union_reader.GetIndexType(), "union");
 }
 
+TEST_F(UnionGlobalIndexReaderTest, TestEvaluateReadersAndErrorWrapper) {
+    auto exact_reader = std::make_shared<MockGlobalIndexReader>();
+    exact_reader->SetDefaultResult({1});
+    exact_reader->SetExact(true);
+    auto exact_reader_2 = std::make_shared<MockGlobalIndexReader>();
+    exact_reader_2->SetDefaultResult({3});
+    exact_reader_2->SetExact(true);
+    auto inexact_reader = std::make_shared<MockGlobalIndexReader>();
+    inexact_reader->SetDefaultResult({7});
+    inexact_reader->SetExact(false);
+    auto inner = std::make_shared<UnionGlobalIndexReader>(
+        std::vector<std::shared_ptr<GlobalIndexReader>>{exact_reader, exact_reader_2},
+        std::vector<Range>{Range(0, 2), Range(3, 4)},
+        std::vector<std::optional<Range>>{Range(0, 2), Range(3, 4)}, nullptr);
+    UnionGlobalIndexReader outer(
+        std::vector<std::shared_ptr<GlobalIndexReader>>{inner, inexact_reader},
+        std::vector<Range>{Range(0, 4), Range(5, 9)},
+        std::vector<std::optional<Range>>{Range(0, 4), Range(5, 9)}, nullptr);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> inner_visit,
+                         inner->VisitEqual(Literal(1)));
+    ASSERT_TRUE(inner_visit->IsExact());
+    CheckResult(inner_visit, {1, 3});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> outer_visit,
+                         outer.VisitEqual(Literal(1)));
+    ASSERT_FALSE(outer_visit->IsExact());
+    CheckResult(outer_visit, {1, 3, 7});
+
+    auto visit_eq = [](const std::shared_ptr<GlobalIndexReader>& reader) {
+        return reader->VisitEqual(Literal(1));
+    };
+    ASSERT_OK_AND_ASSIGN(std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>> evals,
+                         outer.EvaluateReaders(visit_eq));
+    ASSERT_TRUE(evals);
+    ASSERT_EQ(evals->size(), 2u);
+    ASSERT_TRUE((*evals)[0]->IsExact());
+    CheckResult((*evals)[0], {1, 3});
+    ASSERT_FALSE((*evals)[1]->IsExact());
+    CheckResult((*evals)[1], {7});
+
+    auto declining_reader = std::make_shared<MockGlobalIndexReader>();
+    declining_reader->SetReturnNullptr();
+    UnionGlobalIndexReader declining_outer(
+        std::vector<std::shared_ptr<GlobalIndexReader>>{inner, declining_reader},
+        std::vector<Range>{Range(0, 4), Range(5, 9)},
+        std::vector<std::optional<Range>>{Range(0, 4), Range(5, 9)}, nullptr);
+    ASSERT_OK_AND_ASSIGN(evals, declining_outer.EvaluateReaders(visit_eq));
+    ASSERT_FALSE(evals);
+
+    inexact_reader->SetReturnError("corrupt btree");
+    outer.SetErrorWrapper([](const Status& status, const Range& range) {
+        return status.WithMessage(
+            fmt::format("shard [{}, {}]: {}", range.from, range.to, status.message()));
+    });
+    ASSERT_NOK_WITH_MSG(outer.VisitEqual(Literal(1)), "shard [5, 9]: corrupt btree");
+    ASSERT_NOK_WITH_MSG(outer.EvaluateReaders(visit_eq), "shard [5, 9]: corrupt btree");
+
+    class TestDetail : public StatusDetail {
+     public:
+        const char* type_id() const override {
+            return "union-test-detail";
+        }
+        std::string ToString() const override {
+            return "disk-timeout";
+        }
+    };
+    auto detail = std::make_shared<TestDetail>();
+    class LazyFailingReader : public MockGlobalIndexReader {
+     public:
+        explicit LazyFailingReader(std::shared_ptr<StatusDetail> detail)
+            : detail_(std::move(detail)) {}
+        Result<std::shared_ptr<GlobalIndexResult>> VisitEqual(const Literal&) override {
+            return BitmapGlobalIndexResult::Create([detail = detail_]() -> Result<RoaringBitmap64> {
+                return Status::IOError("lazy io fail").WithDetail(detail);
+            });
+        }
+
+     private:
+        std::shared_ptr<StatusDetail> detail_;
+    };
+    UnionGlobalIndexReader lazy_outer(
+        std::vector<std::shared_ptr<GlobalIndexReader>>{
+            exact_reader, std::make_shared<LazyFailingReader>(detail)},
+        std::vector<Range>{Range(0, 4), Range(10, 14)},
+        std::vector<std::optional<Range>>{Range(0, 4), Range(10, 14)}, nullptr);
+    lazy_outer.SetErrorWrapper([](const Status& status, const Range& range) {
+        return status.WithMessage(
+            fmt::format("shard [{}, {}]: {}", range.from, range.to, status.message()));
+    });
+    Result<std::shared_ptr<GlobalIndexResult>> lazy_visit = lazy_outer.VisitEqual(Literal(1));
+    ASSERT_NOK_WITH_MSG(lazy_visit, "shard [10, 14]: lazy io fail");
+    ASSERT_TRUE(lazy_visit.status().detail());
+    ASSERT_EQ(*lazy_visit.status().detail(), *detail);
+    Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>> lazy_eval =
+        lazy_outer.EvaluateReaders(visit_eq);
+    ASSERT_NOK_WITH_MSG(lazy_eval, "shard [10, 14]: lazy io fail");
+    ASSERT_TRUE(lazy_eval.status().detail());
+    ASSERT_EQ(*lazy_eval.status().detail(), *detail);
+
+    std::vector<std::shared_ptr<Executor>> executors = {nullptr, CreateDefaultExecutor()};
+    for (const std::shared_ptr<Executor>& executor : executors) {
+        for (bool declining_first : {true, false}) {
+            std::vector<std::shared_ptr<GlobalIndexReader>> eager_readers =
+                declining_first ? std::vector<std::shared_ptr<GlobalIndexReader>>{declining_reader,
+                                                                                  inexact_reader}
+                                : std::vector<std::shared_ptr<GlobalIndexReader>>{inexact_reader,
+                                                                                  declining_reader};
+            std::vector<Range> ranges = declining_first
+                                            ? std::vector<Range>{Range(0, 4), Range(5, 9)}
+                                            : std::vector<Range>{Range(5, 9), Range(0, 4)};
+            std::vector<std::optional<Range>> search_ranges = {ranges[0], ranges[1]};
+            UnionGlobalIndexReader eager_union(std::move(eager_readers), std::move(ranges),
+                                               std::move(search_ranges), executor);
+            eager_union.SetErrorWrapper([](const Status& status, const Range& range) {
+                return status.WithMessage(
+                    fmt::format("shard [{}, {}]: {}", range.from, range.to, status.message()));
+            });
+            ASSERT_NOK_WITH_MSG(eager_union.VisitEqual(Literal(1)), "shard [5, 9]: corrupt btree");
+            ASSERT_NOK_WITH_MSG(eager_union.EvaluateReaders(visit_eq),
+                                "shard [5, 9]: corrupt btree");
+
+            for (bool with_wrapper : {false, true}) {
+                auto lazy_reader = std::make_shared<LazyFailingReader>(detail);
+                std::vector<std::shared_ptr<GlobalIndexReader>> lazy_readers =
+                    declining_first
+                        ? std::vector<std::shared_ptr<GlobalIndexReader>>{declining_reader,
+                                                                          lazy_reader}
+                        : std::vector<std::shared_ptr<GlobalIndexReader>>{lazy_reader,
+                                                                          declining_reader};
+                std::vector<Range> lazy_ranges =
+                    declining_first ? std::vector<Range>{Range(0, 4), Range(10, 14)}
+                                    : std::vector<Range>{Range(10, 14), Range(0, 4)};
+                std::vector<std::optional<Range>> lazy_search_ranges = {lazy_ranges[0],
+                                                                        lazy_ranges[1]};
+                UnionGlobalIndexReader lazy_union(std::move(lazy_readers), std::move(lazy_ranges),
+                                                  std::move(lazy_search_ranges), executor);
+                std::string expected_msg = "lazy io fail";
+                if (with_wrapper) {
+                    lazy_union.SetErrorWrapper([](const Status& status, const Range& range) {
+                        return status.WithMessage(fmt::format("shard [{}, {}]: {}", range.from,
+                                                              range.to, status.message()));
+                    });
+                    expected_msg = "shard [10, 14]: lazy io fail";
+                }
+                Result<std::shared_ptr<GlobalIndexResult>> lazy_union_visit =
+                    lazy_union.VisitEqual(Literal(1));
+                ASSERT_NOK_WITH_MSG(lazy_union_visit, expected_msg);
+                ASSERT_TRUE(lazy_union_visit.status().detail());
+                ASSERT_EQ(*lazy_union_visit.status().detail(), *detail);
+                Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>>
+                    lazy_union_eval = lazy_union.EvaluateReaders(visit_eq);
+                ASSERT_NOK_WITH_MSG(lazy_union_eval, expected_msg);
+                ASSERT_TRUE(lazy_union_eval.status().detail());
+                ASSERT_EQ(*lazy_union_eval.status().detail(), *detail);
+            }
+        }
+    }
+}
+
 }  // namespace paimon::test

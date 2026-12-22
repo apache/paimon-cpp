@@ -136,4 +136,25 @@ TEST_F(SortedFileGlobalIndexReaderTest, DisabledFallbackLeavesScanPredicatesUnav
     }
 }
 
+TEST_F(SortedFileGlobalIndexReaderTest, ComplementAndEmptyResultPropagateExactness) {
+    auto reader = MakeReader(/*fallback_scan_max_size=*/100);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> pruned,
+                         reader->VisitEqual(Literal(FieldType::STRING, "zzz", 3)));
+    ASSERT_TRUE(pruned != nullptr);
+    ASSERT_TRUE(pruned->IsExact());
+
+    backend_->SetDefaultResult({1});
+    backend_->SetExact(true);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> exact_not_null,
+                         reader->VisitIsNotNull());
+    ASSERT_TRUE(exact_not_null != nullptr);
+    ASSERT_TRUE(exact_not_null->IsExact());
+
+    backend_->SetExact(false);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<GlobalIndexResult> inexact_not_null,
+                         reader->VisitIsNotNull());
+    ASSERT_TRUE(inexact_not_null != nullptr);
+    ASSERT_FALSE(inexact_not_null->IsExact());
+}
+
 }  // namespace paimon::test

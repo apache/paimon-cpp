@@ -90,6 +90,15 @@ class PAIMON_EXPORT GlobalIndexer {
     virtual bool SupportsFullTextSearch() const {
         return false;
     }
+
+    /// Whether readers of this indexer answer `GlobalIndexReader::VisitVectorSearch()`.
+    /// `VectorSearchBuilder` and `HybridSearchBuilder` search only the index files whose indexer
+    /// supports it, and expect raw backend scores matching `VectorSearch::DistanceType`: squared
+    /// L2 distance for `EUCLIDEAN`, cosine distance (`1 - cos`) for `COSINE`, and dot product for
+    /// `INNER_PRODUCT`.
+    virtual bool SupportsVectorSearch() const {
+        return false;
+    }
 };
 
 }  // namespace paimon

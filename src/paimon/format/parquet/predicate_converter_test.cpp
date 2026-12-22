@@ -198,7 +198,7 @@ TEST(PredicateConverterTest, TestSimple) {
                                    Literal(FieldType::STRING, "abc", 3)));
         ASSERT_OK_AND_ASSIGN(auto expression, ConvertWithoutFileSchema(
                                                   predicate, /*predicate_node_count_limit=*/100));
-        ASSERT_EQ("match_like(f0, {pattern=\"abc\", ignore_case=false})", expression.ToString());
+        ASSERT_EQ("(f0 == \"abc\")", expression.ToString());
     }
     {
         // A single decimal literal also uses a typed value set.

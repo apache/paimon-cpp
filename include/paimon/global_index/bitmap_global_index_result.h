@@ -34,11 +34,16 @@ namespace paimon {
 class PAIMON_EXPORT BitmapGlobalIndexResult : public GlobalIndexResult {
  public:
     using BitmapSupplier = std::function<Result<RoaringBitmap64>()>;
-    explicit BitmapGlobalIndexResult(RoaringBitmap64 bitmap) : bitmap_(std::move(bitmap)) {}
+    explicit BitmapGlobalIndexResult(RoaringBitmap64 bitmap)
+        : BitmapGlobalIndexResult(std::move(bitmap), /*is_exact=*/false) {}
+    BitmapGlobalIndexResult(RoaringBitmap64 bitmap, bool is_exact)
+        : bitmap_(std::move(bitmap)), is_exact_(is_exact) {}
 
     /// Executes the supplier immediately and returns its bitmap, or propagates its error.
     /// The returned result does not retain the supplier or its captures.
     static Result<std::shared_ptr<BitmapGlobalIndexResult>> Create(BitmapSupplier bitmap_supplier);
+    static Result<std::shared_ptr<BitmapGlobalIndexResult>> Create(BitmapSupplier bitmap_supplier,
+                                                                   bool is_exact);
 
     class Iterator : public GlobalIndexResult::Iterator {
      public:
@@ -70,6 +75,10 @@ class PAIMON_EXPORT BitmapGlobalIndexResult : public GlobalIndexResult {
 
     Result<bool> IsEmpty() const override;
 
+    bool IsExact() const override {
+        return is_exact_;
+    }
+
     Result<std::shared_ptr<GlobalIndexResult>> AddOffset(int64_t offset) override;
 
     std::string ToString() const override;
@@ -82,8 +91,11 @@ class PAIMON_EXPORT BitmapGlobalIndexResult : public GlobalIndexResult {
     /// Creates `BitmapGlobalIndexResult` for all row ids in the given ranges.
     /// @note Overlapping or unsorted ranges are accepted.
     static std::shared_ptr<BitmapGlobalIndexResult> FromRanges(const std::vector<Range>& ranges);
+    static std::shared_ptr<BitmapGlobalIndexResult> FromRanges(const std::vector<Range>& ranges,
+                                                               bool is_exact);
 
  private:
     RoaringBitmap64 bitmap_;
+    bool is_exact_ = false;
 };
 }  // namespace paimon

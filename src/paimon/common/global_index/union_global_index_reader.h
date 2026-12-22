@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "paimon/executor.h"
@@ -84,12 +85,28 @@ class UnionGlobalIndexReader : public GlobalIndexReader {
         return "union";
     }
 
- private:
     using ReaderAction = std::function<Result<std::shared_ptr<GlobalIndexResult>>(
         const std::shared_ptr<GlobalIndexReader>&)>;
 
+    /// Evaluates `action` across all sub-readers, grouping results by exactness (at most one
+    /// exact result and one inexact result). Returns std::nullopt if any sub-reader declines
+    /// (returns nullptr).
+    Result<std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>>> EvaluateReaders(
+        ReaderAction action);
+
+    using ErrorWrapper = std::function<Status(const Status&, const Range&)>;
+    /// Attaches an error wrapper invoked when a shard reader fails during predicate evaluation.
+    void SetErrorWrapper(ErrorWrapper error_wrapper) {
+        error_wrapper_ = std::move(error_wrapper);
+    }
+
+ private:
     using ScoredReaderAction = std::function<Result<std::shared_ptr<ScoredGlobalIndexResult>>(
         const std::shared_ptr<GlobalIndexReader>&)>;
+
+    Status WrapShardError(const Status& status, size_t index) const;
+    Status CheckLazyBitmapError(const std::shared_ptr<GlobalIndexResult>& result, size_t index,
+                                bool force_check) const;
 
     /// Executes the given action on all readers and merges results with Union. Returns nullptr if
     /// any reader does not support the action.
@@ -118,6 +135,7 @@ class UnionGlobalIndexReader : public GlobalIndexReader {
     std::shared_ptr<Executor> executor_;
     std::vector<Range> row_ranges_;
     std::vector<std::optional<Range>> search_ranges_;
+    ErrorWrapper error_wrapper_;
 };
 
 }  // namespace paimon

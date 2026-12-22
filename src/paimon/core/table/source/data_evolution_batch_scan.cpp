@@ -22,12 +22,17 @@
 #include <algorithm>
 #include <limits>
 
+#include "fmt/format.h"
+#include "fmt/ranges.h"
+#include "paimon/core/global_index/global_index_evaluator_impl.h"
 #include "paimon/core/global_index/global_index_scan_impl.h"
 #include "paimon/core/global_index/indexed_split_impl.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
+#include "paimon/logging.h"
 
 namespace paimon {
 namespace {
@@ -203,7 +208,45 @@ DataEvolutionBatchScan::EvalGlobalIndex() const {
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<GlobalIndexScanImpl> index_scan,
         GlobalIndexScanImpl::Create(table_path_, table_schema_, snapshot.value(), partition_filter,
-                                    core_options_, executor_, pool_));
+                                    core_options_, executor_, pool_,
+                                    /*log_skipped_incompatible_files=*/false));
+    const auto& incompatible_scalar_ranges = index_scan->IncompatibleScalarRanges();
+    if (!incompatible_scalar_ranges.empty()) {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::set<int32_t> predicate_field_ids,
+            GlobalIndexEvaluatorImpl::CollectFieldIds(*table_schema_, predicate));
+        std::vector<std::string> affected_fields;
+        size_t skipped_predicate_files = 0;
+        for (int32_t field_id : predicate_field_ids) {
+            auto iter = incompatible_scalar_ranges.find(field_id);
+            if (iter != incompatible_scalar_ranges.end()) {
+                Result<DataField> field = table_schema_->GetField(field_id);
+                affected_fields.push_back(field.ok() ? field.value().Name()
+                                                     : fmt::format("field_id={}", field_id));
+                skipped_predicate_files += iter->second.size();
+            }
+        }
+        static auto logger = Logger::GetLogger("DataEvolutionBatchScan");
+        const std::string branch = BranchManager::NormalizeBranch(core_options_.GetBranch());
+        const auto& summary = index_scan->SkippedScalarSummary();
+        if (skipped_predicate_files > 0) {
+            PAIMON_LOG_WARN(
+                logger,
+                "Falling back to full data scan for table %s branch '%s' in snapshot %ld because "
+                "%zu schema-incompatible scalar index file(s) were skipped on predicate field(s) "
+                "[%s] (%s, target schema %ld).",
+                table_path_.c_str(), branch.c_str(), snapshot->Id(), skipped_predicate_files,
+                fmt::format("{}", fmt::join(affected_fields, ", ")).c_str(),
+                summary.FormatDetails().c_str(), table_schema_->Id());
+            return std::optional<EvaluatedGlobalIndex>();
+        }
+        PAIMON_LOG_WARN(
+            logger,
+            "Skipped %zu schema-incompatible scalar index file(s) on table %s branch '%s' in "
+            "snapshot %ld (%s, target schema %ld).",
+            summary.file_count, table_path_.c_str(), branch.c_str(), snapshot->Id(),
+            summary.FormatDetails().c_str(), table_schema_->Id());
+    }
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result, index_scan->Scan(predicate));
     return std::optional<EvaluatedGlobalIndex>(EvaluatedGlobalIndex{result, snapshot->Id()});
 }
