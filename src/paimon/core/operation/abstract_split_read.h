@@ -56,6 +56,7 @@ class DataFilePathFactory;
 class DataSplitImpl;
 class Executor;
 class FieldMappingBuilder;
+class FieldMappingReader;
 class FileStorePathFactory;
 class InternalReadContext;
 class MemoryPool;
@@ -186,7 +187,7 @@ class AbstractSplitRead : public SplitRead {
         int64_t data_file_size, std::unique_ptr<ReaderBuilder> reader_builder) const;
 
     // return nullptr if data file is skipped by index or dv
-    Result<std::unique_ptr<FileBatchReader>> CreateFieldMappingReader(
+    Result<std::unique_ptr<FieldMappingReader>> CreateFieldMappingReader(
         const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
         const BinaryRow& partition, std::unique_ptr<ReaderBuilder> reader_builder,
         const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,

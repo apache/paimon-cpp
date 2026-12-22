@@ -20,7 +20,9 @@
 
 #include <utility>
 
+#include "arrow/type.h"
 #include "gtest/gtest.h"
+#include "paimon/common/predicate/predicate_normalizer.h"
 #include "paimon/defs.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/full_text_match.h"
@@ -68,6 +70,52 @@ TEST(PredicateUtilsTest, TestFullTextMatchFieldUtilities) {
     ASSERT_TRUE(picked_text);
     ASSERT_EQ(picked_text->FieldIndex(), 4);
     ASSERT_EQ(picked_text->GetFullTextMatch(), match);
+}
+
+TEST(PredicateUtilsTest, NormalizeFlattensOnlyMatchingOperatorsAndKeepsLeaves) {
+    auto a = PredicateBuilder::Equal(0, "a", FieldType::INT, Literal(1));
+    auto b = PredicateBuilder::IsNotNull(0, "a", FieldType::INT);
+    auto c = PredicateBuilder::Equal(1, "b", FieldType::INT, Literal(2));
+    auto d = PredicateBuilder::IsNull(2, "c", FieldType::INT);
+    ASSERT_OK_AND_ASSIGN(auto inner_or, PredicateBuilder::Or({c, d}));
+    ASSERT_OK_AND_ASSIGN(auto outer_or, PredicateBuilder::Or({a, inner_or}));
+    ASSERT_OK_AND_ASSIGN(auto inner_and, PredicateBuilder::And({b, outer_or}));
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({a, inner_and}));
+
+    // SplitAnd stops at the OR boundary. Normalize also flattens the nested OR.
+    ASSERT_EQ(PredicateUtils::SplitAnd(predicate),
+              (std::vector<std::shared_ptr<Predicate>>{a, b, outer_or}));
+    std::vector<std::shared_ptr<Predicate>> disjuncts;
+    PredicateUtils::SplitCompound(Function::Type::OR, outer_or, &disjuncts);
+    ASSERT_EQ(disjuncts, (std::vector<std::shared_ptr<Predicate>>{a, c, d}));
+
+    ASSERT_OK_AND_ASSIGN(auto normalized, PredicateNormalizer::Normalize(
+                                              predicate, /*prune_redundant_is_not_null=*/false));
+    auto conjunction = std::dynamic_pointer_cast<CompoundPredicate>(normalized);
+    ASSERT_TRUE(conjunction);
+    ASSERT_EQ(conjunction->GetFunction().GetType(), Function::Type::AND);
+    ASSERT_EQ(conjunction->Children().size(), 3u);
+    ASSERT_EQ(conjunction->Children()[0], a);
+    ASSERT_EQ(conjunction->Children()[1], b);
+    auto disjunction = std::dynamic_pointer_cast<CompoundPredicate>(conjunction->Children()[2]);
+    ASSERT_TRUE(disjunction);
+    ASSERT_EQ(disjunction->GetFunction().GetType(), Function::Type::OR);
+    ASSERT_EQ(disjunction->Children(), disjuncts);
+    ASSERT_EQ(std::dynamic_pointer_cast<CompoundPredicate>(predicate)->Children().size(), 2u);
+}
+
+TEST(PredicateUtilsTest, TestGetPredicateFields) {
+    auto a = arrow::field("a", arrow::float64());
+    auto b = arrow::field("b", arrow::utf8());
+    auto schema = arrow::schema({b, arrow::field("unused", arrow::int32()), a});
+    auto range = PredicateBuilder::Between(2, "a", FieldType::DOUBLE, Literal(1.0), Literal(2.0));
+    auto is_null = PredicateBuilder::IsNull(0, "b", FieldType::STRING);
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({is_null, range}));
+
+    ASSERT_OK_AND_ASSIGN(auto fields, PredicateNormalizer::GetPredicateFields(predicate, schema));
+    ASSERT_EQ(fields, (arrow::FieldVector{a, b}));
+    ASSERT_NOK_WITH_MSG(PredicateNormalizer::GetPredicateFields(predicate, arrow::schema({b})),
+                        "Predicate field a is missing from the read schema");
 }
 
 TEST(PredicateUtilsTest, TestSplitAnd) {

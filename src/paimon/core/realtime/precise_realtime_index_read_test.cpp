@@ -191,7 +191,7 @@ class PreciseRealtimeIndexReadTest : public testing::Test {
                      const std::string& json) const {
         // Match ReadResultCollector's nullable fields after dictionary decoding.
         arrow::FieldVector fields;
-        for (const auto& field : context->GetReadSchema()->fields()) {
+        for (const auto& field : context->GetReadSchemaPlan()->GetOutputSchema()->fields()) {
             fields.push_back(arrow::field(field->name(), field->type()));
         }
         auto data_result = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields), json);
@@ -372,6 +372,38 @@ TEST_F(PreciseRealtimeIndexReadTest, OrBranchesSeeTheSameCandidatesAndMissingInd
     ASSERT_OK_AND_ASSIGN(auto result,
                          Read(context, view, OffsetRange(0, 31), RealtimeStoreMode::APPEND_ONLY));
     CheckResult(context, result, R"([[2,"b"],[3,"c"]])");
+}
+
+TEST_F(PreciseRealtimeIndexReadTest, RechecksMultipleFieldsBeforeTopK) {
+    ASSERT_OK(Write(R"([[10,1,0,"a",[1]],[20,2,1,"b",[2]],
+                       [30,3,0,"c",[3]],[40,4,1,"d",[4]]])",
+                    OffsetRange(10, 41)));
+    auto id = PredicateBuilder::GreaterThan(0, "id", FieldType::BIGINT, Literal(int64_t{2}));
+    auto category = PredicateBuilder::GreaterThan(1, "category", FieldType::INT, Literal(0));
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({id, category}));
+    ASSERT_OK_AND_ASSIGN(auto context, Context({"text"}, predicate, Vector(1), nullptr,
+                                               RealtimeStoreMode::APPEND_ONLY));
+    ASSERT_OK_AND_ASSIGN(auto view, store_->AcquireReadView());
+    ASSERT_OK_AND_ASSIGN(auto result,
+                         Read(context, view, OffsetRange(0, 41), RealtimeStoreMode::APPEND_ONLY));
+    CheckResult(context, result, R"([["d"]])");
+}
+
+TEST_F(PreciseRealtimeIndexReadTest, NestedOrUnionsScalarAndIndexedOffsets) {
+    ASSERT_OK(Write(R"([[10,1,0,"a",[1]],[20,2,1,"b",[2]],
+                       [30,3,0,"c",[3]],[40,4,0,"d",[4]]])",
+                    OffsetRange(10, 41)));
+    auto id = PredicateBuilder::Equal(0, "id", FieldType::BIGINT, Literal(int64_t{1}));
+    auto text =
+        PredicateBuilder::Equal(2, "text", FieldType::STRING, Literal(FieldType::STRING, "c", 1));
+    ASSERT_OK_AND_ASSIGN(auto inner, PredicateBuilder::Or({Category(1), text}));
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({id, inner}));
+    ASSERT_OK_AND_ASSIGN(auto context, Context({"text"}, predicate, nullptr, nullptr,
+                                               RealtimeStoreMode::APPEND_ONLY));
+    ASSERT_OK_AND_ASSIGN(auto view, store_->AcquireReadView());
+    ASSERT_OK_AND_ASSIGN(auto result,
+                         Read(context, view, OffsetRange(0, 41), RealtimeStoreMode::APPEND_ONLY));
+    CheckResult(context, result, R"([["a"],["b"],["c"]])");
 }
 
 TEST_F(PreciseRealtimeIndexReadTest, FullTextTopKRespectsScalarAndIncludeOffsets) {
