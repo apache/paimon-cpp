@@ -62,7 +62,7 @@ Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexResult::And(
         bitmap1 &= bitmap2;
         return bitmap1;
     };
-    return BitmapGlobalIndexResult::Create(std::move(supplier));
+    return BitmapGlobalIndexResult::Create(std::move(supplier), IsExact() && other->IsExact());
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexResult::Or(
@@ -81,7 +81,7 @@ Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexResult::Or(
         }
         return bitmap;
     };
-    return BitmapGlobalIndexResult::Create(std::move(supplier));
+    return BitmapGlobalIndexResult::Create(std::move(supplier), IsExact() && other->IsExact());
 }
 
 Result<PAIMON_UNIQUE_PTR<Bytes>> GlobalIndexResult::Serialize(

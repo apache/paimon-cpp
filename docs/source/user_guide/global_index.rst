@@ -440,8 +440,9 @@ implies: ``(p = 1 AND a > 0) OR (p = 2 AND a > 0)`` searches only partitions ``p
                                                  paimon::FieldType::INT, paimon::Literal(7));
    search_builder.WithFilter(filter);
 
-On a full-text index shard, ``scalar-index.search-mode`` controls how the reader finds rows that
-satisfy the filter before ranking. It falls back to ``global-index.search-mode``, then to ``fast``.
+On a full-text index shard, ``scalar-index.prefilter.search-mode`` controls how the reader finds
+rows that satisfy the filter before ranking. It falls back to an explicit
+``scalar-index.search-mode``, then an explicit ``global-index.search-mode``, then ``fast``.
 
 - In ``fast`` mode, only rows identified by a scalar index can qualify. If no index can evaluate
   the filter, the reader skips the shard's rows and logs a warning.
@@ -449,14 +450,14 @@ satisfy the filter before ranking. It falls back to ``global-index.search-mode``
   filter column lacks index coverage. If no index can evaluate the filter, the reader checks the
   covered rows against the data as well. See `Search Modes`_ for how each mode finds gaps.
 - In any mode, an index may return candidates that still need verification, for example for a
-  ``Contains``, ``EndsWith`` or ``Like`` predicate. By default the reader excludes those candidates
-  and logs a warning. Set ``global-index.filter.refine-from-data=true`` to check them against the
-  planned snapshot. This option does not affect rows read directly to fill gaps.
+  ``Contains``, ``EndsWith`` or ``Like`` predicate on a BTree index. By default the reader excludes
+  those candidates and logs a warning. Set ``global-index.filter.refine-from-data=true`` to check
+  them against the planned snapshot. This option does not affect rows read directly to fill gaps.
 
 A raw split always evaluates the filter on its data. All its live, non-null text contributes to
 the temporary index's scores, even when the filter excludes a row from the results.
 
-Only single-field indexes that do not support full-text search evaluate a filter. A filter with a
+Only single-field scalar indexes evaluate a filter. A filter with a
 ``PredicateBuilder::FullTextMatch`` predicate fails with ``NotImplemented``.
 
 Pinning the Data Read
@@ -543,5 +544,201 @@ combined with the ``pre_filter`` of the ``VectorSearch``. In Data Evolution tabl
 deletion vectors of the data files the index covers are read. As for full-text search, pass one
 snapshot id to both the index scan and the data scan.
 
-A search across multiple index shards returns up to ``limit`` rows from each shard, and the merged
-result is not truncated to ``limit``.
+A low-level ``GlobalIndexReader`` returns up to ``limit`` rows from each shard. Its merged
+result can therefore contain more than ``limit`` rows.
+
+For table-level top-k on a Data Evolution table, use ``VectorSearchBuilder`` from
+``paimon/table/source/vector_search_builder.h``. Set the column, query vector and distance metric
+with ``SetQuery("embedding", vector, paimon::VectorSearch::DistanceType::EUCLIDEAN)``, then call
+``SetLimit(k)`` and ``ExecuteLocal()``. The distance metric must be ``EUCLIDEAN``,
+``INNER_PRODUCT`` or ``COSINE`` and match the underlying index metric.
+``VectorSearchBuilder`` and the Lumina backend accept ``list<float>`` and
+``fixed_size_list<float>`` columns, and validate the query and index dimension against
+``fixed_size_list<float>``. Tables with
+``query-auth.enabled=true`` are rejected with ``NotImplemented`` because table search does not apply
+catalog row filters or column masks. Higher scores indicate more similar vectors. For Lumina, the
+table-level score is ``1 / (1 + squared_distance)`` for L2, cosine similarity for cosine, and the dot
+product for inner product. Pass the returned row ids and scores to
+``ScanContextBuilder::SetGlobalIndexResult()`` to read the matching rows.
+To reuse a snapshot and its filters, create a plan with ``VectorScan::CreatePlan()``
+and pass it to ``VectorRead::Read()`` in the same process. Each read can use a different
+query vector, limit, candidate multiplier and builder-level ``global-index.filter.refine-from-data``
+setting.
+Creating another plan resolves the snapshot selector again. An existing plan retains the
+snapshot metadata and can still be read after the snapshot file expires, provided its index
+and data files remain available.
+Vector queries across multiple shards use the executor supplied by ``WithExecutor()`` or an
+executor sized by ``global-index.thread-num``. A reused plan keeps the executor it was created
+with. When the search must verify candidates against table data, it does so after each group of
+shard queries completes.
+Scalar prefilters consider only live rows in the searched ranges. A scalar index file covering
+no such rows cannot decide a filter or force a fallback. Vector search skips shards that cannot
+contain matching live rows and avoids reading deletion vectors for unrelated data files.
+If a searched shard declines the query, the other shards can still contribute hits.
+An error while opening or querying a searched shard fails the search.
+
+Hybrid Search
+-------------
+
+``HybridSearchBuilder`` combines vector and full-text routes on a Data Evolution table.
+Each route runs against the same snapshot, applies the partition and row filters, and contributes
+up to its own limit of candidates. For current (non-time-travel) searches, column names resolve
+against the builder's planning schema (the branch's latest schema for path-based builders, or the
+loaded ``Table``'s schema advancing when the selected snapshot has a newer schema ID) while
+live-row filtering follows the selected snapshot schema's ``deletion-vectors.enabled`` setting
+unless explicitly overridden in ``SetOptions()``; overriding
+``deletion-vectors.enabled=false`` skips deletion vectors and can rank deleted rows. Stored
+``IndexFullTextSearchSplit`` version 4 records both the planning schema ID and the snapshot schema
+ID so workers retain the selected snapshot's deletion-vector configuration even after snapshot
+expiry. Workers must be upgraded to a version that reads split version 4 before planners emit v4
+splits; if a deletion-vector-enabled snapshot expires without a retaining tag (or a legacy v1-v3
+split on an evolved table cannot verify snapshot deletion-vector settings), reading fails with
+``NotExist`` rather than returning deleted rows unless ``deletion-vectors.enabled=false`` is
+explicitly overridden. A route's weight defaults to 1 and must be finite and positive. An empty
+route contributes no scores. The final limit controls how many distinct rows survive fusion. Tables
+with ``query-auth.enabled=true`` are rejected with ``NotImplemented``. Vector routes accept
+``list<float>`` and ``fixed_size_list<float>`` columns, reject centroid-routed vector indexes with
+``NotImplemented``, and support only the ``fast`` vector index search mode.
+When a row filter is set, a vector route's effective scalar prefilter mode
+(``scalar-index.prefilter.search-mode`` -> ``scalar-index.search-mode`` ->
+``global-index.search-mode`` -> ``fast``) must also resolve to ``fast``. To run full-text routes
+in ``full`` scalar prefilter mode alongside filtered vector routes, set
+``scalar-index.prefilter.search-mode=full`` (or ``scalar-index.search-mode=full``) on the builder
+and override ``scalar-index.prefilter.search-mode=fast`` in ``AddVectorRoute()``'s options.
+Full-text routes use the builder's full-text and scalar prefilter options as described in
+`Search Modes`_ and `Row Filters`_.
+Set ``PAIMON_ENABLE_LUMINA=ON`` when building with Lumina. Enable the backend that matches
+the table's full-text indexes with ``PAIMON_ENABLE_FULL_TEXT=ON`` for ``full-text`` or
+``PAIMON_ENABLE_LUCENE=ON`` for ``lucene-fts``.
+
+Each call to ``WithPartitionFilter()`` on a vector or hybrid builder intersects the current
+partition selection with the union of the supplied specs. An empty list adds no restriction.
+Each call to ``WithFilter()`` adds a conjunct to the search filter. If a conjunct uses
+only partition keys, the search intersects it with the selection from ``WithPartitionFilter()``.
+
+Builders created by a ``Table`` inherit its branch and start from that ``Table`` instance's loaded
+schema (advancing only if the selected snapshot has a newer schema ID), whereas a path-based
+builder loads the branch's latest schema. To search a different branch or pick up schema changes
+without a newer snapshot, reload the table or construct the builder from its path and set the
+``branch`` option.
+Use ``SetOptions()`` to select a snapshot, tag or timestamp, or to set table-wide search options
+such as ``global-index.filter.refine-from-data``. The options passed to ``AddVectorRoute()`` or
+``VectorSearchBuilder::SetQuery()`` tune the backend and can override the vector and scalar
+prefilter search modes and the candidate multiplier for that query.
+
+In ``fast`` mode, if scalar indexes can evaluate a vector route's filter, only rows
+identified by those indexes are eligible. Filter exactness is evaluated only over rows eligible
+for ranking in the current route (live rows within the route's searched ranges and surviving
+``AND`` intersections), so bitmap ``Contains``/``EndsWith``/``Like`` matches remain exact even
+when BTree shards only produce deleted, out-of-range, or intersected-out candidates, and rows
+proved by a fully evaluated ``OR`` branch remain exact once enclosing ``AND`` predicates eliminate
+rows from partially evaluated sibling branches. Mixed live bitmap and BTree candidates (or
+surviving rows from an unevaluated conjunct) still require verification. By default, the search
+logs
+a warning and excludes scalar index candidates that require verification. An excluded row receives
+no contribution from that route. Its fused score may decrease, or the row may disappear from the
+result if no other route returns it. Set ``global-index.filter.refine-from-data=true`` to check
+them against table data.
+When no scalar index can evaluate the filter, a vector route fetches up to
+``limit × vector-index.post-filter.candidates-factor`` candidates from each shard and
+checks them against the pinned data. The factor defaults to 10 and can be set per vector
+route. A selective predicate may leave fewer than ``limit`` matches. Full-text routes
+apply the rules in `Row Filters`_.
+
+To read the matching rows while the table is changing, choose a snapshot before searching.
+Set ``scan.mode=from-snapshot`` and the same ``scan.snapshot-id`` on both the search and
+the data scan. A ``scan.tag-name`` also works if the tag points to the same snapshot for
+both operations. The search resolves columns using the selected snapshot's field IDs.
+Pass the fused result to ``ScanContextBuilder::SetGlobalIndexResult()`` to read those rows
+and their ``_INDEX_SCORE``.
+
+Time-travel selector support differs by API:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 44 14 14 14 14
+
+   * - API
+     - Latest
+     - Snapshot ID
+     - Tag
+     - Timestamp
+   * - ``VectorSearchBuilder`` / ``HybridSearchBuilder`` / ``FullTextSearchBuilder``
+     - Supported
+     - Supported
+     - Supported
+     - Supported
+   * - ``GlobalIndexScan::Create()``
+     - Supported
+     - Supported
+     - N/A
+     - N/A
+   * - ``DataEvolutionBatchScan`` automatic global index evaluation
+     - Supported
+     - Supported
+     - Unsupported
+     - Unsupported
+
+Java time-travel selectors ``scan.version`` and ``scan.watermark`` are not supported for search
+and return ``NotImplemented`` rather than silently reading the latest snapshot.
+
+Scalar global indexes written on Data Evolution tables record their source schema ID so searches
+automatically skip scalar index files whose indexed column type has evolved (for example,
+widening ``INT`` to ``BIGINT``) or whose historical schema is no longer available. When automatic
+global index evaluation in ``DataEvolutionBatchScan`` skips a schema-incompatible scalar index on a
+predicate field, it conservatively falls back to an ordinary data scan so rows in partially
+incompatible ranges are not missed. Legacy scalar index files created without source schema
+metadata cannot detect column type widening and should be rebuilt after widening an indexed column.
+Primary vector and full-text index files are not filtered by scalar source-schema checks.
+
+.. code-block:: cpp
+
+   #include "paimon/catalog/table.h"
+   #include "paimon/defs.h"
+   #include "paimon/read_context.h"
+   #include "paimon/reader/batch_reader.h"
+   #include "paimon/scan_context.h"
+   #include "paimon/table/source/hybrid_search_builder.h"
+   #include "paimon/table/source/table_read.h"
+   #include "paimon/table/source/table_scan.h"
+
+   const std::map<std::string, std::string> options = {
+       {paimon::Options::SCAN_MODE, "from-snapshot"},
+       {paimon::Options::SCAN_SNAPSHOT_ID, std::to_string(snapshot_id)},
+   };
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::HybridSearchBuilder> search,
+                          table->NewHybridSearchBuilder());
+   search->SetOptions(options)
+       .AddVectorRoute("embedding", {0.1f, 0.9f}, paimon::VectorSearch::DistanceType::EUCLIDEAN, 20)
+       .AddFullTextRoute("content", R"({"match":{"query":"paimon lake"}})", 30, 2.0f)
+       .WithRanker(paimon::HybridSearchRanker::Type::WEIGHTED_SCORE)
+       .SetLimit(10);
+   PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<paimon::ScoredGlobalIndexResult> hits,
+                          search->ExecuteLocal());
+   paimon::ScanContextBuilder scan_builder(table->GetRootPath());
+   scan_builder.SetOptions(options).SetGlobalIndexResult(hits);
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::ScanContext> context, scan_builder.Finish());
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::TableScan> scan,
+                          table->NewScan(std::move(context)));
+   PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<paimon::Plan> plan, scan->CreatePlan());
+
+   paimon::ReadContextBuilder read_builder(table->GetRootPath());
+   read_builder.SetReadFieldNames({"content", "_INDEX_SCORE"});
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::ReadContext> read_context, read_builder.Finish());
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::TableRead> read,
+                          table->NewRead(std::move(read_context)));
+   PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::BatchReader> reader,
+                          read->CreateReader(plan->Splits()));
+
+Select the fusion strategy with ``WithRanker()`` using ``HybridSearchRanker::Type`` (or parse a
+ranker name with ``HybridSearchRanker::Parse()``). The default ranker, ``RRF`` (``"rrf"``), sums
+``weight / (60 + rank)``. ``MRR`` (``"mrr"``) sums ``weight / rank``. Both count ranks from one
+and order tied route scores by ascending row id. For a route with finite scores,
+``WEIGHTED_SCORE`` (``"weighted_score"``) rescales them to [0, 1] and multiplies them by the route
+weight. If all scores are equal or any score is NaN, every hit receives the route weight. The
+ranker sums these contributions by row id. Final ties favor the smaller row id. The result iterates
+in ascending row-id order.
+
+Source-backed primary-key indexes use file-local physical positions and currently return
+``NotImplemented`` for table-level hybrid search. Format tables also return ``NotImplemented``
+when accessed through the catalog or a path containing their schema.

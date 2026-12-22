@@ -196,9 +196,15 @@ class ConfigParser {
     }
 
     // Parse GlobalIndexSearchMode of an index family, as Java `CoreOptions#indexSearchMode` does
-    Status ParseIndexSearchMode(const char* family_key, GlobalIndexSearchMode* search_mode) const {
-        const char* key =
-            config_map_.count(family_key) > 0 ? family_key : Options::GLOBAL_INDEX_SEARCH_MODE;
+    Status ParseIndexSearchMode(std::initializer_list<const char*> family_keys,
+                                GlobalIndexSearchMode* search_mode) const {
+        const char* key = Options::GLOBAL_INDEX_SEARCH_MODE;
+        for (const char* candidate : family_keys) {
+            if (config_map_.count(candidate) > 0) {
+                key = candidate;
+                break;
+            }
+        }
         return ParseEnum(key,
                          {{"fast", GlobalIndexSearchMode::FAST},
                           {"full", GlobalIndexSearchMode::FULL},
@@ -476,6 +482,7 @@ struct CoreOptions::Impl {
     std::optional<int32_t> global_index_thread_num;
     GlobalIndexSearchMode full_text_index_search_mode = GlobalIndexSearchMode::FAST;
     GlobalIndexSearchMode scalar_index_search_mode = GlobalIndexSearchMode::FAST;
+    GlobalIndexSearchMode scalar_index_prefilter_search_mode = GlobalIndexSearchMode::FAST;
     GlobalIndexSearchMode vector_index_search_mode = GlobalIndexSearchMode::FAST;
     bool global_index_filter_refine_from_data = false;
 
@@ -985,11 +992,14 @@ struct CoreOptions::Impl {
         // index, no default value
         PAIMON_RETURN_NOT_OK(
             parser.Parse<int32_t>(Options::GLOBAL_INDEX_THREAD_NUM, &global_index_thread_num));
-        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode(Options::FULL_TEXT_INDEX_SEARCH_MODE,
+        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode({Options::FULL_TEXT_INDEX_SEARCH_MODE},
                                                          &full_text_index_search_mode));
-        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode(Options::SCALAR_INDEX_SEARCH_MODE,
+        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode({Options::SCALAR_INDEX_SEARCH_MODE},
                                                          &scalar_index_search_mode));
-        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode(Options::VECTOR_INDEX_SEARCH_MODE,
+        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode(
+            {Options::SCALAR_INDEX_PREFILTER_SEARCH_MODE, Options::SCALAR_INDEX_SEARCH_MODE},
+            &scalar_index_prefilter_search_mode));
+        PAIMON_RETURN_NOT_OK(parser.ParseIndexSearchMode({Options::VECTOR_INDEX_SEARCH_MODE},
                                                          &vector_index_search_mode));
         // Parse global-index.filter.refine-from-data, default false
         PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA,
@@ -2092,6 +2102,10 @@ GlobalIndexSearchMode CoreOptions::GetFullTextIndexSearchMode() const {
 
 GlobalIndexSearchMode CoreOptions::GetScalarIndexSearchMode() const {
     return impl_->scalar_index_search_mode;
+}
+
+GlobalIndexSearchMode CoreOptions::GetScalarIndexPrefilterSearchMode() const {
+    return impl_->scalar_index_prefilter_search_mode;
 }
 
 GlobalIndexSearchMode CoreOptions::GetVectorIndexSearchMode() const {

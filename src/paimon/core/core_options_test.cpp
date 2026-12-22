@@ -1333,6 +1333,8 @@ TEST(CoreOptionsTest, TestParseIndexSearchMode) {
     const std::vector<IndexFamily> families = {
         {Options::FULL_TEXT_INDEX_SEARCH_MODE, &CoreOptions::GetFullTextIndexSearchMode},
         {Options::SCALAR_INDEX_SEARCH_MODE, &CoreOptions::GetScalarIndexSearchMode},
+        {Options::SCALAR_INDEX_PREFILTER_SEARCH_MODE,
+         &CoreOptions::GetScalarIndexPrefilterSearchMode},
         {Options::VECTOR_INDEX_SEARCH_MODE, &CoreOptions::GetVectorIndexSearchMode}};
     for (const IndexFamily& family : families) {
         SCOPED_TRACE(family.key);
@@ -1355,6 +1357,27 @@ TEST(CoreOptionsTest, TestParseIndexSearchMode) {
             "invalid " + family.key + ": invalid");
         ASSERT_NOK_WITH_MSG(search_mode({{Options::GLOBAL_INDEX_SEARCH_MODE, "invalid"}}),
                             "invalid global-index.search-mode: invalid");
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(CoreOptions options,
+                             CoreOptions::FromMap({{Options::SCALAR_INDEX_SEARCH_MODE, "full"}}));
+        ASSERT_EQ(options.GetScalarIndexPrefilterSearchMode(), GlobalIndexSearchMode::FULL);
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(
+            CoreOptions options,
+            CoreOptions::FromMap({{Options::GLOBAL_INDEX_SEARCH_MODE, "detail"},
+                                  {Options::SCALAR_INDEX_SEARCH_MODE, "full"},
+                                  {Options::SCALAR_INDEX_PREFILTER_SEARCH_MODE, "fast"}}));
+        ASSERT_EQ(options.GetScalarIndexSearchMode(), GlobalIndexSearchMode::FULL);
+        ASSERT_EQ(options.GetScalarIndexPrefilterSearchMode(), GlobalIndexSearchMode::FAST);
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(
+            CoreOptions options,
+            CoreOptions::FromMap({{Options::SCALAR_INDEX_PREFILTER_SEARCH_MODE, "full"}}));
+        ASSERT_EQ(options.GetScalarIndexSearchMode(), GlobalIndexSearchMode::FAST);
+        ASSERT_EQ(options.GetScalarIndexPrefilterSearchMode(), GlobalIndexSearchMode::FULL);
     }
 }
 

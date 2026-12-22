@@ -34,6 +34,7 @@
 #include "paimon/common/predicate/less_or_equal.h"
 #include "paimon/common/predicate/less_than.h"
 #include "paimon/common/predicate/like.h"
+#include "paimon/common/predicate/like_optimization.h"
 #include "paimon/common/predicate/not_equal.h"
 #include "paimon/common/predicate/not_in.h"
 #include "paimon/common/predicate/or.h"
@@ -230,6 +231,21 @@ Result<std::shared_ptr<Predicate>> PredicateBuilder::Like(int32_t field_index,
     if (field_type != FieldType::STRING || literal.GetType() != FieldType::STRING) {
         return Status::Invalid(
             "There must be STRING type field and literal to construct a Like predicate");
+    }
+    if (std::optional<OptimizedLike> optimized = LikeOptimization::TryOptimize(literal);
+        optimized.has_value()) {
+        switch (optimized->function->GetType()) {
+            case Function::Type::EQUAL:
+                return Equal(field_index, field_name, field_type, optimized->literal);
+            case Function::Type::STARTS_WITH:
+                return StartsWith(field_index, field_name, field_type, optimized->literal);
+            case Function::Type::ENDS_WITH:
+                return EndsWith(field_index, field_name, field_type, optimized->literal);
+            case Function::Type::CONTAINS:
+                return Contains(field_index, field_name, field_type, optimized->literal);
+            default:
+                break;
+        }
     }
     return std::make_shared<LeafPredicateImpl>(Like::Instance(), field_index, field_name,
                                                field_type, std::vector<Literal>({literal}));
