@@ -56,6 +56,7 @@
 #include "orc/MemoryPool.hh"
 #include "orc/Type.hh"
 #include "orc/Vector.hh"
+#include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
@@ -960,19 +961,36 @@ arrow::Status WriteBatch(const arrow::Array& array, ::orc::ColumnVectorBatch* co
 
 // Arrow allows null lists and maps to span child values, while the ORC C++ writer
 // assumes that child values are packed together without gaps for null rows.
-arrow::Result<std::shared_ptr<arrow::ListArray>> CompactNullRanges(
+bool HasHiddenValues(const arrow::ListArray& list) {
+    if (list.null_count() != 0) {
+        for (int64_t i = 0; i < list.length(); ++i) {
+            if (list.IsNull(i) && list.value_offset(i) != list.value_offset(i + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+arrow::Result<std::shared_ptr<arrow::ListArray>> NormalizeListRange(
     const std::shared_ptr<arrow::Array>& array, arrow::MemoryPool* pool) {
     auto list = checked_pointer_cast<arrow::ListArray>(array);
-    if (list->null_count() == 0) {
-        return list;
-    }
-    int64_t i = 0;
-    while (i < list->length() &&
-           (list->IsValid(i) || list->value_offset(i) == list->value_offset(i + 1))) {
-        ++i;
-    }
-    if (i == list->length()) {
-        return list;
+    if (!HasHiddenValues(*list)) {
+        // Limit recursion to visible children. WriteListChild slices primitive values directly.
+        const auto& values = list->values();
+        if (!arrow::is_nested(*values->type())) {
+            return list;
+        }
+        if (list->value_offset(0) == 0) {
+            const int64_t end = list->value_offset(list->length());
+            if (end == values->length()) {
+                return list;
+            }
+            // A prefix can keep the original offsets and validity bitmap.
+            auto data = list->data()->Copy();
+            data->child_data[0] = values->data()->Slice(0, end);
+            return checked_pointer_cast<arrow::ListArray>(arrow::MakeArray(data));
+        }
     }
 
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> values, list->Flatten(pool));
@@ -984,69 +1002,49 @@ arrow::Result<std::shared_ptr<arrow::ListArray>> CompactNullRanges(
         out[row + 1] = out[row] + (list->IsValid(row) ? list->value_length(row) : 0);
     }
     auto data = list->data()->Copy();
-    if (list->offset() != 0) {
+    if (list->null_count() == 0) {
+        data->buffers[0].reset();
+    } else if (list->offset() != 0) {
         ARROW_ASSIGN_OR_RAISE(data->buffers[0],
                               arrow::internal::CopyBitmap(pool, list->null_bitmap_data(),
                                                           list->offset(), list->length()));
-        data->offset = 0;
     }
+    data->offset = 0;
     data->buffers[1] = std::move(offsets);
     data->child_data[0] = values->data();
     return checked_pointer_cast<arrow::ListArray>(arrow::MakeArray(data));
 }
 }  // namespace
 
-// Make sure children of StructArray have appropriate null.
 Result<std::shared_ptr<arrow::Array>> OrcAdapter::NormalizeArray(
     const std::shared_ptr<arrow::Array>& array, arrow::MemoryPool* pool) {
-    arrow::Type::type kind = array->type_id();
-    switch (kind) {
+    if (array->length() == 0) {
+        return array;
+    }
+    switch (array->type_id()) {
         case arrow::Type::type::STRUCT: {
-            auto struct_array = checked_cast<arrow::StructArray*>(array.get());
-            const std::shared_ptr<arrow::Buffer> bitmap = struct_array->null_bitmap();
-            std::shared_ptr<arrow::DataType> struct_type = struct_array->type();
-            std::size_t size = struct_type->fields().size();
-            arrow::ArrayVector new_children(size, nullptr);
-            for (std::size_t i = 0; i < size; i++) {
-                auto child_length = struct_array->data()->child_data[i]->length;
-                auto child_offset = struct_array->data()->child_data[i]->offset;
-                // field function will change length & offset in child data
-                std::shared_ptr<arrow::Array> child = struct_array->field(static_cast<int32_t>(i));
-                const std::shared_ptr<arrow::Buffer> child_bitmap = child->null_bitmap();
-                std::shared_ptr<arrow::Buffer> final_child_bitmap;
-                if (child_bitmap == nullptr && bitmap == nullptr) {
-                    final_child_bitmap = nullptr;
-                } else if (child_bitmap == nullptr) {
-                    final_child_bitmap = bitmap;
-                } else if (bitmap == nullptr) {
-                    final_child_bitmap = child_bitmap;
-                } else {
-                    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-                        final_child_bitmap,
-                        arrow::internal::BitmapAnd(pool, bitmap->data(), 0, child_bitmap->data(), 0,
-                                                   struct_array->length(), 0));
-                }
-                std::shared_ptr<arrow::ArrayData> child_array_data = child->data();
-                std::vector<std::shared_ptr<arrow::Buffer>> child_buffers =
-                    child_array_data->buffers;
-                child_buffers[0] = final_child_bitmap;
-                // When slicing, we do not know the null count of the sliced range without
-                // doing some computation. To avoid doing this eagerly, we set the null count
-                // to -1.
-                std::shared_ptr<arrow::ArrayData> new_child_array_data = arrow::ArrayData::Make(
-                    child->type(), child_length, child_buffers, child_array_data->child_data,
-                    child_array_data->dictionary,
-                    /*null_count=*/arrow::kUnknownNullCount, child_offset);
-                PAIMON_ASSIGN_OR_RAISE(
-                    new_children[i], NormalizeArray(arrow::MakeArray(new_child_array_data), pool));
+            arrow::ArrayVector fields;
+            std::shared_ptr<arrow::Buffer> bitmap;
+            if (array->null_count() != 0) {
+                // List flattening can return a slice. Align the parent and field bitmaps
+                // before propagating struct nulls to the visible fields.
+                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> rows,
+                                       ArrowUtils::NormalizeArrayOffsets(array, pool));
+                bitmap = rows->null_bitmap();
+                PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+                    fields, checked_cast<const arrow::StructArray&>(*rows).Flatten(pool));
+            } else {
+                fields = checked_cast<const arrow::StructArray&>(*array).fields();
             }
-            return std::make_shared<arrow::StructArray>(
-                struct_type, struct_array->length(), new_children, bitmap,
-                struct_array->null_count(), struct_array->offset());
+            for (auto& field : fields) {
+                PAIMON_ASSIGN_OR_RAISE(field, NormalizeArray(field, pool));
+            }
+            return std::make_shared<arrow::StructArray>(array->type(), array->length(), fields,
+                                                        bitmap, array->null_count());
         }
         case arrow::Type::type::LIST: {
             PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::ListArray> list_array,
-                                              CompactNullRanges(array, pool));
+                                              NormalizeListRange(array, pool));
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> value_array,
                                    NormalizeArray(list_array->values(), pool));
             if (value_array == list_array->values()) {
@@ -1058,7 +1056,7 @@ Result<std::shared_ptr<arrow::Array>> OrcAdapter::NormalizeArray(
         }
         case arrow::Type::type::MAP: {
             PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::ListArray> map_array,
-                                              CompactNullRanges(array, pool));
+                                              NormalizeListRange(array, pool));
             // field() applies the entries struct's own offset before the map offsets.
             const auto& entries = checked_cast<const arrow::StructArray&>(*map_array->values());
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> key_array,

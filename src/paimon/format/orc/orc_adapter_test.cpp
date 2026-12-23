@@ -358,6 +358,33 @@ TEST_F(OrcAdapterTest, TestNormalizeSlicedList) {
     ASSERT_EQ(pool.bytes_allocated(), 0);
 }
 
+TEST_F(OrcAdapterTest, TestNormalizeNestedListSlice) {
+    constexpr int64_t kLargeSize = 64 * 1024;
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append("first").ok());
+    ASSERT_TRUE(builder.Append("small").ok());
+    ASSERT_TRUE(builder.Append("hidden").ok());
+    ASSERT_TRUE(builder.Append(std::string(kLargeSize, 'x')).ok());
+    auto values = builder.Finish().ValueOrDie();
+    auto inner = std::make_shared<arrow::ListArray>(
+        arrow::list(arrow::binary()), 4, arrow::Buffer::FromVector<int32_t>({0, 1, 2, 3, 4}),
+        values, arrow::Buffer::FromVector<uint8_t>({0b1011}), 1);
+    auto offsets = arrow::Buffer::FromVector<int32_t>({0, 1, 2, 4});
+    arrow::ListArray outer(arrow::list(inner->type()), 3, offsets, inner);
+    auto keys = arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[0,1,2,3]").ValueOrDie();
+    arrow::MapArray map(arrow::map(arrow::int32(), inner->type()), 3, offsets, keys, inner);
+    // Only the last row contains the null with hidden data and the large binary.
+    for (const auto& slice :
+         {outer.Slice(0, 1), outer.Slice(1, 1), map.Slice(0, 1), map.Slice(1, 1)}) {
+        ASSERT_TRUE(slice->ValidateFull().ok());
+        arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+        ASSERT_OK_AND_ASSIGN(auto normalized, OrcAdapter::NormalizeArray(slice, &pool));
+        ASSERT_TRUE(normalized->ValidateFull().ok());
+        ASSERT_TRUE(normalized->Equals(slice));
+        ASSERT_LT(pool.total_bytes_allocated(), kLargeSize);
+    }
+}
+
 TEST_F(OrcAdapterTest, TestUnImplementedBatch) {
     int32_t length = 10;
     auto union_type = arrow::sparse_union(

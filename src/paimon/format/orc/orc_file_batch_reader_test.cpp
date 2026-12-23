@@ -307,6 +307,43 @@ TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
     ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
 }
 
+TEST_F(OrcFileBatchReaderTest, TestRoundTripStructAfterNullCollection) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto row = arrow::struct_({arrow::field("x", arrow::int32())});
+    auto list_type = arrow::list(row);
+    auto map_type = arrow::map(arrow::int32(), row);
+    auto schema = arrow::schema({arrow::field("rows", list_type), arrow::field("items", map_type)});
+    // Skipping eight hidden rows moves the struct slice into the second bitmap byte.
+    auto values =
+        ArrayFromJSON(row, "[[0],[1],[2],[3],[4],[5],[6],[7],null,[null],[42]]").ValueOrDie();
+    auto keys = ArrayFromJSON(arrow::int32(), "[0,1,2,3,4,5,6,7,8,9,10]").ValueOrDie();
+    auto offsets = arrow::Buffer::FromVector<int32_t>({0, 8, 11});
+    auto validity = arrow::Buffer::FromVector<uint8_t>({0b10});
+    auto list = std::make_shared<arrow::ListArray>(list_type, 2, offsets, values, validity, 1);
+    auto map = std::make_shared<arrow::MapArray>(map_type, 2, offsets, keys, values, validity, 1);
+    auto input = arrow::StructArray::Make({list, map}, schema->fields()).ValueOrDie();
+    ASSERT_TRUE(input->ValidateFull().ok());
+    ASSERT_OK_AND_ASSIGN(auto normalized,
+                         OrcAdapter::NormalizeArray(input, arrow::default_memory_pool()));
+    auto status = normalized->ValidateFull();
+    ASSERT_TRUE(status.ok()) << status.ToString();
+
+    auto dir = paimon::test::UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto path = dir->Str() + "/nested.orc";
+    ASSERT_NO_FATAL_FAILURE(WriteArray(dir->GetFileSystem(), path, input, schema, /*options=*/{}));
+    auto reader =
+        PrepareOrcFileBatchReader(path, schema.get(), batch_size_, DEFAULT_NATURAL_READ_SIZE);
+    ASSERT_OK_AND_ASSIGN(auto result,
+                         paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
+    auto expected = ArrayFromJSON(arrow::struct_(schema->fields()), R"([
+        [null, null],
+        [[null, [null], [42]], [[8, null], [9, [null]], [10, [42]]]]
+    ])")
+                        .ValueOrDie();
+    ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
+}
+
 TEST_F(OrcFileBatchReaderTest, TestSetReadSchema) {
     std::string file_name = paimon::test::GetDataDir() +
                             "/orc/append_09.db/append_09/f1=10/bucket-1/"
