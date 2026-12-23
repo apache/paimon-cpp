@@ -76,8 +76,13 @@ class VortexReaderBuilder : public ReaderBuilder {
         PAIMON_ASSIGN_OR_RAISE(uint32_t worker_threads,
                                OptionsUtils::GetValueFromMap<uint32_t>(
                                    options_, kVortexWorkerThreads, kDefaultVortexWorkerThreads));
+        PAIMON_ASSIGN_OR_RAISE(
+            bool auto_split_batch,
+            OptionsUtils::GetValueFromMap<bool>(options_, kVortexReadAutoSplitBatchEnabled,
+                                                kDefaultVortexReadAutoSplitBatchEnabled));
         return VortexFileBatchReader::Create(input, batch_size_, predicate_options,
-                                             coalesce_options, worker_threads, pool_, arrow_pool_);
+                                             coalesce_options, worker_threads, auto_split_batch,
+                                             pool_, arrow_pool_);
     }
 
  private:

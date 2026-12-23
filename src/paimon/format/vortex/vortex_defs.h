@@ -36,6 +36,10 @@ inline constexpr uint32_t kDefaultVortexReadInPushdownMaxValues = 32;
 inline constexpr char kVortexReadRowFilterEnabled[] = "vortex.read.row-filter-enabled";
 inline constexpr bool kDefaultVortexReadRowFilterEnabled = true;
 
+/// Split batches before a top-level string or binary column exceeds Arrow's 32-bit offsets.
+inline constexpr char kVortexReadAutoSplitBatchEnabled[] = "vortex.read.auto-split-batch-enabled";
+inline constexpr bool kDefaultVortexReadAutoSplitBatchEnabled = false;
+
 inline constexpr char kVortexWorkerThreads[] = "vortex.worker-threads";
 inline constexpr uint32_t kDefaultVortexWorkerThreads = 4;
 

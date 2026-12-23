@@ -2058,6 +2058,39 @@ TEST_F(VortexFileFormatTest, MembershipMaximumIsReaderLocalAndAppliesWithProject
     ASSERT_EQ(rows, (std::vector<uint64_t>{1}));
 }
 
+TEST_F(VortexFileFormatTest, FilterPushdownOnBinaryColumn) {
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append("").ok());
+    ASSERT_TRUE(builder.Append("a").ok());
+    ASSERT_TRUE(builder.Append("a\0\x7f", 3).ok());
+    ASSERT_TRUE(builder.Append("a\0\xff", 3).ok());
+    ASSERT_TRUE(builder.Append("\xff", 1).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    const auto schema = arrow::schema({arrow::field("value", arrow::binary())});
+    const auto data =
+        arrow::StructArray::Make({builder.Finish().ValueOrDie()}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "binary-predicates.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/6));
+
+    auto check = [&](const std::shared_ptr<Predicate>& predicate,
+                     const std::vector<uint64_t>& expected) {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreatePredicateReader(path, schema, predicate, /*max_values=*/""));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, expected, expected);
+    };
+    constexpr FieldType kType = FieldType::BINARY;
+    const Literal value(kType, "a\0\xff", 3);
+    check(PredicateBuilder::Equal(0, "value", kType, value), {3});
+    check(PredicateBuilder::NotEqual(0, "value", kType, value), {0, 1, 2, 4});
+    check(PredicateBuilder::LessThan(0, "value", kType, value), {0, 1, 2});
+    check(PredicateBuilder::LessOrEqual(0, "value", kType, value), {0, 1, 2, 3});
+    check(PredicateBuilder::GreaterThan(0, "value", kType, value), {4});
+    check(PredicateBuilder::GreaterOrEqual(0, "value", kType, value), {3, 4});
+    const std::vector<Literal> literals = {Literal(kType, "", 0), value};
+    check(PredicateBuilder::In(0, "value", kType, literals), {0, 3});
+    check(PredicateBuilder::NotIn(0, "value", kType, literals), {1, 2, 4});
+}
+
 TEST_F(VortexFileFormatTest, FilterPushdownOnDateColumn) {
     constexpr int64_t kRows = 10;
     arrow::Date32Builder date_builder;
@@ -2137,6 +2170,28 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
     ASSERT_NOK_WITH_MSG(reader->GetPreviousBatchFileRowId(0), "last Vortex batch was EOF");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> repeated_eof, ReadNextBatch(reader.get()));
     ASSERT_EQ(repeated_eof, nullptr);
+}
+
+TEST_F(VortexFileFormatTest, AutoSplitBatchIsOptIn) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    for (const std::string setting : {"", "true", "false"}) {
+        SCOPED_TRACE(setting);
+        std::map<std::string, std::string> options;
+        if (!setting.empty()) {
+            options[kVortexReadAutoSplitBatchEnabled] = setting;
+        }
+        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+        ASSERT_EQ(setting == "true",
+                  checked_cast<const VortexFileBatchReader*>(reader.get())->auto_split_batch_);
+        ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema(), nullptr,
+                                  RoaringBitmap32::From({0, 1, 3, 5})));
+        ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> rows, CollectNativeRowIds(std::move(reader)));
+        ASSERT_EQ((std::vector<uint64_t>{0, 1, 3, 5}), rows);
+    }
+    ASSERT_OK_AND_ASSIGN(
+        format_, FileFormatFactory::Get("vortex", {{kVortexReadAutoSplitBatchEnabled, "invalid"}}));
+    ASSERT_NOK_WITH_MSG(CreateReader(path), kVortexReadAutoSplitBatchEnabled);
 }
 
 TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {

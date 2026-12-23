@@ -89,7 +89,7 @@ push down ``IS NULL`` and ``IS NOT NULL`` on these columns.
 
 - Vortex skips pushdown for ``FLOAT`` and ``DOUBLE`` even when the literals
   are finite because Vortex and Paimon order NaN values differently.
-- Vortex skips pushdown for ``TIME``, ``BINARY`` and ``VARBINARY``.
+- Vortex skips pushdown for ``TIME``.
 - Timestamp literals must convert exactly to the file's timestamp unit without
   overflow and stay within the supported native range. The stored timezone
   must be empty or exactly ``UTC``, regardless of the reader's timezone.
@@ -153,6 +153,14 @@ Column Projection
 Vortex projects top-level columns. If a query requests only ``address.city``
 from a ``ROW`` column, Vortex reads the entire ``address`` column and Paimon
 removes the unrequested fields before returning the batch.
+
+Batch Splitting
+---------------
+
+Set ``vortex.read.auto-split-batch-enabled`` (default ``false``) to ``true`` to
+split batches when a top-level string or binary column would exceed
+``INT32_MAX`` bytes. The configured batch size remains the row limit.
+A single oversized value or a nested offset overflow returns an error.
 
 I/O Coalescing
 --------------

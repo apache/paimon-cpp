@@ -84,14 +84,16 @@ const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session
                                                                 uint64_t max_size, vx_error** err);
 
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
-/// materializing string/binary data. `batch_size` must be positive. Consumes `partition` on both
+/// materializing string/binary data. `auto_split_batch` also limits top-level string/binary
+/// columns to INT32_MAX bytes each. `batch_size` must be positive. Consumes `partition` on both
 /// success and error; do not free or reuse it afterwards. Returns 0 on success, or 1 and sets
 /// `err`. The stream keeps at most one converted batch ahead.
 /// Vortex readers and writers share one worker pool. If it has fewer than `prefetch_workers`
 /// threads, Vortex grows it to that size. Passing zero uses any workers already in the pool.
 int vx_paimon_partition_scan_arrow(const vx_session* session, vx_partition* partition,
                                    size_t batch_size, uint32_t prefetch_workers,
-                                   FFI_ArrowArrayStream* stream, vx_error** err);
+                                   bool auto_split_batch, FFI_ArrowArrayStream* stream,
+                                   vx_error** err);
 
 /// Append `length` bytes from `src` to the host sink. Returns 0 on success and non-zero on failure;
 /// a partial write must be reported as a failure. Writes for one sink are sequential, never

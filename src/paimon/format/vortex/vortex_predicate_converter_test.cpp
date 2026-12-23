@@ -202,9 +202,9 @@ void AssertNativeRows(
             }
         });
         // The scan consumes the partition even when it fails.
-        const int32_t result =
-            vx_paimon_partition_scan_arrow(session.get(), partition.release(), /*batch_size=*/2,
-                                           /*prefetch_workers=*/0, &stream, &error);
+        const int32_t result = vx_paimon_partition_scan_arrow(
+            session.get(), partition.release(), /*batch_size=*/2, /*prefetch_workers=*/0,
+            /*auto_split_batch=*/false, &stream, &error);
         ASSERT_OK(VortexFfiError("scan Vortex partition to Arrow", error));
         ASSERT_EQ(result, 0);
         auto reader_result = arrow::ImportRecordBatchReader(&stream);
@@ -697,9 +697,6 @@ TEST(VortexPredicateConverterTest, NotInDuplicatesMissesAndAllExcludedFilterNati
 TEST(VortexPredicateConverterTest, MembershipUnsupportedInputsFallBack) {
     const auto schema = TestSchema();
     ASSERT_FALSE(Pushed(PredicateBuilder::In(0, "i", FieldType::INT, {}), schema));
-    ASSERT_FALSE(Pushed(
-        PredicateBuilder::In(0, "value", FieldType::BINARY, {Literal(FieldType::BINARY, "x", 1)}),
-        arrow::schema({arrow::field("value", arrow::binary())})));
     ASSERT_FALSE(Pushed(PredicateBuilder::In(0, "value", FieldType::FLOAT, {Literal(1.5F)}),
                         arrow::schema({arrow::field("value", arrow::float32())})));
 }

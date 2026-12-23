@@ -50,13 +50,31 @@ use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::RecursiveCanonical;
 use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::Dict;
+use vortex::array::arrays::DictArray;
+use vortex::array::arrays::Primitive;
+use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::Struct;
+use vortex::array::arrays::StructArray;
+use vortex::array::arrays::VarBin;
+use vortex::array::arrays::VarBinArray;
+use vortex::array::arrays::VarBinView;
+use vortex::array::arrays::dict::DictArraySlotsExt;
+use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::arrays::varbin::VarBinArraySlotsExt;
+use vortex::array::arrays::varbinview::VarBinViewArrayExt;
 use vortex::array::buffer::BufferHandle;
+use vortex::array::match_each_integer_ptype;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::buffer::Alignment;
 use vortex::buffer::ByteBufferMut;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::editions::EditionSessionExt;
+use vortex::encodings::fsst::FSST;
+use vortex::encodings::fsst::FSSTArrayExt;
+use vortex::encodings::fsst::FSSTArraySlotsExt;
 use vortex::encodings::zstd::ZstdBuffers;
 use vortex::encodings::zstd::editions::ZSTD_2026_02;
 use vortex::error::VortexResult;
@@ -697,31 +715,290 @@ fn ensure_runtime_workers(requested: usize) {
     }
 }
 
-fn bounded_arrow_batches(
+fn prepare_byte_column(
+    field: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(ArrayRef, Vec<u32>)> {
+    if let Some(fsst) = field.as_opt::<FSST>() {
+        // FSST can decode straight into the Arrow buffer. Only materialize its length child,
+        // which the exporter also uses to size that buffer and compute its offsets.
+        let stored = fsst.uncompressed_lengths();
+        let decoded = stored.clone().execute::<PrimitiveArray>(ctx)?;
+        let mut lengths = Vec::with_capacity(field.len());
+        match_each_integer_ptype!(decoded.ptype(), |L| {
+            for &length in decoded.as_slice::<L>() {
+                lengths.push(u32::try_from(length)?);
+            }
+        });
+        if stored.is::<Primitive>() {
+            return Ok((field, lengths));
+        }
+        let prepared = FSST::try_new_with_symbol_table(
+            field.dtype().clone(),
+            fsst.symbol_table(),
+            fsst.codes(),
+            decoded.into_array(),
+            ctx,
+        )?;
+        return Ok((prepared.into_array(), lengths));
+    }
+    if let Some(dict) = field.as_opt::<Dict>()
+        // Vortex also represents sparse takes as dictionaries. Match its variable-width
+        // take heuristic to avoid decoding a large encoded dictionary for a few rows.
+        && (dict.values().is::<VarBinView>() || field.len() > dict.values().len() / 4)
+    {
+        let codes = dict
+            .codes()
+            .clone()
+            .execute::<RecursiveCanonical>(ctx)?
+            .0
+            .into_primitive();
+        let values = dict
+            .values()
+            .clone()
+            .execute::<RecursiveCanonical>(ctx)?
+            .0
+            .into_varbinview();
+        let valid_codes = codes.validity()?.execute_mask(codes.len(), ctx)?;
+        let valid_values = values
+            .varbinview_validity()
+            .execute_mask(values.len(), ctx)?;
+        let views = values.views();
+        let mut lengths = vec![0; codes.len()];
+        match_each_integer_ptype!(codes.ptype(), |C| {
+            for (row, &code) in codes.as_slice::<C>().iter().enumerate() {
+                if valid_codes.value(row) {
+                    let index = code as usize;
+                    vortex_ensure!(index < views.len(), "Invalid dictionary code {code}");
+                    if valid_values.value(index) {
+                        lengths[row] = views[index].len();
+                    }
+                }
+            }
+        });
+        // The native Dict exporter gathers directly into Arrow's contiguous byte buffer.
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+        return Ok((dict.into_array(), lengths));
+    }
+
+    let values = field
+        .execute::<RecursiveCanonical>(ctx)?
+        .0
+        .into_varbinview();
+    let valid = values
+        .varbinview_validity()
+        .execute_mask(values.len(), ctx)?;
+    let lengths = values
+        .views()
+        .iter()
+        .zip(valid.iter())
+        .map(|(view, valid)| if valid { view.len() } else { 0 })
+        .collect();
+    Ok((values.into_array(), lengths))
+}
+
+#[derive(Debug)]
+struct ArrowWindow {
+    rows: ArrayRef,
+    cuts: Vec<usize>,
+    // Only VarBin columns whose absolute offsets exceed the Arrow limit need rebasing.
+    rebase: Vec<(usize, Vec<usize>)>,
+}
+
+impl ArrowWindow {
+    fn new(rows: ArrayRef) -> Self {
+        Self {
+            rows,
+            cuts: Vec::new(),
+            rebase: Vec::new(),
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let slice = self.rows.slice(start..end)?;
+        if self.rebase.is_empty() {
+            return Ok(slice);
+        }
+
+        // Vortex slices VarBin offsets but keeps the original byte buffer and absolute offsets.
+        // Borrow the corresponding byte range and shift only the offsets for this batch.
+        let rows = self.rows.as_::<Struct>();
+        let mut parts = slice.execute::<StructArray>(ctx)?.into_data_parts();
+        for (index, offsets) in &self.rebase {
+            let column = rows.unmasked_field(*index).as_::<VarBin>();
+            let base = offsets[start];
+            vortex_ensure!(
+                offsets[end] - base <= i32::MAX as usize,
+                "VarBin slice exceeds the Arrow offset limit"
+            );
+            let bytes = column.bytes().slice_unaligned(base..offsets[end]);
+            let shifted = PrimitiveArray::from_iter(
+                offsets[start..=end]
+                    .iter()
+                    .map(|&offset| (offset - base) as i32),
+            );
+            let validity = column.validity()?.slice(start..end)?;
+            // SAFETY: offsets were checked for order and bounds during planning. Slicing the
+            // bytes and offsets by the same base preserves every original value and UTF-8 boundary.
+            parts.fields[*index] = unsafe {
+                VarBinArray::new_unchecked(
+                    shifted.into_array(),
+                    bytes,
+                    column.dtype().clone(),
+                    validity,
+                )
+            }
+            .into_array();
+        }
+        Ok(StructArray::try_new_with_dtype(
+            parts.fields,
+            parts.struct_fields,
+            end - start,
+            parts.validity,
+        )?
+        .into_array())
+    }
+}
+
+// Arrow Utf8 and Binary have independent signed 32-bit offsets.
+fn prepare_arrow_window(
+    window: ArrayRef,
+    max_bytes: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowWindow> {
+    let fields = window.dtype().as_struct_fields();
+    if !fields.field_dtypes().any(|d| d.is_utf8() || d.is_binary()) {
+        return Ok(ArrowWindow::new(window));
+    }
+
+    let len = window.len();
+    let mut parts = window.execute::<StructArray>(ctx)?.into_data_parts();
+    let mut columns = Vec::new();
+    let mut rebase = Vec::new();
+    for (index, field) in parts.fields.iter_mut().enumerate() {
+        if !field.dtype().is_utf8() && !field.dtype().is_binary() {
+            continue;
+        }
+        let name = &parts.struct_fields.names()[index];
+        *field = field.optimize_ctx(ctx)?;
+        if let Some(varbin) = field.as_opt::<VarBin>() {
+            // Every offset fits if the entire backing buffer fits, even for a sliced column.
+            if varbin.bytes_handle().len() <= max_bytes {
+                continue;
+            }
+            let raw = varbin.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+            let mut offsets = Vec::with_capacity(len + 1);
+            match_each_integer_ptype!(raw.ptype(), |O| {
+                for &offset in raw.as_slice::<O>() {
+                    offsets.push(usize::try_from(offset)?);
+                }
+            });
+            vortex_ensure!(
+                offsets.len() == len + 1
+                    && offsets.is_sorted()
+                    && offsets[len] <= varbin.bytes_handle().len(),
+                "Invalid VarBin offsets in column '{name}'"
+            );
+            if offsets[len] <= max_bytes {
+                continue;
+            }
+            // A null slot can still occupy bytes in the shared buffer.
+            if offsets[len] - offsets[0] > max_bytes {
+                let lengths = offsets
+                    .windows(2)
+                    .map(|pair| u32::try_from(pair[1] - pair[0]))
+                    .collect::<Result<Vec<_>, _>>()?;
+                columns.push((name, lengths));
+            }
+            rebase.push((index, offsets));
+            continue;
+        }
+        let (prepared, lengths) = prepare_byte_column(field.clone(), ctx)?;
+        *field = prepared;
+        columns.push((name, lengths));
+    }
+
+    let mut cuts = Vec::new();
+    let mut remaining = vec![max_bytes; columns.len()];
+    let mut row = 0;
+    'rows: while !columns.is_empty() && row < len {
+        for ((name, lengths), available) in columns.iter().zip(&mut remaining) {
+            let bytes = lengths[row] as usize;
+            if bytes > *available {
+                vortex_ensure!(
+                    bytes <= max_bytes,
+                    "Value in column '{name}' has {bytes} bytes, exceeding the Arrow offset limit of {max_bytes}"
+                );
+                // Retry this row with fresh offsets for every column, including earlier ones.
+                cuts.push(row);
+                remaining.fill(max_bytes);
+                continue 'rows;
+            }
+            *available -= bytes;
+        }
+        row += 1;
+    }
+    let prepared =
+        StructArray::try_new_with_dtype(parts.fields, parts.struct_fields, len, parts.validity)?;
+    Ok(ArrowWindow {
+        rows: prepared.into_array(),
+        cuts,
+        rebase,
+    })
+}
+
+fn arrow_batches_for_window(
+    window: ArrayRef,
+    target: Arc<Field>,
+    mut ctx: ExecutionCtx,
+    max_bytes: Option<usize>,
+) -> VortexResult<impl Iterator<Item = VortexResult<RecordBatch>>> {
+    let mut prepared = match max_bytes {
+        Some(limit) => prepare_arrow_window(window, limit, &mut ctx)?,
+        None => ArrowWindow::new(window),
+    };
+    let cuts = std::mem::take(&mut prepared.cuts);
+    let mut start = 0;
+    let ends = cuts.into_iter().chain([prepared.rows.len()]);
+    Ok(ends.map(move |end| {
+        let slice = prepared.slice(start, end, &mut ctx)?;
+        start = end;
+        // Nested columns use Vortex's checked Arrow conversion. Propagate offset errors.
+        let arrow = slice.execute_arrow(Some(target.as_ref()), &mut ctx)?;
+        Ok(RecordBatch::from(arrow.as_struct().clone()))
+    }))
+}
+
+fn bounded_arrow_batches<I>(
     input: impl futures::Stream<Item = VortexResult<ArrayRef>> + Unpin + Send + 'static,
     batch_size: usize,
-    convert: impl FnMut(ArrayRef) -> VortexResult<RecordBatch> + Send + 'static,
-) -> impl Iterator<Item = VortexResult<RecordBatch>> + Send {
+    mut convert: impl FnMut(ArrayRef) -> VortexResult<I> + Send + 'static,
+) -> impl Iterator<Item = VortexResult<RecordBatch>> + Send
+where
+    I: Iterator<Item = VortexResult<RecordBatch>> + Send + Unpin + 'static,
+{
     // Keep the compressed input chunk until its last slice is consumed. Large dictionaries
     // can exceed Arrow's offset limit if expanded before applying the host's row limit.
-    let slices = input
+    let batches = input
         .map_ok(move |chunk| {
             futures::stream::iter((0..chunk.len()).step_by(batch_size).map(move |start| {
                 chunk.slice(start..start.saturating_add(batch_size).min(chunk.len()))
             }))
         })
+        .try_flatten()
+        .and_then(move |window| futures::future::ready(convert(window).map(futures::stream::iter)))
         .try_flatten();
     let stopped = Arc::new(AtomicBool::new(false));
     let batches = futures::stream::try_unfold(
-        (slices, convert, Arc::clone(&stopped)),
-        |(mut slices, mut convert, stopped)| async move {
+        (batches, Arc::clone(&stopped)),
+        |(mut batches, stopped)| async move {
             if stopped.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let Some(slice) = slices.try_next().await? else {
+            let Some(batch) = batches.try_next().await? else {
                 return Ok(None);
             };
-            Ok(Some((convert(slice)?, (slices, convert, stopped))))
+            Ok(Some((batch, (batches, stopped))))
         },
     );
 
@@ -733,7 +1010,9 @@ fn bounded_arrow_batches(
 
 /// Scan a partition to standard Arrow arrays, slicing compressed chunks before conversion.
 ///
-/// Each batch contains at most `batch_size` rows and must fit Arrow's Utf8/Binary offsets.
+/// Each batch contains at most `batch_size` rows. When `auto_split_batch` is enabled,
+/// split further for top-level Utf8/Binary offsets. A single oversized value or nested
+/// offset overflow fails the stream.
 /// The stream keeps at most one converted batch ahead.
 ///
 /// Vortex readers and writers share one worker pool. If it has fewer than `prefetch_workers`
@@ -753,6 +1032,7 @@ pub unsafe extern "C-unwind" fn vx_paimon_partition_scan_arrow(
     partition: *mut vx_partition,
     batch_size: usize,
     prefetch_workers: u32,
+    auto_split_batch: bool,
     stream: *mut FFI_ArrowArrayStream,
     err: *mut *mut vx_error,
 ) -> c_int {
@@ -771,12 +1051,15 @@ pub unsafe extern "C-unwind" fn vx_paimon_partition_scan_arrow(
         let schema = Arc::new(normalize_arrow_schema_views(
             session.arrow().to_arrow_schema(array_stream.dtype())?,
         ));
-        let target = Field::new_struct("", schema.fields().clone(), false);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
         ensure_runtime_workers(prefetch_workers as usize);
-        let batches = bounded_arrow_batches(array_stream, batch_size, move |slice| {
-            let mut ctx = session.create_execution_ctx();
-            let arrow = slice.execute_arrow(Some(&target), &mut ctx)?;
-            Ok(RecordBatch::from(arrow.as_struct().clone()))
+        let batches = bounded_arrow_batches(array_stream, batch_size, move |window| {
+            arrow_batches_for_window(
+                window,
+                Arc::clone(&target),
+                session.create_execution_ctx(),
+                auto_split_batch.then_some(i32::MAX as usize),
+            )
         });
         let iter =
             batches.map(|batch| batch.map_err(|error| ArrowError::ExternalError(Box::new(error))));
@@ -837,7 +1120,6 @@ mod tests {
 
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray;
-    use vortex::array::arrays::PrimitiveArray;
     use vortex::array::stream::SendableArrayStream;
     use vortex::array::validity::Validity;
     use vortex::buffer::buffer;
@@ -1007,6 +1289,275 @@ mod tests {
     }
 
     #[test]
+    fn arrow_byte_splits_keep_columns_and_row_indices_aligned() -> VortexResult<()> {
+        use arrow_array::types::Int64Type;
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default().with_handle(ffi_runtime().handle());
+        session.enable_edition(ZSTD_2026_02)?;
+        let long = "abcdefghijklmn";
+        let values =
+            VarBinViewArray::from_iter_nullable_str([Some(long), Some("xy"), Some("xyz"), None]);
+        let codes = PrimitiveArray::from_option_iter([
+            Some(0u8),
+            Some(1),
+            None,
+            Some(2),
+            Some(3),
+            Some(0),
+            Some(1),
+            Some(0),
+        ]);
+        let dict = DictArray::try_new(
+            zstd_buffers(&codes.into_array(), 1, &session)?,
+            zstd_buffers(&values.into_array(), 1, &session)?,
+        )?;
+        let binary = ["ab", long, "c", "defg", "h", "ij", "k", "l"];
+        let bytes = VarBinViewArray::from_iter_bin(binary).into_array();
+        let rows = StructArray::from_fields(&[
+            ("text", dict.into_array()),
+            ("bytes", zstd_buffers(&bytes, 1, &session)?),
+            (
+                "_row_idx",
+                PrimitiveArray::from_iter(10..18i64).into_array(),
+            ),
+        ])?
+        .into_array();
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
+        let input = futures::stream::iter([Ok(rows)]);
+        // With a 16-byte limit, binary forces the first cut and text forces the second.
+        // The six-row window ends before the last two rows.
+        let batches = bounded_arrow_batches(input, 6, move |window| {
+            arrow_batches_for_window(
+                window,
+                Arc::clone(&target),
+                session.create_execution_ctx(),
+                Some(16),
+            )
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            [2, 3, 1, 2]
+        );
+        let text = [
+            Some(long),
+            Some("xy"),
+            None,
+            Some("xyz"),
+            None,
+            Some(long),
+            Some("xy"),
+            Some(long),
+        ];
+        let mut row = 0;
+        for batch in batches {
+            let ids = batch.column(2).as_primitive::<Int64Type>();
+            for (i, value) in batch.column(0).as_string::<i32>().iter().enumerate() {
+                assert_eq!(value, text[row]);
+                assert_eq!(
+                    batch.column(1).as_binary::<i32>().value(i),
+                    binary[row].as_bytes()
+                );
+                assert_eq!(ids.value(i), 10 + row as i64);
+                row += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_keep_fsst_compressed() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::encodings::fsst::fsst_compress;
+        use vortex::encodings::fsst::fsst_train_compressor;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default().with_handle(ffi_runtime().handle());
+        session.enable_edition(ZSTD_2026_02)?;
+        let mut ctx = session.create_execution_ctx();
+        let values = vec![Some("abcdef"), None, Some("你好"), Some(""), Some("ab")];
+        let input = VarBinArray::from_nullable_strs(values.clone()).into_array();
+        let compressor = fsst_train_compressor(&input, &mut ctx)?;
+        let fsst = fsst_compress(&input, &compressor, &mut ctx)?;
+        let encoded = FSST::try_new_with_symbol_table(
+            fsst.dtype().clone(),
+            fsst.symbol_table(),
+            fsst.codes(),
+            zstd_buffers(fsst.uncompressed_lengths(), 1, &session)?,
+            &mut ctx,
+        )?;
+        let rows = StructArray::from_fields(&[("text", encoded.into_array())])?.into_array();
+        let prepared = prepare_arrow_window(rows.clone(), 6, &mut ctx)?;
+        assert_eq!(prepared.cuts, [2, 4]);
+        let fields = prepared.rows.as_::<Struct>();
+        let text = fields.unmasked_field(0).as_::<FSST>();
+        assert!(text.uncompressed_lengths().is::<Primitive>());
+        assert_eq!(text.codes_bytes().as_ptr(), fsst.codes_bytes().as_ptr());
+
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
+        let batches = arrow_batches_for_window(rows, target, ctx, Some(6))?
+            .collect::<VortexResult<Vec<_>>>()?;
+        let actual = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, values);
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_rebase_varbin_without_copying_bytes() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default();
+        let text = VarBinArray::from_nullable_strs(vec![
+            Some("skip"),
+            Some("ab"),
+            None,
+            Some("你好"),
+            Some(""),
+            Some("xyz"),
+        ]);
+        let bytes = text.bytes().clone();
+        let rows = StructArray::from_fields(&[("text", text.into_array())])?.into_array();
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
+        let read = |start, end, limit| {
+            arrow_batches_for_window(
+                rows.slice(start..end)?,
+                target.clone(),
+                session.create_execution_ctx(),
+                Some(limit),
+            )?
+            .collect::<VortexResult<Vec<_>>>()
+        };
+
+        let batches = read(1, 6, 6)?;
+        assert_eq!(batches.len(), 3);
+        for (batch, start) in batches.iter().zip([4, 6, 12]) {
+            let array = batch.column(0).as_string::<i32>();
+            assert_eq!(array.value_offsets()[0], 0);
+            assert_eq!(array.value_data().as_ptr(), bytes[start..].as_ptr());
+        }
+        let actual = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [Some("ab"), None, Some("你好"), Some(""), Some("xyz")]
+        );
+
+        // Even a single batch needs rebasing when its absolute offsets exceed the limit.
+        let batches = read(5, 6, 6)?;
+        assert_eq!(batches.len(), 1);
+        let last = batches[0].column(0).as_string::<i32>();
+        assert_eq!(last.value_offsets(), &[0, 3]);
+        assert_eq!(last.value_data().as_ptr(), bytes[12..].as_ptr());
+
+        // Offsets that already fit can keep the original base and backing buffer.
+        let batches = read(1, 6, bytes.len())?;
+        let full = batches[0].column(0).as_string::<i32>();
+        assert_eq!(full.value_offsets()[0], 4);
+        assert_eq!(full.value_data().as_ptr(), bytes.as_ptr());
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_count_physical_varbin_null_spans() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::dtype::Nullability;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        // The null row still spans two bytes that must fit in the zero-copy slice.
+        let bytes = buffer![0xffu8, 0, 1, 2, 3, 4];
+        let binary = VarBinArray::try_new(
+            PrimitiveArray::from_iter([0i64, 2, 4, 6]).into_array(),
+            bytes.clone(),
+            DType::Binary(Nullability::Nullable),
+            Validity::from_iter([true, false, true]),
+            &mut ctx,
+        )?;
+        let rows = StructArray::from_fields(&[("bytes", binary.into_array())])?.into_array();
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
+        let batches = arrow_batches_for_window(rows, target, ctx, Some(4))?
+            .collect::<VortexResult<Vec<_>>>()?;
+        assert_eq!(batches.len(), 2);
+        let first = batches[0].column(0).as_binary::<i32>();
+        assert_eq!(first.value_offsets(), &[0, 2, 4]);
+        assert_eq!(first.iter().collect::<Vec<_>>(), [Some(&bytes[..2]), None]);
+        let last = batches[1].column(0).as_binary::<i32>();
+        assert_eq!(last.value_offsets(), &[0, 2]);
+        assert_eq!(last.value_data().as_ptr(), bytes[4..].as_ptr());
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_reuse_dictionary_at_i32_limit() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        // A 2 GiB logical column backed by a single 1 MiB dictionary entry.
+        let codes = PrimitiveArray::from_iter(std::iter::repeat_n(0u16, 2048));
+        let values = VarBinViewArray::from_iter_str(["x".repeat(1 << 20)]);
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+        let rows = StructArray::from_fields(&[("text", dict.into_array())])?.into_array();
+        let prepared = prepare_arrow_window(rows, i32::MAX as usize, &mut ctx)?;
+        assert_eq!(prepared.cuts, [2047]);
+        let rows = prepared.rows.execute::<StructArray>(&mut ctx)?;
+        let dict = rows.unmasked_field(0).as_::<Dict>();
+        assert!(dict.codes().is::<Primitive>());
+        assert!(dict.values().is::<VarBinView>());
+        assert_eq!(dict.values().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_reject_oversized_values_and_nested_overflow() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::ConstantArray;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default();
+        let rows =
+            StructArray::from_fields(&[("text", ConstantArray::new("你好", 1).into_array())])?;
+        let err = prepare_arrow_window(rows.into_array(), 5, &mut session.create_execution_ctx())
+            .unwrap_err();
+        assert!(err.to_string().contains("column 'text' has 6 bytes"));
+
+        // Vortex checks the repeated value's total size before allocating the output buffer.
+        let values = ConstantArray::new("x".repeat(1 << 20), 2048).into_array();
+        let nested = StructArray::from_fields(&[("text", values)])?.into_array();
+        let rows = StructArray::from_fields(&[("nested", nested)])?.into_array();
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
+        let mut batches = arrow_batches_for_window(
+            rows,
+            target,
+            session.create_execution_ctx(),
+            Some(i32::MAX as usize),
+        )?;
+        let err = batches.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("does not fit in i32"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn test_bounded_arrow_batch_lookahead() {
         use std::sync::mpsc::{self, RecvTimeoutError};
         use std::time::Duration;
@@ -1019,7 +1570,7 @@ mod tests {
         let mut batches = bounded_arrow_batches(input, 2, move |slice| {
             let batch = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
             converted.send(slice.len()).unwrap();
-            Ok(batch)
+            Ok(std::iter::once(Ok(batch)))
         });
         assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
         assert_eq!(
@@ -1041,9 +1592,10 @@ mod tests {
         let mut batches = bounded_arrow_batches(input, 1, move |_| {
             count += 1;
             match count {
-                1 => Ok(RecordBatch::new_empty(Arc::new(
-                    arrow_schema::Schema::empty(),
-                ))),
+                1 => {
+                    let batch = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+                    Ok(std::iter::once(Ok(batch)))
+                }
                 2 => vortex_bail!("conversion failed"),
                 _ => panic!("converted a slice after an error"),
             }
@@ -1118,6 +1670,7 @@ mod tests {
                     partition,
                     batch_size,
                     0,
+                    false,
                     if null_stream {
                         ptr::null_mut()
                     } else {
