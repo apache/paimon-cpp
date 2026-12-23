@@ -1251,6 +1251,23 @@ arrow::Status WriteStructBatch(const arrow::Array& array,
     return arrow::Status::OK();
 }
 
+// This adapter rebuilds list and map offsets from zero, so write only the child elements
+// referenced by the Arrow slice.
+arrow::Status WriteListChild(const arrow::ListArray& parent, const arrow::Array& child,
+                             ::orc::ColumnVectorBatch* batch) {
+    if (parent.length() == 0) {
+        batch->numElements = 0;
+        return arrow::Status::OK();
+    }
+    const int64_t start = parent.value_offset(0);
+    const int64_t length = parent.value_offset(parent.length()) - start;
+    batch->resize(length);
+    if (start == 0 && length == child.length()) {
+        return WriteBatch(child, batch);
+    }
+    return WriteBatch(*child.Slice(start, length), batch);
+}
+
 template <class ArrayType>
 arrow::Status WriteListBatch(const arrow::Array& array,
                              ::orc::ColumnVectorBatch* column_vector_batch) {
@@ -1266,8 +1283,7 @@ arrow::Status WriteListBatch(const arrow::Array& array,
     if (array.null_count()) {
         batch->hasNulls = true;
     }
-    element_batch->resize(list_array.values()->length());
-    ARROW_RETURN_NOT_OK(WriteBatch(*list_array.values(), element_batch));
+    ARROW_RETURN_NOT_OK(WriteListChild(list_array, *list_array.values(), element_batch));
     // TODO(liancheng.lsz): if array large list, can memcpy offsets
     for (; running_arrow_offset < arrow_length; running_orc_offset++, running_arrow_offset++) {
         if (array.IsValid(running_arrow_offset)) {
@@ -1290,8 +1306,6 @@ arrow::Status WriteMapBatch(const arrow::Array& array,
     auto batch = checked_cast<::orc::MapVectorBatch*>(column_vector_batch);
     ::orc::ColumnVectorBatch* key_batch = (batch->keys).get();
     ::orc::ColumnVectorBatch* element_batch = (batch->elements).get();
-    std::shared_ptr<arrow::Array> key_array = map_array.keys();
-    std::shared_ptr<arrow::Array> element_array = map_array.items();
     int64_t arrow_length = array.length();
     batch->numElements = arrow_length;
     int64_t running_arrow_offset = 0, running_orc_offset = 0;
@@ -1301,10 +1315,8 @@ arrow::Status WriteMapBatch(const arrow::Array& array,
     if (array.null_count()) {
         batch->hasNulls = true;
     }
-    key_batch->resize(key_array->length());
-    element_batch->resize(element_array->length());
-    ARROW_RETURN_NOT_OK(WriteBatch(*key_array, key_batch));
-    ARROW_RETURN_NOT_OK(WriteBatch(*element_array, element_batch));
+    ARROW_RETURN_NOT_OK(WriteListChild(map_array, *map_array.keys(), key_batch));
+    ARROW_RETURN_NOT_OK(WriteListChild(map_array, *map_array.items(), element_batch));
     for (; running_arrow_offset < arrow_length; running_orc_offset++, running_arrow_offset++) {
         if (array.IsValid(running_arrow_offset)) {
             batch->notNull[running_orc_offset] = true;

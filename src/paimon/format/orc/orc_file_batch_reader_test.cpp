@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "arrow/buffer.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/ipc/api.h"
@@ -255,6 +256,40 @@ TEST_F(OrcFileBatchReaderTest, TestReadBinaryWrittenFromBinaryAndLargeBinary) {
 
     check_binary_read_result(arrow::binary(), "binary.orc");
     check_binary_read_result(arrow::large_binary(), "large-binary.orc");
+}
+
+TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
+    auto list_type = arrow::list(arrow::int32());
+    auto map_type = arrow::map(arrow::utf8(), list_type);
+    auto schema =
+        arrow::schema({arrow::field("numbers", list_type), arrow::field("items", map_type)});
+    // A sliced offsets buffer can start at a nonzero child index even with array offset zero.
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto values = ArrayFromJSON(arrow::int32(), "[10, 20, 30, null, 50, 60]").ValueOrDie();
+    auto keys = ArrayFromJSON(arrow::utf8(), R"(["a", "b", "c", "d", "e"])").ValueOrDie();
+    auto items = ArrayFromJSON(list_type, "[[1], [2, 3], null, [4], [5]]").ValueOrDie();
+    auto list = std::make_shared<arrow::ListArray>(
+        list_type, 3, arrow::Buffer::FromVector<int32_t>({2, 4, 4, 5}), values);
+    auto map = std::make_shared<arrow::MapArray>(
+        map_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 2, 4}), keys, items);
+    auto input = arrow::StructArray::Make({list, map}, schema->fields()).ValueOrDie();
+    ASSERT_TRUE(input->ValidateFull().ok());
+
+    auto dir = paimon::test::UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    std::string path = dir->Str() + "/sliced.orc";
+    WriteArray(dir->GetFileSystem(), path, input, schema, /*options=*/{});
+    auto reader =
+        PrepareOrcFileBatchReader(path, schema.get(), batch_size_, DEFAULT_NATURAL_READ_SIZE);
+    ASSERT_OK_AND_ASSIGN(auto result,
+                         paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
+    auto expected = ArrayFromJSON(arrow::struct_(schema->fields()), R"([
+        [[30, null], [["b", [2, 3]]]],
+        [[], []],
+        [[50], [["c", null], ["d", [4]]]]
+    ])")
+                        .ValueOrDie();
+    ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
 }
 
 TEST_F(OrcFileBatchReaderTest, TestSetReadSchema) {
