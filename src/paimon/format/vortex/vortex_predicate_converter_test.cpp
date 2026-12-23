@@ -138,7 +138,6 @@ void AssertNativeRows(
                 if (sink != nullptr) {
                     vx_callback_sink_abort(std::exchange(sink, nullptr));
                 }
-                output_context->WaitForIdleCallbacks();
                 [[maybe_unused]] Status close_status = output->Close();
             }
         });

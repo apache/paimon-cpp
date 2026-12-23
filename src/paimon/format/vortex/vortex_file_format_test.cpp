@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -31,7 +32,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -397,8 +397,9 @@ class BlockingOutputStream : public OutputStream {
         return Status::OK();
     }
     Result<int64_t> Write(const char* buffer, int64_t size) override {
-        ++writes_;
         std::unique_lock<std::mutex> lock(mutex_);
+        ++writes_;
+        cv_.notify_all();
         cv_.wait(lock, [this] { return released_; });
         return size;
     }
@@ -410,6 +411,11 @@ class BlockingOutputStream : public OutputStream {
     }
     Result<std::string> GetUri() const override {
         return std::string("blocking://test");
+    }
+
+    bool WaitForWrite() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return writes_ != 0; });
     }
 
     void Release() {
@@ -432,35 +438,26 @@ class BlockingOutputStream : public OutputStream {
 
 }  // namespace
 
-// An aborting writer must not close the stream under a running write callback, and a callback
-// arriving after the abort must not reach the stream at all.
-TEST(VortexOutputContextTest, AbortWaitsForTheInFlightWriteCallback) {
+TEST_F(VortexFileFormatTest, AbortWaitsForTheInFlightWriteCallback) {
     auto stream = std::make_shared<BlockingOutputStream>();
-    auto context = std::make_shared<VortexOutputContext>(stream);
-    auto holder = std::make_unique<std::shared_ptr<VortexOutputContext>>(context);
-    const std::string payload = "data";
-    const auto* bytes = reinterpret_cast<const uint8_t*>(payload.data());
-    int32_t in_flight_result = -1;
-    std::thread in_flight([&] {
-        in_flight_result = VortexOutputContext::Write(holder.get(), bytes, payload.size());
+    const auto schema = arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false)});
+    VortexWriteOptions options;
+    options.edition = kDefaultVortexWriteEdition;
+    options.worker_threads = 2;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VortexFormatWriter> writer,
+                         VortexFormatWriter::Create(stream, schema, options, arrow_pool_));
+    ScopeGuard unblock([&] { stream->Release(); });
+    ASSERT_TRUE(stream->WaitForWrite());
+    std::promise<void> started;
+    auto abort = std::async(std::launch::async, [writer = std::move(writer), &started]() mutable {
+        started.set_value();
+        writer.reset();
     });
-    while (stream->writes() == 0) {
-        std::this_thread::yield();
-    }
-    context->MarkAborted();
-    std::atomic<bool> wait_returned{false};
-    std::thread waiting([&] {
-        context->WaitForIdleCallbacks();
-        wait_returned = true;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    EXPECT_FALSE(wait_returned.load());
+    started.get_future().wait();
+    EXPECT_EQ(abort.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
     stream->Release();
-    in_flight.join();
-    waiting.join();
-    EXPECT_TRUE(wait_returned.load());
-    EXPECT_EQ(in_flight_result, 0);
-    EXPECT_EQ(VortexOutputContext::Write(holder.get(), bytes, payload.size()), -1);
+    unblock.Release();
+    abort.get();
     EXPECT_EQ(stream->writes(), 1);
 }
 
