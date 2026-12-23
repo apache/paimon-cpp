@@ -163,7 +163,7 @@ impl Drop for CallbackTarget {
     fn drop(&mut self) {
         if let Some(release) = self.release_fn {
             // SAFETY: `ctx` was supplied by the host together with `release_fn`, and an `Arc`
-            // guarantees this runs once, after every in-flight read has finished.
+            // guarantees this runs once, after every in-flight callback has finished.
             unsafe { release(self.ctx) };
         }
         if let Some(done) = self.release_done.take() {
@@ -418,6 +418,12 @@ pub struct vx_callback_sink {
     sink: Sender<VortexResult<ArrayRef>>,
     writer: Task<VortexResult<WriteSummary>>,
     dtype: DType,
+    target: Arc<CallbackTarget>,
+    release: oneshot::Receiver<()>,
+}
+
+pub struct vx_callback_sink_lifetime {
+    _target: Arc<CallbackTarget>,
 }
 
 #[repr(u8)]
@@ -544,10 +550,11 @@ unsafe fn callback_sink_open(
     column_count: usize,
 ) -> VortexResult<*mut vx_callback_sink> {
     // Take ownership before validation so errors also release the context.
+    let (done, release) = oneshot::channel();
     let target = Arc::new(CallbackTarget {
         ctx: callbacks.ctx,
         release_fn: callbacks.release_fn,
-        release_done: None,
+        release_done: Some(done),
     });
 
     let session = unsafe { vx_session_ref(session) }?;
@@ -558,7 +565,7 @@ unsafe fn callback_sink_open(
 
     let dtype = vx_dtype::as_ref(dtype).clone();
     let write = CallbackWrite {
-        target,
+        target: Arc::clone(&target),
         write_fn,
         flush_fn: callbacks.flush_fn,
     };
@@ -584,6 +591,8 @@ unsafe fn callback_sink_open(
         sink,
         writer,
         dtype,
+        target,
+        release,
     })))
 }
 
@@ -654,7 +663,29 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_push(
     })
 }
 
-/// Close a callback sink, flushing everything pushed so far and writing the file footer.
+/// Keep the sink's release barrier pending until the exported arrays are released.
+///
+/// # Safety
+/// `sink` must be live. The host must drop its own lifetime reference before shutting down.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_callback_sink_retain(
+    sink: *const vx_callback_sink,
+) -> *const vx_callback_sink_lifetime {
+    Box::into_raw(Box::new(vx_callback_sink_lifetime {
+        _target: Arc::clone(&unsafe { &*sink }.target),
+    }))
+}
+
+/// # Safety
+/// `lifetime` must be an unconsumed handle from `vx_callback_sink_retain`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_callback_sink_lifetime_free(
+    lifetime: *const vx_callback_sink_lifetime,
+) {
+    drop(unsafe { Box::from_raw(lifetime.cast_mut()) });
+}
+
+/// Close a callback sink, writing the footer and waiting for retained arrays and callbacks.
 ///
 /// Consumes `sink` even when it reports an error; do not use it afterwards.
 ///
@@ -666,27 +697,28 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_close(
     sink: *mut vx_callback_sink,
     error_out: *mut *mut vx_error,
 ) {
+    let mut release_done = None;
     try_or_default(error_out, || {
         vortex_ensure!(!sink.is_null());
         let vx_callback_sink {
             sink,
             writer,
-            dtype: _,
+            target,
+            release,
+            ..
         } = *unsafe { Box::from_raw(sink) };
-        // Dropping the sender signals end of input to the write task.
+        release_done = Some(release);
+        drop(target);
         drop(sink);
-
-        ffi_runtime().block_on(async {
-            let _summary = writer.await?;
-            VortexResult::Ok(())
-        })?;
-
-        Ok(())
-    })
+        ffi_runtime().block_on(async { writer.await.map(|_| ()) })
+    });
+    // The join may report an error or panic before descendant tasks release their arrays.
+    if let Some(release) = release_done {
+        wait_for_release(release);
+    }
 }
 
-/// Abort a callback sink. No footer is written, so whatever the host received is not a valid Vortex
-/// file. Do not use `sink` afterwards.
+/// Abort without finalizing the file and wait for retained arrays and callbacks to be released.
 ///
 /// # Safety
 ///
@@ -696,7 +728,18 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_abort(sink: *mut vx_callback_si
     if sink.is_null() {
         return;
     }
-    drop(unsafe { Box::from_raw(sink) });
+    let vx_callback_sink {
+        sink,
+        writer,
+        target,
+        release,
+        ..
+    } = *unsafe { Box::from_raw(sink) };
+    // Keep the sender open during cancellation so a still-running poll never sees EOF.
+    drop(writer);
+    drop(target);
+    wait_for_release(release);
+    drop(sink);
 }
 
 /// Releasing the Arrow stream waits for an active conversion and discards the ready batch.

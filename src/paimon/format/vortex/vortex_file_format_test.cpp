@@ -62,6 +62,7 @@
 #include "paimon/format/reader_builder.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_file_batch_reader.h"
+#include "paimon/format/vortex/vortex_format_writer.h"
 #include "paimon/format/vortex/vortex_io_callbacks.h"
 #include "paimon/format/writer_builder.h"
 #include "paimon/fs/file_system.h"
@@ -461,6 +462,46 @@ TEST(VortexOutputContextTest, AbortWaitsForTheInFlightWriteCallback) {
     EXPECT_EQ(in_flight_result, 0);
     EXPECT_EQ(VortexOutputContext::Write(holder.get(), bytes, payload.size()), -1);
     EXPECT_EQ(stream->writes(), 1);
+}
+
+TEST_F(VortexFileFormatTest, UnfinishedWriterReleasesBatchesAndOutputBeforeReturning) {
+    constexpr int32_t kBatches = 8;
+    constexpr int32_t kRowsPerBatch = 4096;
+    const auto schema = arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false)});
+    for (uint32_t workers : {0, 2}) {
+        SCOPED_TRACE(workers);
+        auto released = std::make_shared<std::atomic<int32_t>>(0);
+        const std::string path =
+            PathUtil::JoinPath(directory_->Str(), fmt::format("abort-{}", workers));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> output,
+                             file_system_->Create(path, /*overwrite=*/false));
+        std::weak_ptr<OutputStream> output_ref(output);
+        VortexWriteOptions options;
+        options.edition = kDefaultVortexWriteEdition;
+        options.worker_threads = workers;
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<VortexFormatWriter> writer,
+                             VortexFormatWriter::Create(output, schema, options, arrow_pool_));
+        for (int32_t batch = 0; batch < kBatches; ++batch) {
+            arrow::Int64Builder builder;
+            ASSERT_TRUE(builder.Reserve(kRowsPerBatch).ok());
+            for (int32_t row = 0; row < kRowsPerBatch; ++row) {
+                builder.UnsafeAppend((row + int64_t{1}) * (row + 31) + batch);
+            }
+            auto values = builder.Finish();
+            ASSERT_TRUE(values.ok()) << values.status().ToString();
+            auto rows = arrow::StructArray::Make({*values}, schema->fields());
+            ASSERT_TRUE(rows.ok()) << rows.status().ToString();
+            ::ArrowArray exported{};
+            ASSERT_TRUE(arrow::ExportArray(**rows, &exported).ok());
+            const std::shared_ptr<void> lifetime(nullptr, [released](void*) { ++*released; });
+            ASSERT_OK(AddArrowArrayLifetime(&exported, nullptr, lifetime));
+            ASSERT_OK(writer->AddBatch(&exported));
+        }
+        output.reset();
+        writer.reset();
+        EXPECT_EQ(released->load(), kBatches);
+        EXPECT_TRUE(output_ref.expired());
+    }
 }
 
 // MAP hits `unimplemented!` in Vortex, whose panic would abort across the FFI boundary.

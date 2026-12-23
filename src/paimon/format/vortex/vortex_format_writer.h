@@ -70,6 +70,7 @@ class VortexFormatWriter : public FormatWriter {
     VxSessionPtr session_;
     std::shared_ptr<VortexOutputContext> output_context_;
     VxUniquePtr<vx_callback_sink, vx_callback_sink_abort> sink_;
+    std::shared_ptr<void> batch_lifetime_;
     std::shared_ptr<Metrics> metrics_;
     int64_t ffi_bytes_ = 0;
     bool finished_ = false;

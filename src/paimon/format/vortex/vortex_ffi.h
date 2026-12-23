@@ -144,9 +144,16 @@ vx_callback_sink* vx_callback_sink_open(const vx_session* session, vx_output_cal
 /// Push an array into the sink. Does not take ownership of `array`.
 void vx_callback_sink_push(vx_callback_sink* sink, const vx_array* array, vx_error** error_out);
 
-/// Flush everything pushed so far and write the file footer. Consumes `sink` even on error.
+struct vx_callback_sink_lifetime;
+
+/// Retain a lifetime handle for exported arrays. The caller must release its own reference before
+/// closing or aborting the sink; only in-flight arrays may retain it while the sink shuts down.
+const vx_callback_sink_lifetime* vx_callback_sink_retain(const vx_callback_sink* sink);
+void vx_callback_sink_lifetime_free(const vx_callback_sink_lifetime* lifetime);
+
+/// Write the file footer and wait for callbacks and retained arrays. Consumes `sink` even on error.
 void vx_callback_sink_close(vx_callback_sink* sink, vx_error** error_out);
 
-/// Discard the sink without writing a footer, leaving whatever the host received invalid.
+/// Cancel the write without finalizing and wait for callbacks and retained arrays to be released.
 void vx_callback_sink_abort(vx_callback_sink* sink);
 }
