@@ -49,6 +49,7 @@
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/range_helper.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/common/utils/vector_store_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
@@ -63,6 +64,7 @@
 #include "paimon/core/utils/data_evolution_utils.h"
 #include "paimon/core/utils/field_mapping.h"
 #include "paimon/file_index/file_index_result.h"
+#include "paimon/logging.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/reader/file_batch_reader.h"
 
@@ -428,20 +430,6 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
 
     std::vector<std::unique_ptr<BatchReader>> sub_readers;
     auto finished_reader_metrics = std::make_shared<MetricsImpl>();
-    auto close_unused_readers =
-        [&finished_reader_metrics](const OpenedFileReaders& opened_readers) {
-            for (const auto& entry : opened_readers) {
-                const auto& opened = entry.second;
-                if (opened.ok() && opened.value()) {
-                    const auto& reader = opened.value();
-                    const auto* filter = dynamic_cast<const RowGroupFilter*>(reader.get());
-                    auto metrics =
-                        filter ? filter->GetSkippedReaderMetrics() : reader->GetReaderMetrics();
-                    reader->Close();
-                    finished_reader_metrics->Merge(metrics);
-                }
-            }
-        };
     for (const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files : split_by_row_id) {
         FilePredicates row_group_predicates;
         PAIMON_ASSIGN_OR_RAISE(
@@ -449,6 +437,20 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
             SelectGroupRows(push_down_predicate, need_merge_files, read_schema, row_ranges,
                             data_file_path_factory, &row_group_predicates));
         OpenedFileReaders opened_readers;
+        ScopeGuard close_unused_readers([&]() {
+            for (const auto& [file, opened] : opened_readers) {
+                if (!opened.ok()) {
+                    continue;
+                }
+                const auto& reader = opened.value();
+                const auto* filter = dynamic_cast<const RowGroupFilter*>(reader.get());
+                auto metrics = filter ? filter->GetSkippedReaderMetrics(
+                                            /*count_row_groups=*/true, std::nullopt)
+                                      : reader->GetReaderMetrics();
+                reader->Close();
+                finished_reader_metrics->Merge(metrics);
+            }
+        });
         auto refine_by_row_group_stats = [&]() {
             for (const auto& [file, predicate] : row_group_predicates) {
                 if (group_selection && group_selection->IsEmpty()) {
@@ -465,14 +467,13 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
                 }
             }
         };
-        const bool has_exact_selection = group_selection.has_value();
-        // A footer can reject the group without loading its deletion vector when no exact
-        // selection is available. Otherwise, exhaust the exact selectors before opening files.
-        if (!has_exact_selection) {
+        const bool has_pre_selection = group_selection.has_value();
+        // Apply deletions to an index or range selection before opening files. Otherwise,
+        // the footer may reject the group without loading its deletion vector.
+        if (!has_pre_selection) {
             refine_by_row_group_stats();
         }
         if (group_selection && group_selection->IsEmpty()) {
-            close_unused_readers(opened_readers);
             continue;
         }
         PAIMON_ASSIGN_OR_RAISE(std::optional<GroupDeletionVector> group_dv,
@@ -484,11 +485,10 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
                 *group_selection,
                 ExcludeDeletedPositions(std::move(*group_selection), group_dv->deletion_vector));
         }
-        if (has_exact_selection) {
+        if (has_pre_selection) {
             refine_by_row_group_stats();
         }
         if (group_selection && group_selection->IsEmpty()) {
-            close_unused_readers(opened_readers);
             continue;
         }
         auto group_read =
@@ -531,7 +531,6 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
                                               read_schema, &opened_readers));
             sub_readers.push_back(std::move(evolution_reader));
         }
-        close_unused_readers(opened_readers);
     }
     auto concat_batch_reader = std::make_unique<ConcatBatchReader>(
         std::move(sub_readers), arrow_pool_, std::move(finished_reader_metrics));
@@ -720,11 +719,21 @@ std::optional<RoaringBitmap32> DataEvolutionSplitRead::SelectByRowGroupStats(
         return std::nullopt;
     }
     auto candidates = row_group_filter->GetRowGroupCandidateRanges(file->row_count, predicate);
-    if (!candidates.ok() || !candidates.value()) {
+    if (!candidates.ok()) {
+        static auto logger = Logger::GetLogger("DataEvolutionSplitRead");
+        PAIMON_LOG_DEBUG(logger, "Skipping row group pruning for %s: %s", file->file_name.c_str(),
+                         candidates.status().ToString().c_str());
+        return std::nullopt;
+    }
+    if (!candidates.value()) {
         return std::nullopt;
     }
     RoaringBitmap32 selection;
     for (const auto& range : candidates.value().value()) {
+        if (range.from < 0 || range.from > range.to || range.to >= file->row_count ||
+            range.to >= RoaringBitmap32::MAX_VALUE) {
+            return std::nullopt;
+        }
         selection.AddRange(static_cast<int32_t>(range.from), static_cast<int32_t>(range.to + 1));
     }
     return selection;
@@ -1304,15 +1313,19 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateFieldUnionRea
                                              group_dv_factory, group_dv, placeholder_only));
             } else {
                 if (opened_readers != nullptr) {
-                    auto opened = opened_readers->find(first_file.get());
-                    if (opened != opened_readers->end()) {
+                    auto opened = opened_readers->extract(first_file.get());
+                    if (!opened.empty()) {
                         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
-                                               std::move(opened->second));
+                                               std::move(opened.mapped()));
                         PAIMON_ASSIGN_OR_RAISE(
                             file_batch_readers[file_idx],
                             ConfigureOpenedFileReader(partition, first_file, file_read_schema,
                                                       group_dv_factory, row_ranges,
                                                       data_file_path_factory, std::move(reader)));
+                        if (!file_batch_readers[file_idx]) {
+                            return Status::Invalid("Unexpected skip of a selected file: " +
+                                                   first_file->file_name);
+                        }
                         continue;
                     }
                 }

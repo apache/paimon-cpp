@@ -3083,15 +3083,15 @@ TEST_P(DataEvolutionTableTest, TestMergedParquetRowGroupPredicatePushDown) {
         }
     }
     {
-        // The footer of the newest f2 file rejects the entire group.
-        auto missing =
+        // Only the overwritten f2 values match. The newest file rejects the entire group.
+        auto stale =
             PredicateBuilder::Equal(/*field_index=*/1, /*field_name=*/"f2", FieldType::STRING,
-                                    Literal(FieldType::STRING, "zzzz", 4));
+                                    Literal(FieldType::STRING, "old", 3));
         for (const auto& [enable_prefetch, enable_cache] :
              {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
             ReadContextBuilder read_builder(table_path);
             read_builder.SetReadFieldNames(read_fields)
-                .SetPredicate(missing)
+                .SetPredicate(stale)
                 .EnablePrefetch(enable_prefetch)
                 .SetPrefetchMaxParallelNum(3)
                 .SetReadAheadCacheEnabled(enable_cache)
@@ -3242,8 +3242,10 @@ TEST_P(DataEvolutionTableTest, TestMergedParquetPushDownWithOverwrittenNestedFie
     auto b = arrow::field("b", arrow::int32());
     auto new_record = arrow::field(
         "s", DataField::ConvertDataFieldsToArrowStructType({DataField(2, a), DataField(3, b)}));
+    // The predicate on renamed_id must use the physical name "id" in the base file.
+    auto renamed_id = id->WithName("renamed_id");
     ASSERT_OK(TestHelper::WriteNextSchema(dir_->GetFileSystem(), table_path,
-                                          {DataField(0, id), DataField(1, new_record)},
+                                          {DataField(0, renamed_id), DataField(1, new_record)},
                                           /*highest_field_id=*/3, options));
     auto update = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({new_record}),
                                                             R"([[[30, 31]], [[40, 41]]])")
@@ -3252,12 +3254,13 @@ TEST_P(DataEvolutionTableTest, TestMergedParquetPushDownWithOverwrittenNestedFie
     SetFirstRowId(/*reset_first_row_id=*/0, update_messages);
     ASSERT_OK(Commit(table_path, update_messages));
 
-    auto predicate = PredicateBuilder::Equal(/*field_index=*/0, "id", FieldType::INT, Literal(2));
+    auto predicate =
+        PredicateBuilder::Equal(/*field_index=*/0, "renamed_id", FieldType::INT, Literal(2));
     auto expected = checked_pointer_cast<arrow::StructArray>(
-        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({id, new_record}),
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({renamed_id, new_record}),
                                                   R"([[2, [40, 41]]])")
             .ValueOrDie());
-    ASSERT_OK(ScanAndRead(table_path, {"id", "s"}, expected, predicate, /*row_ranges=*/{},
+    ASSERT_OK(ScanAndRead(table_path, {"renamed_id", "s"}, expected, predicate, /*row_ranges=*/{},
                           /*check_scan_plan_when_empty_result=*/true,
                           /*apply_predicate_to_scan=*/false));
 }
@@ -4044,6 +4047,47 @@ TEST_P(DataEvolutionDvTableTest, TestIndexSkipsBeforeReadingDeletionVector) {
     ASSERT_NOK(ScanAndRead(table_path, {"f0", "f1", "f2"}, nullptr, match, {Range(101, 101)},
                            /*check_scan_plan_when_empty_result=*/false,
                            /*apply_predicate_to_scan=*/false));
+}
+
+TEST_P(DataEvolutionDvTableTest, TestMergedParquetRowGroupSelectionWithDeletionVector) {
+    if (FileFormat() != "parquet") {
+        return;
+    }
+    CreateDataEvolutionTable(/*deletion_vectors_enabled=*/true,
+                             {{Options::FILE_INDEX_READ_ENABLED, "false"},
+                              {"parquet.read.enable-page-index-filter", "false"},
+                              {"parquet.write.max-row-group-length", "1"}});
+    auto table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+    ASSERT_OK_AND_ASSIGN(auto messages, WriteAndCommitGroup(table_path, 100, {0, 1, 2, 3}));
+    ASSERT_OK_AND_ASSIGN(auto anchors, PlannedAnchorFileNames(table_path));
+    ASSERT_EQ(1u, anchors.size());
+    ASSERT_OK(CommitDeletionVectors(table_path, messages[0], {{anchors[0], {2}}}));
+
+    // Footer statistics select rows 2 and 3. The deletion vector removes row 2.
+    auto predicate = PredicateBuilder::GreaterThan(0, "f0", FieldType::INT, Literal(1));
+    ASSERT_OK_AND_ASSIGN(auto splits, PlanSplits(table_path));
+    ReadContextBuilder read_builder(table_path);
+    read_builder.SetReadFieldNames({"f0", "f1", "f2"})
+        .SetPredicate(predicate)
+        .EnablePredicateFilter(false)
+        .EnablePrefetch(false);
+    ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(splits));
+    ScopeGuard close_reader([&reader]() { reader->Close(); });
+    ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(reader.get()));
+    const auto result_type = arrow::struct_(
+        {SpecialFields::ValueKind().ArrowField(), fields_[0], fields_[1], fields_[2]});
+    auto expected =
+        arrow::ipc::internal::json::ArrayFromJSON(result_type, R"([[0,3,"a3","y3"]])").ValueOrDie();
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected)));
+
+    // Only the row group for row 3 should be selected in each file.
+    ASSERT_OK_AND_ASSIGN(uint64_t selected,
+                         reader->GetReaderMetrics()->GetCounter(
+                             parquet::ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+    ASSERT_EQ(2u, selected);
 }
 
 TEST_P(DataEvolutionDvTableTest, TestSharedBitmapSelectionComposesWithDeletionVectors) {

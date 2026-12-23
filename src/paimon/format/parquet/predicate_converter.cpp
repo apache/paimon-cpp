@@ -291,8 +291,16 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
         }
         case Function::Type::LIKE: {
             PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
-            auto options = std::make_shared<arrow::compute::MatchSubstringOptions>(
-                literals[0].GetValue<std::string>());
+            if (literals[0].IsNull() || literals[0].GetType() != FieldType::STRING) {
+                return AlwaysTrue();
+            }
+            auto pattern = literals[0].GetValue<std::string>();
+            // Arrow's LIKE shortcuts can treat escape characters as literal bytes.
+            if (pattern.find('\\') != std::string::npos) {
+                return AlwaysTrue();
+            }
+            auto options =
+                std::make_shared<arrow::compute::MatchSubstringOptions>(std::move(pattern));
             return arrow::compute::call("match_like", {arrow::compute::field_ref(field_name)},
                                         options);
         }

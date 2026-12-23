@@ -944,33 +944,61 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
                 ASSERT_EQ(arrow::Type::BINARY, dict->dictionary()->type_id());
             }
             reader->Close();
+            ASSERT_OK_AND_ASSIGN(auto closed_ranges,
+                                 reader->GetRowGroupCandidateRanges(table->num_rows(), predicate));
+            ASSERT_FALSE(closed_ranges);
+            auto skipped = reader->GetSkippedReaderMetrics(/*count_row_groups=*/true, std::nullopt);
+            ASSERT_OK_AND_ASSIGN(auto storage,
+                                 skipped->GetCounter(ParquetMetrics::READ_STORAGE_BYTES));
+            ASSERT_EQ(bytes->load(), storage);
         }
     }
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestDictionaryStatisticsKeepEscapedLikeAndNaNMatches) {
     auto schema =
-        arrow::schema({arrow::field("k", arrow::utf8()), arrow::field("v", arrow::float64())});
+        arrow::schema({arrow::field("k", arrow::utf8()), arrow::field("v", arrow::float64()),
+                       arrow::field("plain", arrow::utf8())});
     auto keys = arrow::ipc::internal::json::ArrayFromJSON(arrow::utf8(), R"(["a\\b", "a\\b"])")
                     .ValueOrDie();
     auto values =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::float64(), "[0, NaN]").ValueOrDie();
-    auto table = arrow::Table::Make(schema, {keys, values});
+    auto table = arrow::Table::Make(schema, {keys, values, keys});
     auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
-    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, pool_.get(), sink, /*chunk_size=*/2).ok());
+    auto props = ::parquet::WriterProperties::Builder().disable_dictionary("plain")->build();
+    ASSERT_TRUE(
+        ::parquet::arrow::WriteTable(*table, pool_.get(), sink, /*chunk_size=*/2, props).ok());
     auto buffer = sink->Finish().ValueOrDie();
 
     ASSERT_OK_AND_ASSIGN(auto escaped_like,
                          PredicateBuilder::Like(0, "k", FieldType::STRING,
                                                 Literal(FieldType::STRING, R"(a\\b%)", 5)));
+    // A single-value guarantee on a plain column must not fold an escaped LIKE to false.
+    ASSERT_OK_AND_ASSIGN(auto plain_like,
+                         PredicateBuilder::Like(2, "plain", FieldType::STRING,
+                                                Literal(FieldType::STRING, R"(a\\b%)", 5)));
+    auto match =
+        PredicateBuilder::Equal(0, "k", FieldType::STRING, Literal(FieldType::STRING, R"(a\b)", 3));
+    auto absent =
+        PredicateBuilder::Equal(0, "k", FieldType::STRING, Literal(FieldType::STRING, "absent", 6));
+    ASSERT_OK_AND_ASSIGN(auto both, PredicateBuilder::And({match, plain_like}));
+    ASSERT_OK_AND_ASSIGN(auto either, PredicateBuilder::Or({absent, plain_like}));
+    ASSERT_OK_AND_ASSIGN(auto no_match, PredicateBuilder::And({absent, plain_like}));
     // Paimon orders NaN above 10, while the footer records min = max = 0.
     ASSERT_OK_AND_ASSIGN(
         auto float_or_string,
         PredicateBuilder::Or(
-            {PredicateBuilder::GreaterThan(1, "v", FieldType::DOUBLE, Literal(10.0)),
-             PredicateBuilder::Equal(0, "k", FieldType::STRING,
-                                     Literal(FieldType::STRING, "absent", 6))}));
-    for (const auto& predicate : {escaped_like, float_or_string}) {
+            {PredicateBuilder::GreaterThan(1, "v", FieldType::DOUBLE, Literal(10.0)), absent}));
+    // A dictionary conjunct can still reject the group even when LIKE cannot.
+    const std::vector<std::pair<std::shared_ptr<Predicate>, bool>> cases = {
+        {escaped_like, true},
+        {plain_like, true},
+        {both, true},
+        {either, true},
+        {float_or_string, true},
+        {no_match, false},
+        {PredicateBuilder::IsNull(0, "k", FieldType::STRING), false}};
+    for (const auto& [predicate, keep_group] : cases) {
         SCOPED_TRACE(predicate->ToString());
         auto reader = PrepareParquetFileBatchReader(
             std::make_unique<arrow::io::BufferReader>(buffer),
@@ -978,7 +1006,10 @@ TEST_F(ParquetFileBatchReaderTest, TestDictionaryStatisticsKeepEscapedLikeAndNaN
              {PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
             schema, predicate, /*selection_bitmap=*/std::nullopt, /*batch_size=*/2);
         ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
-        ASSERT_FALSE(BatchReader::IsEofBatch(batch));
+        ASSERT_EQ(keep_group, !BatchReader::IsEofBatch(batch));
+        if (!keep_group) {
+            continue;
+        }
         auto array = arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie();
         ASSERT_EQ(2, array->length());
         ASSERT_EQ(arrow::Type::DICTIONARY,

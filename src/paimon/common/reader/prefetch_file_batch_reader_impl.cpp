@@ -995,13 +995,12 @@ std::shared_ptr<Metrics> PrefetchFileBatchReaderImpl::GetSkippedReaderMetrics(
         storage_read_bytes = io_metrics_->read_physical_bytes.load(kMetricsMemoryOrder) +
                              io_metrics_->async_physical_bytes.load(kMetricsMemoryOrder);
     }
-    if (storage_read_bytes) {
-        result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups, storage_read_bytes));
-    } else {
-        result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups));
+    result->Merge(first_filter->GetSkippedReaderMetrics(count_row_groups, storage_read_bytes));
+    if (!storage_read_bytes) {
         for (size_t i = 1; i < readers_.size(); ++i) {
             if (const auto* filter = dynamic_cast<const RowGroupFilter*>(readers_[i].get())) {
-                result->Merge(filter->GetSkippedReaderMetrics(/*count_row_groups=*/false));
+                result->Merge(
+                    filter->GetSkippedReaderMetrics(/*count_row_groups=*/false, std::nullopt));
             }
         }
     }

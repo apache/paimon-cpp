@@ -40,7 +40,15 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenclass:: paimon::RowGroupFilter
+   :members:
+   :undoc-members:
+
 .. doxygenclass:: paimon::ReaderBuilder
+   :members:
+   :undoc-members:
+
+.. doxygenclass:: paimon::RowGroupFilterReaderBuilder
    :members:
    :undoc-members:
 

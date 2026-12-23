@@ -61,11 +61,6 @@
 #include "paimon/format/parquet/parquet_read_type_adapter.h"
 #include "paimon/format/parquet/parquet_schema_util.h"
 #include "paimon/format/parquet/predicate_converter.h"
-#include "paimon/predicate/compound_predicate.h"
-#include "paimon/predicate/function.h"
-#include "paimon/predicate/leaf_predicate.h"
-#include "paimon/predicate/literal.h"
-#include "paimon/predicate/predicate_builder.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
@@ -86,29 +81,6 @@ class Predicate;
 
 namespace paimon::parquet {
 namespace {
-
-bool NeedsRowGroupStatsFallback(const std::shared_ptr<Predicate>& predicate) {
-    const auto type = predicate->GetFunction().GetType();
-    if (type == Function::Type::IS_NULL) {
-        // Arrow 17 treats an absent Parquet null count as zero when simplifying statistics.
-        return true;
-    }
-    if (type == Function::Type::LIKE) {
-        // Arrow's LIKE shortcuts can interpret a pattern's escapes literally.
-        const auto* leaf = dynamic_cast<const LeafPredicate*>(predicate.get());
-        if (!leaf || leaf->Literals().size() != 1) {
-            return true;
-        }
-        const auto& pattern = leaf->Literals().front();
-        return pattern.IsNull() || pattern.GetType() != FieldType::STRING ||
-               pattern.GetValue<std::string>().find('\\') != std::string::npos;
-    }
-    if (const auto* compound = dynamic_cast<const CompoundPredicate*>(predicate.get())) {
-        const auto& children = compound->Children();
-        return std::any_of(children.begin(), children.end(), NeedsRowGroupStatsFallback);
-    }
-    return false;
-}
 
 std::shared_ptr<arrow::Schema> DecodeDictionaryFields(
     const std::shared_ptr<arrow::Schema>& schema) {
@@ -578,7 +550,7 @@ Status ParquetFileBatchReader::SetReadSchema(
 Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCandidateRanges(
     int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const {
     try {
-        if (!predicate || expected_row_count <= 0 ||
+        if (!reader_ || !predicate || expected_row_count <= 0 ||
             static_cast<uint64_t>(expected_row_count) != reader_->GetNumberOfRows()) {
             return std::optional<std::vector<Range>>();
         }
@@ -594,14 +566,9 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
         }
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> physical_predicate,
                                PredicateUtils::CreatePickedFieldFilter(predicate, physical_fields));
-        auto conjuncts = PredicateUtils::SplitAnd(physical_predicate);
-        conjuncts.erase(
-            std::remove_if(conjuncts.begin(), conjuncts.end(), NeedsRowGroupStatsFallback),
-            conjuncts.end());
-        if (conjuncts.empty()) {
+        if (!physical_predicate) {
             return std::optional<std::vector<Range>>();
         }
-        PAIMON_ASSIGN_OR_RAISE(physical_predicate, PredicateBuilder::And(conjuncts));
 
         // TODO(linchen1101): Add page-index pruning for merged reads (apache/paimon#10394).
         const auto& row_group_ranges = reader_->GetAllRowGroupRanges();
@@ -633,7 +600,7 @@ std::shared_ptr<Metrics> ParquetFileBatchReader::GetSkippedReaderMetrics(
     result->SetCounter(
         ParquetMetrics::READ_STORAGE_BYTES,
         storage_read_bytes.value_or(storage_read_bytes_ ? storage_read_bytes_->load() : 0));
-    if (count_row_groups) {
+    if (count_row_groups && reader_) {
         result->SetCounter(ParquetMetrics::READ_ROW_GROUPS_TOTAL, reader_->GetNumberOfRowGroups());
         result->SetCounter(ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER, 0);
     }
@@ -662,10 +629,6 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
         if (path.indices().size() == 1 &&
             file_reader.manifest().schema_fields[path[0]].field->type()->id() ==
                 arrow::Type::DICTIONARY) {
-            if (NeedsRowGroupStatsFallback(predicate)) {
-                // Keep regular reads on the original fragment path for these predicates.
-                break;
-            }
             const auto stats_schema =
                 file_schema->field(path[0])->type()->id() == arrow::Type::DICTIONARY
                     ? DecodeDictionaryFields(file_schema)

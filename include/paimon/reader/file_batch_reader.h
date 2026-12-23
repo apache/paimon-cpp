@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -93,19 +94,23 @@ class PAIMON_EXPORT RowGroupFilter {
  public:
     virtual ~RowGroupFilter();
 
-    /// Uses metadata to find sorted, disjoint, inclusive file-local candidate ranges without
-    /// configuring the reader or reading column data. The predicate uses physical column names.
-    /// The expected row count comes from the file manifest. An empty vector means no rows can
-    /// match, and nullopt means no narrower selection is available. The caller must still
-    /// evaluate the predicate on candidate rows.
+    /// Uses metadata without configuring the reader or reading column data. The caller must
+    /// still evaluate the predicate on candidate rows.
+    ///
+    /// @param expected_row_count Row count from the file manifest.
+    /// @param predicate Filter expressed using physical column names.
+    /// @return Sorted, disjoint, inclusive file-local row ranges. An empty vector rules out
+    ///         all rows. `std::nullopt` means no narrower selection is available.
     virtual Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
         int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const = 0;
 
-    /// Records metadata I/O for an open reader discarded before scanning rows. Prefetch wrappers
-    /// count row groups once and may supply the bytes read through a shared cache.
+    /// Records metadata I/O for an open reader discarded before scanning rows.
+    ///
+    /// @param count_row_groups Whether to count row groups. Prefetch wrappers count them once.
+    /// @param storage_read_bytes Bytes read through a shared cache, if available.
+    /// @return Metrics for the skipped reader.
     virtual std::shared_ptr<Metrics> GetSkippedReaderMetrics(
-        bool count_row_groups = true,
-        std::optional<uint64_t> storage_read_bytes = std::nullopt) const = 0;
+        bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const = 0;
 };
 
 }  // namespace paimon
