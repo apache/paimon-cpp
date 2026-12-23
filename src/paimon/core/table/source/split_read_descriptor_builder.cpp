@@ -37,6 +37,7 @@
 #include "paimon/common/data/variant/variant_type_utils.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/utils/arrow/vector_utils.h"
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/common/utils/internal_row_utils.h"
 #include "paimon/common/utils/object_utils.h"
@@ -386,7 +387,8 @@ Result<bool> SplitReadDescriptorBuilder::Impl::SupportsReadSchema(
             continue;
         }
         if (SpecialFields::IsSystemField(field->name()) || BlobUtils::IsAnyBlobField(field) ||
-            VariantTypeUtils::ContainsVariantField(field)) {
+            VariantTypeUtils::ContainsVariantField(field) ||
+            VectorUtils::ContainsVectorField(field)) {
             return false;
         }
         PAIMON_ASSIGN_OR_RAISE(bool has_selected_map_keys,
@@ -395,6 +397,10 @@ Result<bool> SplitReadDescriptorBuilder::Impl::SupportsReadSchema(
             return false;
         }
         if (field->type()->id() == arrow::Type::MAP) {
+            // @note Writers can override the MAP storage layout at write time.
+            // Only the file metadata reliably indicates whether a file uses shared shredding.
+            // TODO(xinyu.lxy): Open data files during planning to verify the MAP layout.
+            // The extra I/O will increase planning latency.
             PAIMON_ASSIGN_OR_RAISE(MapStorageLayout layout,
                                    options_.GetMapStorageLayout(field->name()));
             if (layout == MapStorageLayout::SHARED_SHREDDING) {

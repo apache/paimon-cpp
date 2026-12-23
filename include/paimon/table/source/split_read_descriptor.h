@@ -78,7 +78,10 @@ class PAIMON_EXPORT FileReaderCapabilities {
         return true;
     }
 
+    // TODO(xinyu.lxy): Expose the field-level merge rules and delete options in MergeSpec.
     /// Opt in only when the complete merge can be executed. Defaults to false.
+    /// Return false for AGGREGATE and PARTIAL_UPDATE to fall back to TABLE_READ
+    /// until MergeSpec describes their full merge semantics.
     virtual bool SupportsMerge(const MergeSpec& /*merge_spec*/) const {
         return false;
     }
@@ -102,8 +105,8 @@ class PAIMON_EXPORT SplitReadDescriptor final {
     SplitReadDescriptor& operator=(SplitReadDescriptor&&) noexcept;
 
     ReadType GetReadType() const;
-    /// Logical columns in FieldMapping() order. MERGE_FILE appends missing primary key,
-    /// sequence and system columns after the requested columns.
+    /// The logical read schema may include unprojected columns needed for
+    /// predicate evaluation or merging.
     /// Returns NotImplemented for TABLE_READ.
     Result<std::unique_ptr<::ArrowSchema>> GetReadSchema() const;
     const std::vector<PartitionValue>& Partition() const;

@@ -52,6 +52,7 @@
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/core/table/source/deletion_file.h"
 #include "paimon/defs.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/memory/memory_pool.h"
@@ -138,7 +139,11 @@ class SplitReadDescriptorTest : public ::testing::Test {
  protected:
     // Scan without predicates so the tests can observe file-level pruning independently.
     void LoadTable(const std::string& name, std::optional<int64_t> schema_id = std::nullopt) {
-        path_ = GetDataDir() + "/parquet/" + name + ".db/" + name;
+        LoadTableAtPath(GetDataDir() + "/parquet/" + name + ".db/" + name, schema_id);
+    }
+
+    void LoadTableAtPath(const std::string& path, std::optional<int64_t> schema_id) {
+        path_ = path;
         ScanContextBuilder builder(path_);
         schema_json_.reset();
         if (schema_id) {
@@ -905,6 +910,51 @@ TEST_F(SplitReadDescriptorTest, SharedDeletionVectorFile) {
     CheckSelection(filtered.Files()[2], Selection::NONE, {});
 }
 
+TEST_F(SplitReadDescriptorTest, InvalidDeletionVectorOnReadRowSelection) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    const auto& source = splits_.front()->DataFiles().front();
+    ASSERT_GE(source->row_count, 2);
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto fs = dir->GetFileSystem();
+    auto paths = std::make_shared<MockIndexPathFactory>(dir->Str());
+    for (const auto& dv : std::vector<std::shared_ptr<DeletionVector>>{
+             std::make_shared<BitmapDeletionVector>(RoaringBitmap32{}),
+             std::make_shared<Bitmap64DeletionVector>()}) {
+        ASSERT_OK(dv->Delete(1));
+        ASSERT_OK_AND_ASSIGN(auto writer, DeletionFileWriter::Create(paths, fs, GetDefaultPool()));
+        ASSERT_OK(writer->Write(source->file_name, dv));
+        ASSERT_OK(writer->Close());
+        ASSERT_OK_AND_ASSIGN(auto meta, writer->GetResult());
+        const auto& ranges = meta->DvRanges();
+        ASSERT_TRUE(ranges);
+        auto it = ranges->find(source->file_name);
+        ASSERT_NE(ranges->end(), it);
+        const auto& range = it->second;
+        const auto path = paths->NewPathFromName(meta->FileName());
+        auto check_invalid = [&](int64_t row_count, int64_t cardinality, const std::string& error) {
+            auto file = std::make_shared<DataFileMeta>(*source);
+            file->row_count = row_count;
+            DeletionFile deletion(path, range.GetOffset(), range.GetLength(), cardinality);
+            ASSERT_OK_AND_ASSIGN(auto split,
+                                 SplitWithFiles({file}).WithDataDeletionFiles({deletion}).Build());
+            ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split));
+            ASSERT_EQ(1u, descriptor.Files().size());
+            ASSERT_NOK_WITH_MSG(descriptor.Files()[0].ReadRowSelection(), error);
+        };
+        check_invalid(source->row_count, /*cardinality=*/2, "Deletion vector cardinality mismatch");
+        check_invalid(/*row_count=*/1, /*cardinality=*/1, "Invalid deletion vector positions");
+
+        // The single record ends with its CRC32. Leave the bitmap itself intact.
+        std::string content;
+        ASSERT_OK(fs->ReadFile(path, &content));
+        ASSERT_FALSE(content.empty());
+        content.back() ^= 1;
+        ASSERT_OK(fs->WriteFile(path, content, /*overwrite=*/true));
+        check_invalid(source->row_count, /*cardinality=*/1, "Deletion vector CRC32 mismatch");
+    }
+}
+
 TEST_F(SplitReadDescriptorTest, BloomFilterPrunesWholeFiles) {
     ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bloomfilter"));
     for (double price : {13.1, 13.2}) {
@@ -948,6 +998,49 @@ TEST_F(SplitReadDescriptorTest, EmptyFileSelectsNoRowsWithoutIndexes) {
     ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split));
     ASSERT_EQ(1u, descriptor.Files().size());
     CheckSelection(descriptor.Files()[0], Selection::NONE, {});
+}
+
+TEST_F(SplitReadDescriptorTest, InvalidBuilderInputs) {
+    ASSERT_NOK_WITH_MSG(SplitReadDescriptorBuilder::Create(nullptr),
+                        "Read context must not be null");
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    ReadContextBuilder builder(path_);
+    ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
+    ASSERT_NOK_WITH_MSG(descriptor_builder->Build(nullptr, capabilities_),
+                        "Split must not be null");
+}
+
+TEST_F(SplitReadDescriptorTest, InvalidDataFiles) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    const auto& file = splits_.front()->DataFiles().front();
+    auto duplicate = std::make_shared<DataFileMeta>(*file);
+    auto negative_rows = std::make_shared<DataFileMeta>(*file);
+    negative_rows->row_count = -1;
+    auto negative_size = std::make_shared<DataFileMeta>(*file);
+    negative_size->file_size = -1;
+    for (const auto& files : std::vector<std::vector<std::shared_ptr<DataFileMeta>>>{
+             {nullptr}, {file, duplicate}, {negative_rows}, {negative_size}}) {
+        ASSERT_OK_AND_ASSIGN(auto split, SplitWithFiles(files).Build());
+        ASSERT_NOK_WITH_MSG(Describe(split), "Invalid or duplicate data file");
+    }
+}
+
+TEST_F(SplitReadDescriptorTest, InvalidDeletionFiles) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    const auto& file = splits_.front()->DataFiles().front();
+    ASSERT_OK_AND_ASSIGN(
+        auto mismatched,
+        SplitWithFiles({file}).WithDataDeletionFiles({std::nullopt, std::nullopt}).Build());
+    ASSERT_NOK_WITH_MSG(Describe(mismatched), "Deletion file list does not match data file list");
+    for (const auto& deletion :
+         {DeletionFile("", 0, 1, 1), DeletionFile("dv", -1, 1, 1), DeletionFile("dv", 0, 0, 1),
+          DeletionFile("dv", 0, -1, 1), DeletionFile("dv", 0, 1, -1),
+          DeletionFile("dv", 0, 1, file->row_count + 1)}) {
+        SCOPED_TRACE(deletion.ToString());
+        ASSERT_OK_AND_ASSIGN(auto split,
+                             SplitWithFiles({file}).WithDataDeletionFiles({deletion}).Build());
+        ASSERT_NOK_WITH_MSG(Describe(split), "Invalid deletion file metadata");
+    }
 }
 
 TEST_F(SplitReadDescriptorTest, PostponeBucketRequiresTableRead) {
@@ -1053,6 +1146,22 @@ TEST_F(SplitReadDescriptorTest, WholeNestedFieldsAndPartialProjection) {
     ReadContextBuilder projected(path_);
     projected.SetReadSchema(std::move(exported));
     CheckFallback(Describe(split, &projected));
+}
+
+TEST_F(SplitReadDescriptorTest, VectorFallbackDependsOnProjection) {
+    ASSERT_NO_FATAL_FAILURE(LoadTableAtPath(
+        GetDataDir() + "/parquet/append_types_compatibility.db/java_vector_types", std::nullopt));
+    const auto& split = splits_.front();
+    ReadContextBuilder vector_projection(path_);
+    vector_projection.SetReadFieldNames({"id", "f_vector_float"});
+    CheckFallback(Describe(split, &vector_projection));
+
+    ReadContextBuilder id_only(path_);
+    id_only.SetReadFieldNames({"id"});
+    ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split, &id_only));
+    ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
+    ASSERT_OK_AND_ASSIGN(auto schema, ImportSchema(descriptor.GetReadSchema()));
+    ASSERT_EQ(std::vector<std::string>({"id"}), schema->field_names());
 }
 
 TEST_F(SplitReadDescriptorTest, UnsupportedFieldLayouts) {
