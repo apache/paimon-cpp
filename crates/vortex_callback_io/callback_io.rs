@@ -708,25 +708,30 @@ fn ensure_runtime_workers(requested: usize) {
 struct ArrowBatchConverter {
     schema: arrow_schema::SchemaRef,
     target: Field,
+    byte_columns: Vec<usize>,
 }
 
 impl ArrowBatchConverter {
     fn new(schema: arrow_schema::Schema) -> Self {
+        let mut byte_columns = Vec::new();
         let fields = schema
             .fields()
             .iter()
-            .map(|field| {
+            .enumerate()
+            .map(|(index, field)| {
                 let dtype = match field.data_type() {
                     DataType::Utf8 => DataType::LargeUtf8,
                     DataType::Binary => DataType::LargeBinary,
                     _ => return Arc::clone(field),
                 };
+                byte_columns.push(index);
                 Arc::new(field.as_ref().clone().with_data_type(dtype))
             })
             .collect::<arrow_schema::Fields>();
         Self {
             schema: Arc::new(schema),
             target: Field::new_struct("", fields, false),
+            byte_columns,
         }
     }
 
@@ -739,27 +744,37 @@ impl ArrowBatchConverter {
         // Decode once per row window. Nested fields keep their checked Arrow conversion.
         let arrow = window.execute_arrow(Some(&self.target), &mut ctx)?;
         let batch = RecordBatch::from(arrow.as_struct());
+        // Move the original batch straight through when no offsets need narrowing.
+        let (single, split) = if self.byte_columns.is_empty() {
+            (Some(Ok(batch)), None)
+        } else {
+            (None, Some(self.split_batch(batch, max_bytes)?))
+        };
+        Ok(single.into_iter().chain(split.into_iter().flatten()))
+    }
+
+    fn split_batch(
+        &self,
+        batch: RecordBatch,
+        max_bytes: i64,
+    ) -> VortexResult<impl Iterator<Item = VortexResult<RecordBatch>> + use<>> {
         let schema = Arc::clone(&self.schema);
-        let byte_columns = batch
-            .columns()
+        let byte_columns = self
+            .byte_columns
             .iter()
-            .enumerate()
-            .filter_map(|(index, column)| {
+            .map(|&index| {
+                let column = batch.column(index);
                 let offsets = match column.data_type() {
                     DataType::LargeUtf8 => column.as_string::<i64>().value_offsets(),
                     DataType::LargeBinary => column.as_binary::<i64>().value_offsets(),
-                    _ => return None,
+                    dtype => vortex_bail!("Unexpected type {dtype} for byte column {index}"),
                 };
-                Some((schema.field(index).name().as_str(), offsets))
+                Ok((schema.field(index).name().as_str(), offsets))
             })
-            .collect::<Vec<_>>();
+            .collect::<VortexResult<Vec<_>>>()?;
         let ends = batch_ends(batch.num_rows(), &byte_columns, max_bytes)?;
-        let needs_narrowing = !byte_columns.is_empty();
         let mut start = 0;
         Ok(ends.into_iter().map(move |end| {
-            if !needs_narrowing {
-                return Ok(batch.clone());
-            }
             let offset = std::mem::replace(&mut start, end);
             let len = end - offset;
             let columns = batch
@@ -1156,6 +1171,35 @@ mod tests {
     }
 
     #[test]
+    fn numeric_and_vector_projection_returns_one_batch() -> VortexResult<()> {
+        use arrow_array::types::Float32Type;
+        use arrow_array::types::Int64Type;
+        use vortex::VortexSessionDefault;
+        use vortex::array::arrays::FixedSizeListArray;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::default();
+        let ids = PrimitiveArray::from_iter([10i64, 11]).into_array();
+        let values = PrimitiveArray::from_iter([1.0f32, 2.0, 3.0, 4.0]).into_array();
+        let vectors = FixedSizeListArray::try_new(values, 2, Validity::NonNullable, 2)?;
+        let rows =
+            StructArray::from_fields(&[("id", ids), ("vec", vectors.into_array())])?.into_array();
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let converter = ArrowBatchConverter::new(schema);
+        assert!(converter.byte_columns.is_empty());
+        let mut batches = converter.batches_for_window(rows, session.create_execution_ctx(), 1)?;
+        let batch = batches.next().unwrap()?;
+        assert!(batches.next().is_none());
+        assert_eq!(batch.num_rows(), 2);
+        let ids = batch.column(0).as_primitive::<Int64Type>();
+        let vectors = batch.column(1).as_fixed_size_list();
+        let values = vectors.values().as_primitive::<Float32Type>();
+        assert_eq!(ids.values(), &[10, 11]);
+        assert_eq!(values.values(), &[1.0, 2.0, 3.0, 4.0]);
+        Ok(())
+    }
+
+    #[test]
     fn arrow_byte_splits_at_i32_limit() -> VortexResult<()> {
         // Exercise the real limit without allocating the multi-GiB values buffer.
         let limit = i64::from(i32::MAX);
@@ -1269,7 +1313,7 @@ mod tests {
         let chunks = [first.into_array(), second.into_array(), last.into_array()];
         let text = ChunkedArray::try_new(chunks, dtype)?.into_array();
         let ids = PrimitiveArray::from_iter(10..20i64).into_array();
-        let rows = StructArray::from_fields(&[("text", text), ("_row_idx", ids)])?
+        let rows = StructArray::from_fields(&[("_row_idx", ids), ("text", text)])?
             .into_array()
             .slice(1..9)?;
         let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
@@ -1294,8 +1338,8 @@ mod tests {
         ];
         let mut row = 0;
         for batch in &batches {
-            let ids = batch.column(1).as_primitive::<Int64Type>();
-            for (i, value) in batch.column(0).as_string::<i32>().iter().enumerate() {
+            let ids = batch.column(0).as_primitive::<Int64Type>();
+            for (i, value) in batch.column(1).as_string::<i32>().iter().enumerate() {
                 assert_eq!(value, expected[row]);
                 assert_eq!(ids.value(i), 11 + row as i64);
                 row += 1;
