@@ -86,6 +86,7 @@ use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::WriteSummary;
+use vortex::functions::byte_length::ByteLengthKernel;
 use vortex::io::CoalesceConfig;
 use vortex::io::IoBuf;
 use vortex::io::VortexReadAt;
@@ -98,6 +99,7 @@ use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::layout::scan::multi::MultiLayoutDataSource;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
+use vortex_onpair::OnPair;
 
 use crate::data_source::vx_data_source;
 use crate::dtype::vx_dtype;
@@ -719,6 +721,19 @@ fn prepare_byte_column(
     field: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Vec<u32>)> {
+    if let Some(onpair) = field.as_opt::<OnPair>() {
+        // Read only the stored lengths. Keeping OnPair encoded lets each slice decode
+        // directly into Arrow after the offset limit has been checked.
+        let sizes = OnPair::byte_length(onpair, ctx)?
+            .ok_or_else(|| vortex_err!("OnPair byte lengths unavailable"))?
+            .execute::<PrimitiveArray>(ctx)?;
+        let valid = sizes.validity()?.execute_mask(sizes.len(), ctx)?;
+        let mut lengths = Vec::with_capacity(field.len());
+        for (&size, valid) in sizes.as_slice::<u64>().iter().zip(valid.iter()) {
+            lengths.push(if valid { u32::try_from(size)? } else { 0 });
+        }
+        return Ok((field, lengths));
+    }
     if let Some(fsst) = field.as_opt::<FSST>() {
         // FSST can decode straight into the Arrow buffer. Only materialize its length child,
         // which the exporter also uses to size that buffer and compute its offsets.
@@ -1369,6 +1384,71 @@ mod tests {
                 row += 1;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_keep_onpair_compressed() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::session::VortexSession;
+        use vortex_onpair::DEFAULT_CONFIG;
+        use vortex_onpair::onpair_compress;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let values = vec![Some("abcdef"), None, Some("你好"), Some(""), Some("ab")];
+        let input = VarBinArray::from_nullable_strs(values.clone()).into_array();
+        let encoded = onpair_compress(&input, DEFAULT_CONFIG, &mut ctx)?;
+        let rows = StructArray::from_fields(&[("text", encoded.clone())])?.into_array();
+        for (limit, cuts) in [(14, vec![]), (6, vec![2, 4])] {
+            let prepared = prepare_arrow_window(rows.clone(), limit, &mut ctx)?;
+            assert_eq!(prepared.cuts, cuts);
+            let fields = prepared.rows.as_::<Struct>();
+            assert!(ArrayRef::ptr_eq(fields.unmasked_field(0), &encoded));
+        }
+
+        let schema = normalize_arrow_schema_views(session.arrow().to_arrow_schema(rows.dtype())?);
+        let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
+        let batches = arrow_batches_for_window(rows, target, ctx, Some(6))?
+            .collect::<VortexResult<Vec<_>>>()?;
+        let actual = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, values);
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_byte_splits_reject_oversized_onpair_before_decode() -> VortexResult<()> {
+        use vortex::VortexSessionDefault;
+        use vortex::session::VortexSession;
+        use vortex_onpair::DEFAULT_CONFIG;
+        use vortex_onpair::OnPairArraySlotsExt;
+        use vortex_onpair::onpair_compress;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let input = VarBinArray::from_strs(vec!["small"]).into_array();
+        let encoded = onpair_compress(&input, DEFAULT_CONFIG, &mut ctx)?;
+        let column = encoded.as_::<OnPair>();
+        // Advertise a 2 GiB value with a tiny code stream. Decoding the payload would
+        // fail OnPair's code count check before the split planner could report the size.
+        let oversized = OnPair::try_new_with_data(
+            column.dtype().clone(),
+            column.data().clone(),
+            column.dict_offsets().clone(),
+            column.codes().clone(),
+            column.codes_offsets().clone(),
+            PrimitiveArray::from_iter([1u32 << 31]).into_array(),
+            column.validity()?,
+        )?;
+        let rows = StructArray::from_fields(&[("text", oversized.into_array())])?.into_array();
+        let err = prepare_arrow_window(rows, i32::MAX as usize, &mut ctx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column 'text' has 2147483648 bytes")
+        );
         Ok(())
     }
 
