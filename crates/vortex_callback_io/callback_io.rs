@@ -955,7 +955,7 @@ fn normalize_field_views(field: arrow_schema::FieldRef) -> arrow_schema::FieldRe
     )
 }
 
-fn normalize_dtype_views(dtype: &arrow_schema::DataType) -> arrow_schema::DataType {
+fn normalize_dtype_views(dtype: &DataType) -> DataType {
     match dtype {
         DataType::Utf8View => DataType::Utf8,
         DataType::BinaryView => DataType::Binary,
