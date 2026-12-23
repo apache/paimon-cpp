@@ -2172,28 +2172,6 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
     ASSERT_EQ(repeated_eof, nullptr);
 }
 
-TEST_F(VortexFileFormatTest, AutoSplitBatchIsOptIn) {
-    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
-    for (const std::string setting : {"", "true", "false"}) {
-        SCOPED_TRACE(setting);
-        std::map<std::string, std::string> options;
-        if (!setting.empty()) {
-            options[kVortexReadAutoSplitBatchEnabled] = setting;
-        }
-        ASSERT_OK_AND_ASSIGN(format_, FileFormatFactory::Get("vortex", options));
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
-        ASSERT_EQ(setting == "true",
-                  checked_cast<const VortexFileBatchReader*>(reader.get())->auto_split_batch_);
-        ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema(), nullptr,
-                                  RoaringBitmap32::From({0, 1, 3, 5})));
-        ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> rows, CollectNativeRowIds(std::move(reader)));
-        ASSERT_EQ((std::vector<uint64_t>{0, 1, 3, 5}), rows);
-    }
-    ASSERT_OK_AND_ASSIGN(
-        format_, FileFormatFactory::Get("vortex", {{kVortexReadAutoSplitBatchEnabled, "invalid"}}));
-    ASSERT_NOK_WITH_MSG(CreateReader(path), kVortexReadAutoSplitBatchEnabled);
-}
-
 TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
     size_t expected_workers = vx_runtime_worker_count();

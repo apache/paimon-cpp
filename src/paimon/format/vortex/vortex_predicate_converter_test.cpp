@@ -202,9 +202,9 @@ void AssertNativeRows(
             }
         });
         // The scan consumes the partition even when it fails.
-        const int32_t result = vx_paimon_partition_scan_arrow(
-            session.get(), partition.release(), /*batch_size=*/2, /*prefetch_workers=*/0,
-            /*auto_split_batch=*/false, &stream, &error);
+        const int32_t result =
+            vx_paimon_partition_scan_arrow(session.get(), partition.release(), /*batch_size=*/2,
+                                           /*prefetch_workers=*/0, &stream, &error);
         ASSERT_OK(VortexFfiError("scan Vortex partition to Arrow", error));
         ASSERT_EQ(result, 0);
         auto reader_result = arrow::ImportRecordBatchReader(&stream);

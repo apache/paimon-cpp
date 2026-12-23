@@ -157,10 +157,14 @@ removes the unrequested fields before returning the batch.
 Batch Splitting
 ---------------
 
-Set ``vortex.read.auto-split-batch-enabled`` (default ``false``) to ``true`` to
-split batches when a top-level string or binary column would exceed
-``INT32_MAX`` bytes. The configured batch size remains the row limit.
-A single oversized value or a nested offset overflow returns an error.
+The Vortex reader applies ``read.batch-size`` before decoding. It decodes each
+row window using 64-bit offsets for top-level string and binary columns, then
+splits the window as needed to keep each such column within ``INT32_MAX`` bytes
+per output batch. The returned Arrow types remain ``Utf8`` and ``Binary``.
+
+The byte limit applies to output batches. A decoded window can use more memory,
+so reduce ``read.batch-size`` when reading large values. A single oversized
+value or a nested offset overflow returns an error.
 
 I/O Coalescing
 --------------

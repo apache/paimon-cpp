@@ -58,7 +58,7 @@ class VortexFileBatchReader : public FileBatchReader {
         const std::shared_ptr<InputStream>& input, int32_t batch_size,
         const VortexPredicateOptions& predicate_options,
         const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
-        bool auto_split_batch, const std::shared_ptr<MemoryPool>& pool,
+        const std::shared_ptr<MemoryPool>& pool,
         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     ~VortexFileBatchReader() override;
@@ -102,7 +102,7 @@ class VortexFileBatchReader : public FileBatchReader {
     };
 
     VortexFileBatchReader(const std::shared_ptr<InputStream>& input, int32_t batch_size,
-                          uint32_t prefetch_workers, bool auto_split_batch,
+                          uint32_t prefetch_workers,
                           std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
                           VxDataSourcePtr data_source, VxScanPtr scan,
                           const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
@@ -130,7 +130,6 @@ class VortexFileBatchReader : public FileBatchReader {
     std::shared_ptr<InputStream> input_;
     int32_t batch_size_;
     uint32_t prefetch_workers_;
-    bool auto_split_batch_;
     std::shared_ptr<VortexInputContext> input_context_;
     VxSessionPtr session_;
     VxDataSourcePtr data_source_;
