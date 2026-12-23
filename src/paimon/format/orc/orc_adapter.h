@@ -66,7 +66,12 @@ class OrcAdapter {
         const std::shared_ptr<arrow::DataType>& type, ::orc::ColumnVectorBatch* batch,
         arrow::MemoryPool* pool);
 
-    static Status WriteBatch(const std::shared_ptr<arrow::Array>& array,
+    /// Propagate struct nulls and remove child values hidden by null lists and maps.
+    static Result<std::shared_ptr<arrow::Array>> NormalizeArray(
+        const std::shared_ptr<arrow::Array>& array, arrow::MemoryPool* pool);
+
+    /// Keep the normalized array alive until the ORC writer consumes the batch.
+    static Status WriteBatch(const std::shared_ptr<arrow::Array>& normal_array,
                              ::orc::ColumnVectorBatch* column_vector_batch);
 };
 }  // namespace paimon::orc

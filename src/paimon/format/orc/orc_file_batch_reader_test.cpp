@@ -123,7 +123,9 @@ class OrcFileBatchReaderTest : public ::testing::Test,
             auto src_slice = src_array->Slice(i * write_batch_size, write_batch_size);
             auto write_batch = writer->createRowBatch(src_slice->length());
             // Convert from arrow array to orc batch
-            EXPECT_OK(OrcAdapter::WriteBatch(src_slice, write_batch.get()));
+            EXPECT_OK_AND_ASSIGN(auto normalized, OrcAdapter::NormalizeArray(
+                                                      src_slice, arrow::default_memory_pool()));
+            EXPECT_OK(OrcAdapter::WriteBatch(normalized, write_batch.get()));
             writer->add(*write_batch);
         }
         writer->close();
@@ -261,19 +263,32 @@ TEST_F(OrcFileBatchReaderTest, TestReadBinaryWrittenFromBinaryAndLargeBinary) {
 TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
     auto list_type = arrow::list(arrow::int32());
     auto map_type = arrow::map(arrow::utf8(), list_type);
-    auto schema =
-        arrow::schema({arrow::field("numbers", list_type), arrow::field("items", map_type)});
+    auto schema = arrow::schema(
+        {arrow::field("numbers", list_type), arrow::field("items", map_type),
+         arrow::field("nullable_numbers", list_type), arrow::field("nullable_items", map_type)});
     // A sliced offsets buffer can start at a nonzero child index even with array offset zero.
     using arrow::ipc::internal::json::ArrayFromJSON;
     auto values = ArrayFromJSON(arrow::int32(), "[10, 20, 30, null, 50, 60]").ValueOrDie();
-    auto keys = ArrayFromJSON(arrow::utf8(), R"(["a", "b", "c", "d", "e"])").ValueOrDie();
-    auto items = ArrayFromJSON(list_type, "[[1], [2, 3], null, [4], [5]]").ValueOrDie();
+    auto entries = ArrayFromJSON(map_type->field(0)->type(),
+                                 R"([["a",[1]], ["b",[2,3]], ["c",null], ["d",[4]], ["e",[5]]])")
+                       .ValueOrDie();
     auto list = std::make_shared<arrow::ListArray>(
         list_type, 3, arrow::Buffer::FromVector<int32_t>({2, 4, 4, 5}), values);
+    // The map starts at entry 1 of a struct that itself starts at entry 1.
     auto map = std::make_shared<arrow::MapArray>(
-        map_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 2, 4}), keys, items);
-    auto input = arrow::StructArray::Make({list, map}, schema->fields()).ValueOrDie();
+        map_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 2, 4}), entries->Slice(1));
+    // The null row hides 30 and ("d", [4]).
+    auto validity = arrow::Buffer::FromVector<uint8_t>({0b101});
+    auto nullable_list = std::make_shared<arrow::ListArray>(
+        list_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 3, 5}), values, validity, 1);
+    auto nullable_map = std::make_shared<arrow::MapArray>(
+        map_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 3, 4}), entries->Slice(1), validity,
+        1);
+    auto input =
+        arrow::StructArray::Make({list, map, nullable_list, nullable_map}, schema->fields())
+            .ValueOrDie();
     ASSERT_TRUE(input->ValidateFull().ok());
+    ASSERT_OK(ArrowUtils::CheckNullabilityMatch(schema, input));
 
     auto dir = paimon::test::UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
@@ -284,9 +299,9 @@ TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
     ASSERT_OK_AND_ASSIGN(auto result,
                          paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
     auto expected = ArrayFromJSON(arrow::struct_(schema->fields()), R"([
-        [[30, null], [["b", [2, 3]]]],
-        [[], []],
-        [[50], [["c", null], ["d", [4]]]]
+        [[30, null], [["c", null]], [20], [["c", null]]],
+        [[], [], null, null],
+        [[50], [["d", [4]], ["e", [5]]], [null, 50], [["e", [5]]]]
     ])")
                         .ValueOrDie();
     ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();

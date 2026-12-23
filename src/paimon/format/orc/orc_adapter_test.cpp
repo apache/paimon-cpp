@@ -85,7 +85,9 @@ class OrcAdapterTest : public ::testing::Test,
         std::unique_ptr<::orc::ColumnVectorBatch> write_batch =
             writer->createRowBatch(src_array->length());
         // Convert from arrow array to orc batch
-        EXPECT_OK(OrcAdapter::WriteBatch(src_array, write_batch.get()));
+        EXPECT_OK_AND_ASSIGN(auto normalized,
+                             OrcAdapter::NormalizeArray(src_array, arrow::default_memory_pool()));
+        EXPECT_OK(OrcAdapter::WriteBatch(normalized, write_batch.get()));
         writer->add(*write_batch);
         writer->close();
         EXPECT_OK(out->Close());
@@ -334,6 +336,26 @@ TEST_F(OrcAdapterTest, TestAppendAndWriteBatchWithComplexType) {
                          OrcAdapter::AppendBatch(struct_type_2, orc_batch.get(), pool));
     // check array equals to array2
     ASSERT_TRUE(array->Equals(array2));
+}
+
+TEST_F(OrcAdapterTest, TestNormalizeSlicedList) {
+    auto type = arrow::list(arrow::int32());
+    auto values =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[0, 10, 20, 30]").ValueOrDie();
+    arrow::ListArray list(type, 4, arrow::Buffer::FromVector<int32_t>({0, 1, 2, 3, 4}), values,
+                          arrow::Buffer::FromVector<uint8_t>({0b1011}), 1);
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    auto contiguous = list.Slice(1, 1);
+    ASSERT_OK_AND_ASSIGN(auto normalized, OrcAdapter::NormalizeArray(contiguous, &pool));
+    ASSERT_EQ(normalized, contiguous);
+    ASSERT_EQ(pool.total_bytes_allocated(), 0);
+
+    ASSERT_OK_AND_ASSIGN(normalized, OrcAdapter::NormalizeArray(list.Slice(1), &pool));
+    ASSERT_TRUE(normalized->ValidateFull().ok());
+    ASSERT_TRUE(normalized->Equals(list.Slice(1)));
+    ASSERT_GT(pool.bytes_allocated(), 0);
+    normalized.reset();
+    ASSERT_EQ(pool.bytes_allocated(), 0);
 }
 
 TEST_F(OrcAdapterTest, TestUnImplementedBatch) {
