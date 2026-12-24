@@ -607,7 +607,7 @@ Status MergeFileSplitRead::GenerateKeyValueReadSchema(
         PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::ParseSequenceGroupFields(
             options, &value_field_to_seq_group_field, &seq_group_key_set));
         PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::CompleteSequenceGroupFields(
-            table_schema, value_field_to_seq_group_field, &need_fields));
+            table_schema, options, value_field_to_seq_group_field, &need_fields));
     }
     // 3. split need_fields to key and non-key fields
     std::vector<DataField> key_fields;
