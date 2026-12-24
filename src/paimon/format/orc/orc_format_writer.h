@@ -69,8 +69,7 @@ class OrcFormatWriter : public FormatWriter {
     Status AddMetadata(const std::map<std::string, std::string>& metadata) override;
 
  private:
-    OrcFormatWriter(const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
-                    const std::shared_ptr<OrcMemoryPool>& orc_memory_pool,
+    OrcFormatWriter(const std::shared_ptr<OrcMemoryPool>& orc_memory_pool,
                     std::unique_ptr<::orc::OutputStream>&& output_stream,
                     std::unique_ptr<::orc::WriterMetrics>&& writer_metrics,
                     std::unique_ptr<::orc::Writer>&& writer,
@@ -88,7 +87,6 @@ class OrcFormatWriter : public FormatWriter {
     static Result<::orc::CompressionKind> ToOrcCompressionKind(const std::string& file_compression);
 
  private:
-    std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::shared_ptr<OrcMemoryPool> orc_memory_pool_;
     std::unique_ptr<::orc::OutputStream> output_stream_;
     std::unique_ptr<::orc::WriterMetrics> writer_metrics_;

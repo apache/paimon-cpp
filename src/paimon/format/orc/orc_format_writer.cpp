@@ -41,7 +41,6 @@
 #include "paimon/common/data/variant/variant_type_utils.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/options/memory_size.h"
-#include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/options_utils.h"
 #include "paimon/common/utils/string_utils.h"
@@ -60,8 +59,7 @@ struct ArrowArray;
 
 namespace paimon::orc {
 
-OrcFormatWriter::OrcFormatWriter(const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
-                                 const std::shared_ptr<OrcMemoryPool>& orc_memory_pool,
+OrcFormatWriter::OrcFormatWriter(const std::shared_ptr<OrcMemoryPool>& orc_memory_pool,
                                  std::unique_ptr<::orc::OutputStream>&& output_stream,
                                  std::unique_ptr<::orc::WriterMetrics>&& writer_metrics,
                                  std::unique_ptr<::orc::Writer>&& writer,
@@ -69,8 +67,7 @@ OrcFormatWriter::OrcFormatWriter(const std::shared_ptr<arrow::MemoryPool>& arrow
                                  std::unique_ptr<::orc::Type>&& orc_type,
                                  const ::orc::WriterOptions& writer_options,
                                  const std::shared_ptr<arrow::DataType>& data_type)
-    : arrow_pool_(arrow_pool),
-      orc_memory_pool_(orc_memory_pool),
+    : orc_memory_pool_(orc_memory_pool),
       output_stream_(std::move(output_stream)),
       writer_metrics_(std::move(writer_metrics)),
       writer_(std::move(writer)),
@@ -93,10 +90,8 @@ Result<std::unique_ptr<OrcFormatWriter>> OrcFormatWriter::Create(
     try {
         PAIMON_ASSIGN_OR_RAISE(::orc::WriterOptions writer_options,
                                PrepareWriterOptions(options, compression, data_type));
-        std::shared_ptr<arrow::MemoryPool> arrow_pool;
         std::shared_ptr<OrcMemoryPool> orc_memory_pool;
         if (pool) {
-            arrow_pool = GetArrowPool(pool);
             orc_memory_pool = std::make_shared<OrcMemoryPool>(pool);
             writer_options.setMemoryPool(orc_memory_pool.get());
         }
@@ -113,10 +108,9 @@ Result<std::unique_ptr<OrcFormatWriter>> OrcFormatWriter::Create(
             ::orc::createWriter(*orc_type, output_stream.get(), writer_options);
         assert(writer);
         std::unique_ptr<::orc::ColumnVectorBatch> orc_batch = writer->createRowBatch(batch_size);
-        return std::unique_ptr<OrcFormatWriter>(
-            new OrcFormatWriter(arrow_pool, orc_memory_pool, std::move(output_stream),
-                                std::move(writer_metrics), std::move(writer), std::move(orc_batch),
-                                std::move(orc_type), writer_options, data_type));
+        return std::unique_ptr<OrcFormatWriter>(new OrcFormatWriter(
+            orc_memory_pool, std::move(output_stream), std::move(writer_metrics), std::move(writer),
+            std::move(orc_batch), std::move(orc_type), writer_options, data_type));
     } catch (const std::exception& e) {
         return Status::Invalid(
             fmt::format("create orc format writer failed for file {}, with {} error",
@@ -150,8 +144,6 @@ Status OrcFormatWriter::AddBatch(ArrowArray* batch) {
     if (PAIMON_UNLIKELY(static_cast<uint64_t>(arrow_array->length()) > orc_batch_->capacity)) {
         PAIMON_RETURN_NOT_OK(ExpandBatch(arrow_array->length()));
     }
-    auto* pool = arrow_pool_ ? arrow_pool_.get() : arrow::default_memory_pool();
-    PAIMON_ASSIGN_OR_RAISE(arrow_array, OrcAdapter::NormalizeArray(arrow_array, pool));
     PAIMON_RETURN_NOT_OK(OrcAdapter::WriteBatch(arrow_array, orc_batch_.get()));
     assert(orc_batch_->numElements == static_cast<uint64_t>(arrow_array->length()));
     PAIMON_RETURN_NOT_OK(Flush());

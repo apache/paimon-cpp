@@ -123,9 +123,7 @@ class OrcFileBatchReaderTest : public ::testing::Test,
             auto src_slice = src_array->Slice(i * write_batch_size, write_batch_size);
             auto write_batch = writer->createRowBatch(src_slice->length());
             // Convert from arrow array to orc batch
-            EXPECT_OK_AND_ASSIGN(auto normalized, OrcAdapter::NormalizeArray(
-                                                      src_slice, arrow::default_memory_pool()));
-            EXPECT_OK(OrcAdapter::WriteBatch(normalized, write_batch.get()));
+            EXPECT_OK(OrcAdapter::WriteBatch(src_slice, write_batch.get()));
             writer->add(*write_batch);
         }
         writer->close();
@@ -261,84 +259,34 @@ TEST_F(OrcFileBatchReaderTest, TestReadBinaryWrittenFromBinaryAndLargeBinary) {
 }
 
 TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
     auto list_type = arrow::list(arrow::int32());
     auto map_type = arrow::map(arrow::utf8(), list_type);
-    auto schema = arrow::schema(
-        {arrow::field("numbers", list_type), arrow::field("items", map_type),
-         arrow::field("nullable_numbers", list_type), arrow::field("nullable_items", map_type)});
-    // A sliced offsets buffer can start at a nonzero child index even with array offset zero.
-    using arrow::ipc::internal::json::ArrayFromJSON;
-    auto values = ArrayFromJSON(arrow::int32(), "[10, 20, 30, null, 50, 60]").ValueOrDie();
-    auto entries = ArrayFromJSON(map_type->field(0)->type(),
-                                 R"([["a",[1]], ["b",[2,3]], ["c",null], ["d",[4]], ["e",[5]]])")
+    auto schema =
+        arrow::schema({arrow::field("numbers", list_type), arrow::field("items", map_type)});
+    auto list = ArrayFromJSON(list_type, "[[10, 20], [30, null], [], [50], [60]]").ValueOrDie();
+    auto entries = ArrayFromJSON(map_type->field(0)->type(), R"([
+        ["a", [1]], ["b", [2]], ["c", [3, 4]], ["d", []], ["e", [5]], ["f", [6]]
+    ])")
                        .ValueOrDie();
-    auto list = std::make_shared<arrow::ListArray>(
-        list_type, 3, arrow::Buffer::FromVector<int32_t>({2, 4, 4, 5}), values);
-    // The map starts at entry 1 of a struct that itself starts at entry 1.
+    // The map slice starts at entry 1 of an entries struct that itself starts at entry 1.
     auto map = std::make_shared<arrow::MapArray>(
-        map_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 2, 4}), entries->Slice(1));
-    // The null row hides 30 and ("d", [4]).
-    auto validity = arrow::Buffer::FromVector<uint8_t>({0b101});
-    auto nullable_list = std::make_shared<arrow::ListArray>(
-        list_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 3, 5}), values, validity, 1);
-    auto nullable_map = std::make_shared<arrow::MapArray>(
-        map_type, 3, arrow::Buffer::FromVector<int32_t>({1, 2, 3, 4}), entries->Slice(1), validity,
-        1);
-    auto input =
-        arrow::StructArray::Make({list, map, nullable_list, nullable_map}, schema->fields())
-            .ValueOrDie();
+        map_type, 5, arrow::Buffer::FromVector<int32_t>({0, 1, 2, 2, 4, 5}), entries->Slice(1));
+    auto input = arrow::StructArray::Make({list, map}, schema->fields()).ValueOrDie()->Slice(1, 3);
     ASSERT_TRUE(input->ValidateFull().ok());
-    ASSERT_OK(ArrowUtils::CheckNullabilityMatch(schema, input));
 
     auto dir = paimon::test::UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
     std::string path = dir->Str() + "/sliced.orc";
-    WriteArray(dir->GetFileSystem(), path, input, schema, /*options=*/{});
-    auto reader =
-        PrepareOrcFileBatchReader(path, schema.get(), batch_size_, DEFAULT_NATURAL_READ_SIZE);
-    ASSERT_OK_AND_ASSIGN(auto result,
-                         paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
-    auto expected = ArrayFromJSON(arrow::struct_(schema->fields()), R"([
-        [[30, null], [["c", null]], [20], [["c", null]]],
-        [[], [], null, null],
-        [[50], [["d", [4]], ["e", [5]]], [null, 50], [["e", [5]]]]
-    ])")
-                        .ValueOrDie();
-    ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
-}
-
-TEST_F(OrcFileBatchReaderTest, TestRoundTripStructAfterNullCollection) {
-    using arrow::ipc::internal::json::ArrayFromJSON;
-    auto row = arrow::struct_({arrow::field("x", arrow::int32())});
-    auto list_type = arrow::list(row);
-    auto map_type = arrow::map(arrow::int32(), row);
-    auto schema = arrow::schema({arrow::field("rows", list_type), arrow::field("items", map_type)});
-    // Skipping eight hidden rows moves the struct slice into the second bitmap byte.
-    auto values =
-        ArrayFromJSON(row, "[[0],[1],[2],[3],[4],[5],[6],[7],null,[null],[42]]").ValueOrDie();
-    auto keys = ArrayFromJSON(arrow::int32(), "[0,1,2,3,4,5,6,7,8,9,10]").ValueOrDie();
-    auto offsets = arrow::Buffer::FromVector<int32_t>({0, 8, 11});
-    auto validity = arrow::Buffer::FromVector<uint8_t>({0b10});
-    auto list = std::make_shared<arrow::ListArray>(list_type, 2, offsets, values, validity, 1);
-    auto map = std::make_shared<arrow::MapArray>(map_type, 2, offsets, keys, values, validity, 1);
-    auto input = arrow::StructArray::Make({list, map}, schema->fields()).ValueOrDie();
-    ASSERT_TRUE(input->ValidateFull().ok());
-    ASSERT_OK_AND_ASSIGN(auto normalized,
-                         OrcAdapter::NormalizeArray(input, arrow::default_memory_pool()));
-    auto status = normalized->ValidateFull();
-    ASSERT_TRUE(status.ok()) << status.ToString();
-
-    auto dir = paimon::test::UniqueTestDirectory::Create();
-    ASSERT_TRUE(dir);
-    auto path = dir->Str() + "/nested.orc";
     ASSERT_NO_FATAL_FAILURE(WriteArray(dir->GetFileSystem(), path, input, schema, /*options=*/{}));
     auto reader =
         PrepareOrcFileBatchReader(path, schema.get(), batch_size_, DEFAULT_NATURAL_READ_SIZE);
     ASSERT_OK_AND_ASSIGN(auto result,
                          paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
     auto expected = ArrayFromJSON(arrow::struct_(schema->fields()), R"([
-        [null, null],
-        [[null, [null], [42]], [[8, null], [9, [null]], [10, [42]]]]
+        [[30, null], [["c", [3, 4]]]],
+        [[], []],
+        [[50], [["d", []], ["e", [5]]]]
     ])")
                         .ValueOrDie();
     ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
