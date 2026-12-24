@@ -271,6 +271,21 @@ TEST(RoaringBitmap32Test, TestEndIterator) {
     ASSERT_EQ(iter, bitmap.End());
 }
 
+TEST(RoaringBitmap32Test, TestMinAndMax) {
+    RoaringBitmap32 bitmap;
+    ASSERT_EQ(bitmap.Min(), std::nullopt);
+    ASSERT_EQ(bitmap.Max(), std::nullopt);
+
+    bitmap.Add(42);
+    ASSERT_EQ(bitmap.Min(), 42);
+    ASSERT_EQ(bitmap.Max(), 42);
+
+    bitmap.Add(RoaringBitmap32::MAX_VALUE);
+    bitmap.Add(0);
+    ASSERT_EQ(bitmap.Min(), 0);
+    ASSERT_EQ(bitmap.Max(), RoaringBitmap32::MAX_VALUE);
+}
+
 TEST(RoaringBitmap32Test, TestNextAndPreviousValue) {
     RoaringBitmap32 roaring = RoaringBitmap32::From({10, 20, 30});
 

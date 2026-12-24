@@ -35,12 +35,10 @@
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
-#include "paimon/common/utils/math.h"
 #include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/format/vortex/vortex_ffi_util.h"
 #include "paimon/format/vortex/vortex_predicate_converter.h"
-#include "paimon/fs/file_system.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "paimon/utils/roaring_bitmap64.h"
 
@@ -83,7 +81,37 @@ Status ValidateReadFieldReferences(const std::shared_ptr<arrow::DataType>& file_
     }
 }
 
+Result<std::shared_ptr<arrow::Schema>> ImportFileSchema(const vx_session* session,
+                                                        const vx_dtype* dtype) {
+    vx_error* error = nullptr;
+    ::ArrowSchema ffi_schema = {};
+    if (vx_dtype_to_arrow_schema(session, dtype, &ffi_schema, &error) != 0) {
+        return VortexFfiError("convert Vortex dtype to Arrow schema", error);
+    }
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> schema,
+                                      arrow::ImportSchema(&ffi_schema));
+    return schema;
+}
+
 }  // namespace
+
+Result<std::shared_ptr<const VortexFileMeta>> VortexFileMeta::Load(
+    const std::shared_ptr<VortexInputContext>& input_context, uint64_t file_size,
+    const VortexIoCoalesceOptions& coalesce_options) {
+    VxSessionPtr session(vx_paimon_read_session_new());
+    vx_error* error = nullptr;
+    auto meta = std::make_shared<VortexFileMeta>();
+    meta->file_size = file_size;
+    meta->handle.reset(
+        vx_file_meta_new_callback(session.get(), VortexInputContext::MakeCallbacks(input_context),
+                                  file_size, coalesce_options.max_gap, coalesce_options.max_size,
+                                  &meta->total_rows, &meta->weight, &error));
+    PAIMON_RETURN_NOT_OK(
+        VortexCallbackError("preload Vortex metadata", error, input_context->GetCallbackStatus()));
+    VxDtypePtr dtype(vx_file_meta_dtype(meta->handle.get()));
+    PAIMON_ASSIGN_OR_RAISE(meta->file_schema, ImportFileSchema(session.get(), dtype.get()));
+    return meta;
+}
 
 VxExpressionPtr VortexFileBatchReader::RowPositionState::AppendRowIndex(
     const arrow::Schema& file_schema, const vx_expression* projection) {
@@ -141,13 +169,12 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
 }
 
 VortexFileBatchReader::VortexFileBatchReader(
-    const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
+    int32_t batch_size, uint32_t prefetch_workers,
     std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
     VxDataSourcePtr data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
     uint64_t total_rows, const VortexPredicateOptions& predicate_options,
     const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
-    : input_(input),
-      batch_size_(batch_size),
+    : batch_size_(batch_size),
       prefetch_workers_(prefetch_workers),
       input_context_(std::move(input_context)),
       session_(std::move(session)),
@@ -161,47 +188,44 @@ VortexFileBatchReader::VortexFileBatchReader(
       metrics_(std::make_shared<MetricsImpl>()) {}
 
 Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
-    const std::shared_ptr<InputStream>& input, int32_t batch_size,
+    std::shared_ptr<VortexInputContext> input_context, uint64_t file_size,
+    const std::shared_ptr<const VortexFileMeta>& meta, int32_t batch_size,
     const VortexPredicateOptions& predicate_options,
     const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
     const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool) {
-    if (input == nullptr || pool == nullptr || arrow_pool == nullptr || batch_size <= 0) {
-        return Status::Invalid(
-            "Vortex reader requires non-null input and memory pools, and positive batch size");
-    }
-    PAIMON_ASSIGN_OR_RAISE(int64_t signed_length, input->Length());
-    PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(signed_length, "Vortex input length"));
-    auto length = static_cast<uint64_t>(signed_length);
-    auto input_context = std::make_shared<VortexInputContext>(input);
-
     VxSessionPtr session(vx_paimon_read_session_new());
     vx_error* error = nullptr;
-    VxDataSourcePtr data_source(vx_data_source_new_callback_with_coalesce(
-        session.get(), VortexInputContext::MakeCallbacks(input_context), length,
-        coalesce_options.max_gap, coalesce_options.max_size, &error));
+    const auto callbacks = VortexInputContext::MakeCallbacks(input_context);
+    VxDataSourcePtr data_source(
+        meta ? vx_data_source_new_callback_with_meta(
+                   session.get(), callbacks, file_size, coalesce_options.max_gap,
+                   coalesce_options.max_size, meta->handle.get(), &error)
+             : vx_data_source_new_callback_with_coalesce(session.get(), callbacks, file_size,
+                                                         coalesce_options.max_gap,
+                                                         coalesce_options.max_size, &error));
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback data source", error,
                                              input_context->GetCallbackStatus()));
 
-    // The data source dtype is available without consuming a scan.
-    VxDtypePtr dtype(vx_data_source_dtype(data_source.get()));
-    ::ArrowSchema ffi_schema = {};
-    if (vx_dtype_to_arrow_schema(session.get(), dtype.get(), &ffi_schema, &error) != 0) {
-        return VortexFfiError("convert Vortex dtype to Arrow schema", error);
+    std::shared_ptr<arrow::Schema> file_schema;
+    uint64_t total_rows;
+    if (meta) {
+        file_schema = meta->file_schema;
+        total_rows = meta->total_rows;
+    } else {
+        VxDtypePtr dtype(vx_data_source_dtype(data_source.get()));
+        PAIMON_ASSIGN_OR_RAISE(file_schema, ImportFileSchema(session.get(), dtype.get()));
+        vx_estimate row_count{};
+        vx_data_source_get_row_count(data_source.get(), &row_count);
+        if (row_count.type == VX_ESTIMATE_UNKNOWN) {
+            return Status::Invalid("Vortex data source did not report a row count");
+        }
+        total_rows = row_count.estimate;
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> file_schema,
-                                      arrow::ImportSchema(&ffi_schema));
-
-    vx_estimate row_count{};
-    vx_data_source_get_row_count(data_source.get(), &row_count);
-    if (row_count.type == VX_ESTIMATE_UNKNOWN) {
-        return Status::Invalid("Vortex data source did not report a row count");
-    }
-    const uint64_t total_rows = row_count.estimate;
 
     // The scan is created lazily on first read (and re-created by SetReadSchema), since a Vortex
     // scan may be consumed only once.
     return std::unique_ptr<VortexFileBatchReader>(
-        new VortexFileBatchReader(input, batch_size, prefetch_workers, std::move(input_context),
+        new VortexFileBatchReader(batch_size, prefetch_workers, std::move(input_context),
                                   std::move(session), std::move(data_source), VxScanPtr(),
                                   file_schema, total_rows, predicate_options, pool, arrow_pool));
 }
@@ -231,6 +255,9 @@ Status VortexFileBatchReader::CreateScan() {
             VxExpressionPtr(vx_expression_select(name_views.data(), name_views.size(), root.get()));
     }
     if (selection_bytes_) {
+        // Vortex prunes partitions before applying the exact bitmap selection.
+        options.row_range_begin = selection_begin_;
+        options.row_range_end = selection_end_;
         options.selection.include = VX_SELECTION_INCLUDE_ROARING;
         options.selection.roaring_bitmap =
             vx_view{selection_bytes_->data(), selection_bytes_->size()};
@@ -385,6 +412,8 @@ Status VortexFileBatchReader::SetReadSchema(
     empty_selection_ = selection_bitmap && selection_bitmap->IsEmpty();
     selection_bytes_.reset();
     if (selection_bitmap && !empty_selection_) {
+        selection_begin_ = static_cast<uint32_t>(*selection_bitmap->Min());
+        selection_end_ = static_cast<uint32_t>(*selection_bitmap->Max()) + uint64_t{1};
         // Vortex expects a serialized Roaring64 bitmap.
         selection_bytes_ = RoaringBitmap64(*selection_bitmap).Serialize(pool_.get());
     }
@@ -427,7 +456,6 @@ void VortexFileBatchReader::CloseInternal() {
     data_source_.reset();
     session_.reset();
     input_context_.reset();
-    input_.reset();
     closed_ = true;
 }
 

@@ -63,6 +63,7 @@
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/file_reader.h"
 #include "parquet/metadata.h"
 #include "parquet/properties.h"
 #include "parquet/schema.h"
@@ -189,9 +190,8 @@ Result<bool> ResolvePreBufferEnabled(const std::map<std::string, std::string>& o
 ParquetFileBatchReader::ParquetFileBatchReader(
     std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
     std::unique_ptr<FileReaderWrapper>&& reader, const std::map<std::string, std::string>& options,
-    const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
     std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes,
-    std::set<std::string> dictionary_fields)
+    std::set<std::string> dictionary_fields, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : options_(options),
       arrow_pool_(arrow_pool),
       input_stream_(std::move(input_stream)),
@@ -288,16 +288,16 @@ std::shared_ptr<arrow::DataType> ParquetFileBatchReader::ApplyDictionaryReadType
 Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
     std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
     const std::map<std::string, std::string>& options, int32_t batch_size,
-    std::shared_ptr<::parquet::FileMetaData> file_metadata,
+    std::unique_ptr<ParquetMetadataCache> metadata_cache,
     std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes,
-    const std::shared_ptr<arrow::MemoryPool>& pool, const std::optional<ReadHints>& hints) {
+    const std::optional<ReadHints>& hints, const std::shared_ptr<arrow::MemoryPool>& pool) {
     try {
         assert(input_stream);
         PAIMON_ASSIGN_OR_RAISE(::parquet::ReaderProperties reader_properties,
-                               CreateReaderProperties(pool, options, hints));
+                               CreateReaderProperties(options, hints, pool));
 
         PAIMON_ASSIGN_OR_RAISE(::parquet::ArrowReaderProperties arrow_reader_properties,
-                               CreateArrowReaderProperties(pool, options, batch_size, hints));
+                               CreateArrowReaderProperties(options, batch_size, hints, pool));
         PAIMON_ASSIGN_OR_RAISE(int64_t prefetch_budget,
                                OptionsUtils::GetValueFromMap<int64_t>(
                                    options, PARQUET_READ_CACHE_OPTION_WINDOW_SIZE_LIMIT,
@@ -316,6 +316,15 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
         // Keep Arrow from pre-buffering outside the wrapper's window.
         arrow_reader_properties.set_pre_buffer(false);
 
+        std::shared_ptr<::parquet::FileMetaData> file_metadata;
+        if (metadata_cache) {
+            auto load_footer = [&]() -> Result<std::shared_ptr<::parquet::FileMetaData>> {
+                return ::parquet::ParquetFileReader::Open(input_stream, reader_properties)
+                    ->metadata();
+            };
+            PAIMON_ASSIGN_OR_RAISE(file_metadata,
+                                   metadata_cache->GetOrLoadFooter(load_footer, pool));
+        }
         ::parquet::arrow::FileReaderBuilder file_reader_builder;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(
             file_reader_builder.Open(input_stream, reader_properties, std::move(file_metadata)));
@@ -342,7 +351,7 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
             std::unique_ptr<FileReaderWrapper> reader,
             FileReaderWrapper::Create(std::move(file_reader), static_cast<int64_t>(batch_size),
                                       enable_offset_index_cache, prefetch_budget,
-                                      prefetch_row_groups, pool));
+                                      prefetch_row_groups, std::move(metadata_cache), pool));
         // Arrow silently ignores set_read_dictionary for leaves it cannot read as dictionaries,
         // so take the columns it really emits that way from the schema it just derived.
         std::set<std::string> dictionary_fields;
@@ -357,8 +366,8 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
         }
         auto parquet_file_batch_reader =
             std::unique_ptr<ParquetFileBatchReader>(new ParquetFileBatchReader(
-                std::move(input_stream), std::move(reader), options, pool,
-                std::move(storage_read_bytes), std::move(dictionary_fields)));
+                std::move(input_stream), std::move(reader), options, std::move(storage_read_bytes),
+                std::move(dictionary_fields), pool));
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<::ArrowSchema> file_schema,
                                parquet_file_batch_reader->GetFileSchema());
         PAIMON_RETURN_NOT_OK(parquet_file_batch_reader->SetReadSchema(
@@ -857,9 +866,12 @@ Result<std::vector<std::pair<uint64_t, uint64_t>>> ParquetFileBatchReader::PreBu
 }
 
 Result<::parquet::ReaderProperties> ParquetFileBatchReader::CreateReaderProperties(
-    const std::shared_ptr<arrow::MemoryPool>& pool,
-    const std::map<std::string, std::string>& options, const std::optional<ReadHints>& hints) {
-    ::parquet::ReaderProperties reader_properties;
+    const std::map<std::string, std::string>& options, const std::optional<ReadHints>& hints,
+    const std::shared_ptr<arrow::MemoryPool>& pool) {
+    if (!pool) {
+        return Status::Invalid("Parquet reader memory pool is nullptr");
+    }
+    ::parquet::ReaderProperties reader_properties(pool.get());
     // TODO(jinli.zjw): set more ReaderProperties (compare with java)
     PAIMON_ASSIGN_OR_RAISE(bool enable_pre_buffer, ResolvePreBufferEnabled(options, hints));
     if (enable_pre_buffer) {
@@ -871,9 +883,8 @@ Result<::parquet::ReaderProperties> ParquetFileBatchReader::CreateReaderProperti
 }
 
 Result<::parquet::ArrowReaderProperties> ParquetFileBatchReader::CreateArrowReaderProperties(
-    const std::shared_ptr<arrow::MemoryPool>& pool,
     const std::map<std::string, std::string>& options, int32_t batch_size,
-    const std::optional<ReadHints>& hints) {
+    const std::optional<ReadHints>& hints, const std::shared_ptr<arrow::MemoryPool>& pool) {
     PAIMON_ASSIGN_OR_RAISE(
         uint32_t executor_thread_count,
         OptionsUtils::GetValueFromMap<uint32_t>(options, PARQUET_READ_EXECUTOR_THREAD_COUNT,

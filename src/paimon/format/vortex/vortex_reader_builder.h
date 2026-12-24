@@ -23,17 +23,19 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "paimon/common/utils/arrow/mem_utils.h"
+#include "paimon/common/utils/math.h"
 #include "paimon/common/utils/options_utils.h"
-#include "paimon/format/reader_builder.h"
+#include "paimon/format/cached_reader_builder.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_file_batch_reader.h"
 #include "paimon/memory/memory_pool.h"
 
 namespace paimon::vortex {
 
-class VortexReaderBuilder : public ReaderBuilder {
+class VortexReaderBuilder : public CachedReaderBuilder {
  public:
     VortexReaderBuilder(const std::map<std::string, std::string>& options, int32_t batch_size)
         : options_(options),
@@ -51,10 +53,30 @@ class VortexReaderBuilder : public ReaderBuilder {
         return this;
     }
 
+    Status PreloadCache(const std::string& uri,
+                        const InputStreamSupplier& input_supplier) const override {
+        PAIMON_RETURN_NOT_OK(ValidatePreload(uri, input_supplier));
+        auto load = [&]() -> Result<std::shared_ptr<const VortexFileMeta>> {
+            PAIMON_ASSIGN_OR_RAISE(VortexIoCoalesceOptions options, GetCoalesceOptions());
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, input_supplier(uri));
+            if (!input) {
+                return Status::Invalid("Vortex input supplier returned nullptr");
+            }
+            auto context = std::make_shared<VortexInputContext>(input);
+            PAIMON_ASSIGN_OR_RAISE(uint64_t size, GetFileSize(*input));
+            return VortexFileMeta::Load(context, size, options);
+        };
+        return GetOrLoadMetadata(uri, load).status();
+    }
+
     Result<std::unique_ptr<FileBatchReader>> Build(
         const std::shared_ptr<InputStream>& input) const override {
         if (pool_ == nullptr) {
             return Status::Invalid("Vortex reader memory pool is nullptr");
+        }
+        if (!input || !arrow_pool_ || batch_size_ <= 0) {
+            return Status::Invalid(
+                "Vortex reader requires non-null input and memory pools, and positive batch size");
         }
         VortexPredicateOptions predicate_options;
         PAIMON_ASSIGN_OR_RAISE(
@@ -65,6 +87,34 @@ class VortexReaderBuilder : public ReaderBuilder {
             predicate_options.row_filter_enabled,
             OptionsUtils::GetValueFromMap<bool>(options_, kVortexReadRowFilterEnabled,
                                                 kDefaultVortexReadRowFilterEnabled));
+        PAIMON_ASSIGN_OR_RAISE(uint32_t worker_threads,
+                               OptionsUtils::GetValueFromMap<uint32_t>(
+                                   options_, kVortexWorkerThreads, kDefaultVortexWorkerThreads));
+        PAIMON_ASSIGN_OR_RAISE(VortexIoCoalesceOptions options, GetCoalesceOptions());
+        PAIMON_ASSIGN_OR_RAISE(uint64_t size, GetFileSize(*input));
+        auto context = std::make_shared<VortexInputContext>(input);
+        std::shared_ptr<const VortexFileMeta> meta;
+        if (const auto uri = GetCacheUriIfAvailable(*input)) {
+            PAIMON_ASSIGN_OR_RAISE(meta, GetOrLoadMetadata(*uri, [&]() {
+                                       return VortexFileMeta::Load(context, size, options);
+                                   }));
+            if (meta->file_size != size) {
+                return Status::Invalid("Vortex file size differs from cached metadata");
+            }
+        }
+        return VortexFileBatchReader::Create(std::move(context), size, meta, batch_size_,
+                                             predicate_options, options, worker_threads, pool_,
+                                             arrow_pool_);
+    }
+
+ private:
+    static Result<uint64_t> GetFileSize(const InputStream& input) {
+        PAIMON_ASSIGN_OR_RAISE(int64_t length, input.Length());
+        PAIMON_RETURN_NOT_OK(ValidateValueNonNegative(length, "Vortex input length"));
+        return static_cast<uint64_t>(length);
+    }
+
+    Result<VortexIoCoalesceOptions> GetCoalesceOptions() const {
         VortexIoCoalesceOptions coalesce_options;
         PAIMON_ASSIGN_OR_RAISE(coalesce_options.max_gap, OptionsUtils::GetValueFromMap<uint64_t>(
                                                              options_, kVortexReadIoCoalesceMaxGap,
@@ -73,14 +123,28 @@ class VortexReaderBuilder : public ReaderBuilder {
             coalesce_options.max_size,
             OptionsUtils::GetValueFromMap<uint64_t>(options_, kVortexReadIoCoalesceMaxSize,
                                                     kDefaultVortexReadIoCoalesceMaxSize));
-        PAIMON_ASSIGN_OR_RAISE(uint32_t worker_threads,
-                               OptionsUtils::GetValueFromMap<uint32_t>(
-                                   options_, kVortexWorkerThreads, kDefaultVortexWorkerThreads));
-        return VortexFileBatchReader::Create(input, batch_size_, predicate_options,
-                                             coalesce_options, worker_threads, pool_, arrow_pool_);
+        return coalesce_options;
     }
 
- private:
+    template <typename Loader>
+    Result<std::shared_ptr<const VortexFileMeta>> GetOrLoadMetadata(const std::string& uri,
+                                                                    Loader load) const {
+        auto key =
+            CacheKey::ForKind(uri, /*position=*/-1, /*length=*/-1, CacheKind::DATA_FILE_FOOTER);
+        auto supplier =
+            [&](const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<const VortexFileMeta> meta, load());
+            return std::make_shared<ObjectCacheValue<const VortexFileMeta>>(meta, CacheCallback(),
+                                                                            meta->weight);
+        };
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> value, cache_->Get(key, supplier));
+        auto meta = CacheValue::Get<const VortexFileMeta>(value);
+        if (!meta || !meta->handle || !meta->file_schema) {
+            return Status::Invalid("Vortex metadata cache returned an invalid value");
+        }
+        return meta;
+    }
+
     std::map<std::string, std::string> options_;
     int32_t batch_size_;
     std::shared_ptr<MemoryPool> pool_;

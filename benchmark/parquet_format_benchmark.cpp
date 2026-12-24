@@ -611,8 +611,8 @@ Result<ReadStats> ReadParquetFile(const std::shared_ptr<FileSystem>& fs, const s
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<ParquetFileBatchReader> reader,
         ParquetFileBatchReader::Create(std::move(in_stream), options, batch_size,
-                                       /*file_metadata=*/nullptr, storage_read_bytes, read_pool,
-                                       /*hints=*/std::nullopt));
+                                       /*metadata_cache=*/nullptr, storage_read_bytes,
+                                       /*hints=*/std::nullopt, read_pool));
 
     // SetReadSchema imports the C schema and takes ownership of it.
     ArrowSchema c_schema;
@@ -670,8 +670,8 @@ Result<uint64_t> ReadRowGroupCount(const std::shared_ptr<FileSystem>& fs, const 
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<ParquetFileBatchReader> reader,
         ParquetFileBatchReader::Create(std::move(in_stream), /*options=*/{}, kReadBatchSize,
-                                       /*file_metadata=*/nullptr, /*storage_read_bytes=*/nullptr,
-                                       pool, /*hints=*/std::nullopt));
+                                       /*metadata_cache=*/nullptr, /*storage_read_bytes=*/nullptr,
+                                       /*hints=*/std::nullopt, pool));
     PAIMON_ASSIGN_OR_RAISE(uint64_t row_groups,
                            ReadCounter(reader->GetReaderMetrics(),
                                        paimon::parquet::ParquetMetrics::READ_ROW_GROUPS_TOTAL));
