@@ -322,7 +322,8 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
                 return ::parquet::ParquetFileReader::Open(input_stream, reader_properties)
                     ->metadata();
             };
-            PAIMON_ASSIGN_OR_RAISE(file_metadata, metadata_cache->GetOrLoadFooter(load_footer));
+            PAIMON_ASSIGN_OR_RAISE(file_metadata,
+                                   metadata_cache->GetOrLoadFooter(load_footer, pool));
         }
         ::parquet::arrow::FileReaderBuilder file_reader_builder;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(
@@ -867,7 +868,10 @@ Result<std::vector<std::pair<uint64_t, uint64_t>>> ParquetFileBatchReader::PreBu
 Result<::parquet::ReaderProperties> ParquetFileBatchReader::CreateReaderProperties(
     const std::map<std::string, std::string>& options, const std::optional<ReadHints>& hints,
     const std::shared_ptr<arrow::MemoryPool>& pool) {
-    ::parquet::ReaderProperties reader_properties;
+    if (!pool) {
+        return Status::Invalid("Parquet reader memory pool is nullptr");
+    }
+    ::parquet::ReaderProperties reader_properties(pool.get());
     // TODO(jinli.zjw): set more ReaderProperties (compare with java)
     PAIMON_ASSIGN_OR_RAISE(bool enable_pre_buffer, ResolvePreBufferEnabled(options, hints));
     if (enable_pre_buffer) {

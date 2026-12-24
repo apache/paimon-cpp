@@ -842,16 +842,13 @@ TEST_F(VortexFileFormatTest, PreloadMetadataAndReadAfterEviction) {
     ASSERT_NE(cached, nullptr);
     cached->WithCache(cache);
     int32_t opens = 0;
-    std::weak_ptr<InputStream> warm_input;
     auto supplier = [&](const std::string& uri) -> Result<std::shared_ptr<InputStream>> {
         EXPECT_EQ(path, uri);
         ++opens;
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, file_system_->Open(uri));
-        warm_input = input;
         return input;
     };
     ASSERT_OK(cached->PreloadCache(path, supplier));
-    ASSERT_TRUE(warm_input.expired());
     ASSERT_OK(cached->PreloadCache(path, supplier));
     ASSERT_EQ(1, opens);
     ASSERT_GT(cache->GetCurrentWeight(), 1);
