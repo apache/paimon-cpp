@@ -164,6 +164,96 @@ class ScanAndReadInteTest : public testing::Test,
         return builder.Finish();
     }
 
+    std::string DvTablePath() const {
+        return GetDataDir() + FileFormat() +
+               "/pk_table_scan_and_read_dv.db/pk_table_scan_and_read_dv/";
+    }
+
+    // A batch scan with merge-on-read and the initial full streaming scan see the same rows.
+    std::shared_ptr<arrow::ChunkedArray> DvSnapshot1Rows() const {
+        return std::make_shared<arrow::ChunkedArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
+[0, "Alice", 10, 1, 11.1],
+[0, "Two roads diverged in a wood, and I took the one less traveled by, And that has made all the difference.", 10, 1, 11.0],
+[0, "Alex", 10, 0, 16.1],
+[0, "Bob", 10, 0, 12.1],
+[0, "David", 10, 0, 17.1],
+[0, "Emily", 10, 0, 13.1],
+[0, "Tony", 10, 0, 14.1],
+[0, "Lucy", 20, 1, 14.1],
+[0, "Paul", 20, 1, 18.1]
+    ])")
+                .ValueOrDie());
+    }
+
+    std::shared_ptr<arrow::ChunkedArray> DvSnapshot5Rows() const {
+        return std::make_shared<arrow::ChunkedArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
+[0, "Two roads diverged in a wood, and I took the one less traveled by, And that has made all the difference.", 10, 1, 11.0],
+[0, "Alice", 10, 1, 19.1],
+[0, "Alex", 10, 0, 21.2],
+[0, "Bob", 10, 0, 12.1],
+[0, "David", 10, 0, 17.1],
+[0, "Emily", 10, 0, 13.1],
+[0, "Marco", 10, 0, 21.1],
+[0, "Skye", 10, 0, 21.0],
+[0, "Lucy", 20, 1, 14.1],
+[0, "Paul", 20, 1, 18.1]
+    ])")
+                .ValueOrDie());
+    }
+
+    std::shared_ptr<arrow::ChunkedArray> DvSnapshot6Rows() const {
+        return std::make_shared<arrow::ChunkedArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
+[0, "Two roads diverged in a wood, and I took the one less traveled by, And that has made all the difference.", 10, 1, 11.0],
+[0, "Alice", 10, 1, 19.1],
+[0, "Bob", 10, 0, 12.1],
+[0, "David", 10, 0, 17.1],
+[0, "Emily", 10, 0, 13.1],
+[0, "Marco", 10, 0, 21.1],
+[0, "Marco2", 10, 0, 31.1],
+[0, "Skye", 10, 0, 21.0],
+[0, "Skye2", 10, 0, 31.0],
+[0, "Lucy", 20, 1, 14.1],
+[0, "Paul", 20, 1, 18.1]
+    ])")
+                .ValueOrDie());
+    }
+
+    void CheckDvMergeOnRead(ScanContextBuilder& builder, int64_t snapshot_id,
+                            const std::shared_ptr<arrow::ChunkedArray>& expected) {
+        builder.AddOption(Options::SCAN_SNAPSHOT_ID, std::to_string(snapshot_id))
+            .AddOption(Options::DELETION_VECTORS_MERGE_ON_READ, "true");
+        ASSERT_OK_AND_ASSIGN(auto context, FinishScanContext(builder));
+        const auto& filters = context->GetScanFilters();
+        auto predicate = filters ? filters->GetPredicate() : nullptr;
+        ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+        ASSERT_EQ(plan->SnapshotId(), snapshot_id);
+
+        ReadContextBuilder read_builder(DvTablePath());
+        AddReadOptionsForPrefetch(&read_builder);
+        if (predicate) {
+            read_builder.SetPredicate(predicate).EnablePredicateFilter(true);
+        }
+        ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(read_context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(auto rows, ReadResultCollector::CollectResult(std::move(reader)));
+        if (!expected) {
+            ASSERT_TRUE(!rows || rows->length() == 0) << rows->ToString();
+            return;
+        }
+        ASSERT_TRUE(rows);
+        ASSERT_TRUE(expected->Equals(rows)) << rows->ToString();
+        if (!predicate) {
+            ASSERT_OK_AND_ASSIGN(auto counter, read->CreateCountReader(plan->Splits()));
+            ASSERT_OK_AND_ASSIGN(int64_t count, counter->CountRows());
+            ASSERT_EQ(count, expected->length());
+        }
+    }
+
     std::string FileFormat() const {
         return std::get<0>(GetParam());
     }
@@ -1155,6 +1245,75 @@ TEST_P(ScanAndReadInteTest, TestWithPKWithDvBatchScanSnapshot1) {
     ASSERT_TRUE(result_plan->Splits().empty());
 }
 
+TEST_P(ScanAndReadInteTest, TestWithPKWithDvMergeOnReadSnapshots) {
+    // L0 only, then a real DV plus one and two L0 runs. Alex is updated in 5 and deleted in 6.
+    ScanContextBuilder first(DvTablePath());
+    CheckDvMergeOnRead(first, 1, DvSnapshot1Rows());
+    ScanContextBuilder updated(DvTablePath());
+    CheckDvMergeOnRead(updated, 5, DvSnapshot5Rows());
+    ScanContextBuilder deleted(DvTablePath());
+    CheckDvMergeOnRead(deleted, 6, DvSnapshot6Rows());
+}
+
+TEST_P(ScanAndReadInteTest, TestWithPKWithDvMergeOnReadWithPredicate) {
+    // Filtering before the merge would resurrect Alex's compacted or updated value.
+    for (double stale_value : {16.1, 21.2}) {
+        SCOPED_TRACE(stale_value);
+        ScanContextBuilder builder(DvTablePath());
+        builder.SetPredicate(
+            PredicateBuilder::Equal(3, "f3", FieldType::DOUBLE, Literal(stale_value)));
+        CheckDvMergeOnRead(builder, 6, nullptr);
+    }
+    ScanContextBuilder builder(DvTablePath());
+    builder.SetPredicate(PredicateBuilder::Equal(3, "f3", FieldType::DOUBLE, Literal(31.1)));
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_,
+                                                              R"([[0, "Marco2", 10, 0, 31.1]])")
+                        .ValueOrDie();
+    CheckDvMergeOnRead(builder, 6, std::make_shared<arrow::ChunkedArray>(expected));
+
+    const std::string key = "Alex";
+    ScanContextBuilder by_key(DvTablePath());
+    by_key.SetPredicate(PredicateBuilder::Equal(
+        0, "f0", FieldType::STRING, Literal(FieldType::STRING, key.data(), key.size())));
+    CheckDvMergeOnRead(by_key, 6, nullptr);
+}
+
+TEST_P(ScanAndReadInteTest, TestWithPKWithDvMergeOnReadWithLimit) {
+    // Partition 10 has only nine live rows. Physical counts would incorrectly skip partition 20.
+    ScanContextBuilder builder(DvTablePath());
+    builder.SetLimit(10);
+    CheckDvMergeOnRead(builder, 6, DvSnapshot6Rows());
+}
+
+TEST_P(ScanAndReadInteTest, TestWithPKWithDvMergeOnReadSwitchBetweenScans) {
+    // Share the manifest cache across scans of the same snapshot and bucket.
+    const auto path = DvTablePath();
+    ReadContextBuilder read_builder(path);
+    ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(read_context)));
+    bool first_scan = true;
+    for (bool enabled : {false, true, false}) {
+        SCOPED_TRACE(enabled);
+        ScanContextBuilder builder(path);
+        builder.AddOption(Options::SCAN_SNAPSHOT_ID, "6")
+            .AddOption(Options::DELETION_VECTORS_MERGE_ON_READ, enabled ? "true" : "false")
+            .SetPartitionFilter({{{"f1", "10"}}})
+            .SetBucketFilter(1);
+        ASSERT_OK_AND_ASSIGN(auto context, FinishScanContext(builder));
+        ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+        if (EnableSnapshotLiveManifestCache() && !first_scan) {
+            ASSERT_OK_AND_ASSIGN(
+                uint64_t hit, scan->GetMetrics()->GetCounter(ScanMetrics::LAST_SNAPSHOT_CACHE_HIT));
+            ASSERT_EQ(hit, 1);
+        }
+        first_scan = false;
+        ASSERT_OK_AND_ASSIGN(auto counter, read->CreateCountReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(int64_t count, counter->CountRows());
+        ASSERT_EQ(count, enabled ? 7 : 4);
+    }
+}
+
 TEST_P(ScanAndReadInteTest, TestWithPKWithDvBatchScanSnapshot6WithPartitionAndBucketFilter) {
     auto file_format = FileFormat();
     // all data in level 0 & not in partition 10, bucket 1 is filtered out
@@ -1404,20 +1563,7 @@ TEST_P(ScanAndReadInteTest, TestWithPKWithDvStreamFromSnapshot5) {
     // from an append snapshot, first plan is snapshot5 with merge, second plan is snapshot6
     // (isStreaming=true)
     std::vector<std::optional<int64_t>> expected_snapshot_ids = {5, 6};
-    auto expected_snapshot5_batch = std::make_shared<arrow::ChunkedArray>(
-        arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
-[0, "Two roads diverged in a wood, and I took the one less traveled by, And that has made all the difference.", 10, 1, 11.0],
-[0, "Alice", 10, 1, 19.1],
-[0, "Alex", 10, 0, 21.2],
-[0, "Bob", 10, 0, 12.1],
-[0, "David", 10, 0, 17.1],
-[0, "Emily", 10, 0, 13.1],
-[0, "Marco", 10, 0, 21.1],
-[0, "Skye", 10, 0, 21.0],
-[0, "Lucy", 20, 1, 14.1],
-[0, "Paul", 20, 1, 18.1]
-    ])")
-            .ValueOrDie());
+    auto expected_snapshot5_batch = DvSnapshot5Rows();
     auto expected_snapshot6_stream = std::make_shared<arrow::ChunkedArray>(
         arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
 [3, "Alex", 10, 0, 31.2],
@@ -1448,21 +1594,7 @@ TEST_P(ScanAndReadInteTest, TestWithPKWithDvStreamFromSnapshot6) {
     // from an append snapshot, first plan is snapshot6 with merge, level 0 data in base manifest
     // list is contained
     std::vector<std::optional<int64_t>> expected_snapshot_ids = {6};
-    auto expected_snapshot6_batch = std::make_shared<arrow::ChunkedArray>(
-        arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
-[0, "Two roads diverged in a wood, and I took the one less traveled by, And that has made all the difference.", 10, 1, 11.0],
-[0, "Alice", 10, 1, 19.1],
-[0, "Bob", 10, 0, 12.1],
-[0, "David", 10, 0, 17.1],
-[0, "Emily", 10, 0, 13.1],
-[0, "Marco", 10, 0, 21.1],
-[0, "Marco2", 10, 0, 31.1],
-[0, "Skye", 10, 0, 21.0],
-[0, "Skye2", 10, 0, 31.0],
-[0, "Lucy", 20, 1, 14.1],
-[0, "Paul", 20, 1, 18.1]
-    ])")
-            .ValueOrDie());
+    auto expected_snapshot6_batch = DvSnapshot6Rows();
     std::vector<std::shared_ptr<arrow::ChunkedArray>> expected_arrays = {expected_snapshot6_batch};
     CheckStreamScanResult(table_scan, table_read, expected_snapshot_ids, expected_arrays);
 }
@@ -1486,19 +1618,7 @@ TEST_P(ScanAndReadInteTest, TestWithPKWithDvStreamFromSnapshot1) {
 
     // from the first snapshot
     std::vector<std::optional<int64_t>> expected_snapshot_ids = {1, 3, 5, 6};
-    auto expected_snapshot1_batch = std::make_shared<arrow::ChunkedArray>(
-        arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([
-[0, "Alice", 10, 1, 11.1],
-[0, "Two roads diverged in a wood, and I took the one less traveled by, And that has made all the difference.", 10, 1, 11.0],
-[0, "Alex", 10, 0, 16.1],
-[0, "Bob", 10, 0, 12.1],
-[0, "David", 10, 0, 17.1],
-[0, "Emily", 10, 0, 13.1],
-[0, "Tony", 10, 0, 14.1],
-[0, "Lucy", 20, 1, 14.1],
-[0, "Paul", 20, 1, 18.1]
-    ])")
-            .ValueOrDie());
+    auto expected_snapshot1_batch = DvSnapshot1Rows();
 
     auto expected_snapshot3_stream = std::make_shared<arrow::ChunkedArray>(
         arrow::ipc::internal::json::ArrayFromJSON(arrow_data_type_, R"([

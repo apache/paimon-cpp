@@ -401,6 +401,32 @@ TEST_F(SplitGeneratorTest, TestSplitRawConvertible) {
     }
 }
 
+TEST_F(SplitGeneratorTest, TestDeletionVectorLevel0RawConvertible) {
+    MergeTreeSplitGenerator generator(/*target_split_size=*/10, /*open_file_cost=*/2,
+                                      /*deletion_vectors_enabled=*/true, MergeEngine::DEDUPLICATE,
+                                      key_comparator_);
+    std::vector<std::shared_ptr<DataFileMeta>> files = {
+        CreateDataFileMeta("insert", 0, 1, 10, 10),
+        CreateDataFileMeta("delete", 0, 11, 20, 20, /*delete_row_count=*/1),
+        CreateDataFileMeta("older", 0, 21, 30, 30), CreateDataFileMeta("newer", 0, 25, 35, 40)};
+    ASSERT_OK_AND_ASSIGN(auto groups, generator.SplitForBatch(std::move(files)));
+    CheckResult(groups, {{"insert"}, {"delete"}, {"older", "newer"}}, {true, false, false});
+}
+
+TEST_F(SplitGeneratorTest, TestRawConvertiblePerPackWithLevel0) {
+    for (bool dv : {false, true}) {
+        SCOPED_TRACE(dv);
+        MergeTreeSplitGenerator generator(/*target_split_size=*/22, /*open_file_cost=*/2, dv,
+                                          MergeEngine::DEDUPLICATE, key_comparator_);
+        std::vector<std::shared_ptr<DataFileMeta>> files = {
+            CreateDataFileMeta("l0", 0, 1, 10, 40), CreateDataFileMeta("base", 1, 5, 15, 30),
+            CreateDataFileMeta("l1", 1, 20, 30, 20), CreateDataFileMeta("l2", 2, 25, 35, 10)};
+        ASSERT_OK_AND_ASSIGN(auto groups, generator.SplitForBatch(std::move(files)));
+        // Both packs have overlapping keys. DVs allow raw reads only for the pack without L0.
+        CheckResult(groups, {{"l0", "base"}, {"l1", "l2"}}, {false, dv});
+    }
+}
+
 TEST_F(SplitGeneratorTest, TestMergeTreeSplitRawConvertible) {
     MergeTreeSplitGenerator split_generator(/*target_split_size=*/100, /*open_file_cost=*/2,
                                             /*deletion_vectors_enabled=*/false,

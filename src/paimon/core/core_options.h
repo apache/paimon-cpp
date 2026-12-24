@@ -225,6 +225,8 @@ class PAIMON_EXPORT CoreOptions {
     double GetVariantShreddingAdaptiveRetentionRatio() const;
 
     bool DeletionVectorsEnabled() const;
+    bool DeletionVectorsMergeOnRead() const;
+    bool BatchScanSkipLevel0() const;
     bool PkClusteringOverrideEnabled() const;
     std::vector<std::string> GetPrimaryKeyBTreeIndexColumns() const;
     bool DeletionVectorsBitmap64() const;

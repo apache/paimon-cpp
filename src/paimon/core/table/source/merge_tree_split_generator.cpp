@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <functional>
 #include <optional>
-#include <set>
 
 #include "paimon/common/utils/bin_packing.h"
 #include "paimon/core/mergetree/compact/interval_partition.h"
@@ -43,18 +42,19 @@ MergeTreeSplitGenerator::MergeTreeSplitGenerator(
 
 Result<std::vector<SplitGenerator::SplitGroup>> MergeTreeSplitGenerator::SplitForBatch(
     std::vector<std::shared_ptr<DataFileMeta>>&& input) const {
-    bool raw_convertible = true;
-    std::set<int32_t> all_levels;
-    for (const auto& meta : input) {
-        if (meta->level == 0 || !WithoutDeleteRow(meta)) {
-            raw_convertible = false;
+    const auto can_read_compacted_files = [this](const auto& files) {
+        const bool allow_multiple_levels =
+            deletion_vectors_enabled_ || merge_engine_ == MergeEngine::FIRST_ROW;
+        for (const auto& meta : files) {
+            if (meta->level == 0 || !WithoutDeleteRow(meta) ||
+                (!allow_multiple_levels && meta->level != files.front()->level)) {
+                return false;
+            }
         }
-        all_levels.insert(meta->level);
-    }
-    bool one_level = (all_levels.size() == 1);
+        return true;
+    };
 
-    if (raw_convertible &&
-        (deletion_vectors_enabled_ || merge_engine_ == MergeEngine::FIRST_ROW || one_level)) {
+    if (can_read_compacted_files(input)) {
         auto weight_func = [open_file_cost = open_file_cost_](
                                const std::shared_ptr<DataFileMeta>& meta) -> int64_t {
             return std::max(meta->file_size, open_file_cost);
@@ -105,21 +105,12 @@ Result<std::vector<SplitGenerator::SplitGroup>> MergeTreeSplitGenerator::SplitFo
     std::vector<SplitGenerator::SplitGroup> split_groups;
     split_groups.reserve(metas_vec.size());
     for (auto& metas : metas_vec) {
-        bool packed_raw_convertible = true;
-        std::set<int32_t> packed_levels;
-        for (const std::shared_ptr<DataFileMeta>& meta : metas) {
-            if (meta->level == 0 || !WithoutDeleteRow(meta)) {
-                packed_raw_convertible = false;
-            }
-            packed_levels.insert(meta->level);
-        }
-        const bool single_file_raw_convertible =
-            metas.size() == 1 && WithoutDeleteRow(metas[0]) &&
-            (!deletion_vectors_enabled_ || metas[0]->level > 0);
-        if (single_file_raw_convertible ||
-            (packed_raw_convertible &&
-             (deletion_vectors_enabled_ || merge_engine_ == MergeEngine::FIRST_ROW ||
-              packed_levels.size() == 1))) {
+        // NOTE: Java only marks single-file splits as raw after interval partitioning.
+        // C++ also rechecks each pack because it may contain only compacted files
+        // even when the bucket contains L0 files.
+        const bool packed_raw_convertible =
+            metas.size() == 1 ? WithoutDeleteRow(metas.front()) : can_read_compacted_files(metas);
+        if (packed_raw_convertible) {
             split_groups.push_back(
                 SplitGenerator::SplitGroup::RawConvertibleGroup(std::move(metas)));
         } else {

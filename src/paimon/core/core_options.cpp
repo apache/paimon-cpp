@@ -496,6 +496,7 @@ struct CoreOptions::Impl {
     bool write_only = false;
     bool bucket_append_ordered = true;
     bool deletion_vectors_enabled = false;
+    bool deletion_vectors_merge_on_read = false;
     bool pk_clustering_override = false;
     bool deletion_vectors_bitmap64 = false;
     bool force_lookup = false;
@@ -864,6 +865,8 @@ struct CoreOptions::Impl {
         // Parse deletion-vectors.enabled - whether to enable deletion vectors mode, default false
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DELETION_VECTORS_ENABLED, &deletion_vectors_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::DELETION_VECTORS_MERGE_ON_READ,
+                                                &deletion_vectors_merge_on_read));
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::PK_CLUSTERING_OVERRIDE, &pk_clustering_override));
         // Parse deletion-vector.index-file.target-size - target size of dv index file, default 2MB
@@ -1800,6 +1803,15 @@ CoreOptions::GetMapSharedShreddingColumnPlacementPolicy(const std::string& field
 
 bool CoreOptions::DeletionVectorsEnabled() const {
     return impl_->deletion_vectors_enabled;
+}
+
+bool CoreOptions::DeletionVectorsMergeOnRead() const {
+    return impl_->deletion_vectors_merge_on_read;
+}
+
+bool CoreOptions::BatchScanSkipLevel0() const {
+    return DeletionVectorsEnabled() ? !DeletionVectorsMergeOnRead()
+                                    : GetMergeEngine() == MergeEngine::FIRST_ROW;
 }
 
 bool CoreOptions::PkClusteringOverrideEnabled() const {
