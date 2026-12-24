@@ -84,7 +84,8 @@ const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session
                                                                 uint64_t max_size, vx_error** err);
 
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
-/// materializing string/binary data. `batch_size` must be positive. Consumes `partition` on both
+/// materializing string/binary data. Each top-level string or binary column is limited to
+/// INT32_MAX bytes per output batch. `batch_size` must be positive. Consumes `partition` on both
 /// success and error; do not free or reuse it afterwards. Returns 0 on success, or 1 and sets
 /// `err`. The stream keeps at most one converted batch ahead.
 /// Vortex readers and writers share one worker pool. If it has fewer than `prefetch_workers`

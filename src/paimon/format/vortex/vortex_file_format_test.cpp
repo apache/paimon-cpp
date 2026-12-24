@@ -2059,6 +2059,39 @@ TEST_F(VortexFileFormatTest, MembershipMaximumIsReaderLocalAndAppliesWithProject
     ASSERT_EQ(rows, (std::vector<uint64_t>{1}));
 }
 
+TEST_F(VortexFileFormatTest, FilterPushdownOnBinaryColumn) {
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append("").ok());
+    ASSERT_TRUE(builder.Append("a").ok());
+    ASSERT_TRUE(builder.Append("a\0\x7f", 3).ok());
+    ASSERT_TRUE(builder.Append("a\0\xff", 3).ok());
+    ASSERT_TRUE(builder.Append("\xff", 1).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    const auto schema = arrow::schema({arrow::field("value", arrow::binary())});
+    const auto data =
+        arrow::StructArray::Make({builder.Finish().ValueOrDie()}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "binary-predicates.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/6));
+
+    auto check = [&](const std::shared_ptr<Predicate>& predicate,
+                     const std::vector<uint64_t>& expected) {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreatePredicateReader(path, schema, predicate, /*max_values=*/""));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, expected, expected);
+    };
+    constexpr FieldType kType = FieldType::BINARY;
+    const Literal value(kType, "a\0\xff", 3);
+    check(PredicateBuilder::Equal(0, "value", kType, value), {3});
+    check(PredicateBuilder::NotEqual(0, "value", kType, value), {0, 1, 2, 4});
+    check(PredicateBuilder::LessThan(0, "value", kType, value), {0, 1, 2});
+    check(PredicateBuilder::LessOrEqual(0, "value", kType, value), {0, 1, 2, 3});
+    check(PredicateBuilder::GreaterThan(0, "value", kType, value), {4});
+    check(PredicateBuilder::GreaterOrEqual(0, "value", kType, value), {3, 4});
+    const std::vector<Literal> literals = {Literal(kType, "", 0), value};
+    check(PredicateBuilder::In(0, "value", kType, literals), {0, 3});
+    check(PredicateBuilder::NotIn(0, "value", kType, literals), {1, 2, 4});
+}
+
 TEST_F(VortexFileFormatTest, FilterPushdownOnDateColumn) {
     constexpr int64_t kRows = 10;
     arrow::Date32Builder date_builder;
