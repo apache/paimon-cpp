@@ -158,6 +158,8 @@ class VortexFileBatchReader : public FileBatchReader {
 
     std::shared_ptr<MemoryPool> pool_;
     PAIMON_UNIQUE_PTR<Bytes> selection_bytes_;
+    uint64_t selection_begin_ = 0;
+    uint64_t selection_end_ = 0;
     bool empty_selection_ = false;
     RowPositionState row_position_;
 

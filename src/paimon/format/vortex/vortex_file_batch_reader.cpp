@@ -254,6 +254,9 @@ Status VortexFileBatchReader::CreateScan() {
             VxExpressionPtr(vx_expression_select(name_views.data(), name_views.size(), root.get()));
     }
     if (selection_bytes_) {
+        // Vortex prunes partitions before applying the exact bitmap selection.
+        options.row_range_begin = selection_begin_;
+        options.row_range_end = selection_end_;
         options.selection.include = VX_SELECTION_INCLUDE_ROARING;
         options.selection.roaring_bitmap =
             vx_view{selection_bytes_->data(), selection_bytes_->size()};
@@ -407,6 +410,8 @@ Status VortexFileBatchReader::SetReadSchema(
     empty_selection_ = selection_bitmap && selection_bitmap->IsEmpty();
     selection_bytes_.reset();
     if (selection_bitmap && !empty_selection_) {
+        selection_begin_ = static_cast<uint32_t>(*selection_bitmap->Min());
+        selection_end_ = static_cast<uint32_t>(*selection_bitmap->Max()) + uint64_t{1};
         // Vortex expects a serialized Roaring64 bitmap.
         selection_bytes_ = RoaringBitmap64(*selection_bitmap).Serialize(pool_.get());
     }

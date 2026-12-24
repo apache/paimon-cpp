@@ -1926,6 +1926,24 @@ TEST_F(VortexFileFormatTest, DenseAndSparseSelectionsPreservePhysicalRowIds) {
     }
 }
 
+TEST_F(VortexFileFormatTest, BitmapWindowsPreservePhysicalRowIdsWithFilter) {
+    ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+    const auto predicate = PredicateBuilder::GreaterOrEqual(0, "id", FieldType::INT, Literal(2));
+    ASSERT_OK(
+        ConfigureReader(reader.get(), ReaderTestSchema(), predicate, RoaringBitmap32::From({2})));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> batch, ReadNextBatch(reader.get()));
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->length(), 1);
+    ASSERT_OK_AND_ASSIGN(uint64_t row, reader->GetPreviousBatchFileRowId(0));
+    ASSERT_EQ(row, 2u);
+
+    ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema(), predicate,
+                              RoaringBitmap32::From({1, 3, 5})));
+    ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> rows, CollectNativeRowIds(std::move(reader)));
+    ASSERT_EQ(rows, (std::vector<uint64_t>{3, 5}));
+}
+
 TEST_F(VortexFileFormatTest, FullEmptyAndDenseSelectionsCanBeReconfigured) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));

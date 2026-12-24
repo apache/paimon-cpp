@@ -193,6 +193,20 @@ int32_t RoaringBitmap32::Cardinality() const {
     return GetRoaringBitmap(roaring_bitmap_).cardinality();
 }
 
+std::optional<int32_t> RoaringBitmap32::Min() const {
+    if (IsEmpty()) {
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(GetRoaringBitmap(roaring_bitmap_).minimum());
+}
+
+std::optional<int32_t> RoaringBitmap32::Max() const {
+    if (IsEmpty()) {
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(GetRoaringBitmap(roaring_bitmap_).maximum());
+}
+
 bool RoaringBitmap32::Contains(int32_t x) const {
     return GetRoaringBitmap(roaring_bitmap_).contains(x);
 }
