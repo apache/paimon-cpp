@@ -24,6 +24,7 @@
 //! Sink entry points are adapted from Vortex's `vortex-ffi/src/sink.rs`
 //! (SPDX-License-Identifier: Apache-2.0, Copyright the Vortex contributors).
 
+use std::collections::HashSet;
 use std::ffi::c_int;
 use std::ffi::c_void;
 use std::io;
@@ -63,7 +64,9 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
+use vortex::file::Footer;
 use vortex::file::OpenOptionsSessionExt;
+use vortex::file::VortexFile;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
@@ -76,6 +79,8 @@ use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Handle;
 use vortex::io::runtime::Task;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::layouts::zoned::LegacyStats;
+use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::layout::scan::multi::MultiLayoutDataSource;
 use vortex_arrow::ArrowSessionExt;
@@ -246,12 +251,13 @@ impl VortexReadAt for CallbackReadAt {
     }
 }
 
-unsafe fn data_source_new_callback(
+unsafe fn open_callback_file(
     session: *const vx_session,
     callbacks: vx_input_callbacks,
     size: u64,
     coalesce_config: CoalesceConfig,
-) -> VortexResult<*const vx_data_source> {
+    footer: Option<&Footer>,
+) -> VortexResult<VortexFile> {
     // Take ownership before validation so errors also release the context.
     let target = Arc::new(CallbackTarget {
         ctx: callbacks.ctx,
@@ -285,13 +291,150 @@ unsafe fn data_source_new_callback(
         coalesce_config,
     });
 
-    let file = ffi_runtime().block_on(async { session.open_options().open(reader).await })?;
+    let mut options = session.open_options();
+    if let Some(footer) = footer {
+        options = options.with_footer(footer.clone()).with_file_size(size);
+    }
+    ffi_runtime().block_on(async { options.open(reader).await })
+}
+
+/// Load the fixed layout tree and statistics tables. A dictionary's values and codes
+/// have layouts too, but only the zone statistics subtrees need segment reads.
+async fn preload_metadata(file: &VortexFile, size: u64) -> VortexResult<(Footer, i64)> {
+    let mut footer = file.footer().clone();
+    footer.preload_locations();
+    let mut stack = vec![(footer.layout().clone(), false)];
+    let mut zone_segments = HashSet::new();
+    let mut zoned = Vec::new();
+    while let Some((node, in_zone)) = stack.pop() {
+        if in_zone {
+            zone_segments.extend(node.segment_ids());
+        }
+        // An unknown aggregate disables the zone map. Its statistics schema cannot be read.
+        if node
+            .as_opt::<Zoned>()
+            .is_some_and(|layout| layout.zone_len() == 0)
+        {
+            if let Some(data) = node.slot(0)? {
+                stack.push((data, in_zone));
+            }
+            continue;
+        }
+        let has_zones = node.is::<Zoned>() || node.is::<LegacyStats>();
+        for (i, child) in node.children()?.into_iter().enumerate() {
+            stack.push((child, in_zone || (has_zones && i == 1)));
+        }
+        if has_zones {
+            zoned.push(node);
+        }
+    }
+
+    // Charge the serialized tail and distinct statistics segments, independent of I/O coalescing.
+    let mut bytes = footer
+        .segments_end()
+        .and_then(|end| size.checked_sub(end))
+        .ok_or_else(|| vortex_err!("Invalid Vortex segment bounds"))?;
+    for id in zone_segments {
+        let segment = footer
+            .segment_map()
+            .get(*id as usize)
+            .ok_or_else(|| vortex_err!("Invalid zone statistics segment {id}"))?;
+        bytes = bytes
+            .checked_add(u64::from(segment.length))
+            .ok_or_else(|| vortex_err!("Vortex metadata size overflow"))?;
+    }
+
+    futures::stream::iter(zoned.into_iter().map(Ok))
+        .try_for_each_concurrent(DEFAULT_CONCURRENCY, |node| async move {
+            if let Some(layout) = node.as_opt::<Zoned>() {
+                layout
+                    .preload_zones(file.segment_source(), file.session())
+                    .await
+            } else {
+                node.as_::<LegacyStats>()
+                    .preload_zones(file.segment_source(), file.session())
+                    .await
+            }
+        })
+        .await?;
+    Ok((footer, i64::try_from(bytes)?))
+}
+
+crate::box_wrapper!(Footer, vx_file_meta);
+
+/// Preload an immutable footer without retaining the callback source.
+///
+/// # Safety
+///
+/// The session and callbacks follow the same contract as `vx_data_source_new_callback_with_coalesce`.
+/// The two output pointers must be writable. Free the returned handle with `vx_file_meta_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_file_meta_new_callback(
+    session: *const vx_session,
+    callbacks: vx_input_callbacks,
+    size: u64,
+    max_gap: u64,
+    max_size: u64,
+    rows: *mut u64,
+    weight: *mut i64,
+    err: *mut *mut vx_error,
+) -> *const vx_file_meta {
+    try_or(err, std::ptr::null(), || unsafe {
+        let file = open_callback_file(
+            session,
+            callbacks,
+            size,
+            CoalesceConfig::new(max_gap, max_size),
+            None,
+        )?;
+        let (footer, bytes) = ffi_runtime().block_on(preload_metadata(&file, size))?;
+        write(rows, footer.row_count());
+        write(weight, bytes);
+        Ok(vx_file_meta::new(footer))
+    })
+}
+
+/// # Safety
+///
+/// `meta` must be a live metadata handle. Free the result with `vx_dtype_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_file_meta_dtype(meta: *const vx_file_meta) -> *const vx_dtype {
+    vx_dtype::new(vx_file_meta::as_ref(meta).dtype().clone())
+}
+
+fn callback_data_source(file: VortexFile, size: u64) -> VortexResult<*const vx_data_source> {
     Ok(vx_data_source::new(MultiLayoutDataSource::new_with_first(
         file.layout_reader()?,
         Vec::new(),
         vec![Some(size)],
-        session,
+        file.session(),
     )))
+}
+
+/// # Safety
+///
+/// Same contract as `vx_data_source_new_callback_with_coalesce`. The metadata must refer to
+/// this file and remain live for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_meta(
+    session: *const vx_session,
+    callbacks: vx_input_callbacks,
+    size: u64,
+    max_gap: u64,
+    max_size: u64,
+    meta: *const vx_file_meta,
+    err: *mut *mut vx_error,
+) -> *const vx_data_source {
+    try_or(err, std::ptr::null(), || unsafe {
+        let file = open_callback_file(
+            session,
+            callbacks,
+            size,
+            CoalesceConfig::new(max_gap, max_size),
+            Some(vx_file_meta::as_ref(meta)),
+        )?;
+        callback_data_source(file, size)
+    })
 }
 
 /// Create a data source that reads through host callbacks with explicit I/O coalescing.
@@ -318,12 +461,14 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
     err: *mut *mut vx_error,
 ) -> *const vx_data_source {
     try_or(err, std::ptr::null(), || unsafe {
-        data_source_new_callback(
+        let file = open_callback_file(
             session,
             callbacks,
             size,
             CoalesceConfig::new(max_gap, max_size),
-        )
+            None,
+        )?;
+        callback_data_source(file, size)
     })
 }
 

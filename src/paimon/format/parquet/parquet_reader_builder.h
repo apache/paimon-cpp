@@ -33,11 +33,12 @@
 #include "paimon/cache/cache.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
+#include "paimon/format/cached_reader_builder.h"
 #include "paimon/format/parquet/parquet_file_batch_reader.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/format/parquet/parquet_input_stream.h"
 #include "paimon/format/read_hints.h"
-#include "paimon/format/reader_builder.h"
+#include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/memory/memory_segment.h"
 #include "paimon/reader/file_batch_reader.h"
@@ -47,7 +48,7 @@
 
 namespace paimon::parquet {
 
-class ParquetReaderBuilder : public ReaderBuilder {
+class ParquetReaderBuilder : public CachedReaderBuilder {
  public:
     ParquetReaderBuilder(const std::map<std::string, std::string>& options, int32_t batch_size)
         : batch_size_(batch_size),
@@ -65,14 +66,32 @@ class ParquetReaderBuilder : public ReaderBuilder {
         return this;
     }
 
-    ReaderBuilder* WithCache(const std::shared_ptr<Cache>& cache) override {
-        cache_ = cache;
-        return this;
-    }
-
     ReaderBuilder* WithReadHints(const std::optional<ReadHints>& hints) override {
         hints_ = hints;
         return this;
+    }
+
+    Result<std::shared_ptr<CacheKey>> GetReaderCacheKey(const std::string& uri) const override {
+        if (uri.empty()) {
+            return Status::Invalid("Parquet reader cache requires a non-empty input URI");
+        }
+        return CacheKey::ForKind(uri, /*position=*/-1, /*length=*/-1, CacheKind::DATA_FILE_FOOTER);
+    }
+
+    Result<std::shared_ptr<CacheValue>> PreloadCache(
+        const std::shared_ptr<InputStream>& input) const override {
+        if (!cache_ || !input || !pool_) {
+            return Status::Invalid(
+                "Parquet cache preloading requires a cache, input stream and memory pool");
+        }
+        try {
+            PAIMON_ASSIGN_OR_RAISE(std::string uri, input->GetUri());
+            PAIMON_ASSIGN_OR_RAISE(
+                ::parquet::ReaderProperties properties,
+                ParquetFileBatchReader::CreateReaderProperties(arrow_pool_, options_, hints_));
+            return GetOrLoadFooter(input, uri, properties, /*stream=*/nullptr);
+        }
+        PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("ParquetReaderBuilder::PreloadCache")
     }
 
     Result<std::unique_ptr<FileBatchReader>> Build(
@@ -82,19 +101,23 @@ class ParquetReaderBuilder : public ReaderBuilder {
         }
         try {
             PAIMON_ASSIGN_OR_RAISE(int64_t file_length, path->Length());
-            std::string file_uri;
-            if (cache_) {
-                Result<std::string> file_uri_result = path->GetUri();
-                if (file_uri_result.ok()) {
-                    file_uri = std::move(file_uri_result).value();
-                }
-            }
+            const auto file_uri = GetCacheUriIfAvailable(*path);
             auto input_stream = std::make_shared<ParquetInputStream>(path, file_length, arrow_pool_,
                                                                      pool_, cache_, file_uri);
             auto storage_read_bytes = input_stream->StorageReadBytes();
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<::parquet::FileMetaData> file_metadata,
-                                   GetCachedParquetMetadata(input_stream, file_uri, arrow_pool_));
-            if (file_metadata) {
+            std::shared_ptr<::parquet::FileMetaData> file_metadata;
+            if (file_uri.has_value()) {
+                PAIMON_ASSIGN_OR_RAISE(
+                    ::parquet::ReaderProperties properties,
+                    ParquetFileBatchReader::CreateReaderProperties(arrow_pool_, options_, hints_));
+                // Reuse the reader's stream so footer reads count towards storageReadBytes.
+                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> value,
+                                       GetOrLoadFooter(path, *file_uri, properties, input_stream));
+                // TODO(xinyu.lxy): Cache the parsed FileMetaData object instead of a MemorySegment
+                // to avoid reparsing the footer on each cache hit.
+                auto segment = CacheValue::Get<const MemorySegment>(value);
+                PAIMON_ASSIGN_OR_RAISE(file_metadata,
+                                       ParseParquetMetadataFooter(*segment, properties));
                 input_stream->SetPageIndexRanges(*file_metadata);
             }
             return ParquetFileBatchReader::Create(
@@ -147,41 +170,34 @@ class ParquetReaderBuilder : public ReaderBuilder {
         return metadata;
     }
 
-    Result<std::shared_ptr<::parquet::FileMetaData>> GetCachedParquetMetadata(
-        const std::shared_ptr<arrow::io::RandomAccessFile>& input_stream,
-        const std::string& file_uri, const std::shared_ptr<arrow::MemoryPool>& arrow_pool) const {
-        if (!cache_ || file_uri.empty()) {
-            return std::shared_ptr<::parquet::FileMetaData>();
-        }
-        PAIMON_ASSIGN_OR_RAISE(
-            ::parquet::ReaderProperties reader_properties,
-            ParquetFileBatchReader::CreateReaderProperties(arrow_pool, options_, hints_));
-
-        auto cache_key = CacheKey::ForKind(file_uri, /*position=*/-1, /*length=*/-1,
-                                           CacheKind::DATA_FILE_FOOTER);
+    Result<std::shared_ptr<CacheValue>> GetOrLoadFooter(
+        const std::shared_ptr<InputStream>& input, const std::string& uri,
+        const ::parquet::ReaderProperties& properties,
+        const std::shared_ptr<arrow::io::RandomAccessFile>& stream) const {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheKey> key, GetReaderCacheKey(uri));
         auto supplier =
-            [this, &input_stream, reader_properties,
-             arrow_pool](const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
-            PAIMON_ASSIGN_OR_RAISE(
-                MemorySegment segment,
-                SerializeParquetMetadataFooter(input_stream, reader_properties, arrow_pool));
+            [this, input, properties,
+             stream](const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
+            auto file = stream;
+            if (!file) {
+                PAIMON_ASSIGN_OR_RAISE(int64_t length, input->Length());
+                file = std::make_shared<ArrowInputStreamAdapter>(input, length, arrow_pool_);
+            }
+            PAIMON_ASSIGN_OR_RAISE(MemorySegment segment,
+                                   SerializeParquetMetadataFooter(file, properties, arrow_pool_));
             return std::make_shared<MemorySegmentCacheValue>(segment, CacheCallback());
         };
-
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> cache_value,
-                               cache_->Get(cache_key, supplier));
-        auto segment = CacheValue::Get<const MemorySegment>(cache_value);
-        if (!segment) {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> value, cache_->Get(key, supplier));
+        if (!CacheValue::Get<const MemorySegment>(value)) {
             return Status::Invalid("Parquet metadata cache returned an invalid value type");
         }
-        return ParseParquetMetadataFooter(*segment, reader_properties);
+        return value;
     }
 
     int32_t batch_size_ = -1;
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::map<std::string, std::string> options_;
-    std::shared_ptr<Cache> cache_;
     std::optional<ReadHints> hints_;
 };
 

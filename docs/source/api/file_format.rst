@@ -44,6 +44,10 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenclass:: paimon::CachedReaderBuilder
+   :members:
+   :undoc-members:
+
 .. doxygenclass:: paimon::FileFormatFactory
    :members:
    :undoc-members:
@@ -55,6 +59,35 @@ Interface
 .. doxygenclass:: paimon::WrittenFileStatsProvider
    :members:
    :undoc-members:
+
+Reader Metadata Cache
+=====================
+
+Parquet and Vortex implement ``CachedReaderBuilder``. When using the file format
+API directly, cast the result of ``CreateReaderBuilder()`` to
+``CachedReaderBuilder*`` before calling ``WithCache()``. The table read path
+forwards the cache from the read context automatically.
+
+Use ``PreloadCache()`` with a dedicated input to populate the file entry ahead of
+the first query. ``Build()`` can also populate the entry on a miss. Without a
+cache or a usable file URI, ``Build()`` follows the ordinary read path, including
+lazy loading of Vortex zone maps. Explicit preloading requires a cache and a
+non-empty URI identifying immutable content.
+
+Both formats use ``CacheKind::DATA_FILE_FOOTER``. Use ``GetReaderCacheKey(uri)``
+for the file entry. Custom caches must preserve the value type and lifetime.
+
+* Parquet stores serialized footer bytes at position -1. Queries cache
+  ColumnIndex and OffsetIndex bytes separately at the requested file ranges.
+* Vortex stores one in-process metadata object at position -1. It contains the
+  schema, row count, parsed footer, file statistics, segment locations, layout
+  tree, chunk offsets and available zone statistics. Its fixed weight estimates
+  the serialized footer region and distinct zone statistics segments. Resident
+  memory can differ from this estimate.
+
+Each Vortex reader owns its input, layout readers and scan state. Dictionary
+values and codes stay out of the shared metadata cache. Evicting an entry
+leaves existing readers usable.
 
 
 .. _cpp-api-vortex-read-options:
@@ -89,7 +122,7 @@ push down ``IS NULL`` and ``IS NOT NULL`` on these columns.
 
 - Vortex skips pushdown for ``FLOAT`` and ``DOUBLE`` even when the literals
   are finite because Vortex and Paimon order NaN values differently.
-- Vortex skips pushdown for ``TIME``, ``BINARY`` and ``VARBINARY``.
+- Vortex skips pushdown for ``TIME``.
 - Timestamp literals must convert exactly to the file's timestamp unit without
   overflow and stay within the supported native range. The stored timezone
   must be empty or exactly ``UTC``, regardless of the reader's timezone.
