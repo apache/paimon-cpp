@@ -30,6 +30,7 @@
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/data/data_define.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/decimal_utils.h"
 #include "paimon/data/decimal.h"
@@ -381,6 +382,12 @@ TEST_F(FieldsComparatorTest, TestInvalidType) {
                                                   DataField(1, arrow::field("f1", map_type))},
                                                  /*is_ascending_order=*/true),
                         "Do not support comparing map<int8, int16> type in idx 1");
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("geom"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("geog"));
+    for (const auto& field : {geom, geog}) {
+        ASSERT_NOK_WITH_MSG(FieldsComparator::Create({DataField(0, field)}, true),
+                            "is not comparable");
+    }
 }
 
 }  // namespace paimon::test

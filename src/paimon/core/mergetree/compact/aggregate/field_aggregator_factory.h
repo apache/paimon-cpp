@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "fmt/format.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/mergetree/compact/aggregate/field_aggregator.h"
 #include "paimon/core/mergetree/compact/aggregate/field_bool_and_agg.h"
@@ -54,6 +55,19 @@ class FieldAggregatorFactory {
  public:
     FieldAggregatorFactory() = delete;
     ~FieldAggregatorFactory() = delete;
+
+    static Result<std::unique_ptr<FieldAggregator>> CreateFieldAggregator(
+        const std::shared_ptr<arrow::Field>& field, const std::string& str_agg,
+        const CoreOptions& options, const std::shared_ptr<MemoryPool>& pool) {
+        if (GeospatialType::IsGeospatial(*field) &&
+            (str_agg == FieldMinAgg::NAME || str_agg == FieldMaxAgg::NAME ||
+             str_agg == FieldHllSketchAgg::NAME || str_agg == FieldThetaSketchAgg::NAME)) {
+            return Status::Invalid(fmt::format(
+                "Aggregate function '{}' is not supported for GEOMETRY/GEOGRAPHY field '{}'",
+                str_agg, field->name()));
+        }
+        return CreateFieldAggregator(field->name(), field->type(), str_agg, options, pool);
+    }
 
     /// Create the aggregator named by @p str_agg for one field.
     ///

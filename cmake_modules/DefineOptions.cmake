@@ -84,7 +84,7 @@ macro(define_option_string name description default)
 
     list_join("${name}_OPTION_POSSIBLE_VALUES" "|" "${name}_OPTION_ENUM")
     if(NOT ("${${name}_OPTION_ENUM}" STREQUAL ""))
-        set_property(CACHE ${name} PROPERTY STRINGS "${name}_OPTION_POSSIBLE_VALUES")
+        set_property(CACHE ${name} PROPERTY STRINGS ${${name}_OPTION_POSSIBLE_VALUES})
     endif()
 endmacro()
 
@@ -200,6 +200,11 @@ if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
                          "Dependency source for ZLIB"
                          ""
                          AUTO
+                         BUNDLED
+                         SYSTEM)
+    define_option_string(CURL_OPENSSL_SOURCE
+                         "Dependency source for libcurl and OpenSSL"
+                         ""
                          BUNDLED
                          SYSTEM)
     define_option_string(RE2_SOURCE

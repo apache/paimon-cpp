@@ -174,6 +174,7 @@ set(PAIMON_COMMON_SRCS
     common/types/data_field.cpp
     common/types/data_type.cpp
     common/types/data_type_json_parser.cpp
+    common/types/geospatial_type.cpp
     common/types/row_kind.cpp
     common/types/row_type.cpp
     common/utils/file_type.cpp
@@ -214,16 +215,20 @@ set(PAIMON_COMMON_SRCS
     common/utils/string_utils.cpp
     common/utils/url_utils.cpp)
 
-# The shared HTTP client is used by both the object store file systems and the
-# rest catalog.
+# The shared HTTP client is used by S3 and the REST catalog, while OSS also
+# compiles object_store_file_system.cpp (whose header includes <curl/curl.h>).
 set(PAIMON_CURL_LINK_LIBS)
 if(PAIMON_ENABLE_S3 OR PAIMON_ENABLE_REST)
     list(APPEND PAIMON_COMMON_SRCS common/utils/http_client.cpp)
-    set(PAIMON_CURL_LINK_LIBS CURL::libcurl)
+endif()
+if(PAIMON_ENABLE_OSS
+   OR PAIMON_ENABLE_S3
+   OR PAIMON_ENABLE_REST)
+    set(PAIMON_CURL_LINK_LIBS paimon_curl)
 endif()
 set(PAIMON_REST_LINK_LIBS)
 if(PAIMON_ENABLE_REST)
-    set(PAIMON_REST_LINK_LIBS OpenSSL::Crypto)
+    set(PAIMON_REST_LINK_LIBS paimon_openssl_crypto)
 endif()
 if(PAIMON_ENABLE_OSS OR PAIMON_ENABLE_S3)
     list(APPEND PAIMON_COMMON_SRCS common/fs/object_store_file_system.cpp)
@@ -580,6 +585,7 @@ add_paimon_lib(paimon
                ${PAIMON_CORE_SRCS}
                DEPENDENCIES
                arrow
+               re2::re2
                tbb
                glog
                fmt
@@ -592,6 +598,7 @@ add_paimon_lib(paimon
                DataSketches
                STATIC_LINK_LIBS
                arrow
+               re2::re2
                tbb
                glog
                fmt
@@ -604,6 +611,12 @@ add_paimon_lib(paimon
                ${PAIMON_REST_LINK_LIBS}
                SHARED_LINK_FLAGS
                ${PAIMON_VERSION_SCRIPT_FLAGS})
+# Directory-level system include paths (e.g. /opt/homebrew/include from glog/RapidJSON) precede
+# target INTERFACE_INCLUDE_DIRECTORIES and may contain an incompatible system re2/re2.h
+# (std::string_view ABI) when linking against a bundled/prefixed re2::re2 (StringPiece ABI).
+target_include_directories(paimon_objlib SYSTEM BEFORE
+                           PRIVATE $<TARGET_PROPERTY:re2::re2,INTERFACE_INCLUDE_DIRECTORIES>
+)
 
 add_subdirectory(common/file_index)
 add_subdirectory(common/global_index)
@@ -778,6 +791,7 @@ if(PAIMON_BUILD_TESTS)
                     common/types/data_type_json_parser_test.cpp
                     common/types/row_kind_test.cpp
                     common/types/data_type_test.cpp
+                    common/types/geospatial_type_test.cpp
                     common/utils/file_type_test.cpp
                     common/utils/hadoop_compression_test.cpp
                     common/utils/row_range_index_test.cpp
@@ -1163,9 +1177,11 @@ if(PAIMON_BUILD_TESTS)
     endif()
 
     set(PAIMON_OBJECT_STORE_FS_TEST_SOURCES)
+    set(PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS)
     if(PAIMON_ENABLE_OSS OR PAIMON_ENABLE_S3)
         list(APPEND PAIMON_OBJECT_STORE_FS_TEST_SOURCES
              common/fs/object_store_file_system_test.cpp)
+        list(APPEND PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS paimon_curl)
     endif()
 
     add_paimon_test(fs_test
@@ -1180,6 +1196,7 @@ if(PAIMON_BUILD_TESTS)
                     paimon_shared
                     ${PAIMON_LOCAL_FILE_SYSTEM_STATIC_LINK_LIBS}
                     ${PAIMON_JINDO_FS_TEST_LINK_LIBS}
+                    ${PAIMON_OBJECT_STORE_FS_TEST_LINK_LIBS}
                     test_utils_static
                     ${GTEST_LINK_TOOLCHAIN}
                     EXTRA_INCLUDES

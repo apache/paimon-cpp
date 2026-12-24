@@ -338,9 +338,10 @@ TEST_F(PreciseRealtimeIndexReadTest,
     ASSERT_OK(
         Write(R"([[10,1,0,"a",[1]],[20,2,1,"b",[2]],[30,3,1,"c",[3]]])", OffsetRange(10, 31)));
     state_->text_matches["a"] = RoaringBitmap64::From({10, 30});
-    ASSERT_OK_AND_ASSIGN(auto text,
-                         PredicateBuilder::FullTextMatch(
-                             2, std::make_shared<FullTextMatch>("text", "a", std::nullopt)));
+    ASSERT_OK_AND_ASSIGN(
+        auto text,
+        PredicateBuilder::FullTextMatch(
+            2, FieldType::STRING, std::make_shared<FullTextMatch>("text", "a", std::nullopt)));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({text, Category(1)}));
     ASSERT_OK_AND_ASSIGN(
         auto context,
@@ -357,12 +358,12 @@ TEST_F(PreciseRealtimeIndexReadTest, OrBranchesSeeTheSameCandidatesAndMissingInd
         Write(R"([[10,1,0,"a",[1]],[20,2,0,"b",[2]],[30,3,0,"c",[3]]])", OffsetRange(10, 31)));
     state_->text_matches["a"] = RoaringBitmap64::From({10, 30});
     state_->text_matches["b"] = RoaringBitmap64::From({20, 30});
-    ASSERT_OK_AND_ASSIGN(auto a,
-                         PredicateBuilder::FullTextMatch(
-                             1, std::make_shared<FullTextMatch>("text", "a", std::nullopt)));
-    ASSERT_OK_AND_ASSIGN(auto b,
-                         PredicateBuilder::FullTextMatch(
-                             1, std::make_shared<FullTextMatch>("text", "b", std::nullopt)));
+    ASSERT_OK_AND_ASSIGN(auto a, PredicateBuilder::FullTextMatch(
+                                     1, FieldType::STRING,
+                                     std::make_shared<FullTextMatch>("text", "a", std::nullopt)));
+    ASSERT_OK_AND_ASSIGN(auto b, PredicateBuilder::FullTextMatch(
+                                     1, FieldType::STRING,
+                                     std::make_shared<FullTextMatch>("text", "b", std::nullopt)));
     auto scalar = PredicateBuilder::GreaterThan(0, "id", FieldType::BIGINT, Literal(int64_t{2}));
     ASSERT_OK_AND_ASSIGN(auto left, PredicateBuilder::And({a, scalar}));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({left, b}));

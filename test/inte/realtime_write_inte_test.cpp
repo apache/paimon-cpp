@@ -7111,15 +7111,14 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextSearchAndMixedPredicateScores) 
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> match,
                          PredicateBuilder::FullTextMatch(
-                             schema_->GetFieldIndex("payload"),
+                             schema_->GetFieldIndex("payload"), FieldType::STRING,
                              std::make_shared<FullTextMatch>("payload", text_query, std::nullopt)));
     auto range = PredicateBuilder::GreaterThan(0, "id", FieldType::BIGINT, Literal(int64_t{1}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({match, range}));
     SearchQuery mixed{
         {"id", "_payload_INDEX_SCORE", "_embedding_INDEX_SCORE"}, predicate, Vector(1), nullptr};
-    // Split planning accepts scalar predicates; FullTextMatch is evaluated by the precise reader.
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> mixed_plan, CreatePlan(context, range));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> mixed_plan, CreatePlan(context, predicate));
     ASSERT_NO_FATAL_FAILURE(CheckSearch(mixed_plan, context, mixed, R"([[0,3,0.625,0.5]])"));
     ASSERT_OK(PrepareAndClose(writer.get()));
 }
@@ -7529,7 +7528,7 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextOrUnindexedScalarAcrossDiskAndM
                                {}, writer.get()));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> match,
                          PredicateBuilder::FullTextMatch(
-                             schema_->GetFieldIndex("payload"),
+                             schema_->GetFieldIndex("payload"), FieldType::STRING,
                              std::make_shared<FullTextMatch>("payload", text_query, std::nullopt)));
     auto scalar = EqualString("pt", "keep");
     const std::vector<std::vector<std::shared_ptr<Predicate>>> branches{{match, scalar},
@@ -7541,7 +7540,7 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextOrUnindexedScalarAcrossDiskAndM
             {"pt", "id", "payload", "_embedding_INDEX_SCORE"}, predicate, Vector(6), nullptr};
         // Neither OR branch alone is safe for split pruning. Plan all sources, then evaluate
         // the union in the reader before TopK. Rows matching both branches must appear once.
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, CreatePlan(context, nullptr));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, CreatePlan(context, predicate));
         ASSERT_NO_FATAL_FAILURE(CheckSearch(plan, context, query, R"([
             [0,"miss",1,"lake",0.875], [0,"miss",5,"lake",0.75], [0,"keep",3,"lake",0.625],
             [0,"keep",2,"other",0.5], [0,"keep",7,"lake",0.375], [0,"keep",6,"other",0.25]

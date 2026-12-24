@@ -31,6 +31,7 @@
 #include "arrow/api.h"
 #include "arrow/ipc/json_simple.h"
 #include "arrow/type.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/catalog/table.h"
@@ -68,6 +69,7 @@
 #include "paimon/testing/utils/counting_reader_file_system.h"
 #include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/utils/roaring_bitmap32.h"
 
 namespace paimon::test {
 TEST(TableReadTest, TestReadWithInvalidContext) {
@@ -173,7 +175,8 @@ TEST(TableReadTest, TestReadWithSpecifiedInvalidSchema) {
 
 TEST(TableReadTest, TestFullTextMatchReadEntryAndScoreValidation) {
     auto match = std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"apple"}})");
-    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(/*field_index=*/0, match));
+    ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(/*field_index=*/0,
+                                                                         FieldType::STRING, match));
     auto scalar = PredicateBuilder::Equal(/*field_index=*/1, "f1", FieldType::INT, Literal(1));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::Or({scalar, full_text}));
     const std::string table_path = paimon::test::GetDataDir() + "/orc/append_09.db/append_09";
@@ -201,6 +204,48 @@ TEST(TableReadTest, TestFullTextMatchReadEntryAndScoreValidation) {
                                         : TableRead::Create(std::move(context)),
                             "Score-producing FullTextMatch cannot appear under OR");
     }
+}
+
+TEST(TableReadTest, TestFullTextMatchOnBinaryColumn) {
+    const std::string path =
+        GetDataDir() + "/parquet/append_dictionary_binary.db/append_dictionary_binary";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
+                         ScanContextBuilder(path).Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> scan,
+                         TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, scan->CreatePlan());
+    ASSERT_EQ(plan->Splits().size(), 1);
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits()[0]);
+    ASSERT_TRUE(split);
+    ASSERT_EQ(split->DataFiles().size(), 1);
+    const std::string query = R"({"match":{"query":"alpha"}})";
+    ASSERT_OK_AND_ASSIGN(split->DataFiles()[0]->embedded_index,
+                         MockSearchFileIndex::MakeQueryIndex(
+                             "payload", MockSearchFileIndex::FULL_TEXT_IDENTIFIER,
+                             {{query, {{{3, 0.75f}, {0, 0.25f}}}}}, GetDefaultPool()));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> predicate,
+        PredicateBuilder::FullTextMatch(0, FieldType::BINARY,
+                                        std::make_shared<FullTextMatch>("payload", query)));
+    ReadContextBuilder builder(path);
+    builder.EnablePreciseFileIndexEvaluate(true)
+        .SetReadFieldNames({"payload", "_payload_INDEX_SCORE"})
+        .SetPredicate(predicate);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> context, builder.Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read, TableRead::Create(std::move(context)));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader, read->CreateReader(split));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                         ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_TRUE(actual);
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(
+        arrow::struct_({arrow::field("_VALUE_KIND", arrow::int8()),
+                        arrow::field("payload", arrow::binary()),
+                        arrow::field("_payload_INDEX_SCORE", arrow::float32())}),
+        R"([[0,"alpha",0.25],[0,"alpha",0.75]])");
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    ASSERT_TRUE(actual->Equals(std::make_shared<arrow::ChunkedArray>(expected.ValueOrDie())))
+        << actual->ToString();
 }
 
 TEST(TableReadTest, TestPerFieldScoreReadEntry) {
@@ -256,7 +301,7 @@ TEST(TableReadTest, TestMixedFilePredicateProducesScoresThroughPublicReadEntry) 
     ASSERT_TRUE(selected_split);
     auto match = std::make_shared<FullTextMatch>("f0", R"({"match":{"query":"names"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
-                         PredicateBuilder::FullTextMatch(2, match));
+                         PredicateBuilder::FullTextMatch(2, FieldType::STRING, match));
     auto scalar = PredicateBuilder::GreaterThan(1, "f3", FieldType::DOUBLE, Literal(13.0));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({text, scalar}));
@@ -318,6 +363,100 @@ TEST(TableReadTest, TestRootTopKEmptyInput) {
                          read->CreateReader(std::vector<std::shared_ptr<Split>>{}));
     ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch eof, empty->NextBatch());
     ASSERT_TRUE(BatchReader::IsEofBatch(eof));
+}
+
+TEST(TableReadTest, TestRootTopKAppendsPartialBatches) {
+    const std::string score_name = "_embedding_INDEX_SCORE";
+    auto type = arrow::struct_(
+        {arrow::field("id", arrow::utf8()), arrow::field(score_name, arrow::float32())});
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["a",6], ["b",9], ["c",7],
+        ["filtered",null], ["d",9], ["filtered",null],
+        ["filtered",null], ["e",8], ["f",3],
+        ["h",1], ["g",2], ["i",0]
+    ])");
+    ASSERT_TRUE(data.ok()) << data.status().ToString();
+    auto bitmap = RoaringBitmap32::From({0, 1, 2, 4, 7, 8, 9, 10, 11});
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["b",9], ["d",9], ["e",8], ["c",7], ["a",6], ["f",3], ["g",2], ["h",1], ["i",0]
+    ])");
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    // With K=5 the heap fills partway through the third batch and rejects the remaining rows.
+    // With K=7 only a row from the current batch is evicted. With K=10 the heap never fills.
+    for (int32_t limit : {5, 7, 10}) {
+        SCOPED_TRACE(limit);
+        auto input = std::make_unique<MockFileBatchReader>(data.ValueOrDie(), type, bitmap, 3);
+        input->EnableRandomizeBatchSize(false);
+        auto reader = std::make_unique<TopKBatchReader>(
+            std::move(input), score_name, TopKBatchReader::ScoreOrder::DESCENDING, limit,
+            /*batch_size=*/2, arrow::schema(type->fields()), GetArrowPool(GetDefaultPool()));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                             ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_NE(nullptr, actual);
+        ASSERT_TRUE(actual->Equals(
+            std::make_shared<arrow::ChunkedArray>(expected.ValueOrDie()->Slice(0, limit))))
+            << actual->ToString();
+    }
+}
+
+TEST(TableReadTest, TestRootTopKInterleavesRowsFromMultipleBatches) {
+    const std::string score_name = "_embedding_INDEX_SCORE";
+    auto type = arrow::struct_(
+        {arrow::field("id", arrow::utf8()), arrow::field(score_name, arrow::float32())});
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["a",9], ["b",6], ["c",10], ["d",2], ["e",7], ["f",4], ["g",8], ["h",5]
+    ])");
+    ASSERT_TRUE(data.ok()) << data.status().ToString();
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["c",10], ["a",9], ["g",8], ["e",7], ["b",6], ["h",5], ["f",4], ["d",2]
+    ])");
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    // At K=6 the first replacement leaves survivors in all four batches, including
+    // two complete batches. At K=8 all four are kept until the final gather.
+    for (int32_t limit : {6, 8}) {
+        SCOPED_TRACE(limit);
+        auto input = std::make_unique<MockFileBatchReader>(data.ValueOrDie(), type, 2);
+        input->EnableRandomizeBatchSize(false);
+        auto reader = std::make_unique<TopKBatchReader>(
+            std::move(input), score_name, TopKBatchReader::ScoreOrder::DESCENDING, limit,
+            /*batch_size=*/3, arrow::schema(type->fields()), GetArrowPool(GetDefaultPool()));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                             ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_NE(nullptr, actual);
+        ASSERT_TRUE(actual->Equals(
+            std::make_shared<arrow::ChunkedArray>(expected.ValueOrDie()->Slice(0, limit))))
+            << actual->ToString();
+    }
+}
+
+TEST(TableReadTest, TestRootTopKReplacesRowsAfterMultiBatchCompaction) {
+    const std::string score_name = "_embedding_INDEX_SCORE";
+    auto type = arrow::struct_(
+        {arrow::field("id", arrow::utf8()), arrow::field(score_name, arrow::float32())});
+    // A and B fill the heap. C evicts scores 1-3 and D evicts 4-6, triggering compaction
+    // at K=6 with a1, a2 and b2 surviving from A and B. E then evicts a1 and d0.
+    auto data = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["a0",1], ["a1",7], ["a2",12],
+        ["b0",2], ["b1",3], ["b2",10],
+        ["c0",4], ["c1",5], ["c2",6],
+        ["d0",8], ["d1",11], ["d2",13],
+        ["e0",9], ["e1",14]
+    ])");
+    ASSERT_TRUE(data.ok()) << data.status().ToString();
+    auto input = std::make_unique<MockFileBatchReader>(data.ValueOrDie(), type, 3);
+    input->EnableRandomizeBatchSize(false);
+    auto reader = std::make_unique<TopKBatchReader>(
+        std::move(input), score_name, TopKBatchReader::ScoreOrder::DESCENDING, /*limit=*/6,
+        /*batch_size=*/3, arrow::schema(type->fields()), GetArrowPool(GetDefaultPool()));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                         ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_NE(nullptr, actual);
+    auto expected = arrow::ipc::internal::json::ArrayFromJSON(type, R"([
+        ["e1",14], ["d2",13], ["a2",12], ["d1",11], ["b2",10], ["e0",9]
+    ])");
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    ASSERT_TRUE(actual->Equals(std::make_shared<arrow::ChunkedArray>(expected.ValueOrDie())))
+        << actual->ToString();
 }
 
 TEST(TableReadTest, TestRootTopKCombinesDifferentFieldNullability) {

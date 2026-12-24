@@ -34,12 +34,19 @@
 #include "paimon/status.h"
 
 namespace paimon {
+namespace {
+
+bool IsBufferType(FieldType type) {
+    return type == FieldType::STRING || type == FieldType::BINARY || type == FieldType::BLOB ||
+           type == FieldType::GEOMETRY || type == FieldType::GEOGRAPHY;
+}
+
+}  // namespace
+
 class Literal::Impl {
  public:
     void Release() {
-        if ((type_ == FieldType::STRING || type_ == FieldType::BINARY ||
-             type_ == FieldType::BLOB) &&
-            value_.Buffer) {
+        if (IsBufferType(type_) && value_.Buffer) {
             if (own_data_) {
                 delete[] value_.Buffer;
             }
@@ -199,8 +206,7 @@ Literal& Literal::operator=(Literal&& other) {
     impl_->hash_code_ = other.impl_->hash_code_;
     impl_->own_data_ = other.impl_->own_data_;
     impl_->value_ = other.impl_->value_;
-    if (impl_->type_ == FieldType::STRING || impl_->type_ == FieldType::BINARY ||
-        impl_->type_ == FieldType::BLOB) {
+    if (IsBufferType(impl_->type_)) {
         other.impl_->value_.Buffer = nullptr;
     }
     return *this;
@@ -220,9 +226,7 @@ Literal& Literal::operator=(const Literal& other) {
     impl_->is_null_ = other.impl_->is_null_;
     impl_->hash_code_ = other.impl_->hash_code_;
     impl_->own_data_ = other.impl_->own_data_;
-    if ((impl_->type_ == FieldType::STRING || impl_->type_ == FieldType::BINARY ||
-         impl_->type_ == FieldType::BLOB) &&
-        impl_->own_data_) {
+    if (IsBufferType(impl_->type_) && impl_->own_data_) {
         impl_->value_.Buffer = new char[other.impl_->size_];
         if (other.impl_->size_ > 0) {
             memcpy(impl_->value_.Buffer, other.impl_->value_.Buffer, other.impl_->size_);
