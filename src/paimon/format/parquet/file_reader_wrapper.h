@@ -36,6 +36,7 @@
 #include "arrow/type.h"
 #include "arrow/type_fwd.h"
 #include "paimon/common/utils/arrow/status_utils.h"
+#include "paimon/format/parquet/parquet_metadata_cache.h"
 #include "paimon/format/parquet/row_ranges.h"
 #include "paimon/format/parquet/target_row_group.h"
 #include "paimon/result.h"
@@ -63,6 +64,7 @@ class FileReaderWrapper {
     static Result<std::unique_ptr<FileReaderWrapper>> Create(
         std::unique_ptr<::parquet::arrow::FileReader>&& reader, int64_t batch_size,
         bool enable_offset_index_cache, int64_t prefetch_budget, int64_t prefetch_row_groups,
+        std::unique_ptr<ParquetMetadataCache> metadata_cache,
         std::shared_ptr<arrow::MemoryPool> pool);
 
     /// Seek to the specified row number.
@@ -164,7 +166,9 @@ class FileReaderWrapper {
     FileReaderWrapper(std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
                       std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges,
                       uint64_t num_rows, int64_t batch_size, int64_t prefetch_budget,
-                      int64_t prefetch_row_groups, std::shared_ptr<::arrow::MemoryPool> pool);
+                      int64_t prefetch_row_groups,
+                      std::unique_ptr<ParquetMetadataCache> metadata_cache,
+                      std::shared_ptr<::arrow::MemoryPool> pool);
 
     struct PrefetchPlan {
         std::vector<::arrow::io::ReadRange> ranges;
@@ -225,6 +229,7 @@ class FileReaderWrapper {
     uint64_t next_prefetch_row_group_idx_ = 0;
     std::optional<PrefetchPlan> pending_prefetch_plan_;
 
+    std::unique_ptr<ParquetMetadataCache> metadata_cache_;
     bool enable_offset_index_cache_ = false;
 
     // Arrow caches the file-level PageIndexReader, but RowGroup() creates a new reader each time.

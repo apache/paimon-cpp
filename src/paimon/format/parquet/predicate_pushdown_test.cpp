@@ -131,9 +131,9 @@ class PredicatePushdownTest : public ::testing::Test {
             std::to_string(predicate_node_count_limit);
         ASSERT_OK_AND_ASSIGN(auto batch_reader, ParquetFileBatchReader::Create(
                                                     std::move(in_stream), options, batch_size_,
-                                                    /*file_metadata=*/nullptr,
-                                                    /*storage_read_bytes=*/nullptr, arrow_pool_,
-                                                    /*hints=*/std::nullopt));
+                                                    /*metadata_cache=*/nullptr,
+                                                    /*storage_read_bytes=*/nullptr,
+                                                    /*hints=*/std::nullopt, arrow_pool_));
         std::unique_ptr<ArrowSchema> c_schema = std::make_unique<ArrowSchema>();
         auto arrow_status = arrow::ExportSchema(*read_schema, c_schema.get());
         ASSERT_TRUE(arrow_status.ok());

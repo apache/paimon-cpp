@@ -221,8 +221,8 @@ class ParquetFormatBenchmarkTest : public ::testing::Test {
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ParquetFileBatchReader> reader,
                                ParquetFileBatchReader::Create(
                                    std::move(in_stream), read_options, kBatchSize,
-                                   /*file_metadata=*/nullptr, /*storage_read_bytes=*/nullptr, pool_,
-                                   /*hints=*/std::nullopt));
+                                   /*metadata_cache=*/nullptr, /*storage_read_bytes=*/nullptr,
+                                   /*hints=*/std::nullopt, pool_));
         ArrowSchema c_schema;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*read_schema, &c_schema));
         PAIMON_RETURN_NOT_OK(reader->SetReadSchema(&c_schema, predicate, selection));

@@ -48,7 +48,7 @@ namespace paimon::parquet {
 namespace {
 
 // Planning and decoding repeatedly request the same offsets. Keep parsed indexes
-// with the row-group reader, not in the cross-reader byte cache.
+// with this reader to avoid repeated lookups even when the shared cache is enabled.
 class CachedRowGroupPageIndexReader : public ::parquet::RowGroupPageIndexReader {
  public:
     explicit CachedRowGroupPageIndexReader(
@@ -132,6 +132,7 @@ Status ValidateReadRange(const ::arrow::io::ReadRange& range) {
 Result<std::unique_ptr<FileReaderWrapper>> FileReaderWrapper::Create(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader, int64_t batch_size,
     bool enable_offset_index_cache, int64_t prefetch_budget, int64_t prefetch_row_groups,
+    std::unique_ptr<ParquetMetadataCache> metadata_cache,
     std::shared_ptr<::arrow::MemoryPool> pool) {
     try {
         if (file_reader == nullptr) {
@@ -165,7 +166,7 @@ Result<std::unique_ptr<FileReaderWrapper>> FileReaderWrapper::Create(
         std::vector<int32_t> column_indices = arrow::internal::Iota(metadata->num_columns());
         auto file_reader_wrapper = std::unique_ptr<FileReaderWrapper>(new FileReaderWrapper(
             std::move(file_reader), std::move(all_row_group_ranges), num_rows, batch_size,
-            prefetch_budget, prefetch_row_groups, std::move(pool)));
+            prefetch_budget, prefetch_row_groups, std::move(metadata_cache), std::move(pool)));
         file_reader_wrapper->enable_offset_index_cache_ = enable_offset_index_cache;
         PAIMON_RETURN_NOT_OK(file_reader_wrapper->PrepareForReadingLazy(
             std::move(all_target_row_groups), std::move(column_indices)));
@@ -213,14 +214,15 @@ FileReaderWrapper::FileReaderWrapper(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
     std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges, uint64_t num_rows,
     int64_t batch_size, int64_t prefetch_budget, int64_t prefetch_row_groups,
-    std::shared_ptr<::arrow::MemoryPool> pool)
+    std::unique_ptr<ParquetMetadataCache> metadata_cache, std::shared_ptr<::arrow::MemoryPool> pool)
     : file_reader_(std::move(file_reader)),
       all_row_group_ranges_(std::move(all_row_group_ranges)),
       pool_(std::move(pool)),
       batch_size_(batch_size),
       prefetch_budget_(prefetch_budget),
       max_prefetch_row_groups_(prefetch_row_groups),
-      num_rows_(num_rows) {}
+      num_rows_(num_rows),
+      metadata_cache_(std::move(metadata_cache)) {}
 
 void FileReaderWrapper::RetirePrefetchedRowGroupsBefore(uint64_t index) {
     while (!prefetched_row_groups_.empty() && prefetched_row_groups_.front().target_index < index) {
@@ -384,6 +386,11 @@ std::shared_ptr<::parquet::RowGroupPageIndexReader> FileReaderWrapper::GetRowGro
     auto page_index_reader = GetPageIndexReader();
     if (page_index_reader) {
         row_group_page_index_reader = page_index_reader->RowGroup(row_group_index);
+        if (row_group_page_index_reader && metadata_cache_) {
+            row_group_page_index_reader = metadata_cache_->Wrap(
+                std::move(row_group_page_index_reader),
+                file_reader_->parquet_reader()->metadata()->RowGroup(row_group_index));
+        }
         if (row_group_page_index_reader && enable_offset_index_cache_) {
             row_group_page_index_reader =
                 std::make_shared<CachedRowGroupPageIndexReader>(row_group_page_index_reader);
@@ -712,9 +719,13 @@ Result<RowRanges> FileReaderWrapper::CalculateFilteredRowRanges(
                                     {/*column_index=*/true, /*offset_index=*/true});
         // Keep this restricted reader separate: projected payload columns still need
         // their offset indexes when the data reader is initialized later.
-        return ColumnIndexFilter::CalculateRowRanges(
-            predicate, page_index_reader->RowGroup(row_group_index), column_name_to_index,
-            meta_data->schema(), row_count);
+        auto row_group = page_index_reader->RowGroup(row_group_index);
+        if (row_group && metadata_cache_) {
+            row_group =
+                metadata_cache_->Wrap(std::move(row_group), meta_data->RowGroup(row_group_index));
+        }
+        return ColumnIndexFilter::CalculateRowRanges(predicate, row_group, column_name_to_index,
+                                                     meta_data->schema(), row_count);
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::CalculateFilteredRowRanges")
 }

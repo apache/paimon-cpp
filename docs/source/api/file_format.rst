@@ -44,6 +44,10 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenclass:: paimon::CachedReaderBuilder
+   :members:
+   :undoc-members:
+
 .. doxygenclass:: paimon::FileFormatFactory
    :members:
    :undoc-members:
@@ -55,6 +59,42 @@ Interface
 .. doxygenclass:: paimon::WrittenFileStatsProvider
    :members:
    :undoc-members:
+
+Reader Metadata Cache
+=====================
+
+Parquet and Vortex implement ``CachedReaderBuilder``. When using the file format
+API directly, cast the result of ``CreateReaderBuilder()`` to
+``CachedReaderBuilder*`` before calling ``WithCache()``. The table read path
+forwards the cache from the read context automatically.
+
+Call ``PreloadCache(uri, input_supplier)`` to warm all available fixed metadata.
+The returned ``Status`` reports loading errors. On a miss, the builder calls
+``input_supplier(uri)`` once to open a dedicated stream. A full hit skips
+the supplier.
+
+Use the same URI that ``InputStream::GetUri()`` returns during ``Build()``.
+It must uniquely identify immutable content. If a filesystem omits the bucket
+from its URI, isolate caches for buckets with overlapping paths. Without a
+cache or a usable URI, ``Build()`` keeps the normal read path, including lazy
+loading of Vortex zone maps.
+
+Both formats use ``CacheKind::DATA_FILE_FOOTER`` and manage their own keys.
+Custom caches must preserve object types and lifetimes. Cache capacity and
+eviction determine how long each entry stays available.
+
+* Parquet caches the parsed footer during ``Build()``. Queries populate separate
+  ``ColumnIndex`` and ``OffsetIndex`` objects on demand. Explicit preloading
+  includes both indexes wherever present for all row groups and physical columns.
+* Vortex stores one in-process metadata object at position -1. It contains the
+  schema, row count, parsed footer, file statistics, segment locations, layout
+  tree, chunk offsets and available zone statistics. Its fixed weight estimates
+  the serialized footer region and distinct zone statistics segments. Resident
+  memory can differ from this estimate.
+
+Each Vortex reader owns its input, layout readers and scan state. Dictionary
+values and codes stay out of the shared metadata cache. Evicting an entry
+leaves existing readers usable.
 
 
 .. _cpp-api-vortex-read-options:

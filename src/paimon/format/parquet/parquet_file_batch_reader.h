@@ -75,13 +75,13 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader {
     static Result<std::unique_ptr<ParquetFileBatchReader>> Create(
         std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
         const std::map<std::string, std::string>& options, int32_t batch_size,
-        std::shared_ptr<::parquet::FileMetaData> file_metadata,
+        std::unique_ptr<ParquetMetadataCache> metadata_cache,
         std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes,
-        const std::shared_ptr<arrow::MemoryPool>& pool, const std::optional<ReadHints>& hints);
+        const std::optional<ReadHints>& hints, const std::shared_ptr<arrow::MemoryPool>& pool);
 
     static Result<::parquet::ReaderProperties> CreateReaderProperties(
-        const std::shared_ptr<arrow::MemoryPool>& pool,
-        const std::map<std::string, std::string>& options, const std::optional<ReadHints>& hints);
+        const std::map<std::string, std::string>& options, const std::optional<ReadHints>& hints,
+        const std::shared_ptr<arrow::MemoryPool>& pool);
 
     // For timestamp type, we return the schema stored in file, e.g., second in parquet file will
     // store as milli.
@@ -159,14 +159,13 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader {
     ParquetFileBatchReader(std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
                            std::unique_ptr<FileReaderWrapper>&& reader,
                            const std::map<std::string, std::string>& options,
-                           const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
                            std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes,
-                           std::set<std::string> dictionary_fields);
+                           std::set<std::string> dictionary_fields,
+                           const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     static Result<::parquet::ArrowReaderProperties> CreateArrowReaderProperties(
-        const std::shared_ptr<arrow::MemoryPool>& pool,
         const std::map<std::string, std::string>& options, int32_t batch_size,
-        const std::optional<ReadHints>& hints);
+        const std::optional<ReadHints>& hints, const std::shared_ptr<arrow::MemoryPool>& pool);
 
     /// Leaf column indices that are candidates for `set_read_dictionary`: non-nested STRING
     /// columns whose every data page, in every row group, is dictionary-encoded. The definition

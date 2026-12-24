@@ -44,18 +44,31 @@ class Schema;
 }  // namespace arrow
 
 namespace paimon {
-class InputStream;
 class Metrics;
 class PredicateFilter;
 }  // namespace paimon
 
 namespace paimon::vortex {
 
+/// All fields are populated before publication. Input callbacks and readers are per open.
+struct VortexFileMeta {
+    static Result<std::shared_ptr<const VortexFileMeta>> Load(
+        const std::shared_ptr<VortexInputContext>& input_context, uint64_t file_size,
+        const VortexIoCoalesceOptions& coalesce_options);
+
+    VxFileMetaPtr handle;
+    std::shared_ptr<arrow::Schema> file_schema;
+    uint64_t total_rows;
+    uint64_t file_size;
+    int64_t weight;
+};
+
 /// Reads a Vortex file via the vortex-ffi scan API.
 class VortexFileBatchReader : public FileBatchReader {
  public:
     static Result<std::unique_ptr<VortexFileBatchReader>> Create(
-        const std::shared_ptr<InputStream>& input, int32_t batch_size,
+        std::shared_ptr<VortexInputContext> input_context, uint64_t file_size,
+        const std::shared_ptr<const VortexFileMeta>& meta, int32_t batch_size,
         const VortexPredicateOptions& predicate_options,
         const VortexIoCoalesceOptions& coalesce_options, uint32_t prefetch_workers,
         const std::shared_ptr<MemoryPool>& pool,
@@ -101,8 +114,7 @@ class VortexFileBatchReader : public FileBatchReader {
         std::shared_ptr<arrow::Array> previous_batch_row_idx_;
     };
 
-    VortexFileBatchReader(const std::shared_ptr<InputStream>& input, int32_t batch_size,
-                          uint32_t prefetch_workers,
+    VortexFileBatchReader(int32_t batch_size, uint32_t prefetch_workers,
                           std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
                           VxDataSourcePtr data_source, VxScanPtr scan,
                           const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
@@ -127,7 +139,6 @@ class VortexFileBatchReader : public FileBatchReader {
     // Teardown order matters, so these are declared to be destroyed in a safe reverse order and
     // also reset explicitly in CloseInternal(): scan_ borrows data_source_, data_source_ reads
     // through input_context_, and the Arrow stream must be released while session_ is alive.
-    std::shared_ptr<InputStream> input_;
     int32_t batch_size_;
     uint32_t prefetch_workers_;
     std::shared_ptr<VortexInputContext> input_context_;
@@ -147,6 +158,8 @@ class VortexFileBatchReader : public FileBatchReader {
 
     std::shared_ptr<MemoryPool> pool_;
     PAIMON_UNIQUE_PTR<Bytes> selection_bytes_;
+    uint64_t selection_begin_ = 0;
+    uint64_t selection_end_ = 0;
     bool empty_selection_ = false;
     RowPositionState row_position_;
 
