@@ -72,7 +72,7 @@ class PAIMON_EXPORT MergeSpec final {
 class PAIMON_EXPORT FileReaderCapabilities {
  public:
     virtual ~FileReaderCapabilities() = default;
-    /// Check each file's format and physical schema.
+    /// Check each file's format and planned read schema.
     /// Rejecting one file sends the complete split to TableRead.
     virtual bool SupportsFile(const FileReadDescriptor& /*file*/) const {
         return true;
@@ -146,6 +146,10 @@ class PAIMON_EXPORT FileReadDescriptor final {
 
     const SimpleDataFileMeta& FileMeta() const;
     const std::string& FileFormat() const;
+    /// Returns the planned read schema derived from the writer schema without opening the file.
+    /// Dynamic write options such as MAP shared shredding can change the physical layout.
+    /// External readers should verify the layout when opening each file. If any layout is
+    /// unsupported, fall back to TableRead for the entire split before emitting any rows.
     Result<std::unique_ptr<::ArrowSchema>> GetFileReadSchema() const;
     /// FieldMapping()[i] gives the source of column i in SplitReadDescriptor::GetReadSchema().
     const std::vector<FieldReadInfo>& FieldMapping() const;
