@@ -391,7 +391,15 @@ TEST_F(OrcAdapterTest, TestRejectIndependentlySlicedFieldInNullableMapValue) {
     ASSERT_OK_AND_ASSIGN(auto orc_type, OrcAdapter::GetOrcType(*schema));
     auto batch = orc_type->createRowBatch(1, *::orc::getDefaultPool(), /*encoded=*/false,
                                           /*useTightNumericVector=*/true);
-    ASSERT_OK(OrcAdapter::WriteBatch(make_input(0b111), batch.get()));
+    auto valid_input = make_input(0b111);
+    ASSERT_OK(OrcAdapter::WriteBatch(valid_input, batch.get()));
+    ASSERT_EQ(batch->numElements, 1);
+    ASSERT_OK_AND_ASSIGN(auto actual, OrcAdapter::AppendBatch(valid_input->type(), batch.get(),
+                                                              arrow::default_memory_pool()));
+    auto expected =
+        ArrayFromJSON(valid_input->type(), R"([{"items": [[1, {"x": 42}]]}])").ValueOrDie();
+    ASSERT_TRUE(actual->Equals(expected)) << actual->ToString();
+
     // Reusing the struct bitmap for x would read bit 2 and silently turn 42 into null.
     auto input = make_input(0b011);
     ASSERT_TRUE(input->ValidateFull().ok());
