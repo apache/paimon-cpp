@@ -241,9 +241,9 @@ class FileReaderWrapperTest : public ::testing::Test {
         PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_builder.memory_pool(arrow_pool_.get())
                                             ->properties(arrow_reader_props)
                                             ->Build(&file_reader));
-        return FileReaderWrapper::Create(std::move(file_reader), wrapper_batch_size,
-                                         enable_offset_index_cache, prefetch_budget,
-                                         prefetch_row_groups, arrow_pool_);
+        return FileReaderWrapper::Create(
+            std::move(file_reader), wrapper_batch_size, enable_offset_index_cache, prefetch_budget,
+            prefetch_row_groups, /*metadata_cache=*/nullptr, arrow_pool_);
     }
 
     void PrepareParquetFile(const std::string& file_path, int32_t row_count,
@@ -310,6 +310,7 @@ TEST_F(FileReaderWrapperTest, NullFileReader) {
                                                   /*enable_offset_index_cache=*/false,
                                                   /*prefetch_budget=*/0,
                                                   /*prefetch_row_groups=*/0,
+                                                  /*metadata_cache=*/nullptr,
                                                   /*pool=*/arrow_pool_),
                         "file reader wrapper create failed. file reader is nullptr");
 }
