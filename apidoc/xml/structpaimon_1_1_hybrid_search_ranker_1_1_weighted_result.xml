@@ -1,0 +1,47 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::HybridSearchRanker::WeightedResult</compoundname>
+    <includes refid="hybrid__search__ranker_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result_1adcfacc930cccc47dd7d114748ac0575b" prot="public" static="no" mutable="no">
+        <type>std::shared_ptr&lt; <ref refid="classpaimon_1_1_scored_global_index_result" kindref="compound">ScoredGlobalIndexResult</ref> &gt;</type>
+        <definition>std::shared_ptr&lt;ScoredGlobalIndexResult&gt; paimon::HybridSearchRanker::WeightedResult::result</definition>
+        <argsstring></argsstring>
+        <name>result</name>
+        <qualifiedname>paimon::HybridSearchRanker::WeightedResult::result</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="39" column="25" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" bodystart="39" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result_1ab0400db67a062590a011bdb6c9a67ffe" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref></type>
+        <definition>float paimon::HybridSearchRanker::WeightedResult::weight</definition>
+        <argsstring></argsstring>
+        <name>weight</name>
+        <qualifiedname>paimon::HybridSearchRanker::WeightedResult::weight</qualifiedname>
+        <initializer>= 1.0f</initializer>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="40" column="15" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" bodystart="40" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="38" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" bodystart="38" bodyend="41"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result_1adcfacc930cccc47dd7d114748ac0575b" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker::WeightedResult</scope><name>result</name></member>
+      <member refid="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result_1ab0400db67a062590a011bdb6c9a67ffe" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker::WeightedResult</scope><name>weight</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

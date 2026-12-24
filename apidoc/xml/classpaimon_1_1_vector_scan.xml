@@ -1,0 +1,48 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_vector_scan" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::VectorScan</compoundname>
+    <includes refid="vector__scan_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h</includes>
+    <innerclass refid="classpaimon_1_1_vector_scan_1_1_plan" prot="public">paimon::VectorScan::Plan</innerclass>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_vector_scan_1a26b5fc7e30c7ed045e7408f33cf8c2dd" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type></type>
+        <definition>virtual paimon::VectorScan::~VectorScan</definition>
+        <argsstring>()=default</argsstring>
+        <name>~VectorScan</name>
+        <qualifiedname>paimon::VectorScan::~VectorScan</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" line="40" column="13"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_scan_1adb974125338202c5d0d615664d9a8fe3" prot="public" static="no" const="no" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_vector_scan_1_1_plan" kindref="compound">Plan</ref> &gt; &gt;</type>
+        <definition>virtual Result&lt; std::shared_ptr&lt; Plan &gt; &gt; paimon::VectorScan::CreatePlan</definition>
+        <argsstring>()=0</argsstring>
+        <name>CreatePlan</name>
+        <qualifiedname>paimon::VectorScan::CreatePlan</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" line="41" column="20"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Plans an in-process search of the global vector indexes on one column. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" line="31" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" bodystart="31" bodyend="42"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_vector_scan_1adb974125338202c5d0d615664d9a8fe3" prot="public" virt="pure-virtual"><scope>paimon::VectorScan</scope><name>CreatePlan</name></member>
+      <member refid="classpaimon_1_1_vector_scan_1a26b5fc7e30c7ed045e7408f33cf8c2dd" prot="public" virt="virtual"><scope>paimon::VectorScan</scope><name>~VectorScan</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

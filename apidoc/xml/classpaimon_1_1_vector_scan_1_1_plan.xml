@@ -1,0 +1,47 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_vector_scan_1_1_plan" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::VectorScan::Plan</compoundname>
+    <includes refid="vector__scan_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_vector_scan_1_1_plan_1a1345ec3385f078b71e06e0d1498f9017" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type></type>
+        <definition>virtual paimon::VectorScan::Plan::~Plan</definition>
+        <argsstring>()=default</argsstring>
+        <name>~Plan</name>
+        <qualifiedname>paimon::VectorScan::Plan::~Plan</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" line="35" column="17"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_scan_1_1_plan_1a4540dfe4b161738ebfb2c214b7a1c32b" prot="public" static="no" const="yes" explicit="no" inline="no" virt="pure-virtual">
+        <type>std::optional&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref> &gt;</type>
+        <definition>virtual std::optional&lt; int64_t &gt; paimon::VectorScan::Plan::SnapshotId</definition>
+        <argsstring>() const =0</argsstring>
+        <name>SnapshotId</name>
+        <qualifiedname>paimon::VectorScan::Plan::SnapshotId</qualifiedname>
+        <briefdescription>
+<para>The selected snapshot, or nullopt for a table without snapshots. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" line="37" column="31"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" line="33" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_scan.h" bodystart="33" bodyend="38"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_vector_scan_1_1_plan_1a4540dfe4b161738ebfb2c214b7a1c32b" prot="public" virt="pure-virtual"><scope>paimon::VectorScan::Plan</scope><name>SnapshotId</name></member>
+      <member refid="classpaimon_1_1_vector_scan_1_1_plan_1a1345ec3385f078b71e06e0d1498f9017" prot="public" virt="virtual"><scope>paimon::VectorScan::Plan</scope><name>~Plan</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>
