@@ -2473,6 +2473,70 @@ TEST_F(PkCompactionInteTest, TestFirstRowNoDV) {
     }
 }
 
+TEST_F(PkCompactionInteTest, TestPartialUpdateSequenceGroupDeleteWithProjection) {
+    arrow::FieldVector fields = {
+        arrow::field("id", arrow::int32()), arrow::field("v1", arrow::int32()),
+        arrow::field("seq1", arrow::int32()), arrow::field("v2", arrow::int32()),
+        arrow::field("seq2", arrow::int32())};
+    CreateTable(fields, /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                {{Options::FILE_FORMAT, "parquet"},
+                 {Options::FILE_SYSTEM, "local"},
+                 {Options::BUCKET, "1"},
+                 {Options::MERGE_ENGINE, "partial-update"},
+                 {"fields.seq1.sequence-group", "v1"},
+                 {"fields.seq2.sequence-group", "v2"},
+                 {Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "seq2"}});
+    const auto path = TablePath();
+    const auto type = arrow::struct_(fields);
+    // Keep the two groups and the delete in separate L0 files so reads must merge them.
+    int64_t commit_id = 0;
+    for (const auto* json :
+         {"[[1,10,1,null,null],[2,20,1,null,null]]", "[[1,null,null,100,1],[2,null,null,200,1]]"}) {
+        auto rows = arrow::ipc::internal::json::ArrayFromJSON(type, json).ValueOrDie();
+        ASSERT_OK(WriteAndCommit(path, {}, 0, rows, commit_id++));
+    }
+    auto deleted =
+        arrow::ipc::internal::json::ArrayFromJSON(type, "[[1,null,null,null,2]]").ValueOrDie();
+    ASSERT_OK(WriteAndCommit(path, {}, 0, deleted, commit_id++, {RecordBatch::RowKind::DELETE}));
+
+    ScanContextBuilder scan_builder(path);
+    ASSERT_OK_AND_ASSIGN(auto scan_context, scan_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+    ASSERT_EQ(plan->Splits().size(), 1u);
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits().front());
+    ASSERT_TRUE(split);
+    ASSERT_EQ(split->DataFiles().size(), 3u);
+
+    auto check_read = [&](const std::vector<std::string>& projection, const std::string& json) {
+        ReadContextBuilder builder(path);
+        builder.SetReadFieldNames(projection);
+        ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(auto rows, ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(rows);
+        arrow::FieldVector expected_fields = {arrow::field("_VALUE_KIND", arrow::int8())};
+        for (const auto& name : projection) {
+            expected_fields.push_back(arrow::field(name, arrow::int32()));
+        }
+        auto expected =
+            arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(expected_fields), json)
+                .ValueOrDie();
+        ASSERT_TRUE(arrow::ChunkedArray(expected).Equals(*rows)) << rows->ToString();
+    };
+    check_read({"id", "v1", "seq1", "v2", "seq2"}, "[[0,2,20,1,200,1]]");
+    check_read({"id"}, "[[0,2]]");
+    check_read({"v1"}, "[[0,20]]");
+
+    ReadContextBuilder read_builder(path);
+    ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(auto counter, read->CreateCountReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(int64_t count, counter->CountRows());
+    ASSERT_EQ(count, 1);
+}
+
 TEST_P(PkCompactionDvInteTest, TestPartialUpdateWithDV) {
     // f2 and f3 are nullable value fields; PartialUpdate keeps the latest non-null value
     // per field. f4 is a large padding field to inflate the initial file size so that

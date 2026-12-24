@@ -81,7 +81,7 @@ Status PartialUpdateMergeFunction::ParseSequenceGroupFields(
 }
 
 Status PartialUpdateMergeFunction::CompleteSequenceGroupFields(
-    const TableSchema& table_schema,
+    const TableSchema& table_schema, const CoreOptions& options,
     const std::map<std::string, std::vector<std::string>>& value_field_to_seq_group_field,
     std::vector<DataField>* value_fields) {
     if (value_field_to_seq_group_field.empty()) {
@@ -94,22 +94,26 @@ Status PartialUpdateMergeFunction::CompleteSequenceGroupFields(
     }
 
     std::vector<DataField> extra_sequence_fields;
-    for (const auto& field : *value_fields) {
-        auto iter = value_field_to_seq_group_field.find(field.Name());
+    auto complete_group = [&](const std::string& field_name) -> Status {
+        auto iter = value_field_to_seq_group_field.find(field_name);
         if (iter == value_field_to_seq_group_field.end()) {
-            continue;
+            return Status::OK();
         }
-        const auto& seq_group_fields = iter->second;
-        for (const auto& seq_field : seq_group_fields) {
-            auto iter_seq = value_field_names.find(seq_field);
-            if (iter_seq == value_field_names.end()) {
-                // complete sequence group field
+        for (const auto& seq_field : iter->second) {
+            if (value_field_names.insert(seq_field).second) {
                 PAIMON_ASSIGN_OR_RAISE(DataField extra_sequence_field,
                                        table_schema.GetField(seq_field));
                 extra_sequence_fields.emplace_back(extra_sequence_field);
-                value_field_names.insert(seq_field);
             }
         }
+        return Status::OK();
+    };
+    for (const auto& field : *value_fields) {
+        PAIMON_RETURN_NOT_OK(complete_group(field.Name()));
+    }
+    // These groups determine whether the whole row exists, even for an empty projection.
+    for (const auto& field : options.GetPartialUpdateRemoveRecordOnSequenceGroup()) {
+        PAIMON_RETURN_NOT_OK(complete_group(field));
     }
     if (!extra_sequence_fields.empty()) {
         value_fields->insert(value_fields->end(), extra_sequence_fields.begin(),
