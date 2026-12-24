@@ -369,6 +369,37 @@ TEST_F(OrcAdapterTest, TestRejectNullCollectionsWithChildValues) {
     }
 }
 
+TEST_F(OrcAdapterTest, TestRejectIndependentlySlicedFieldInNullableMapValue) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto row_type = arrow::struct_({arrow::field("x", arrow::int32())});
+    auto map_type = arrow::map(arrow::int32(), row_type);
+    auto schema = arrow::schema({arrow::field("items", map_type)});
+    auto keys = ArrayFromJSON(arrow::int32(), "[0, 1, 2]").ValueOrDie();
+    auto x = ArrayFromJSON(arrow::int32(), "[0, 10, 42, 0]").ValueOrDie()->Slice(1);
+    auto make_input = [&](uint8_t validity) {
+        auto items = arrow::StructArray::Make({x}, row_type->fields(),
+                                              arrow::Buffer::FromVector<uint8_t>({validity}))
+                         .ValueOrDie();
+        auto entries = arrow::StructArray::Make({keys, items}, map_type->field(0)->type()->fields())
+                           .ValueOrDie();
+        // The map selects {1: {x: 42}}. Its struct is at bit 1, but x starts one slot later.
+        auto map = std::make_shared<arrow::MapArray>(
+            map_type, 1, arrow::Buffer::FromVector<int32_t>({0, 1}), entries->Slice(1, 1));
+        return arrow::StructArray::Make({map}, schema->fields()).ValueOrDie();
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto orc_type, OrcAdapter::GetOrcType(*schema));
+    auto batch = orc_type->createRowBatch(1, *::orc::getDefaultPool(), /*encoded=*/false,
+                                          /*useTightNumericVector=*/true);
+    ASSERT_OK(OrcAdapter::WriteBatch(make_input(0b111), batch.get()));
+    // Reusing the struct bitmap for x would read bit 2 and silently turn 42 into null.
+    auto input = make_input(0b011);
+    ASSERT_TRUE(input->ValidateFull().ok());
+    ASSERT_NOK_WITH_MSG(OrcAdapter::WriteBatch(input, batch.get()),
+                        "cannot propagate struct nulls to independently sliced field 'x'");
+    ASSERT_EQ(batch->numElements, 0);
+}
+
 TEST_F(OrcAdapterTest, TestUnImplementedBatch) {
     int32_t length = 10;
     auto union_type = arrow::sparse_union(

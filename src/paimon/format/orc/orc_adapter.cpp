@@ -965,14 +965,21 @@ arrow::Result<std::shared_ptr<arrow::Array>> NormalizeArray(
     switch (kind) {
         case arrow::Type::type::STRUCT: {
             auto struct_array = checked_cast<arrow::StructArray*>(array.get());
-            const std::shared_ptr<arrow::Buffer> bitmap = struct_array->null_bitmap();
+            const std::shared_ptr<arrow::Buffer> bitmap =
+                struct_array->null_count() == 0 ? nullptr : struct_array->null_bitmap();
             std::shared_ptr<arrow::DataType> struct_type = struct_array->type();
             std::size_t size = struct_type->fields().size();
             arrow::ArrayVector new_children(size, nullptr);
             for (std::size_t i = 0; i < size; i++) {
                 auto child_length = struct_array->data()->child_data[i]->length;
                 auto child_offset = struct_array->data()->child_data[i]->offset;
-                // field function will change length & offset in child data
+                // Check the field's own offset before field() applies the parent slice.
+                // The bitmap operations below require aligned parent and child validity bits.
+                if (bitmap && child_offset != 0) {
+                    return arrow::Status::Invalid(
+                        "ORC cannot propagate struct nulls to independently sliced field '",
+                        struct_type->field(static_cast<int32_t>(i))->name(), "'");
+                }
                 std::shared_ptr<arrow::Array> child = struct_array->field(static_cast<int32_t>(i));
                 const std::shared_ptr<arrow::Buffer> child_bitmap = child->null_bitmap();
                 std::shared_ptr<arrow::Buffer> final_child_bitmap;
@@ -1513,6 +1520,7 @@ arrow::Result<std::unique_ptr<::orc::Type>> GetOrcType(const arrow::DataType& ty
 
 Status OrcAdapter::WriteBatch(const std::shared_ptr<arrow::Array>& array,
                               ::orc::ColumnVectorBatch* column_vector_batch) {
+    column_vector_batch->numElements = 0;
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> normal_array,
                                       NormalizeArray(array));
     if (static_cast<uint64_t>(normal_array->length()) > column_vector_batch->capacity) {
