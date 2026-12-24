@@ -158,18 +158,13 @@ set(CLANG_TIDY_OPTIONS
     ${LINT_EXCLUSIONS_FILE})
 
 if(PAIMON_LINT_GIT_DIFF_MODE)
-    list(JOIN LINT_SOURCE_DIRS "|" _lint_dir_union)
-    set(LINT_DIR_REGEX "^(${_lint_dir_union}\/?)")
-
     set(GIT_DIFF_FILE_PATH ${CMAKE_BINARY_DIR}/git_diff_files.txt)
     add_custom_target(update_diff_files
-                      # get git-diff file list
-                      COMMAND git diff-index --name-only --diff-filter=d --cached
-                              ${PAIMON_LINT_GIT_TARGET_COMMIT} > ${GIT_DIFF_FILE_PATH}
-                      # convert to absolute path
-                      COMMAND sed -i \"s|^|${CMAKE_SOURCE_DIR}/|\" ${GIT_DIFF_FILE_PATH}
-                      # filter with ${LINT_SOURCE_DIRS} dirs
-                      COMMAND sed -nE -i '\\@${LINT_DIR_REGEX}@p' ${GIT_DIFF_FILE_PATH}
+                      COMMAND ${PYTHON_EXECUTABLE}
+                              ${BUILD_SUPPORT_DIR}/generate_git_diff_files.py --source_dir
+                              ${CMAKE_SOURCE_DIR} --target_commit
+                              ${PAIMON_LINT_GIT_TARGET_COMMIT} --output
+                              ${GIT_DIFF_FILE_PATH} --lint_dir ${LINT_SOURCE_DIRS}
                       COMMENT "Generate git_diff_files.txt for git-diff lint"
                       BYPRODUCTS ${GIT_DIFF_FILE_PATH})
 
