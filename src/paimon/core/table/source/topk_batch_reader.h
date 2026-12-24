@@ -65,7 +65,9 @@ class TopKBatchReader : public BatchReader {
         int64_t row;
     };
 
+    Status CompactBatch(const std::vector<Candidate*>& group) const;
     Status CompactCandidates(std::vector<Candidate>* candidates) const;
+    Status BuildOutput(std::vector<Candidate> candidates);
     Status ReadTopK();
     Result<ReadBatch> ReadOutput();
 

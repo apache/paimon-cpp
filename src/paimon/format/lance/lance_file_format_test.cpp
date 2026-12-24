@@ -30,6 +30,7 @@
 #include "gtest/gtest.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/types/data_type.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -452,6 +453,18 @@ TEST_F(LanceFileFormatTest, RejectsInvalidReaderSettings) {
                          format_->CreateReaderBuilder(/*batch_size=*/0));
     builder->WithMemoryPool(nullptr);
     ASSERT_NOK_WITH_MSG(builder->Build(nullptr), "memory pool is nullptr");
+}
+
+TEST_F(LanceFileFormatTest, RejectsGeospatialSchema) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema = {};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
 }
 
 }  // namespace paimon::lance::test

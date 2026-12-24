@@ -20,14 +20,11 @@
 #include "paimon/table/source/full_text_search_builder.h"
 
 #include <optional>
-#include <set>
 #include <utility>
 
 #include "fmt/format.h"
 #include "paimon/common/predicate/predicate_filter.h"
-#include "paimon/common/predicate/predicate_validator.h"
 #include "paimon/common/types/data_field.h"
-#include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
@@ -39,20 +36,14 @@
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/data_evolution_full_text_read.h"
 #include "paimon/core/table/source/data_evolution_full_text_scan.h"
-#include "paimon/core/table/source/filtered_row_id_reader.h"
-#include "paimon/core/tag/tag.h"
+#include "paimon/core/table/source/table_search_context.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/file_store_path_factory.h"
-#include "paimon/core/utils/snapshot_manager.h"
-#include "paimon/core/utils/tag_manager.h"
 #include "paimon/defs.h"
 #include "paimon/executor.h"
 #include "paimon/format/file_format.h"
 #include "paimon/memory/memory_pool.h"
-#include "paimon/predicate/compound_predicate.h"
-#include "paimon/predicate/function.h"
 #include "paimon/predicate/predicate_builder.h"
-#include "paimon/predicate/predicate_utils.h"
 #include "paimon/status.h"
 
 namespace paimon {
@@ -118,34 +109,7 @@ class FullTextSearchBuilder::Impl::TimeTravelScan : public FullTextScan {
 
 Result<std::optional<Snapshot>> FullTextSearchBuilder::Impl::LoadedTable::TimeTravelSnapshot(
     bool for_worker) const {
-    PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateStartupMode(options));
-    if (std::optional<std::string> tag_name = options.GetScanTagName()) {
-        TagManager tags(options.GetFileSystem(), root_path, branch);
-        PAIMON_ASSIGN_OR_RAISE(Tag tag, tags.GetOrThrow(*tag_name));
-        PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot, tag.TrimToSnapshot());
-        return std::optional<Snapshot>(std::move(snapshot));
-    }
-    SnapshotManager snapshots(options.GetFileSystem(), root_path, branch);
-    if (std::optional<int64_t> id = options.GetScanSnapshotId()) {
-        PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot, for_worker ? FilteredRowIdReader::LoadSnapshot(
-                                                                   options, root_path, *id)
-                                                             : snapshots.LoadSnapshot(*id));
-        return std::optional<Snapshot>(std::move(snapshot));
-    }
-    if (std::optional<int64_t> timestamp = options.GetScanTimestampMillis()) {
-        PAIMON_ASSIGN_OR_RAISE(std::optional<Snapshot> snapshot,
-                               snapshots.EarlierOrEqualTimeMillis(*timestamp));
-        if (!snapshot && !for_worker) {
-            return Status::Invalid(fmt::format(
-                "There is currently no snapshot earlier than or equal to timestamp [{}]",
-                *timestamp));
-        }
-        return snapshot;
-    }
-    if (options.ToMap().count(Options::SCAN_TIMESTAMP) > 0) {
-        return Status::Invalid(fmt::format("invalid {}", Options::SCAN_TIMESTAMP));
-    }
-    return std::optional<Snapshot>();
+    return ResolveTimeTravelSnapshot(options, root_path, for_worker);
 }
 
 namespace {
@@ -173,97 +137,6 @@ Status CheckNoPrimaryKeyFullTextIndex(const TableSchema& table_schema, const Cor
         }
     }
     return Status::OK();
-}
-
-/// Returns a predicate over the partition fields that every row satisfying `predicate` satisfies,
-/// projected as Java `PredicateProjectionConverter` does: an AND keeps the children that can be
-/// projected, and an OR needs all of them. So `(p = 1 AND a > 0) OR (p = 2 AND a > 0)` implies
-/// `p = 1 OR p = 2`, while `p = 1 OR a > 0` implies nothing and yields null.
-Result<std::shared_ptr<Predicate>> ImpliedPartitionPredicate(
-    const std::shared_ptr<Predicate>& predicate,
-    const std::map<std::string, int32_t>& partition_key_to_idx) {
-    auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate);
-    if (!compound) {
-        return PredicateUtils::CreatePickedFieldFilter(predicate, partition_key_to_idx);
-    }
-    bool is_and = compound->GetFunction().GetType() == Function::Type::AND;
-    std::vector<std::shared_ptr<Predicate>> implied_children;
-    for (const auto& child : compound->Children()) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> implied,
-                               ImpliedPartitionPredicate(child, partition_key_to_idx));
-        if (implied) {
-            implied_children.push_back(std::move(implied));
-        } else if (!is_and) {
-            return std::shared_ptr<Predicate>();
-        }
-    }
-    if (implied_children.empty()) {
-        return std::shared_ptr<Predicate>();
-    }
-    return is_and ? PredicateBuilder::And(implied_children)
-                  : PredicateBuilder::Or(implied_children);
-}
-
-/// The parts of the filters of a search, split as Java
-/// `PartitionPredicate#splitPartitionPredicatesAndDataPredicates` does.
-struct SearchFilters {
-    /// The conjuncts over partition fields alone and the partition predicates that the other
-    /// conjuncts imply, with field indexes into the partition keys; null if there are none.
-    std::shared_ptr<Predicate> partition_predicate;
-    /// The other conjuncts; null if there are none.
-    std::shared_ptr<Predicate> data_filter;
-};
-
-Result<SearchFilters> ResolveFilters(const std::vector<std::shared_ptr<Predicate>>& filters,
-                                     const arrow::Schema& schema,
-                                     const std::vector<std::string>& partition_keys,
-                                     bool validate_data_filter) {
-    if (filters.empty()) {
-        return SearchFilters();
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> filter, PredicateBuilder::And(filters));
-    if (PredicateUtils::ContainsFullTextMatch(filter)) {
-        return Status::NotImplemented("FullTextMatch predicate execution is not implemented yet");
-    }
-    std::set<std::string> field_names;
-    if (filter) {
-        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(filter, &field_names));
-    }
-    PAIMON_RETURN_NOT_OK(
-        PredicateValidator::ValidatePredicateFieldNames(field_names, /*allowed_system_fields=*/{}));
-
-    std::map<std::string, int32_t> partition_key_to_idx =
-        ObjectUtils::CreateIdentifierToIndexMap(partition_keys);
-    std::vector<std::shared_ptr<Predicate>> partition_conjuncts;
-    std::vector<std::shared_ptr<Predicate>> data_conjuncts;
-    for (const auto& conjunct : PredicateUtils::SplitAnd(filter)) {
-        PAIMON_ASSIGN_OR_RAISE(
-            std::shared_ptr<Predicate> partition_conjunct,
-            PredicateUtils::CreatePickedFieldFilter(conjunct, partition_key_to_idx));
-        if (partition_conjunct) {
-            partition_conjuncts.push_back(std::move(partition_conjunct));
-            continue;
-        }
-        data_conjuncts.push_back(conjunct);
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> implied_partitions,
-                               ImpliedPartitionPredicate(conjunct, partition_key_to_idx));
-        if (implied_partitions) {
-            partition_conjuncts.push_back(std::move(implied_partitions));
-        }
-    }
-    SearchFilters search_filters;
-    if (!partition_conjuncts.empty()) {
-        PAIMON_ASSIGN_OR_RAISE(search_filters.partition_predicate,
-                               PredicateBuilder::And(partition_conjuncts));
-    }
-    if (!data_conjuncts.empty()) {
-        PAIMON_ASSIGN_OR_RAISE(search_filters.data_filter, PredicateBuilder::And(data_conjuncts));
-    }
-    const auto& to_validate = validate_data_filter ? filter : search_filters.partition_predicate;
-    if (to_validate) {
-        PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(schema, to_validate));
-    }
-    return search_filters;
 }
 }  // namespace
 
@@ -298,6 +171,7 @@ Result<FullTextSearchBuilder::Impl::LoadedTable> FullTextSearchBuilder::Impl::Lo
         merged_options[key] = value;
     }
     PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(merged_options, file_system_));
+    PAIMON_RETURN_NOT_OK(ValidateSupportedTimeTravelOptions(options));
     return LoadedTable{std::move(root_path), std::move(branch), std::move(table_schema),
                        std::move(options)};
 }
@@ -320,9 +194,10 @@ Result<FullTextSearchBuilder::Impl::ResolvedSearch> FullTextSearchBuilder::Impl:
         CheckNoPrimaryKeyFullTextIndex(*table_schema, options, text_field.value()));
 
     auto arrow_schema = table_schema->LogicalArrowSchema();
-    PAIMON_ASSIGN_OR_RAISE(SearchFilters search_filters,
-                           ResolveFilters(filters_, *arrow_schema, table_schema->PartitionKeys(),
-                                          validate_data_filter));
+    PAIMON_ASSIGN_OR_RAISE(
+        SearchFilters search_filters,
+        ResolveSearchFilters(filters_, *arrow_schema, table_schema->PartitionKeys(),
+                             validate_data_filter));
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> external_paths, options.CreateExternalPaths());
     PAIMON_ASSIGN_OR_RAISE(std::vector<int32_t> external_path_weights,
                            options.GetExternalPathWeights());

@@ -357,7 +357,8 @@ TEST(PrecisePredicateTest, SharedResultToolsProjectScoresAfterFiltering) {
     ASSERT_OK_AND_ASSIGN(auto scored,
                          ScoredFileIndexResult::Create(indexed_rows, {0.2f, 0.8f}, true));
     ASSERT_OK_AND_ASSIGN(auto full_text, PredicateBuilder::FullTextMatch(
-                                             0, std::make_shared<FullTextMatch>("text", "match")));
+                                             0, FieldType::STRING,
+                                             std::make_shared<FullTextMatch>("text", "match")));
     auto scalar = PredicateBuilder::Equal(1, "value", FieldType::INT, Literal(1));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({full_text, scalar}));
     Evaluator evaluator(

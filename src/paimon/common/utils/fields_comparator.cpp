@@ -26,6 +26,7 @@
 #include "fmt/format.h"
 #include "paimon/common/data/binary_string.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/data/decimal.h"
@@ -50,6 +51,10 @@ Result<std::unique_ptr<FieldsComparator>> FieldsComparator::Create(
     std::vector<FieldComparatorFunc> comparators;
     comparators.reserve(sort_fields.size());
     for (const auto& sort_field_idx : sort_fields) {
+        if (GeospatialType::ContainsGeospatial(*input_data_field[sort_field_idx].ArrowField())) {
+            return Status::Invalid(fmt::format("GEOMETRY/GEOGRAPHY field '{}' is not comparable",
+                                               input_data_field[sort_field_idx].Name()));
+        }
         const auto& type = input_data_field[sort_field_idx].Type();
         PAIMON_ASSIGN_OR_RAISE(FieldComparatorFunc cmp, CompareField(sort_field_idx, type));
         comparators.emplace_back(cmp);

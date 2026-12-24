@@ -44,6 +44,7 @@
 #include "arrow/util/thread_pool.h"
 #include "fmt/format.h"
 #include "paimon/common/metrics/metrics_impl.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -476,6 +477,21 @@ Status ParquetFileBatchReader::SetReadSchema(
         }
 
         read_data_type_ = ApplyDictionaryReadTypes(read_schema);
+        has_geospatial_columns_ = false;
+        if (auto* parquet_reader = reader_->GetFileReader()->parquet_reader()) {
+            if (const auto& metadata = parquet_reader->metadata()) {
+                const auto& parquet_schema = *metadata->schema();
+                for (int32_t col_idx : column_indices) {
+                    if (col_idx >= 0 && col_idx < parquet_schema.num_columns()) {
+                        const auto& logical_type = parquet_schema.Column(col_idx)->logical_type();
+                        if (logical_type->is_geometry() || logical_type->is_geography()) {
+                            has_geospatial_columns_ = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         metrics_->SetCounter(ParquetMetrics::READ_ROW_GROUPS_TOTAL,
                              reader_->GetNumberOfRowGroups());
@@ -794,6 +810,15 @@ Result<BatchReader::ReadBatch> ParquetFileBatchReader::NextBatch() {
         }
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
                                           batch->ToStructArray());
+        if (has_geospatial_columns_) {
+            if (auto* parquet_reader = reader_->GetFileReader()->parquet_reader()) {
+                if (const auto& metadata = parquet_reader->metadata()) {
+                    PAIMON_ASSIGN_OR_RAISE(
+                        array, RestoreArrayGeospatialMetadata(array, *metadata->schema(),
+                                                              reader_->GetTargetColumnIndices()));
+                }
+            }
+        }
         PAIMON_RETURN_NOT_OK_FROM_ARROW(array->Validate());
         PAIMON_ASSIGN_OR_RAISE(
             array, ParquetReadTypeAdapter::AdaptArray(array, read_data_type_, arrow_pool_));
@@ -901,25 +926,33 @@ Result<::parquet::ArrowReaderProperties> ParquetFileBatchReader::CreateArrowRead
 
 // Nested column index computation
 
-Status ParquetFileBatchReader::CollectLeafIndices(const std::shared_ptr<arrow::DataType>& read_type,
-                                                  const std::shared_ptr<arrow::DataType>& file_type,
+Status ParquetFileBatchReader::CollectLeafIndices(const std::shared_ptr<arrow::Field>& read_field,
+                                                  const std::shared_ptr<arrow::Field>& file_field,
                                                   int32_t* leaf_index,
                                                   std::vector<int32_t>* indices) {
+    const auto& read_type = read_field->type();
+    const auto& file_type = file_field->type();
+    if (file_type->id() != read_type->id() || GeospatialType::IsGeospatial(*file_field) ||
+        GeospatialType::IsGeospatial(*read_field)) {
+        PAIMON_RETURN_NOT_OK(GeospatialType::ValidateEvolution(*file_field, *read_field));
+    }
     if (file_type->id() == arrow::Type::STRUCT) {
+        // FieldMappingReader handles reordering. Direct projections must retain file order.
+        int32_t next_child = 0;
         for (const auto& file_child : file_type->fields()) {
-            std::shared_ptr<arrow::Field> read_child = nullptr;
-            for (const auto& candidate : read_type->fields()) {
-                if (candidate->name() == file_child->name()) {
-                    read_child = candidate;
-                    break;
-                }
-            }
-            if (read_child) {
-                PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_child->type(), file_child->type(),
+            if (next_child < read_type->num_fields() &&
+                read_type->field(next_child)->name() == file_child->name()) {
+                PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_type->field(next_child), file_child,
                                                         leaf_index, indices));
+                ++next_child;
             } else {
                 SkipLeafIndices(file_child->type(), leaf_index);
             }
+        }
+        if (next_child != read_type->num_fields()) {
+            return Status::Invalid("Parquet nested field ", read_field->name(), ".",
+                                   read_type->field(next_child)->name(),
+                                   " is missing or out of file order");
         }
     } else if (file_type->id() == arrow::Type::LIST) {
         // Keep behavior aligned with ORC path: list/map inner partial projection
@@ -931,7 +964,7 @@ Status ParquetFileBatchReader::CollectLeafIndices(const std::shared_ptr<arrow::D
         }
         const auto& read_list = static_cast<const arrow::ListType&>(*read_type);
         const auto& file_list = static_cast<const arrow::ListType&>(*file_type);
-        PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_list.value_type(), file_list.value_type(),
+        PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_list.value_field(), file_list.value_field(),
                                                 leaf_index, indices));
     } else if (file_type->id() == arrow::Type::FIXED_SIZE_LIST) {
         if (!HasSameNestedProjectionShape(read_type, file_type)) {
@@ -941,8 +974,8 @@ Status ParquetFileBatchReader::CollectLeafIndices(const std::shared_ptr<arrow::D
         }
         const auto& read_vector = checked_cast<const arrow::FixedSizeListType&>(*read_type);
         const auto& file_vector = checked_cast<const arrow::FixedSizeListType&>(*file_type);
-        PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_vector.value_type(), file_vector.value_type(),
-                                                leaf_index, indices));
+        PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_vector.value_field(),
+                                                file_vector.value_field(), leaf_index, indices));
     } else if (file_type->id() == arrow::Type::MAP) {
         if (!HasSameNestedProjectionShape(read_type, file_type)) {
             return Status::Invalid(fmt::format(
@@ -952,9 +985,9 @@ Status ParquetFileBatchReader::CollectLeafIndices(const std::shared_ptr<arrow::D
         const auto& read_map = static_cast<const arrow::MapType&>(*read_type);
         const auto& file_map = static_cast<const arrow::MapType&>(*file_type);
         PAIMON_RETURN_NOT_OK(
-            CollectLeafIndices(read_map.key_type(), file_map.key_type(), leaf_index, indices));
+            CollectLeafIndices(read_map.key_field(), file_map.key_field(), leaf_index, indices));
         PAIMON_RETURN_NOT_OK(
-            CollectLeafIndices(read_map.item_type(), file_map.item_type(), leaf_index, indices));
+            CollectLeafIndices(read_map.item_field(), file_map.item_field(), leaf_index, indices));
     } else {
         // Leaf column — collect its index.
         indices->push_back((*leaf_index)++);
@@ -1001,8 +1034,8 @@ Result<std::vector<int32_t>> ParquetFileBatchReader::ComputeNestedColumnIndices(
                             read_field->name()));
         }
         int32_t leaf_index = file_field_leaf_starts[file_field_idx];
-        PAIMON_RETURN_NOT_OK(CollectLeafIndices(
-            read_field->type(), file_fields[file_field_idx]->type(), &leaf_index, &indices));
+        PAIMON_RETURN_NOT_OK(
+            CollectLeafIndices(read_field, file_fields[file_field_idx], &leaf_index, &indices));
     }
     return indices;
 }

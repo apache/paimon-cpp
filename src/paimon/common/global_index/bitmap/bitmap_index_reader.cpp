@@ -64,7 +64,7 @@ BitmapIndexReader::~BitmapIndexReader() {
 
 Result<std::shared_ptr<GlobalIndexResult>> BitmapIndexReader::CreateResult(
     std::function<Result<RoaringBitmap64>()> supplier) {
-    return BitmapGlobalIndexResult::Create(std::move(supplier));
+    return BitmapGlobalIndexResult::Create(std::move(supplier), /*is_exact=*/true);
 }
 
 Result<std::shared_ptr<GlobalIndexResult>> BitmapIndexReader::VisitIsNotNull() {

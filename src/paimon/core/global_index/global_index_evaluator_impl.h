@@ -23,7 +23,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -31,6 +30,8 @@
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/global_index/global_index_reader.h"
 #include "paimon/predicate/compound_predicate.h"
+#include "paimon/utils/roaring_bitmap64.h"
+#include "paimon/utils/row_range_index.h"
 
 namespace paimon {
 class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
@@ -40,17 +41,18 @@ class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
     using IndexReadersCreator =
         std::function<Result<std::vector<std::shared_ptr<GlobalIndexReader>>>(int32_t)>;
 
-    /// The rows that the indexes matched for a predicate, aligned with Java
-    /// `GlobalIndexEvaluator.Evaluation`.
+    /// The rows that the indexes matched for a predicate together with per-row exactness tracking.
     struct Evaluation {
         std::shared_ptr<GlobalIndexResult> result;
-        /// The ids of the fields whose indexes decided `result`. Unlike Java, a field of
-        /// `declined_field_ids` does not count even if another of its predicates was evaluated, as
-        /// `result` is then only a superset of the rows matching that field.
-        std::set<int32_t> contributing_field_ids;
-        /// The ids of the fields of the conjuncts that were dropped, at any depth of the predicate,
-        /// because no index could evaluate them.
-        std::set<int32_t> declined_field_ids;
+        /// Rows in `result` not proved to satisfy the full predicate — either because their truth
+        /// depends on an unevaluated conjunct not subsumed by a proved OR sibling, or because they
+        /// came from an inexact index result not proved by another reader or OR sibling.
+        /// Empty iff `result` is an exact match set.
+        RoaringBitmap64 uncertain_rows;
+
+        bool IsExact() const {
+            return uncertain_rows.IsEmpty();
+        }
     };
 
     GlobalIndexEvaluatorImpl(const std::shared_ptr<TableSchema>& table_schema,
@@ -60,10 +62,17 @@ class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
     Result<std::shared_ptr<GlobalIndexResult>> Evaluate(
         const std::shared_ptr<Predicate>& predicate) override;
 
-    /// Evaluates `predicate` as `Evaluate()` does, and reports the fields that decided the result.
+    /// Evaluates `predicate` as `Evaluate()` does, and tracks which surviving rows are exact vs
+    /// uncertain.
     /// @return The evaluation, or nullopt if the indexes cannot evaluate the predicate.
-    Result<std::optional<Evaluation>> EvaluateWithContributingFields(
+    Result<std::optional<Evaluation>> EvaluateWithExactness(
         const std::shared_ptr<Predicate>& predicate);
+
+    /// Evaluates `predicate` while restricting each branch to `row_ranges` and `live_rows`
+    /// (when provided) before propagating exactness.
+    Result<std::optional<Evaluation>> EvaluateWithExactness(
+        const std::shared_ptr<Predicate>& predicate, const std::optional<RowRangeIndex>& row_ranges,
+        const RoaringBitmap64* live_rows);
 
     /// Returns the ids of the fields of `table_schema` that `predicate` refers to, as Java
     /// `PredicateVisitor#collectFieldIds` does; empty for a null predicate.
@@ -77,10 +86,13 @@ class GlobalIndexEvaluatorImpl : public GlobalIndexEvaluator {
 
  private:
     Result<std::optional<Evaluation>> EvaluatePredicate(
-        const std::shared_ptr<Predicate>& predicate);
+        const std::shared_ptr<Predicate>& predicate, const std::optional<RowRangeIndex>& row_ranges,
+        const RoaringBitmap64* live_rows, bool track_exactness);
 
     Result<std::optional<Evaluation>> EvaluateCompoundPredicate(
-        const std::shared_ptr<CompoundPredicate>& compound_predicate);
+        const std::shared_ptr<CompoundPredicate>& compound_predicate,
+        const std::optional<RowRangeIndex>& row_ranges, const RoaringBitmap64* live_rows,
+        bool track_exactness);
 
     Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GetIndexReaders(int32_t field_id);
 

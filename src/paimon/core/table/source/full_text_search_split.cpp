@@ -298,7 +298,29 @@ Result<std::shared_ptr<IndexFullTextSearchSplitImpl>> IndexFullTextSearchSplitIm
     std::vector<Range> search_row_ranges,
     const std::vector<std::shared_ptr<IndexFileMeta>>& scalar_index_files,
     std::optional<int64_t> schema_id) {
+    return Create(snapshot_id, column_name, row_range_start, row_range_end,
+                  std::move(full_text_index_files), std::move(search_row_ranges),
+                  scalar_index_files, schema_id, /*snapshot_schema_id=*/std::nullopt);
+}
+
+Result<std::shared_ptr<IndexFullTextSearchSplitImpl>> IndexFullTextSearchSplitImpl::Create(
+    int64_t snapshot_id, const std::string& column_name, int64_t row_range_start,
+    int64_t row_range_end, std::vector<std::shared_ptr<IndexFileMeta>> full_text_index_files,
+    std::vector<Range> search_row_ranges,
+    const std::vector<std::shared_ptr<IndexFileMeta>>& scalar_index_files,
+    std::optional<int64_t> schema_id, std::optional<int64_t> snapshot_schema_id) {
     PAIMON_RETURN_NOT_OK(CheckSplitMetadata(snapshot_id, column_name, schema_id));
+    if (snapshot_schema_id) {
+        if (!schema_id) {
+            return Status::Invalid(
+                "full-text search split requires a planning schema id when snapshot schema id is "
+                "set");
+        }
+        if (*snapshot_schema_id < 0) {
+            return Status::Invalid(
+                "full-text search split requires a non-negative snapshot schema id");
+        }
+    }
     if (!IsValidRowRange(row_range_start, row_range_end)) {
         return Status::Invalid(
             fmt::format("invalid physical index range [{}, {}]", row_range_start, row_range_end));
@@ -363,7 +385,8 @@ Result<std::shared_ptr<IndexFullTextSearchSplitImpl>> IndexFullTextSearchSplitIm
     }
     return std::shared_ptr<IndexFullTextSearchSplitImpl>(new IndexFullTextSearchSplitImpl(
         snapshot_id, column_name, row_range_start, row_range_end, std::move(full_text_index_files),
-        std::move(search_row_ranges), std::move(intersecting_scalar_files), schema_id));
+        std::move(search_row_ranges), std::move(intersecting_scalar_files), schema_id,
+        snapshot_schema_id));
 }
 
 bool IndexFullTextSearchSplitImpl::operator==(const IndexFullTextSearchSplitImpl& other) const {
@@ -372,7 +395,8 @@ bool IndexFullTextSearchSplitImpl::operator==(const IndexFullTextSearchSplitImpl
     }
     return snapshot_id_ == other.snapshot_id_ && column_name_ == other.column_name_ &&
            row_range_start_ == other.row_range_start_ && row_range_end_ == other.row_range_end_ &&
-           schema_id_ == other.schema_id_ && search_row_ranges_ == other.search_row_ranges_ &&
+           schema_id_ == other.schema_id_ && snapshot_schema_id_ == other.snapshot_schema_id_ &&
+           search_row_ranges_ == other.search_row_ranges_ &&
            ObjectUtils::Equal(full_text_index_files_, other.full_text_index_files_) &&
            ObjectUtils::Equal(scalar_index_files_, other.scalar_index_files_);
 }
@@ -381,12 +405,13 @@ std::string IndexFullTextSearchSplitImpl::ToString() const {
     return fmt::format(
         "IndexFullTextSearchSplit{{snapshotId={}, columnName={}, rowRangeStart={}, "
         "rowRangeEnd={}, searchRowRanges={}, fullTextIndexFiles={}, scalarIndexFiles={}, "
-        "schemaId={}}}",
+        "schemaId={}, snapshotSchemaId={}}}",
         snapshot_id_, column_name_, row_range_start_, row_range_end_,
         StringUtils::VectorToString(search_row_ranges_),
         StringUtils::VectorToString(full_text_index_files_),
         StringUtils::VectorToString(scalar_index_files_),
-        schema_id_ ? fmt::format("{}", *schema_id_) : "unknown");
+        schema_id_ ? fmt::format("{}", *schema_id_) : "unknown",
+        snapshot_schema_id_ ? fmt::format("{}", *snapshot_schema_id_) : "unknown");
 }
 
 Result<std::shared_ptr<RawFullTextSearchSplitImpl>> RawFullTextSearchSplitImpl::Create(
@@ -448,8 +473,10 @@ Result<std::string> FullTextSearchSplit::Serialize(
         out.WriteValue<int64_t>(raw_split->SchemaId());
     } else if (auto index_split = std::dynamic_pointer_cast<IndexFullTextSearchSplitImpl>(split)) {
         out.WriteValue<int64_t>(IndexFullTextSearchSplitImpl::MAGIC);
-        out.WriteValue<int32_t>(index_split->SchemaId() ? IndexFullTextSearchSplitImpl::VERSION
-                                                        : 2);
+        const int32_t split_version = index_split->SnapshotSchemaId()
+                                          ? IndexFullTextSearchSplitImpl::VERSION
+                                          : (index_split->SchemaId() ? 3 : 2);
+        out.WriteValue<int32_t>(split_version);
         out.WriteValue<int64_t>(index_split->SnapshotId());
         out.WriteString(index_split->ColumnName());
         out.WriteValue<int64_t>(index_split->RowRangeStart());
@@ -460,6 +487,9 @@ Result<std::string> FullTextSearchSplit::Serialize(
         PAIMON_RETURN_NOT_OK(serializer.SerializeList(index_split->ScalarIndexFiles(), &out));
         if (index_split->SchemaId()) {
             out.WriteValue<int64_t>(*index_split->SchemaId());
+        }
+        if (index_split->SnapshotSchemaId()) {
+            out.WriteValue<int64_t>(*index_split->SnapshotSchemaId());
         }
     } else {
         return Status::Invalid(
@@ -527,12 +557,16 @@ Result<std::shared_ptr<FullTextSearchSplit>> FullTextSearchSplit::Deserialize(
     if (version >= 3) {
         PAIMON_ASSIGN_OR_RAISE(schema_id, in.ReadValue<int64_t>());
     }
+    std::optional<int64_t> snapshot_schema_id;
+    if (version >= 4) {
+        PAIMON_ASSIGN_OR_RAISE(snapshot_schema_id, in.ReadValue<int64_t>());
+    }
     PAIMON_RETURN_NOT_OK(CheckFullyRead(in));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexFullTextSearchSplitImpl> split,
                            IndexFullTextSearchSplitImpl::Create(
                                snapshot_id, column_name, row_range_start, row_range_end,
                                std::move(full_text_index_files), std::move(search_row_ranges),
-                               scalar_index_files, schema_id));
+                               scalar_index_files, schema_id, snapshot_schema_id));
     return std::shared_ptr<FullTextSearchSplit>(std::move(split));
 }
 
