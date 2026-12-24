@@ -297,5 +297,14 @@ TEST_F(LiteralTest, TestOwnData) {
         literal4 = literal3;
         ASSERT_EQ(data, literal4.GetValue<std::string>());
     }
+    for (FieldType type : {FieldType::GEOMETRY, FieldType::GEOGRAPHY}) {
+        std::string wkb("\x01\x07\0\0\0\0\0\0\0", 9);
+        Literal owned(type, wkb.data(), wkb.size(), true);
+        Literal copied(owned);
+        Literal moved(std::move(copied));
+        ASSERT_EQ(wkb, owned.GetValue<std::string>());
+        ASSERT_EQ(wkb, moved.GetValue<std::string>());
+        ASSERT_NOK_WITH_MSG(owned.CompareTo(moved), "unsupported type");
+    }
 }
 }  // namespace paimon::test

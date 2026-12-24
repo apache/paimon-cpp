@@ -40,7 +40,9 @@
 #include "orc/Vector.hh"
 #include "orc/Writer.hh"
 #include "paimon/common/data/variant/variant_type_utils.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/format/orc/orc_file_format.h"
 #include "paimon/format/orc/orc_format_defs.h"
 #include "paimon/format/orc/orc_input_stream_impl.h"
 #include "paimon/format/orc/orc_metrics.h"
@@ -321,6 +323,19 @@ TEST_F(OrcFormatWriterTest, TestVariantNotSupported) {
     auto result = OrcFormatWriter::Create(std::move(output_stream), *arrow_schema, options,
                                           /*compression=*/"lz4", /*batch_size=*/16, pool_);
     ASSERT_TRUE(result.status().IsNotImplemented()) << result.status().ToString();
+}
+
+TEST_F(OrcFormatWriterTest, RejectsGeospatialSchema) {
+    OrcFileFormat format({});
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format.CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format.CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
 }
 
 // TODO(liancheng.lsz): add tests for GetEstimateLength

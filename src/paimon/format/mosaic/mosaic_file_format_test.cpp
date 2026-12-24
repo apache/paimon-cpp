@@ -31,12 +31,14 @@
 #include "arrow/c/bridge.h"
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/format/column_stats.h"
 #include "paimon/format/file_format.h"
 #include "paimon/format/file_format_factory.h"
+#include "paimon/format/format_stats_extractor.h"
 #include "paimon/format/format_writer.h"
 #include "paimon/format/mosaic/mosaic_format_defs.h"
 #include "paimon/format/reader_builder.h"
@@ -598,6 +600,18 @@ TEST_F(MosaicFileFormatTest, RejectUnsupportedStructType) {
 
     ASSERT_NOK_WITH_MSG(WriteFile(path, schema, array, /*batch_size=*/2),
                         "unsupported DataType: Struct");
+}
+
+TEST_F(MosaicFileFormatTest, RejectsGeospatialSchema) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema = {};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
 }
 
 }  // namespace paimon::mosaic::test
