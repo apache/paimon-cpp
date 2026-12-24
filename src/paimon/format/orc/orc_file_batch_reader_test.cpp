@@ -269,9 +269,16 @@ TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
         ["a", [1]], ["b", [2]], ["c", [3, 4]], ["d", []], ["e", [5]], ["f", [6]]
     ])")
                        .ValueOrDie();
-    // The map slice starts at entry 1 of an entries struct that itself starts at entry 1.
+    // entries->Slice(1) skips "a". The map offsets group the remaining entries into five rows.
     auto map = std::make_shared<arrow::MapArray>(
         map_type, 5, arrow::Buffer::FromVector<int32_t>({0, 1, 2, 2, 4, 5}), entries->Slice(1));
+    // Row   numbers      items               Row after Slice(1, 3)
+    //  0    [10, 20]     {b: [2]}                    -
+    //  1    [30, null]   {c: [3, 4]}                 0
+    //  2    []           {}                          1
+    //  3    [50]         {d: [], e: [5]}             2
+    //  4    [60]         {f: [6]}                    -
+    // The row slice skips two list elements and one more map entry ("b").
     auto input = arrow::StructArray::Make({list, map}, schema->fields()).ValueOrDie()->Slice(1, 3);
     ASSERT_TRUE(input->ValidateFull().ok());
 
@@ -287,6 +294,40 @@ TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedListAndMap) {
         [[30, null], [["c", [3, 4]]]],
         [[], []],
         [[50], [["d", []], ["e", [5]]]]
+    ])")
+                        .ValueOrDie();
+    ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
+}
+
+TEST_F(OrcFileBatchReaderTest, TestRoundTripSlicedMapWithStructValues) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto row_type = arrow::struct_({arrow::field("x", arrow::int32())});
+    auto map_type = arrow::map(arrow::int32(), row_type);
+    auto schema = arrow::schema({arrow::field("items", map_type)});
+    auto entries = ArrayFromJSON(map_type->field(0)->type(), R"([
+        [0, [0]], [1, [1]], [2, [2]], [3, [3]], [4, [4]], [5, [5]], [6, [6]], [7, [7]],
+        [8, null], [9, [null]], [10, [42]]
+    ])")
+                       .ValueOrDie();
+    // Slice(8) starts in the second byte of both validity bitmaps. Each map has one entry:
+    // a null struct, a valid struct with a null field, then a valid struct with x = 42.
+    auto map = std::make_shared<arrow::MapArray>(
+        map_type, 3, arrow::Buffer::FromVector<int32_t>({0, 1, 2, 3}), entries->Slice(8));
+    auto input = arrow::StructArray::Make({map}, schema->fields()).ValueOrDie();
+    ASSERT_TRUE(input->ValidateFull().ok());
+
+    auto dir = paimon::test::UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto path = dir->Str() + "/sliced_map.orc";
+    ASSERT_NO_FATAL_FAILURE(WriteArray(dir->GetFileSystem(), path, input, schema, /*options=*/{}));
+    auto reader =
+        PrepareOrcFileBatchReader(path, schema.get(), batch_size_, DEFAULT_NATURAL_READ_SIZE);
+    ASSERT_OK_AND_ASSIGN(auto result,
+                         paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
+    auto expected = ArrayFromJSON(arrow::struct_(schema->fields()), R"([
+        [[[8, null]]],
+        [[[9, [null]]]],
+        [[[10, [42]]]]
     ])")
                         .ValueOrDie();
     ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();

@@ -28,6 +28,7 @@
 #include "arrow/api.h"
 #include "arrow/array/array_base.h"
 #include "arrow/array/array_nested.h"
+#include "arrow/buffer.h"
 #include "arrow/ipc/json_simple.h"
 #include "arrow/result.h"
 #include "arrow/status.h"
@@ -334,6 +335,38 @@ TEST_F(OrcAdapterTest, TestAppendAndWriteBatchWithComplexType) {
                          OrcAdapter::AppendBatch(struct_type_2, orc_batch.get(), pool));
     // check array equals to array2
     ASSERT_TRUE(array->Equals(array2));
+}
+
+TEST_F(OrcAdapterTest, TestRejectNullCollectionsWithChildValues) {
+    auto values =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[10, 20, 30]").ValueOrDie();
+    // Both columns use the same child ranges. The map uses each value as both key and item.
+    // Row   Child range   LIST    MAP
+    //  0      [0, 1)      [10]    {10: 10}
+    //  1      [1, 1)      null    null     (no children)
+    //  2      [1, 2)      null    null     (hides 20 or the entry {20: 20})
+    //  3      [2, 3)      [30]    {30: 30}
+    auto offsets = arrow::Buffer::FromVector<int32_t>({0, 1, 1, 2, 3});
+    auto validity = arrow::Buffer::FromVector<uint8_t>({0b1001});
+    auto list = std::make_shared<arrow::ListArray>(arrow::list(arrow::int32()), 4, offsets, values,
+                                                   validity, 2);
+    auto map = std::make_shared<arrow::MapArray>(arrow::map(arrow::int32(), arrow::int32()), 4,
+                                                 offsets, values, values, validity, 2);
+    for (const auto& column : arrow::ArrayVector{list, map}) {
+        auto schema = arrow::schema({arrow::field("col", column->type())});
+        auto input = arrow::StructArray::Make({column}, schema->fields()).ValueOrDie();
+        ASSERT_TRUE(input->ValidateFull().ok());
+        ASSERT_OK_AND_ASSIGN(auto orc_type, OrcAdapter::GetOrcType(*schema));
+        auto batch = orc_type->createRowBatch(4, *::orc::getDefaultPool(), /*encoded=*/false,
+                                              /*useTightNumericVector=*/true);
+        // Slice(0, 2) yields [[10], null] or [{10: 10}, null]. The null spans no children.
+        ASSERT_OK(OrcAdapter::WriteBatch(input->Slice(0, 2), batch.get()));
+        // Slice(1) yields [null, null, [30]] or [null, null, {30: 30}].
+        // Original row 2, the null with a hidden child, is now row 1.
+        ASSERT_NOK_WITH_MSG(OrcAdapter::WriteBatch(input->Slice(1), batch.get()),
+                            "with child values at row 1");
+        ASSERT_EQ(batch->numElements, 0);
+    }
 }
 
 TEST_F(OrcAdapterTest, TestUnImplementedBatch) {

@@ -1015,10 +1015,18 @@ arrow::Result<std::shared_ptr<arrow::Array>> NormalizeArray(
         }
         case arrow::Type::type::MAP: {
             auto map_array = checked_cast<arrow::MapArray*>(array.get());
-            // field() accounts for the entries struct's own slice before applying map offsets.
-            const auto& entries = checked_cast<const arrow::StructArray&>(*map_array->values());
-            ARROW_ASSIGN_OR_RAISE(auto key_array, NormalizeArray(entries.field(0)));
-            ARROW_ASSIGN_OR_RAISE(auto item_array, NormalizeArray(entries.field(1)));
+            ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> key_array,
+                                  NormalizeArray(map_array->keys()));
+            ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> item_array,
+                                  NormalizeArray(map_array->items()));
+            // Merge struct validity bitmaps before applying the entries slice. The map offsets
+            // are relative to this slice and are applied later by WriteListChild.
+            const auto& entries = map_array->values();
+            if (entries->offset() != 0 || entries->length() != key_array->length() ||
+                entries->length() != item_array->length()) {
+                key_array = key_array->Slice(entries->offset(), entries->length());
+                item_array = item_array->Slice(entries->offset(), entries->length());
+            }
             return std::make_shared<arrow::MapArray>(
                 map_array->type(), map_array->length(), map_array->value_offsets(), key_array,
                 item_array, map_array->null_bitmap(), map_array->null_count(), map_array->offset());
@@ -1234,7 +1242,6 @@ arrow::Status WriteStructBatch(const arrow::Array& array,
     auto batch = checked_cast<::orc::StructVectorBatch*>(column_vector_batch);
     std::size_t size = array.type()->fields().size();
     int64_t arrow_length = array.length();
-    batch->numElements = arrow_length;
     int64_t running_arrow_offset = 0, running_orc_offset = 0;
     // First fill fields of ColumnVectorBatch
     if (array.null_count()) {
@@ -1250,6 +1257,8 @@ arrow::Status WriteStructBatch(const arrow::Array& array,
         ARROW_RETURN_NOT_OK(
             WriteBatch(*(struct_array->field(static_cast<int32_t>(i))), batch->fields[i]));
     }
+    // Flush must not submit a partial batch if a child failed validation.
+    batch->numElements = arrow_length;
     return arrow::Status::OK();
 }
 
@@ -1285,7 +1294,6 @@ arrow::Status WriteListBatch(const arrow::Array& array,
     if (array.null_count()) {
         batch->hasNulls = true;
     }
-    ARROW_RETURN_NOT_OK(WriteListChild(list_array, *list_array.values(), element_batch));
     // TODO(liancheng.lsz): if array large list, can memcpy offsets
     for (; running_arrow_offset < arrow_length; running_orc_offset++, running_arrow_offset++) {
         if (array.IsValid(running_arrow_offset)) {
@@ -1295,11 +1303,16 @@ arrow::Status WriteListBatch(const arrow::Array& array,
                 list_array.value_offset(running_arrow_offset + 1) -
                 list_array.value_offset(running_arrow_offset);
         } else {
+            if (list_array.value_offset(running_arrow_offset) !=
+                list_array.value_offset(running_arrow_offset + 1)) {
+                return arrow::Status::Invalid(
+                    "ORC cannot write a null list with child values at row ", running_arrow_offset);
+            }
             batch->notNull[running_orc_offset] = false;
             batch->offsets[running_orc_offset + 1] = batch->offsets[running_orc_offset];
         }
     }
-    return arrow::Status::OK();
+    return WriteListChild(list_array, *list_array.values(), element_batch);
 }
 
 arrow::Status WriteMapBatch(const arrow::Array& array,
@@ -1317,8 +1330,6 @@ arrow::Status WriteMapBatch(const arrow::Array& array,
     if (array.null_count()) {
         batch->hasNulls = true;
     }
-    ARROW_RETURN_NOT_OK(WriteListChild(map_array, *map_array.keys(), key_batch));
-    ARROW_RETURN_NOT_OK(WriteListChild(map_array, *map_array.items(), element_batch));
     for (; running_arrow_offset < arrow_length; running_orc_offset++, running_arrow_offset++) {
         if (array.IsValid(running_arrow_offset)) {
             batch->notNull[running_orc_offset] = true;
@@ -1327,11 +1338,17 @@ arrow::Status WriteMapBatch(const arrow::Array& array,
                 map_array.value_offset(running_arrow_offset + 1) -
                 map_array.value_offset(running_arrow_offset);
         } else {
+            if (map_array.value_offset(running_arrow_offset) !=
+                map_array.value_offset(running_arrow_offset + 1)) {
+                return arrow::Status::Invalid(
+                    "ORC cannot write a null map with child values at row ", running_arrow_offset);
+            }
             batch->notNull[running_orc_offset] = false;
             batch->offsets[running_orc_offset + 1] = batch->offsets[running_orc_offset];
         }
     }
-    return arrow::Status::OK();
+    ARROW_RETURN_NOT_OK(WriteListChild(map_array, *map_array.keys(), key_batch));
+    return WriteListChild(map_array, *map_array.items(), element_batch);
 }
 
 arrow::Status WriteBatch(const arrow::Array& array, ::orc::ColumnVectorBatch* column_vector_batch) {
