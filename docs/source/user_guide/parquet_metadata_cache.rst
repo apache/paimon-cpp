@@ -46,7 +46,9 @@ Each index key uses its own offset and length from the footer. Custom caches
 must preserve the type and lifetime of the parsed objects. The footer weight
 uses the encoded footer size plus object overhead. Index weights estimate the
 memory held by the parsed arrays and encoded bounds. Readers can keep objects
-alive after eviction.
+alive after eviction. The footer retains the memory pool of the reader or
+preload operation that parsed it until the last reference to the footer is
+released.
 
 For direct file access, call ``CachedReaderBuilder::WithCache()`` and then
 ``PreloadCache(uri, input_supplier)`` to populate the footer and every available

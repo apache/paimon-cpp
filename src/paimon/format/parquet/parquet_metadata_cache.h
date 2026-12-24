@@ -39,7 +39,8 @@ class ParquetMetadataCache {
         : cache_(std::move(cache)), uri_(std::move(uri)) {}
 
     Result<std::shared_ptr<::parquet::FileMetaData>> GetOrLoadFooter(
-        const std::function<Result<std::shared_ptr<::parquet::FileMetaData>>()>& load) const;
+        const std::function<Result<std::shared_ptr<::parquet::FileMetaData>>()>& load,
+        const std::shared_ptr<arrow::MemoryPool>& pool) const;
 
     Status Preload(const CachedReaderBuilder::InputStreamSupplier& input_supplier,
                    const ::parquet::ReaderProperties& properties,

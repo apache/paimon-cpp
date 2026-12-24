@@ -127,9 +127,21 @@ class SharedIndexReader final : public ::parquet::RowGroupPageIndexReader {
 }  // namespace
 
 Result<std::shared_ptr<::parquet::FileMetaData>> ParquetMetadataCache::GetOrLoadFooter(
-    const std::function<Result<std::shared_ptr<::parquet::FileMetaData>>()>& load) const {
+    const std::function<Result<std::shared_ptr<::parquet::FileMetaData>>()>& load,
+    const std::shared_ptr<arrow::MemoryPool>& pool) const {
+    // FileMetaData copies ReaderProperties, including its raw pool pointer. Keep the loading
+    // pool alive until the last reader releases the footer, even after cache eviction.
+    struct FooterWithPool {
+        std::shared_ptr<arrow::MemoryPool> pool;
+        std::shared_ptr<::parquet::FileMetaData> footer;
+    };
+    auto load_footer = [&]() -> Result<std::shared_ptr<::parquet::FileMetaData>> {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<::parquet::FileMetaData> footer, load());
+        auto owner = std::make_shared<FooterWithPool>(FooterWithPool{pool, std::move(footer)});
+        return std::shared_ptr<::parquet::FileMetaData>(owner, owner->footer.get());
+    };
     return GetOrLoad<::parquet::FileMetaData>(cache_.get(), uri_, {/*offset=*/-1, /*length=*/-1},
-                                              load);
+                                              load_footer);
 }
 
 std::shared_ptr<::parquet::RowGroupPageIndexReader> ParquetMetadataCache::Wrap(
@@ -164,7 +176,7 @@ Status ParquetMetadataCache::Preload(const CachedReaderBuilder::InputStreamSuppl
         return file->metadata();
     };
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<::parquet::FileMetaData> footer,
-                           GetOrLoadFooter(load_footer));
+                           GetOrLoadFooter(load_footer, pool));
     for (int32_t rg = 0; rg < footer->num_row_groups(); ++rg) {
         auto row_group = footer->RowGroup(rg);
         // Reuse Arrow's coalesced index buffers for all physical leaves in this group.
