@@ -17,7 +17,7 @@
 
 include(FindPackageUtils)
 
-function(_paimon_find_system_curl)
+function(_paimon_find_system_curl OUT_FROM_CONFIG)
     set(_root "${CURL_ROOT}")
     if(NOT _root)
         set(_root "${PAIMON_PACKAGE_PREFIX}")
@@ -39,24 +39,38 @@ function(_paimon_find_system_curl)
                          CONFIG
                          QUIET
                          ${_args})
+            # A failed probe can cache CURL_DIR and make the next configure require it.
+            if(NOT CURL_FOUND)
+                unset(CURL_DIR CACHE)
+            endif()
         endif()
         if(CURL_FOUND)
+            set(${OUT_FROM_CONFIG}
+                TRUE
+                PARENT_SCOPE)
             return()
         endif()
     endif()
 
     # Keep explicit roots strict even when no CURLConfig.cmake is installed.
     if(_root)
-        find_path(_include
+        find_path(CURL_INCLUDE_DIR
                   NAMES curl/curl.h ${_args}
                   PATH_SUFFIXES include NO_CACHE REQUIRED)
-        set(CURL_INCLUDE_DIR "${_include}")
         if(NOT CURL_LIBRARY)
             find_library(_file
                          NAMES curl libcurl ${_args}
                          PATH_SUFFIXES lib lib64 NO_CACHE REQUIRED)
             set(CURL_LIBRARY "${_file}")
         endif()
+    elseif(CURL_LIBRARY AND NOT CURL_INCLUDE_DIR)
+        # Prefer headers from the selected library's prefix before FindCURL searches the host.
+        get_filename_component(_lib_dir "${CURL_LIBRARY}" DIRECTORY)
+        get_filename_component(_prefix "${_lib_dir}" DIRECTORY)
+        find_path(CURL_INCLUDE_DIR
+                  NAMES curl/curl.h
+                  PATHS "${_prefix}/include"
+                  NO_DEFAULT_PATH NO_CACHE)
     endif()
     if(CURL_LIBRARY)
         # Use the selected library for both configurations of CURL::libcurl.
@@ -65,6 +79,9 @@ function(_paimon_find_system_curl)
     endif()
     set(CURL_NO_CURL_CMAKE ON)
     find_package(CURL 7.62.0 MODULE REQUIRED)
+    set(${OUT_FROM_CONFIG}
+        FALSE
+        PARENT_SCOPE)
 endfunction()
 
 # Only use metadata for the chosen archive. A host libcurl.pc can describe
@@ -78,11 +95,27 @@ function(_paimon_link_static_curl_deps archive)
     if(NOT _pc)
         pkg_get_variable(_libdir libcurl libdir)
         if(_libdir STREQUAL _dir)
-            set(_pc libcurl)
+            # Pin libcurl.pc before changing the search path for its dependencies.
+            pkg_get_variable(_pc_dir libcurl pcfiledir)
+            set(_pc "${_pc_dir}/libcurl.pc")
         endif()
     endif()
     if(_pc)
-        execute_process(COMMAND "${PKG_CONFIG_EXECUTABLE}" --static --libs "${_pc}"
+        set(_pkg_config "${PKG_CONFIG_EXECUTABLE}")
+        if(PAIMON_OPENSSL_ROOT_DIR)
+            # Resolve libcurl's OpenSSL dependencies from the prefix selected by Paimon.
+            list(PREPEND
+                 _pkg_config
+                 "${CMAKE_COMMAND}"
+                 -E
+                 env
+                 --modify
+                 "PKG_CONFIG_PATH=path_list_prepend:${PAIMON_OPENSSL_ROOT_DIR}/lib64/pkgconfig"
+                 --modify
+                 "PKG_CONFIG_PATH=path_list_prepend:${PAIMON_OPENSSL_ROOT_DIR}/lib/pkgconfig"
+                 --)
+        endif()
+        execute_process(COMMAND ${_pkg_config} --static --libs "${_pc}"
                         OUTPUT_VARIABLE _flags
                         OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
         separate_arguments(_flags UNIX_COMMAND "${_flags}")
@@ -96,7 +129,7 @@ function(_paimon_link_static_curl_deps archive)
     target_link_libraries(paimon_curl INTERFACE ${_flags})
 endfunction()
 
-_paimon_find_system_curl()
+_paimon_find_system_curl(_curl_from_config)
 set(_target CURL::libcurl)
 if(PAIMON_DEPENDENCY_USE_SHARED AND TARGET CURL::libcurl_shared)
     set(_target CURL::libcurl_shared)
@@ -110,7 +143,6 @@ find_package_handle_standard_args(CURLAlt REQUIRED_VARS PAIMON_CURL_INCLUDE_DIR)
 
 if(CURLAlt_FOUND AND NOT TARGET paimon_curl)
     add_library(paimon_curl INTERFACE IMPORTED GLOBAL)
-    target_link_libraries(paimon_curl INTERFACE ${_target})
     get_target_property(_type ${_target} TYPE)
     if(NOT _type STREQUAL "INTERFACE_LIBRARY")
         set(PAIMON_CURL_FILE_TARGET ${_target})
@@ -118,9 +150,19 @@ if(CURLAlt_FOUND AND NOT TARGET paimon_curl)
     endif()
     if(_type STREQUAL "STATIC_LIBRARY" OR PAIMON_CURL_LIBRARY MATCHES "\\.a$")
         target_compile_definitions(paimon_curl INTERFACE CURL_STATICLIB)
-        get_target_property(_deps ${_target} INTERFACE_LINK_LIBRARIES)
+        if(_curl_from_config)
+            target_link_libraries(paimon_curl INTERFACE ${_target})
+            get_target_property(_deps ${_target} INTERFACE_LINK_LIBRARIES)
+        else()
+            # FindCURL can attach the host's shared libcurl to a selected static archive.
+            target_include_directories(paimon_curl INTERFACE "${PAIMON_CURL_INCLUDE_DIR}")
+            target_link_libraries(paimon_curl INTERFACE "$<TARGET_FILE:${_target}>")
+            set(_deps "")
+        endif()
         if(NOT _deps)
             _paimon_link_static_curl_deps("${PAIMON_CURL_LIBRARY}")
         endif()
+    else()
+        target_link_libraries(paimon_curl INTERFACE ${_target})
     endif()
 endif()
