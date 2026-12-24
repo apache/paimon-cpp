@@ -5931,7 +5931,7 @@ TEST_F(RealtimeWriteInteTest, TestPkDvRealtimeReadUsesEmbeddedAndExternalBitmapI
     ASSERT_OK(PrepareAndClose(external_writer.get()));
 }
 
-TEST_F(RealtimeWriteInteTest, TestPkDvMergeOnReadIsScopedToRealtimeScan) {
+TEST_F(RealtimeWriteInteTest, TestPkDvRealtimeScanReadsLevel0WithMergeOnReadDisabled) {
     options_[Options::FILE_FORMAT] = "parquet";
     options_[Options::DELETION_VECTORS_ENABLED] = "true";
     options_[Options::DELETION_VECTORS_MERGE_ON_READ] = "false";

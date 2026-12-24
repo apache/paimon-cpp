@@ -46,14 +46,17 @@ DataTableBatchScan::DataTableBatchScan(bool pk_table, const CoreOptions& core_op
         snapshot_reader_->WithLevelFilter(
             [top_level](int32_t level) -> bool { return level == top_level; });
         snapshot_reader_->EnableValueFilter();
+    } else if (realtime_pk_scan) {
+        // Committed L0 records must remain visible after they leave the in-memory view.
+        if (core_options.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE) {
+            snapshot_reader_->EnableValueFilterForLevels([](int32_t) -> bool { return false; });
+        } else if (core_options.DeletionVectorsEnabled()) {
+            snapshot_reader_->EnableValueFilterForLevels(
+                [](int32_t level) -> bool { return level > 0; });
+        }
     } else if (pk_table && core_options.BatchScanSkipLevel0()) {
         snapshot_reader_->WithLevelFilter([](int32_t level) -> bool { return level > 0; });
         snapshot_reader_->EnableValueFilter();
-    } else if (realtime_pk_scan && core_options.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE) {
-        snapshot_reader_->EnableValueFilterForLevels([](int32_t) -> bool { return false; });
-    } else if (realtime_pk_scan && core_options.DeletionVectorsEnabled()) {
-        snapshot_reader_->EnableValueFilterForLevels(
-            [](int32_t level) -> bool { return level > 0; });
     }
     if (core_options.GetBucket() == BucketModeDefine::POSTPONE_BUCKET) {
         snapshot_reader_->OnlyReadRealBuckets();

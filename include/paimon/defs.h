@@ -441,9 +441,11 @@ struct PAIMON_EXPORT Options {
     /// a table is never compacted.
     static const char DELETION_VECTORS_ENABLED[];
 
-    /// "deletion-vectors.merge-on-read" - Include uncompacted level-0 files in batch scans of
-    /// primary-key tables with deletion vectors by merging records at read time. This may increase
-    /// read cost. Streaming scans and changelog production are unaffected. Default value is false.
+    /// "deletion-vectors.merge-on-read" - When deletion vectors are enabled, uncompacted files
+    /// are not visible by default. Set this to true to enable merge-on-read, which makes
+    /// uncompacted data visible at the cost of read performance. This option only affects batch
+    /// scan visibility of DV level-0 files. It does not change streaming scan or changelog
+    /// behavior. Default value is false.
     static const char DELETION_VECTORS_MERGE_ON_READ[];
 
     /// "pk-clustering-override" - Enables clustering by non-primary key fields. When set to true,
