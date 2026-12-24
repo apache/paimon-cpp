@@ -133,6 +133,11 @@ TEST(DeletionVectorTest, TestCompatibleWithJava) {
     // test serialize
     ASSERT_OK_AND_ASSIGN(auto serialized_dv, deletion_vector->SerializeToBytes(pool));
     ASSERT_EQ(*serialized_dv, *serialize_bytes);
+
+    // Change position 4 to 5 without changing the length or cardinality.
+    record[record.size() - sizeof(int32_t) - sizeof(uint16_t)] = 5;
+    ASSERT_OK(in.Seek(0));
+    ASSERT_NOK_WITH_MSG(DeletionVector::Read(&in, data.size(), pool.get()), "CRC32 mismatch");
 }
 
 TEST(DeletionVectorTest, ReadFromDataInputStreamLengthMismatch) {
@@ -185,6 +190,10 @@ TEST(DeletionVectorTest, ReadFromDataInputStreamBitmap64) {
     }
     ASSERT_FALSE(decoded->IsDeleted((1LL << 32) + 8).value());
     ASSERT_EQ(input->GetPos().value(), bytes->size());
+
+    bytes->data()[bytes->size() - 1] ^= 1;
+    ASSERT_OK(in.Seek(0));
+    ASSERT_NOK_WITH_MSG(DeletionVector::Read(&in, length, pool.get()), "CRC32 mismatch");
 }
 
 TEST(DeletionVectorTest, ReadFromDataInputStreamInvalidMagicNumber) {

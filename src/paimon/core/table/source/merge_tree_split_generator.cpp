@@ -27,7 +27,7 @@
 #include "paimon/common/utils/bin_packing.h"
 #include "paimon/core/mergetree/compact/interval_partition.h"
 #include "paimon/core/mergetree/sorted_run.h"
-#include "paimon/core/options/merge_engine.h"
+#include "paimon/options/merge_engine.h"
 
 namespace paimon {
 class FieldsComparator;

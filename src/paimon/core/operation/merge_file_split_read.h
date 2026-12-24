@@ -206,9 +206,6 @@ class MergeFileSplitRead : public AbstractSplitRead {
                                          std::vector<DataField>* key_fields,
                                          std::vector<DataField>* non_key_fields);
 
-    static Status CompleteSequenceField(const TableSchema& table_schema, const CoreOptions& options,
-                                        std::vector<DataField>* non_key_fields);
-
     static Result<std::shared_ptr<Predicate>> GenerateKeyPredicates(
         const std::shared_ptr<Predicate>& predicate, const TableSchema& table_schema);
 

@@ -19,9 +19,11 @@
 
 #pragma once
 
+#include "paimon/visibility.h"
+
 namespace paimon {
 /// Specifies the merge engine for table with primary key.
-enum class MergeEngine {
+enum class PAIMON_EXPORT MergeEngine {
     // De-duplicate and keep the last row.
     DEDUPLICATE = 1,
     // Partial update non-null fields.

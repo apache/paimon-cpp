@@ -27,8 +27,8 @@
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/mergetree/sorted_run.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/table/source/split_generator.h"
+#include "paimon/options/merge_engine.h"
 #include "paimon/result.h"
 
 namespace paimon {
