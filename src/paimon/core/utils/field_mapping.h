@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +59,14 @@ class FieldMappingBuilder {
         const std::vector<std::string>& partition_keys,
         const std::shared_ptr<Predicate>& predicate);
 
+    /// @param range_partition_keys Partition keys whose values are read from data files instead of
+    ///        the partition. Predicates on them are data filters, not partition filters.
+    static Result<std::unique_ptr<FieldMappingBuilder>> Create(
+        const std::shared_ptr<arrow::Schema>& read_schema,
+        const std::vector<std::string>& partition_keys,
+        const std::set<std::string>& range_partition_keys,
+        const std::shared_ptr<Predicate>& predicate);
+
     Result<std::unique_ptr<FieldMapping>> CreateFieldMapping(
         const std::vector<DataField>& data_fields) const;
     Result<std::unique_ptr<FieldMapping>> CreateFieldMapping(
@@ -82,9 +91,11 @@ class FieldMappingBuilder {
 
  private:
     FieldMappingBuilder(const std::vector<DataField>& read_fields,
-                        const std::vector<std::string>& partition_keys,
+                        const std::map<std::string, int32_t>& partition_key_to_idx,
                         const std::shared_ptr<Predicate>& predicate)
-        : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {}
+        : read_fields_(read_fields),
+          partition_key_to_idx_(partition_key_to_idx),
+          predicate_(predicate) {}
 
     std::optional<NonExistFieldInfo> CreateNonExistFieldInfo(
         const std::vector<DataField>& data_fields) const;
@@ -107,7 +118,8 @@ class FieldMappingBuilder {
 
  private:
     std::vector<DataField> read_fields_;
-    std::vector<std::string> partition_keys_;
+    // Partition keys whose values are taken from the partition, with their index in it.
+    std::map<std::string, int32_t> partition_key_to_idx_;
     std::shared_ptr<Predicate> predicate_;
 };
 

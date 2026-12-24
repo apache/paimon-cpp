@@ -247,7 +247,8 @@ Result<std::unique_ptr<FileBatchReader>> RawFileSplitRead::CreatePreciseFileInde
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
         FieldMappingBuilder::Create(context_->GetReadSchemaPlan()->GetOutputSchema(),
-                                    context_->GetPartitionKeys(), /*predicate=*/nullptr));
+                                    context_->GetPartitionKeys(), context_->GetRangePartitionKeys(),
+                                    /*predicate=*/nullptr));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<PreciseFileIndexRead> precise_read,
                            PreciseFileIndexRead::Create(*this, partition, file, read_schema,
                                                         predicate, field_mapping_builder.get(),

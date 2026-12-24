@@ -694,12 +694,13 @@ Status FileStoreScan::ReadManifestFileMeta(const ManifestFileMeta& manifest,
 
 std::function<Result<bool>(const InternalRow&)> FileStoreScan::CreateManifestEntryRowFilter(
     bool* predicate_failed) const {
-    if (!partition_filter_ || !core_options_.ScanManifestEntryLazyDecodeEnabled()) {
+    if ((!partition_filter_ && !range_partition_pruner_) ||
+        !core_options_.ScanManifestEntryLazyDecodeEnabled()) {
         return nullptr;
     }
     return [this, predicate_failed](const InternalRow& row) -> Result<bool> {
         PAIMON_ASSIGN_OR_RAISE(BinaryRow partition, ManifestEntrySerializer::GetPartitionView(row));
-        Result<bool> result = partition_filter_->Test(partition_schema_, partition);
+        Result<bool> result = FilterByPartition(partition);
         if (!result.ok() && predicate_failed) {
             *predicate_failed = true;
         }
@@ -708,14 +709,21 @@ std::function<Result<bool>(const InternalRow&)> FileStoreScan::CreateManifestEnt
 }
 
 Result<bool> FileStoreScan::FilterManifestEntry(const ManifestEntry& entry) const {
-    if (partition_filter_) {
-        PAIMON_ASSIGN_OR_RAISE(bool res,
-                               partition_filter_->Test(partition_schema_, entry.Partition()));
-        if (!res) {
-            return false;
-        }
+    PAIMON_ASSIGN_OR_RAISE(bool res, FilterByPartition(entry.Partition()));
+    if (!res) {
+        return false;
     }
     return FilterNonPartitionManifestEntry(entry);
+}
+
+Result<bool> FileStoreScan::FilterByPartition(const BinaryRow& partition) const {
+    if (range_partition_pruner_ && !range_partition_pruner_->ShouldRead(partition)) {
+        return false;
+    }
+    if (!partition_filter_) {
+        return true;
+    }
+    return partition_filter_->Test(partition_schema_, partition);
 }
 
 Result<bool> FileStoreScan::FilterNonPartitionManifestEntry(const ManifestEntry& entry) const {
@@ -757,9 +765,14 @@ Status FileStoreScan::SplitAndSetFilter(const std::vector<std::string>& partitio
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> stats_predicate,
                                PredicateUtils::ExcludePredicateWithFields(
                                    scan_filters->GetPredicate(), virtual_fields));
+        PAIMON_ASSIGN_OR_RAISE(std::set<std::string> range_partition_keys,
+                               RangePartition::GetPartitionKeys(core_options_.ToMap()));
         PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<FieldMappingBuilder> mapping_builder,
-            FieldMappingBuilder::Create(arrow_schema, partition_keys, stats_predicate));
+            range_partition_pruner_,
+            RangePartitionPruner::Create(core_options_.ToMap(), partition_keys, stats_predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> mapping_builder,
+                               FieldMappingBuilder::Create(arrow_schema, partition_keys,
+                                                           range_partition_keys, stats_predicate));
         PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> data_fields,
                                DataField::ConvertArrowSchemaToDataFields(arrow_schema));
         auto converted_fields = BlobUtils::ConvertBlobInlineDataFields(
@@ -768,8 +781,9 @@ Status FileStoreScan::SplitAndSetFilter(const std::vector<std::string>& partitio
                                mapping_builder->CreateFieldMapping(converted_fields));
         if (mapping->partition_info != std::nullopt) {
             const auto& partition_info = mapping->partition_info.value();
-            partition_schema_ =
-                DataField::ConvertDataFieldsToArrowSchema(partition_info.partition_read_schema);
+            // The filter addresses partition rows, which hold every partition key.
+            PAIMON_ASSIGN_OR_RAISE(partition_schema_,
+                                   FieldMapping::GetPartitionSchema(arrow_schema, partition_keys));
             if (partition_info.partition_filter) {
                 auto predicate_filter =
                     std::dynamic_pointer_cast<PredicateFilter>(partition_info.partition_filter);

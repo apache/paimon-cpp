@@ -175,7 +175,8 @@ AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
         }
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-            FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(), predicate));
+            FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(),
+                                        context_->GetRangePartitionKeys(), predicate));
         return CreateRawFileReader(partition, file, field_mapping_builder.get(), dv_factory,
                                    row_ranges, data_file_path_factory, extra_format_options,
                                    attach_blob_context);

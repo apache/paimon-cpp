@@ -44,6 +44,7 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/common/utils/url_utils.h"
 #include "paimon/core/options/map_storage_layout.h"
+#include "paimon/core/partition/range_partition.h"
 #include "paimon/core/realtime/realtime_utils.h"
 #include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/schema/schema_manager.h"
@@ -449,6 +450,8 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
     std::shared_ptr<arrow::MemoryPool> arrow_pool = GetArrowPool(context->GetMemoryPool());
     auto internal_context = std::unique_ptr<InternalReadContext>(new InternalReadContext(
         context, table_schema, std::move(schema_plan), core_options, arrow_pool));
+    PAIMON_ASSIGN_OR_RAISE(internal_context->range_partition_keys_,
+                           RangePartition::GetPartitionKeys(core_options.ToMap()));
     PAIMON_RETURN_NOT_OK(internal_context->BindIndexScores());
     return internal_context;
 }
@@ -553,6 +556,7 @@ Result<std::shared_ptr<InternalReadContext>> InternalReadContext::CreateWithSche
                                 std::move(schema_plan), original->options_, original->arrow_pool_));
     result->path_ = original->path_;
     result->fs_scheme_map_ = original->fs_scheme_map_;
+    result->range_partition_keys_ = original->range_partition_keys_;
     return result;
 }
 

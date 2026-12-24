@@ -233,6 +233,40 @@ TEST_F(FieldMappingTest, TestCompoundPartitionPredicate) {
     CheckNonPartitionInfo(mapping->non_partition_info, expected_non_part_info);
 }
 
+TEST_F(FieldMappingTest, TestRangePartitionKeysAreReadFromFile) {
+    std::string val("hello");
+    auto equal_f0 =
+        PredicateBuilder::Equal(/*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
+                                Literal(FieldType::STRING, val.data(), val.size()));
+    auto equal_f1 = PredicateBuilder::Equal(/*field_index=*/1, /*field_name=*/"f1", FieldType::INT,
+                                            Literal(20));
+    ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({equal_f0, equal_f1}));
+
+    // f1 precedes f0 in the partition, so f0 keeps partition index 1.
+    std::vector<std::string> partition_keys = {"f1", "f0"};
+    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
+                         FieldMappingBuilder::Create(schema_, partition_keys,
+                                                     /*range_partition_keys=*/{"f1"}, predicate));
+    ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
+
+    PartitionInfo expected_part_info;
+    expected_part_info.partition_read_schema = {fields_[0]};
+    expected_part_info.idx_in_target_read_schema = {0};
+    expected_part_info.idx_in_partition = {1};
+    expected_part_info.partition_filter = std::dynamic_pointer_cast<PredicateFilter>(
+        PredicateBuilder::Equal(/*field_index=*/1, /*field_name=*/"f0", FieldType::STRING,
+                                Literal(FieldType::STRING, val.data(), val.size())));
+    CheckPartitionInfo(mapping->partition_info.value(), expected_part_info);
+
+    NonPartitionInfo expected_non_part_info;
+    expected_non_part_info.non_partition_read_schema = {fields_[1], fields_[2], fields_[3]};
+    expected_non_part_info.non_partition_data_schema = {fields_[1], fields_[2], fields_[3]};
+    expected_non_part_info.idx_in_target_read_schema = {1, 2, 3};
+    expected_non_part_info.non_partition_filter =
+        std::dynamic_pointer_cast<PredicateFilter>(equal_f1);
+    CheckNonPartitionInfo(mapping->non_partition_info, expected_non_part_info);
+}
+
 TEST_F(FieldMappingTest, TestPartitionKeysEqualSchema) {
     // test partition fields equals schema fields
     std::string val("hello");
