@@ -26,8 +26,8 @@
 
 #include "fmt/format.h"
 #include "paimon/common/data/binary_row.h"
-#include "paimon/common/utils/options_utils.h"
 #include "paimon/common/utils/string_utils.h"
+#include "paimon/core/core_options.h"
 #include "paimon/defs.h"
 #include "paimon/predicate/compound_predicate.h"
 #include "paimon/predicate/function.h"
@@ -41,7 +41,6 @@ namespace {
 
 constexpr char kDynamicConfPrefix[] = "paimon.dynamic.range.partition.conf.";
 constexpr char kStaticConfPrefix[] = "paimon.static.range.partition.conf.";
-constexpr char kRuleBasedPruningEnabled[] = "range-partition.rule-based-pruning.enabled";
 
 struct RangeColumn {
     std::string name;
@@ -54,7 +53,7 @@ Result<std::optional<rapidjson::Document>> ParseConf(
     std::multimap<int32_t, std::string> pieces;
     for (auto iter = options.lower_bound(prefix);
          iter != options.end() && StringUtils::StartsWith(iter->first, prefix); ++iter) {
-        // Like Java, put pieces without a numeric suffix last.
+        // Like the writer, put pieces without a numeric suffix last.
         std::optional<int32_t> idx =
             StringUtils::StringToValue<int32_t>(iter->first.substr(prefix.size()));
         pieces.emplace(idx.value_or(std::numeric_limits<int32_t>::max()), iter->second);
@@ -117,9 +116,7 @@ std::optional<std::set<std::string>> GetMatchingValues(const std::shared_ptr<Pre
         }
         result.emplace();
         for (const auto& literal : leaf->Literals()) {
-            if (!literal.IsNull()) {
-                result->insert(literal.GetValue<std::string>());
-            }
+            result->insert(literal.GetValue<std::string>());
         }
     } else if (auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
         bool is_or = compound->GetFunction().GetType() == Function::Type::OR;
@@ -165,15 +162,13 @@ Result<std::set<std::string>> RangePartition::GetPartitionKeys(
 }
 
 Result<std::unique_ptr<RangePartitionPruner>> RangePartitionPruner::Create(
-    const std::map<std::string, std::string>& options,
-    const std::vector<std::string>& partition_keys, const std::shared_ptr<Predicate>& predicate) {
-    PAIMON_ASSIGN_OR_RAISE(bool enabled, OptionsUtils::GetValueFromMap<bool>(
-                                             options, kRuleBasedPruningEnabled, false));
-    if (!enabled) {
+    const CoreOptions& options, const std::vector<std::string>& partition_keys,
+    const std::shared_ptr<Predicate>& predicate) {
+    if (!options.RangePartitionRuleBasedPruningEnabled()) {
         return std::unique_ptr<RangePartitionPruner>();
     }
     PAIMON_ASSIGN_OR_RAISE(std::optional<rapidjson::Document> conf,
-                           ParseConf(options, kDynamicConfPrefix));
+                           ParseConf(options.ToMap(), kDynamicConfPrefix));
     if (!conf) {
         return std::unique_ptr<RangePartitionPruner>();
     }

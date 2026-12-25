@@ -52,6 +52,8 @@ const char Options::VECTOR_TARGET_FILE_SIZE[] = "vector.target-file-size";
 const char Options::BLOB_SPLIT_BY_FILE_SIZE[] = "blob.split-by-file-size";
 const char Options::PAGE_SIZE[] = "page-size";
 const char Options::PARTITION_DEFAULT_NAME[] = "partition.default-name";
+const char Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED[] =
+    "range-partition.rule-based-pruning.enabled";
 const char Options::FILE_COMPRESSION[] = "file.compression";
 const char Options::FILE_COMPRESSION_ZSTD_LEVEL[] = "file.compression.zstd-level";
 const char Options::FILE_BLOCK_SIZE[] = "file.block-size";

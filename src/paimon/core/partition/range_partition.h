@@ -32,6 +32,7 @@
 
 namespace paimon {
 class BinaryRow;
+class CoreOptions;
 
 /// Range partitioning stores an encoded label instead of the raw value in the partition of a file,
 /// while the file itself keeps the raw value. For example, rows with `event` = `a` or `b` may share
@@ -63,13 +64,12 @@ class RangePartition {
 /// `range-partition.rule-based-pruning.enabled`.
 class RangePartitionPruner {
  public:
-    /// @param options The table options.
+    /// @param options The core options of the table.
     /// @param partition_keys All partition keys, in partition row order.
     /// @param predicate The predicate on raw values, nullable.
     /// @return A pruner, or nullptr if nothing can be pruned.
     static Result<std::unique_ptr<RangePartitionPruner>> Create(
-        const std::map<std::string, std::string>& options,
-        const std::vector<std::string>& partition_keys,
+        const CoreOptions& options, const std::vector<std::string>& partition_keys,
         const std::shared_ptr<Predicate>& predicate);
 
     /// @param partition A partition row with all partition keys.

@@ -773,7 +773,7 @@ Status FileStoreScan::SplitAndSetFilter(const std::vector<std::string>& partitio
                                RangePartition::GetPartitionKeys(core_options_.ToMap()));
         PAIMON_ASSIGN_OR_RAISE(
             range_partition_pruner_,
-            RangePartitionPruner::Create(core_options_.ToMap(), partition_keys, scan_predicate));
+            RangePartitionPruner::Create(core_options_, partition_keys, scan_predicate));
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> mapping_builder,
                                FieldMappingBuilder::Create(arrow_schema, partition_keys,
                                                            range_partition_keys, scan_predicate));

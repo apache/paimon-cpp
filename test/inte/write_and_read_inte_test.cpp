@@ -398,7 +398,7 @@ TEST_P(WriteAndReadInteTest, TestReadRangePartitionTable) {
         {Options::BUCKET, "-1"},
         {Options::FILE_SYSTEM, file_system},
         {"paimon.dynamic.range.partition.conf.0", R"({"cols":[{"event":"~"}],)"},
-        {"paimon.dynamic.range.partition.conf.1", R"("rules":[[["a","b"]],[["c"]]]})"}};
+        {"paimon.dynamic.range.partition.conf.1", R"("rules":[[["a","b"]],[["aa","c"]]]})"}};
     if (file_system == "jindo") {
         options = AddOptionsForJindo(options);
     }
@@ -409,8 +409,8 @@ TEST_P(WriteAndReadInteTest, TestReadRangePartitionTable) {
     // A range partition writer encodes the label only in the partition, not in the file.
     std::vector<std::pair<std::string, std::string>> label_and_data = {
         {"~b", R"([["a", "d1", 1], ["b", "d1", 2]])"},
-        {"~c", R"([["c", "d1", 3]])"},
-        {"~", R"([["aa", "d1", 4], ["x", "d1", 5]])"}};
+        {"~c", R"([["aa", "d1", 3], ["c", "d1", 4]])"},
+        {"~", R"([["ab", "d1", 5], ["x", "d1", 6]])"}};
     std::vector<std::unique_ptr<RecordBatch>> batches;
     for (const auto& [label, data] : label_and_data) {
         ASSERT_OK_AND_ASSIGN(
@@ -431,7 +431,7 @@ TEST_P(WriteAndReadInteTest, TestReadRangePartitionTable) {
                      size_t expected_split_count, const std::string& expected_data) {
         SCOPED_TRACE(expected_data);
         auto read_options = options;
-        read_options["range-partition.rule-based-pruning.enabled"] =
+        read_options[Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED] =
             rule_based_pruning ? "true" : "false";
         std::string table_path = PathUtil::JoinPath(test_dir_, "foo.db/bar");
         ScanContextBuilder scan_context_builder(table_path);
@@ -466,13 +466,12 @@ TEST_P(WriteAndReadInteTest, TestReadRangePartitionTable) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                          PredicateBuilder::And({equal(0, "event", "x"), equal(1, "dt", "d1")}));
     check(predicate, /*rule_based_pruning=*/true, /*expected_split_count=*/1,
-          R"([[0, "x", "d1", 5]])");
-    // "b" is within the file statistics of the partitions "~b" and "~", but only "~b" can hold it.
+          R"([[0, "x", "d1", 6]])");
+    // "b" is within the file statistics of every partition, but only "~b" can hold it.
     check(equal(0, "event", "b"), /*rule_based_pruning=*/true, /*expected_split_count=*/1,
           R"([[0, "b", "d1", 2]])");
-    // Avro files have no statistics to skip the partition "~c".
     check(equal(0, "event", "b"), /*rule_based_pruning=*/false,
-          /*expected_split_count=*/file_format == "avro" ? 3 : 2, R"([[0, "b", "d1", 2]])");
+          /*expected_split_count=*/3, R"([[0, "b", "d1", 2]])");
 }
 
 TEST_P(WriteAndReadInteTest, TestOrcDictionaryStringExceedsOffsetLimit) {

@@ -497,6 +497,7 @@ struct CoreOptions::Impl {
     bool bucket_append_ordered = true;
     bool deletion_vectors_enabled = false;
     bool deletion_vectors_merge_on_read = false;
+    bool range_partition_rule_based_pruning_enabled = false;
     bool pk_clustering_override = false;
     bool deletion_vectors_bitmap64 = false;
     bool force_lookup = false;
@@ -867,6 +868,8 @@ struct CoreOptions::Impl {
             parser.Parse<bool>(Options::DELETION_VECTORS_ENABLED, &deletion_vectors_enabled));
         PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::DELETION_VECTORS_MERGE_ON_READ,
                                                 &deletion_vectors_merge_on_read));
+        PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED,
+                                                &range_partition_rule_based_pruning_enabled));
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::PK_CLUSTERING_OVERRIDE, &pk_clustering_override));
         // Parse deletion-vector.index-file.target-size - target size of dv index file, default 2MB
@@ -1807,6 +1810,10 @@ bool CoreOptions::DeletionVectorsEnabled() const {
 
 bool CoreOptions::DeletionVectorsMergeOnRead() const {
     return impl_->deletion_vectors_merge_on_read;
+}
+
+bool CoreOptions::RangePartitionRuleBasedPruningEnabled() const {
+    return impl_->range_partition_rule_based_pruning_enabled;
 }
 
 bool CoreOptions::BatchScanSkipLevel0() const {

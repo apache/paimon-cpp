@@ -25,7 +25,9 @@
 #include <string>
 #include <vector>
 
+#include "fmt/format.h"
 #include "gtest/gtest.h"
+#include "paimon/core/core_options.h"
 #include "paimon/defs.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/literal.h"
@@ -57,11 +59,16 @@ class RangePartitionPrunerTest : public ::testing::Test {
         return PredicateBuilder::Equal(/*field_index=*/0, "dt", FieldType::STRING, Str(value));
     }
 
-    /// Labels among `candidates` that are read for `predicate`.
+    Result<std::unique_ptr<RangePartitionPruner>> CreatePruner(
+        const std::shared_ptr<Predicate>& predicate) const {
+        PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options, CoreOptions::FromMap(options_));
+        return RangePartitionPruner::Create(core_options, {"dt", "event"}, predicate);
+    }
+
+    /// Labels among "~", "~b" and "~c" that are read for `predicate`.
     void CheckLabels(const std::shared_ptr<Predicate>& predicate,
                      const std::set<std::string>& expected) const {
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RangePartitionPruner> pruner,
-                             RangePartitionPruner::Create(options_, {"dt", "event"}, predicate));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RangePartitionPruner> pruner, CreatePruner(predicate));
         ASSERT_TRUE(pruner);
         std::set<std::string> actual;
         for (const std::string label : {"~", "~b", "~c"}) {
@@ -74,14 +81,13 @@ class RangePartitionPrunerTest : public ::testing::Test {
     }
 
     void CheckNoPruner(const std::shared_ptr<Predicate>& predicate) const {
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RangePartitionPruner> pruner,
-                             RangePartitionPruner::Create(options_, {"dt", "event"}, predicate));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<RangePartitionPruner> pruner, CreatePruner(predicate));
         ASSERT_FALSE(pruner);
     }
 
     std::shared_ptr<MemoryPool> pool_ = GetDefaultPool();
     std::map<std::string, std::string> options_ = {
-        {"range-partition.rule-based-pruning.enabled", "true"},
+        {Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED, "true"},
         {"paimon.dynamic.range.partition.conf.0",
          R"({"cols":[{"event":"~"}],"rules":[[["a","b"]],[["c"]]]})"}};
 };
@@ -99,7 +105,7 @@ TEST(RangePartitionTest, TestGetPartitionKeys) {
     std::map<std::string, std::string> options;
     const std::string conf = R"({"cols":[{"event":"~"}],"rules":[]})";
     for (size_t i = 0; i < conf.size(); ++i) {
-        options["paimon.dynamic.range.partition.conf." + std::to_string(i)] = conf.substr(i, 1);
+        options[fmt::format("paimon.dynamic.range.partition.conf.{}", i)] = conf.substr(i, 1);
     }
     ASSERT_OK_AND_ASSIGN(keys, RangePartition::GetPartitionKeys(options));
     ASSERT_EQ(keys, std::set<std::string>({"event"}));
@@ -141,7 +147,7 @@ TEST_F(RangePartitionPrunerTest, TestNoPruner) {
     CheckNoPruner(
         PredicateBuilder::NotEqual(/*field_index=*/1, "event", FieldType::STRING, Str("a")));
     // Rules may have changed since the partitions were written, so pruning is off by default.
-    options_.erase("range-partition.rule-based-pruning.enabled");
+    options_.erase(Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED);
     CheckNoPruner(EventEqual("a"));
 }
 
@@ -153,7 +159,7 @@ TEST_F(RangePartitionPrunerTest, TestSeveralRangeColumns) {
 
 TEST_F(RangePartitionPrunerTest, TestUnknownLabelAndNullAreRead) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<RangePartitionPruner> pruner,
-                         RangePartitionPruner::Create(options_, {"dt", "event"}, EventEqual("a")));
+                         CreatePruner(EventEqual("a")));
     ASSERT_TRUE(pruner);
     ASSERT_TRUE(pruner->ShouldRead(BinaryRowGenerator::GenerateRow(
         {std::string("20260101"), std::string("~unknown")}, pool_.get())));
@@ -164,8 +170,7 @@ TEST_F(RangePartitionPrunerTest, TestUnknownLabelAndNullAreRead) {
 TEST_F(RangePartitionPrunerTest, TestInvalidRule) {
     options_["paimon.dynamic.range.partition.conf.0"] =
         R"({"cols":[{"event":"~"}],"rules":[[[]]]})";
-    ASSERT_NOK_WITH_MSG(RangePartitionPruner::Create(options_, {"dt", "event"}, EventEqual("a")),
-                        "non-empty value set");
+    ASSERT_NOK_WITH_MSG(CreatePruner(EventEqual("a")), "non-empty value set");
 }
 
 }  // namespace paimon::test

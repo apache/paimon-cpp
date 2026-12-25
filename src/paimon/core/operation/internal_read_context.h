@@ -188,6 +188,7 @@ class InternalReadContext {
     InternalReadContext(const std::shared_ptr<ReadContext>& read_context,
                         const std::shared_ptr<TableSchema>& table_schema,
                         std::shared_ptr<ReadSchemaPlan> schema_plan, const CoreOptions& options,
+                        const std::set<std::string>& range_partition_keys,
                         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     static Result<std::shared_ptr<ReadSchemaPlan>> CreateReadSchemaPlan(
@@ -213,10 +214,10 @@ class InternalReadContext {
     std::shared_ptr<ReadSchemaPlan> schema_plan_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     CoreOptions options_;
+    std::set<std::string> range_partition_keys_;
     std::optional<std::string> path_;
     std::map<std::string, std::string> fs_scheme_map_;
     std::map<int32_t, IndexScoreSource> index_score_bindings_;
-    std::set<std::string> range_partition_keys_;
 };
 
 }  // namespace paimon
