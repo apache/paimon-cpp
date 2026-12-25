@@ -83,12 +83,4 @@ inline Status LuminaToPaimonStatus(const ::lumina::core::Status& status) {
     }
 }
 
-class LuminaDefines {
- public:
-    LuminaDefines() = delete;
-    ~LuminaDefines() = delete;
-    static constexpr char kOptionKeyPrefix[] = "lumina.";
-    static constexpr char kIdentifier[] = "lumina";
-};
-
 }  // namespace paimon::lumina

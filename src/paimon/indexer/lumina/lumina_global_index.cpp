@@ -34,6 +34,7 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/global_index/bitmap_scored_global_index_result.h"
 #include "paimon/indexer/lumina/lumina_checkpoint_manager.h"
+#include "paimon/indexer/lumina/lumina_defs.h"
 #include "paimon/indexer/lumina/lumina_file_writer.h"
 #include "paimon/indexer/lumina/lumina_index_options.h"
 #include "paimon/indexer/lumina/lumina_index_searcher.h"

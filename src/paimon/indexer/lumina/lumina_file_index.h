@@ -62,7 +62,7 @@ class LuminaFileIndexWriter final : public FileIndexWriter {
     LuminaFileIndexWriter(std::string field_name, std::shared_ptr<arrow::DataType> arrow_type,
                           const LuminaIndexInfo& index_info,
                           ::lumina::api::BuilderOptions&& builder_options,
-                          std::vector<LuminaTagField>&& tag_fields,
+                          std::vector<LuminaTagField>&& tag_fields, bool copy_vectors,
                           std::shared_ptr<LuminaMemoryPool> pool);
 
     Status AddBatch(::ArrowArray* batch) override;

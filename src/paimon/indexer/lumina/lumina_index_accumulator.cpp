@@ -22,6 +22,7 @@
 
 #include "fmt/format.h"
 #include "lumina/extensions/experimental/BuildCombinedExtensionV0.h"
+#include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/indexer/lumina/lumina_dataset.h"
 #include "paimon/indexer/lumina/lumina_utils.h"
 
@@ -80,6 +81,17 @@ Status LuminaIndexAccumulator::AddVectors(const std::shared_ptr<arrow::StructArr
                         "[{}], expected dimension [{}]",
                         row, vector_length, dimension));
                 }
+            }
+            if (copy_pool_) {
+                // An imported slice can keep every column of the original batch alive.
+                // Copy the vector data so the other columns' buffers can be released early.
+                // This segment has no nulls, so only its float values need to be copied.
+                PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+                    std::shared_ptr<arrow::Buffer> buffer,
+                    values->values()->CopySlice(values->offset() * sizeof(float),
+                                                values->length() * sizeof(float),
+                                                copy_pool_.get()));
+                values = std::make_shared<arrow::FloatArray>(values->length(), buffer);
             }
             if (!tag_fields.empty()) {
                 PAIMON_ASSIGN_OR_RAISE(

@@ -1524,6 +1524,7 @@ TEST_P(WriteAndReadInteTest, TestLuminaVectorIndexAfterCompaction) {
         {Options::COMPACTION_MIN_FILE_NUM, "10"},
         {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "1B"},
         {"file-index.lumina.columns", "embedding"},
+        {"file-index.lumina.embedding.copy-vectors", "true"},
         {"file-index.lumina.embedding.index.dimension", "2"},
         {"file-index.lumina.embedding.index.type", "bruteforce"},
         {"file-index.lumina.embedding.distance.metric", "l2"},
