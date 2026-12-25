@@ -787,7 +787,7 @@ endmacro()
 
 macro(resolve_dependency DEPENDENCY_NAME)
     set(options)
-    set(one_value_args FIND_PACKAGE_NAME)
+    set(one_value_args FIND_PACKAGE_NAME SOURCE)
     set(multi_value_args)
     cmake_parse_arguments(ARG
                           "${options}"
@@ -803,7 +803,11 @@ macro(resolve_dependency DEPENDENCY_NAME)
     set(_paimon_alt_package_name "${_paimon_find_package_name}Alt")
     set(_paimon_found_var "${_paimon_alt_package_name}_FOUND")
 
-    paimon_get_dependency_source(${DEPENDENCY_NAME} _paimon_requested_source)
+    if(DEFINED ARG_SOURCE)
+        set(_paimon_requested_source "${ARG_SOURCE}")
+    else()
+        paimon_get_dependency_source(${DEPENDENCY_NAME} _paimon_requested_source)
+    endif()
     paimon_configure_dependency_root(${DEPENDENCY_NAME} "${_paimon_requested_source}"
                                      _paimon_resolved_source)
     paimon_get_dependency_compat_target(${DEPENDENCY_NAME} _paimon_target_name)
@@ -860,6 +864,14 @@ macro(resolve_dependency DEPENDENCY_NAME)
     unset(_paimon_target_name)
 endmacro()
 
+macro(resolve_curl SOURCE)
+    # Bundled libcurl needs OpenSSL even when no component uses it directly.
+    if("${SOURCE}" STREQUAL "BUNDLED" AND NOT TARGET openssl_ep)
+        resolve_dependency(OpenSSL SOURCE BUNDLED)
+    endif()
+    resolve_dependency(CURL SOURCE ${SOURCE})
+endmacro()
+
 function(paimon_warn_if_mixed_arrow_dependencies)
     if(NOT DEFINED PAIMON_Arrow_ACTUAL_SOURCE)
         return()
@@ -880,6 +892,17 @@ function(paimon_warn_if_mixed_arrow_dependencies)
                             "and BUNDLED dependencies can cause ABI conflicts.")
         endif()
     endforeach()
+endfunction()
+
+function(paimon_get_build_jobs OUT_VAR)
+    include(ProcessorCount)
+    processorcount(_jobs)
+    if(NOT _jobs)
+        set(_jobs 4)
+    endif()
+    set(${OUT_VAR}
+        "${_jobs}"
+        PARENT_SCOPE)
 endfunction()
 
 macro(build_lucene)
@@ -1158,6 +1181,7 @@ macro(build_boost)
         string(APPEND BOOST_CXX_FLAGS " -isysroot '${CMAKE_OSX_SYSROOT}'")
     endif()
 
+    paimon_get_build_jobs(_paimon_boost_jobs)
     # Lucene++'s Boost 1.66 dependency uses C++ APIs removed in C++20.
     externalproject_add(boost_ep
                         URL ${BOOST_SOURCE_URL}
@@ -1166,7 +1190,7 @@ macro(build_boost)
                                           --with-libraries=date_time,filesystem,iostreams,regex,system,thread,chrono,atomic
                         BUILD_IN_SOURCE TRUE
                         BUILD_COMMAND ${BOOST_PREFIX}/src/boost_ep/b2
-                                      --prefix=${BOOST_INSTALL}
+                                      -j${_paimon_boost_jobs} --prefix=${BOOST_INSTALL}
                                       --libdir=${BOOST_LIBRARY_DIR} link=static
                                       -sZLIB_INCLUDE=${ZLIB_INCLUDE_DIR}
                                       -sZLIB_LIBRARY_PATH=${ZLIB_PREFIX}/lib
@@ -1182,6 +1206,7 @@ macro(build_boost)
                         LOG_CONFIGURE ON
                         LOG_BUILD ON
                         LOG_OUTPUT_ON_FAILURE ON)
+    unset(_paimon_boost_jobs)
 
     include_directories(SYSTEM ${BOOST_INCLUDE_DIR})
 
@@ -1718,20 +1743,15 @@ macro(build_openssl)
     find_program(PAIMON_MAKE_EXECUTABLE NAMES gmake make REQUIRED)
     find_program(PAIMON_PERL_EXECUTABLE perl REQUIRED)
     find_package(Threads REQUIRED)
-    include(ProcessorCount)
-    processorcount(_paimon_openssl_jobs)
-    if(NOT _paimon_openssl_jobs OR _paimon_openssl_jobs EQUAL 0)
-        set(_paimon_openssl_jobs 4)
-    endif()
+    paimon_get_build_jobs(_paimon_openssl_jobs)
 
-    set(OPENSSL_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/openssl_ep-install")
-    set(PAIMON_OPENSSL_ROOT_DIR "${OPENSSL_PREFIX}")
-    set(PAIMON_OPENSSL_INCLUDE_DIR "${OPENSSL_PREFIX}/include")
+    set(PAIMON_OPENSSL_ROOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/openssl_ep-install")
+    set(PAIMON_OPENSSL_INCLUDE_DIR "${PAIMON_OPENSSL_ROOT_DIR}/include")
     set(PAIMON_OPENSSL_SSL_LIBRARY
-        "${OPENSSL_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}ssl${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${PAIMON_OPENSSL_ROOT_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}ssl${CMAKE_STATIC_LIBRARY_SUFFIX}"
     )
     set(PAIMON_OPENSSL_CRYPTO_LIBRARY
-        "${OPENSSL_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}crypto${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${PAIMON_OPENSSL_ROOT_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}crypto${CMAKE_STATIC_LIBRARY_SUFFIX}"
     )
 
     set(OPENSSL_C_FLAGS "${EP_C_FLAGS}")
@@ -1745,7 +1765,8 @@ macro(build_openssl)
                         CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}"
                                           "CFLAGS=${OPENSSL_C_FLAGS}"
                                           "PERL=${PAIMON_PERL_EXECUTABLE}"
-                                          <SOURCE_DIR>/config "--prefix=${OPENSSL_PREFIX}"
+                                          <SOURCE_DIR>/config
+                                          "--prefix=${PAIMON_OPENSSL_ROOT_DIR}"
                                           --libdir=lib --openssldir=/etc/ssl no-shared
                                           no-module no-tests no-apps no-docs
                         BUILD_COMMAND ${PAIMON_MAKE_EXECUTABLE} -j${_paimon_openssl_jobs}
@@ -1793,28 +1814,13 @@ macro(build_curl)
         "${CURL_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}curl${CMAKE_STATIC_LIBRARY_SUFFIX}"
     )
 
-    set(_paimon_curl_ssl_lib_arg "${PAIMON_OPENSSL_SSL_LIBRARY}")
-    if(PAIMON_OPENSSL_SSL_FILE_TARGET AND TARGET "${PAIMON_OPENSSL_SSL_FILE_TARGET}")
-        set(_paimon_curl_ssl_lib_arg "$<TARGET_FILE:${PAIMON_OPENSSL_SSL_FILE_TARGET}>")
-    endif()
-    set(_paimon_curl_crypto_lib_arg "${PAIMON_OPENSSL_CRYPTO_LIBRARY}")
-    if(PAIMON_OPENSSL_CRYPTO_FILE_TARGET AND TARGET
-                                             "${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}")
-        set(_paimon_curl_crypto_lib_arg
-            "$<TARGET_FILE:${PAIMON_OPENSSL_CRYPTO_FILE_TARGET}>")
-    endif()
-
     set(CURL_CMAKE_ARGS
         ${EP_COMMON_CMAKE_ARGS}
         "-DCMAKE_INSTALL_PREFIX=${CURL_PREFIX}"
-        -DCMAKE_INSTALL_LIBDIR=lib
         -DCMAKE_DEBUG_POSTFIX=
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON
         -DPICKY_COMPILER=OFF
         -DBUILD_CURL_EXE=OFF
-        -DBUILD_SHARED_LIBS=OFF
-        -DBUILD_STATIC_LIBS=ON
-        -DBUILD_TESTING=OFF
         -DBUILD_LIBCURL_DOCS=OFF
         -DBUILD_MISC_DOCS=OFF
         -DENABLE_CURL_MANUAL=OFF
@@ -1823,9 +1829,9 @@ macro(build_curl)
         -DCURL_CA_BUNDLE=none
         -DCURL_CA_PATH=none
         -DCURL_CA_FALLBACK=ON
-        "-DOPENSSL_INCLUDE_DIR=${PAIMON_OPENSSL_INCLUDE_DIR}"
-        "-DOPENSSL_SSL_LIBRARY=${_paimon_curl_ssl_lib_arg}"
-        "-DOPENSSL_CRYPTO_LIBRARY=${_paimon_curl_crypto_lib_arg}"
+        "-DOpenSSL_ROOT=${PAIMON_OPENSSL_ROOT_DIR}"
+        -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON
+        -DOPENSSL_USE_STATIC_LIBS=ON
         -DCURL_ZLIB=OFF
         -DCURL_BROTLI=OFF
         -DCURL_ZSTD=OFF
@@ -1840,26 +1846,13 @@ macro(build_curl)
         -DUSE_NGHTTP3=OFF
         -DCURL_DISABLE_LDAP=ON
         -DCURL_DISABLE_LDAPS=ON)
-    if(PAIMON_OPENSSL_ROOT_DIR)
-        list(APPEND CURL_CMAKE_ARGS "-DOPENSSL_ROOT_DIR=${PAIMON_OPENSSL_ROOT_DIR}"
-             "-DOpenSSL_ROOT=${PAIMON_OPENSSL_ROOT_DIR}")
-    endif()
-    if(PAIMON_OpenSSL_ACTUAL_SOURCE STREQUAL "BUNDLED")
-        list(APPEND CURL_CMAKE_ARGS -DOPENSSL_USE_STATIC_LIBS=ON
-             "-DOpenSSL_DIR=${PAIMON_OPENSSL_ROOT_DIR}/lib/cmake/OpenSSL")
-    endif()
-
-    set(_paimon_curl_ep_depends)
-    if(PAIMON_OPENSSL_EP_TARGET)
-        list(APPEND _paimon_curl_ep_depends ${PAIMON_OPENSSL_EP_TARGET})
-    endif()
 
     externalproject_add(curl_ep
                         ${EP_COMMON_OPTIONS}
                         URL ${CURL_SOURCE_URL}
                         URL_HASH "SHA256=${PAIMON_CURL_BUILD_SHA256_CHECKSUM}"
                         CMAKE_ARGS ${CURL_CMAKE_ARGS}
-                        DEPENDS ${_paimon_curl_ep_depends}
+                        DEPENDS openssl_ep
                         BUILD_BYPRODUCTS "${PAIMON_CURL_LIBRARY}"
                                          ${THIRDPARTY_LOG_OPTIONS})
 
@@ -1881,9 +1874,6 @@ macro(build_curl)
 
     set(PAIMON_CURL_FILE_TARGET paimon_curl)
     set(PAIMON_CURL_EP_TARGET curl_ep)
-    unset(_paimon_curl_ep_depends)
-    unset(_paimon_curl_ssl_lib_arg)
-    unset(_paimon_curl_crypto_lib_arg)
 endmacro()
 
 macro(build_oss_sdk_v2)
@@ -1895,8 +1885,7 @@ macro(build_oss_sdk_v2)
 
     set(OSS_SDK_V2_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/oss_sdk_v2_ep-install")
     set(OSS_SDK_V2_INCLUDE_DIR "${OSS_SDK_V2_PREFIX}/include")
-    set(OSS_SDK_V2_INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
-    set(OSS_SDK_V2_LIB_DIR "${OSS_SDK_V2_PREFIX}/${OSS_SDK_V2_INSTALL_LIBDIR}")
+    set(OSS_SDK_V2_LIB_DIR "${OSS_SDK_V2_PREFIX}/lib")
     set(OSS_SDK_V2_STATIC_LIB
         "${OSS_SDK_V2_LIB_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}alibabacloud-oss-cpp-sdk-v2${CMAKE_STATIC_LIBRARY_SUFFIX}"
     )
@@ -1904,9 +1893,7 @@ macro(build_oss_sdk_v2)
     set(OSS_SDK_V2_CMAKE_ARGS
         ${EP_COMMON_CMAKE_ARGS}
         "-DCMAKE_INSTALL_PREFIX=${OSS_SDK_V2_PREFIX}"
-        "-DCMAKE_INSTALL_LIBDIR=${OSS_SDK_V2_INSTALL_LIBDIR}"
         -DCMAKE_PARENT_CXX_STANDARD=17
-        -DBUILD_SHARED_LIBS=OFF
         -DBUILD_TESTS=OFF
         -DBUILD_SAMPLES=OFF
         -DENABLE_RTTI=OFF
@@ -1917,24 +1904,16 @@ macro(build_oss_sdk_v2)
         -DUSE_SYSTEM_TINYXML2=OFF
         -DUSE_STD_EXPECTED=OFF
         -DENABLE_ENCRYPTION=OFF)
-    set(_paimon_oss_curl_lib_arg "${PAIMON_CURL_LIBRARY}")
-    if(PAIMON_CURL_FILE_TARGET AND TARGET "${PAIMON_CURL_FILE_TARGET}")
-        set(_paimon_oss_curl_lib_arg "$<TARGET_FILE:${PAIMON_CURL_FILE_TARGET}>")
-    endif()
-    if(PAIMON_CURL_INCLUDE_DIR AND _paimon_oss_curl_lib_arg)
+    if(PAIMON_CURL_FILE_TARGET)
+        set(_curl_lib "$<TARGET_FILE:${PAIMON_CURL_FILE_TARGET}>")
         list(APPEND
              OSS_SDK_V2_CMAKE_ARGS
              -DCURL_NO_CURL_CMAKE=ON
              "-DCURL_INCLUDE_DIR=${PAIMON_CURL_INCLUDE_DIR}"
-             "-DCURL_LIBRARY=${_paimon_oss_curl_lib_arg}"
-             "-DCURL_LIBRARY_RELEASE=${_paimon_oss_curl_lib_arg}"
-             "-DCURL_LIBRARY_DEBUG=${_paimon_oss_curl_lib_arg}")
-    endif()
-    unset(_paimon_oss_curl_lib_arg)
-
-    set(_paimon_oss_ep_depends)
-    if(PAIMON_CURL_EP_TARGET)
-        list(APPEND _paimon_oss_ep_depends ${PAIMON_CURL_EP_TARGET})
+             "-DCURL_LIBRARY=${_curl_lib}"
+             "-DCURL_LIBRARY_RELEASE=${_curl_lib}"
+             "-DCURL_LIBRARY_DEBUG=${_curl_lib}")
+        unset(_curl_lib)
     endif()
 
     externalproject_add(oss_sdk_v2_ep
@@ -1942,12 +1921,11 @@ macro(build_oss_sdk_v2)
                         URL ${OSS_SDK_V2_SOURCE_URL}
                         URL_HASH "SHA256=${PAIMON_OSS_SDK_V2_BUILD_SHA256_CHECKSUM}"
                         CMAKE_ARGS ${OSS_SDK_V2_CMAKE_ARGS}
-                        DEPENDS ${_paimon_oss_ep_depends}
+                        DEPENDS ${PAIMON_CURL_EP_TARGET}
                         BUILD_BYPRODUCTS "${OSS_SDK_V2_STATIC_LIB}"
                                          ${THIRDPARTY_LOG_OPTIONS})
 
-    file(MAKE_DIRECTORY "${OSS_SDK_V2_INCLUDE_DIR}")
-    file(MAKE_DIRECTORY "${OSS_SDK_V2_LIB_DIR}")
+    file(MAKE_DIRECTORY "${OSS_SDK_V2_INCLUDE_DIR}" "${OSS_SDK_V2_LIB_DIR}")
 
     add_library(alibabacloud_oss_v2::oss STATIC IMPORTED)
     set_target_properties(alibabacloud_oss_v2::oss
@@ -1956,7 +1934,6 @@ macro(build_oss_sdk_v2)
                                      "${OSS_SDK_V2_INCLUDE_DIR}")
     target_link_libraries(alibabacloud_oss_v2::oss INTERFACE paimon_curl Threads::Threads)
     add_dependencies(alibabacloud_oss_v2::oss oss_sdk_v2_ep)
-    unset(_paimon_oss_ep_depends)
 endmacro()
 
 macro(build_protobuf)
@@ -2575,6 +2552,17 @@ macro(build_glog)
     endif()
 endmacro()
 
+string(TOUPPER "${CURL_OPENSSL_SOURCE}" _curl_openssl_source)
+if(_curl_openssl_source STREQUAL "")
+    paimon_get_dependency_source(CURL_OPENSSL _curl_openssl_source)
+    if(_curl_openssl_source STREQUAL "AUTO")
+        set(_curl_openssl_source SYSTEM)
+    endif()
+elseif(NOT _curl_openssl_source MATCHES "^(SYSTEM|BUNDLED)$")
+    message(FATAL_ERROR "CURL_OPENSSL_SOURCE must be SYSTEM or BUNDLED, "
+                        "got '${CURL_OPENSSL_SOURCE}'")
+endif()
+
 resolve_dependency(fmt)
 resolve_dependency(RapidJSON)
 resolve_dependency(DataSketches)
@@ -2613,44 +2601,15 @@ if(PAIMON_ENABLE_JINDO)
     build_jindosdk_c()
     build_jindosdk_nextarch()
 endif()
-set(_paimon_curl_force_bundled FALSE)
 if(PAIMON_ENABLE_REST OR PAIMON_ENABLE_S3)
-    resolve_dependency(OpenSSL)
-elseif(PAIMON_ENABLE_OSS)
-    paimon_get_dependency_source(CURL _paimon_curl_source)
-    if(_paimon_curl_source STREQUAL "BUNDLED")
-        resolve_dependency(OpenSSL)
-    elseif(_paimon_curl_source STREQUAL "AUTO")
-        message(STATUS "Resolving CURL with AUTO source")
-        find_package(CURLAlt QUIET MODULE)
-        if(CURLAlt_FOUND)
-            message(STATUS "Using system CURL")
-            set(PAIMON_CURL_ACTUAL_SOURCE
-                "SYSTEM"
-                CACHE INTERNAL "Actual source for CURL")
-            paimon_record_dependency_resolution(CURL "AUTO" "SYSTEM" "paimon_curl")
-        else()
-            resolve_dependency(OpenSSL)
-            set(_paimon_curl_force_bundled TRUE)
-        endif()
-    endif()
-    unset(_paimon_curl_source)
+    resolve_dependency(OpenSSL SOURCE ${_curl_openssl_source})
 endif()
-if(PAIMON_ENABLE_OSS
+if(PAIMON_ENABLE_REST
    OR PAIMON_ENABLE_S3
-   OR PAIMON_ENABLE_REST)
-    if(_paimon_curl_force_bundled)
-        message(STATUS "System CURL not found; using bundled")
-        paimon_build_dependency(CURL)
-        set(PAIMON_CURL_ACTUAL_SOURCE
-            "BUNDLED"
-            CACHE INTERNAL "Actual source for CURL")
-        paimon_record_dependency_resolution(CURL "AUTO" "BUNDLED" "paimon_curl")
-        unset(_paimon_curl_force_bundled)
-    elseif(NOT TARGET paimon_curl)
-        resolve_dependency(CURL)
-    endif()
+   OR PAIMON_ENABLE_OSS)
+    resolve_curl(${_curl_openssl_source})
 endif()
+unset(_curl_openssl_source)
 if(PAIMON_ENABLE_OSS)
     resolve_dependency(OSS_SDK_V2)
 endif()

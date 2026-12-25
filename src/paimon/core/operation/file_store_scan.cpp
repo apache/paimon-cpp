@@ -37,6 +37,7 @@
 #include "paimon/common/predicate/literal_converter.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/field_type_utils.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/io/data_file_meta.h"
@@ -90,7 +91,11 @@ Result<std::shared_ptr<Predicate>> FileStoreScan::ReconstructPredicateWithNonCas
             continue;
         }
         // Exclude fields requiring casting to avoid false negatives in stats filtering.
-        if (!data_iter->second.second.Type()->Equals(table_iter->second.Type())) {
+        const auto& data_field = data_iter->second.second;
+        const auto& table_field = table_iter->second;
+        if (!data_field.Type()->Equals(table_field.Type()) ||
+            !GeospatialType::HasSameGeospatialMetadata(*data_field.ArrowField(),
+                                                       *table_field.ArrowField())) {
             excluded_field_names.insert(field_name);
         }
     }
@@ -733,28 +738,32 @@ Result<bool> FileStoreScan::FilterNonPartitionManifestEntry(const ManifestEntry&
 Status FileStoreScan::SplitAndSetFilter(const std::vector<std::string>& partition_keys,
                                         const std::shared_ptr<arrow::Schema>& arrow_schema,
                                         const std::shared_ptr<ScanFilter>& scan_filters) {
-    if (PredicateUtils::ContainsFullTextMatch(scan_filters->GetPredicate())) {
-        return Status::NotImplemented("FullTextMatch predicate execution is not implemented yet");
-    }
-    if (scan_filters->GetPredicate()) {
-        // Virtual row-tracking values are completed during reading, not stored in manifest stats.
-        // Drop entire conjuncts that depend on them, including OR branches, to avoid false
-        // negatives.
+    auto scan_predicate = scan_filters->GetPredicate();
+    if (scan_predicate) {
         std::set<std::string> virtual_fields;
         for (const auto& field : {SpecialFields::RowId(), SpecialFields::SequenceNumber()}) {
             if (arrow_schema->GetFieldIndex(field.Name()) < 0) {
                 virtual_fields.insert(field.Name());
             }
         }
+        // Only the reader evaluates full-text matches and virtual row-tracking fields.
+        // Drop whole conjuncts so a mixed OR cannot prune files using just its scalar side.
+        auto conjuncts = PredicateUtils::SplitAnd(scan_predicate);
         PAIMON_ASSIGN_OR_RAISE(
-            has_virtual_field_filter_,
-            PredicateUtils::ContainAnyField(scan_filters->GetPredicate(), virtual_fields));
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> stats_predicate,
-                               PredicateUtils::ExcludePredicateWithFields(
-                                   scan_filters->GetPredicate(), virtual_fields));
+            std::vector<std::shared_ptr<Predicate>> remaining,
+            PredicateUtils::ExcludePredicateWithFields(conjuncts, virtual_fields));
+        std::erase_if(remaining, PredicateUtils::ContainsFullTextMatch);
+        has_residual_filter_ = remaining.size() != conjuncts.size();
+        if (remaining.empty()) {
+            scan_predicate.reset();
+        } else if (has_residual_filter_) {
+            PAIMON_ASSIGN_OR_RAISE(scan_predicate, PredicateBuilder::And(remaining));
+        }
+    }
+    if (scan_predicate) {
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> mapping_builder,
                                FieldMappingBuilder::Create(arrow_schema, arrow_schema,
-                                                           partition_keys, stats_predicate));
+                                                           partition_keys, scan_predicate));
         PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> data_fields,
                                DataField::ConvertArrowSchemaToDataFields(arrow_schema));
         auto converted_fields = BlobUtils::ConvertBlobInlineDataFields(

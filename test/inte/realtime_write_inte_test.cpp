@@ -5931,6 +5931,42 @@ TEST_F(RealtimeWriteInteTest, TestPkDvRealtimeReadUsesEmbeddedAndExternalBitmapI
     ASSERT_OK(PrepareAndClose(external_writer.get()));
 }
 
+TEST_F(RealtimeWriteInteTest, TestPkDvRealtimeScanReadsLevel0WithMergeOnReadDisabled) {
+    options_[Options::FILE_FORMAT] = "parquet";
+    options_[Options::DELETION_VECTORS_ENABLED] = "true";
+    options_[Options::DELETION_VECTORS_MERGE_ON_READ] = "false";
+    CreatePkTable();
+    ASSERT_OK_AND_ASSIGN(auto realtime_context, RealtimeContext::Create());
+    ASSERT_OK_AND_ASSIGN(auto writer, CreateRealtimeWriter(realtime_context));
+    const std::vector<Row> expected = {{1, "one", "p0"}, {2, "two", "p0"}};
+    ASSERT_OK_AND_ASSIGN(auto batch, MakeBatch(expected, /*partitioned=*/false));
+    ASSERT_OK(writer->Write(std::move(batch)));
+    ASSERT_OK_AND_ASSIGN(auto progress, writer->PrepareCommitWithProgress(/*commit_identifier=*/0));
+    ASSERT_OK_AND_ASSIGN(int64_t snapshot_id, Commit(progress, /*commit_identifier=*/0));
+    ASSERT_OK(writer->RefreshCommittedSnapshot(snapshot_id));
+
+    // Realtime scans must see the committed L0 file even with MOR explicitly disabled.
+    ASSERT_OK_AND_ASSIGN(auto rows, ReadRows());
+    ASSERT_TRUE(rows.empty());
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows(realtime_context));
+    ASSERT_EQ(rows, expected);
+    const std::string payload = "two";
+    auto predicate =
+        PredicateBuilder::Equal(1, "payload", FieldType::STRING,
+                                Literal(FieldType::STRING, payload.data(), payload.size()));
+    ASSERT_OK_AND_ASSIGN(auto plan, CreatePlan(realtime_context, predicate));
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows(plan, realtime_context, predicate,
+                                        /*enable_predicate_filter=*/true));
+    ASSERT_EQ(rows, (std::vector<Row>{{2, "two", "p0"}}));
+
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows());
+    ASSERT_TRUE(rows.empty());
+    options_[Options::DELETION_VECTORS_MERGE_ON_READ] = "true";
+    ASSERT_OK_AND_ASSIGN(rows, ReadRows());
+    ASSERT_EQ(rows, expected);
+    ASSERT_OK(writer->Close());
+}
+
 TEST_F(RealtimeWriteInteTest, TestPkDvPredicateAcrossHighLevelLevel0AndMemory) {
     options_[Options::FILE_FORMAT] = "parquet";
     options_[Options::DELETION_VECTORS_ENABLED] = "true";
@@ -7082,8 +7118,7 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextSearchAndMixedPredicateScores) 
                          PredicateBuilder::And({match, range}));
     SearchQuery mixed{
         {"id", "_payload_INDEX_SCORE", "_embedding_INDEX_SCORE"}, predicate, Vector(1), nullptr};
-    // Split planning accepts scalar predicates; FullTextMatch is evaluated by the precise reader.
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> mixed_plan, CreatePlan(context, range));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> mixed_plan, CreatePlan(context, predicate));
     ASSERT_NO_FATAL_FAILURE(CheckSearch(mixed_plan, context, mixed, R"([[0,3,0.625,0.5]])"));
     ASSERT_OK(PrepareAndClose(writer.get()));
 }
@@ -7505,7 +7540,7 @@ TEST_F(RealtimePreciseIndexInteTest, TestFullTextOrUnindexedScalarAcrossDiskAndM
             {"pt", "id", "payload", "_embedding_INDEX_SCORE"}, predicate, Vector(6), nullptr};
         // Neither OR branch alone is safe for split pruning. Plan all sources, then evaluate
         // the union in the reader before TopK. Rows matching both branches must appear once.
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, CreatePlan(context, nullptr));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, CreatePlan(context, predicate));
         ASSERT_NO_FATAL_FAILURE(CheckSearch(plan, context, query, R"([
             [0,"miss",1,"lake",0.875], [0,"miss",5,"lake",0.75], [0,"keep",3,"lake",0.625],
             [0,"keep",2,"other",0.5], [0,"keep",7,"lake",0.375], [0,"keep",6,"other",0.25]
