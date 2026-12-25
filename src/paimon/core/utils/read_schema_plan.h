@@ -30,7 +30,26 @@
 
 namespace paimon {
 
-/// Separates the requested output from the columns needed to produce it.
+/// Plans which fields a reader needs to produce the requested output.
+///
+/// Consider `SELECT name, id FROM users WHERE age >= 18 AND _ROW_ID > 100` on a table with
+/// row tracking enabled. With `EnablePredicateFilter()` set to true.
+///
+/// - `source_schema_ = [id, name, age, _ROW_ID, _SEQUENCE_NUMBER]` includes the table columns
+///   and system fields available to predicates.
+/// - `output_schema_ = [name, id]` specifies the requested columns and their order.
+/// - `required_fields = {"age", "_ROW_ID"}` names the fields needed to evaluate the predicate.
+/// - `read_schema_` preserves the output projection and appends any missing required fields in
+/// source order. Here it is `[name, id, age, _ROW_ID]` before the final projection.
+///
+/// For the same query with both `EnablePredicateFilter()` and `EnablePreciseFileIndexEvaluate()`
+/// disabled.
+///
+/// - `source_schema_ = [id, name, age, _ROW_ID, _SEQUENCE_NUMBER]`
+/// - `output_schema_ = [name, id]`
+/// - `required_fields = {}` because the reader needs no extra columns for row filtering.
+/// - `read_schema_ = [name, id]` contains only the requested columns. The reader can return
+///   candidate rows without materializing `age` or `_ROW_ID`.
 class ReadSchemaPlan {
  public:
     static Result<std::shared_ptr<ReadSchemaPlan>> Create(
@@ -48,7 +67,7 @@ class ReadSchemaPlan {
         PAIMON_RETURN_NOT_OK(ArrowSchemaValidator::ValidateSchema(*output_schema));
         if (required_fields.empty() || source_schema->Equals(*output_schema)) {
             return std::shared_ptr<ReadSchemaPlan>(
-                new ReadSchemaPlan(output_schema, output_schema));
+                new ReadSchemaPlan(source_schema, output_schema, output_schema));
         }
         arrow::FieldVector fields = output_schema->fields();
         std::set<std::string> included;
@@ -62,10 +81,13 @@ class ReadSchemaPlan {
                 fields.push_back(field);
             }
         }
-        return std::shared_ptr<ReadSchemaPlan>(
-            new ReadSchemaPlan(output_schema, arrow::schema(fields, output_schema->metadata())));
+        return std::shared_ptr<ReadSchemaPlan>(new ReadSchemaPlan(
+            source_schema, output_schema, arrow::schema(fields, output_schema->metadata())));
     }
 
+    const std::shared_ptr<arrow::Schema>& GetSourceSchema() const {
+        return source_schema_;
+    }
     const std::shared_ptr<arrow::Schema>& GetReadSchema() const {
         return read_schema_;
     }
@@ -77,10 +99,14 @@ class ReadSchemaPlan {
     }
 
  private:
-    ReadSchemaPlan(std::shared_ptr<arrow::Schema> output_schema,
+    ReadSchemaPlan(std::shared_ptr<arrow::Schema> source_schema,
+                   std::shared_ptr<arrow::Schema> output_schema,
                    std::shared_ptr<arrow::Schema> read_schema)
-        : output_schema_(std::move(output_schema)), read_schema_(std::move(read_schema)) {}
+        : source_schema_(std::move(source_schema)),
+          output_schema_(std::move(output_schema)),
+          read_schema_(std::move(read_schema)) {}
 
+    std::shared_ptr<arrow::Schema> source_schema_;
     std::shared_ptr<arrow::Schema> output_schema_;
     std::shared_ptr<arrow::Schema> read_schema_;
 };

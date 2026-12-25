@@ -432,8 +432,14 @@ is at most 100.
 Statistics cover entire batches, so mixed batches still need row-level
 filtering. Enable ``ReadContextBuilder::EnablePredicateFilter(true)`` for exact
 filtering. Predicate fields are resolved by name; supplied ``field_index`` values
-are not validated, and execution indices are rebound internally. The reader
-fetches any unprojected predicate columns internally.
+are not validated, and execution indices are rebound internally. When both
+predicate filtering and precise file-index evaluation are disabled, the store
+can still use statistics and indexes on unprojected fields without adding
+those fields to the read projection. Results may include nonmatching rows.
+
+For custom stores, predicate field indexes in ``RealtimeQueryContext`` refer
+to the physical write schema supplied at store creation. The ``read_schema``
+specifies the fields the store must return.
 
 In-memory and disk indexes are configured independently. Use
 ``file-index.<type>.columns`` to enable indexes for committed files.
@@ -458,8 +464,8 @@ Queries over both memory and disk require ``realtime.index.lumina.columns`` and
 and distance metric consistent; other options can differ.
 
 Use ``ReadContextBuilder::EnablePreciseFileIndexEvaluate(true)`` with
-``SetVectorSearch()``. Keep scalar predicate fields in the read projection and
-project ``_embedding_INDEX_SCORE`` for scores. Scalar filters, including those
+``SetVectorSearch()``. Scalar predicate fields can be omitted from the output
+projection. Project ``_embedding_INDEX_SCORE`` for scores. Scalar filters, including those
 without indexes, and committed or pending DVs are applied before vector TopK.
 
 The table reader returns global TopK across the disk files and memory segments

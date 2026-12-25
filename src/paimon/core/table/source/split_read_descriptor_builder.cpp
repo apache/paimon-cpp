@@ -528,7 +528,8 @@ Result<std::unique_ptr<Projection>> SplitReadDescriptorBuilder::Impl::CreateProj
 
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(read_schema, table_schema_.PartitionKeys(), read_predicate));
+        FieldMappingBuilder::Create(read_context_->GetReadSchemaPlan()->GetSourceSchema(),
+                                    read_schema, table_schema_.PartitionKeys(), read_predicate));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMapping> field_mapping,
                            field_mapping_builder->CreateFieldMapping(file_schema));
     auto projection = BuildFieldProjection(*field_mapping, read_schema->num_fields());

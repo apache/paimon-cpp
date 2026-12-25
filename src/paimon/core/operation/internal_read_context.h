@@ -188,7 +188,7 @@ class InternalReadContext {
     static Result<std::shared_ptr<ReadSchemaPlan>> CreateReadSchemaPlan(
         const std::shared_ptr<arrow::Schema>& source_schema,
         const std::shared_ptr<arrow::Schema>& output_schema,
-        const std::shared_ptr<Predicate>& predicate);
+        const std::shared_ptr<ReadContext>& context);
 
     static std::optional<DataField> TryResolveSpecialFieldById(int32_t field_id,
                                                                const TableSchema& table_schema,

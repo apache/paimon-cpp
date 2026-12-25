@@ -19,7 +19,6 @@
 #include "paimon/core/io/complete_row_tracking_fields_reader.h"
 
 #include <memory>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -31,7 +30,6 @@
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/object_utils.h"
-#include "paimon/predicate/predicate_utils.h"
 
 namespace paimon {
 CompleteRowTrackingFieldsBatchReader::CompleteRowTrackingFieldsBatchReader(
@@ -79,16 +77,9 @@ Status CompleteRowTrackingFieldsBatchReader::SetReadSchema(
     if (arrow_schema->num_fields() == 0 && required_field_) {
         arrow_schema = arrow::schema({required_field_});
     }
-    // Physically present row-tracking fields can also contain nulls that will be completed.
-    // Keep their predicates out of physical pushdown until the logical values are available.
-    std::set<std::string> excluded_predicate_fields = {SpecialFields::RowId().Name(),
-                                                       SpecialFields::SequenceNumber().Name()};
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<Predicate> physical_predicate,
-        PredicateUtils::ExcludePredicateWithFields(predicate, excluded_predicate_fields));
     ArrowSchema c_schema;
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*arrow_schema, &c_schema));
-    return reader_->SetReadSchema(&c_schema, physical_predicate, selection_bitmap);
+    return reader_->SetReadSchema(&c_schema, predicate, selection_bitmap);
 }
 
 Result<BatchReader::ReadBatchWithBitmap>
