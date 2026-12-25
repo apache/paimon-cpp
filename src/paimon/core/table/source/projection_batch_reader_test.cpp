@@ -25,10 +25,55 @@
 #include "paimon/common/reader/reader_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/core/operation/internal_read_context.h"
+#include "paimon/core/schema/table_schema.h"
+#include "paimon/predicate/predicate_builder.h"
+#include "paimon/read_context.h"
 #include "paimon/testing/mock/mock_file_batch_reader.h"
 #include "paimon/testing/utils/testharness.h"
 
 namespace paimon::test {
+
+TEST(ProjectionBatchReaderTest, MovesExplicitValueKindToFrontWithoutExtraReadFields) {
+    auto id = arrow::field("id", arrow::int32());
+    auto kind = arrow::field("_VALUE_KIND", arrow::int8());
+    auto schema = arrow::schema({id, arrow::field("val", arrow::int32())});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema,
+                         TableSchema::Create(0, schema, {}, {}, {}));
+    ReadContextBuilder builder("unused");
+    builder.SetReadFieldNames({"id", "_VALUE_KIND"})
+        .SetPredicate(PredicateBuilder::IsNotNull(1, "val", FieldType::INT))
+        .EnablePredicateFilter(false);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto internal, InternalReadContext::Create(context, table_schema, {}));
+
+    auto data =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({id, kind}), "[[10, 0], [20, 3]]")
+            .ValueOrDie();
+    for (bool with_bitmap : {false, true}) {
+        auto mock = std::make_unique<MockFileBatchReader>(data, data->type(),
+                                                          RoaringBitmap32::From({1}), 2);
+        mock->EnableRandomizeBatchSize(false);
+        auto reader =
+            ProjectionBatchReader::ApplyOutputProjectionIfNeeded(std::move(mock), *internal);
+        BatchReader::ReadBatch batch;
+        if (with_bitmap) {
+            ASSERT_OK_AND_ASSIGN(auto selected, reader->NextBatchWithBitmap());
+            ASSERT_EQ(selected.second, RoaringBitmap32::From({1}));
+            batch = std::move(selected.first);
+        } else {
+            ASSERT_OK_AND_ASSIGN(batch, reader->NextBatch());
+        }
+        auto imported = arrow::ImportArray(batch.first.get(), batch.second.get());
+        ASSERT_TRUE(imported.ok()) << imported.status().ToString();
+        auto expected =
+            arrow::ipc::internal::json::ArrayFromJSON(
+                arrow::struct_({kind, id}), with_bitmap ? "[[0, 10], [3, 20]]" : "[[3, 20]]")
+                .ValueOrDie();
+        ASSERT_TRUE(expected->Equals(*imported)) << (*imported)->ToString();
+        reader->Close();
+    }
+}
 
 TEST(ProjectionBatchReaderTest, PreservesSelectionEncodingAndMetadata) {
     auto json = [](const std::shared_ptr<arrow::DataType>& type, const std::string& value) {
