@@ -68,6 +68,9 @@
 #include "paimon/defs.h"
 #include "paimon/file_store_commit.h"
 #include "paimon/file_store_write.h"
+#include "paimon/format/file_format.h"
+#include "paimon/format/file_format_factory.h"
+#include "paimon/format/format_writer.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/memory/memory_pool.h"
@@ -81,6 +84,7 @@
 #include "paimon/status.h"
 #include "paimon/table/source/data_split.h"
 #include "paimon/table/source/plan.h"
+#include "paimon/table/source/startup_mode.h"
 #include "paimon/table/source/table_read.h"
 #include "paimon/table/source/table_scan.h"
 #include "paimon/testing/utils/binary_row_generator.h"
@@ -634,6 +638,50 @@ TEST_P(ReadInteTest, TestReadOnlyPartitionField) {
     ASSERT_TRUE(result_array->Equals(expected_array)) << result_array->ToString();
 }
 
+TEST(PredicateReadInteTest, UnprojectedPrimaryKeySequenceNumberPrunesParquet) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                 arrow::field("val", arrow::int32())};
+    std::map<std::string, std::string> options = {
+        {Options::FILE_SYSTEM, "local"},
+        {Options::FILE_FORMAT, "parquet"},
+        {Options::BUCKET, "1"},
+        {Options::WRITE_ONLY, "true"},
+        {Options::FILE_INDEX_READ_ENABLED, "false"},
+        {Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED, "true"}};
+    ASSERT_OK_AND_ASSIGN(auto helper, TestHelper::Create(dir->Str(), arrow::schema(fields),
+                                                         /*partition_keys=*/{}, {"id"}, options,
+                                                         /*is_streaming_mode=*/false));
+    ASSERT_OK_AND_ASSIGN(auto batch,
+                         TestHelper::MakeRecordBatch(arrow::struct_(fields), "[[1, 10]]",
+                                                     /*partition_map=*/{}, /*bucket=*/0, {}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto splits, helper->NewScan(StartupMode::LatestFull(), std::nullopt,
+                                                      /*is_streaming=*/false));
+    ASSERT_EQ(splits.size(), 1);
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(splits.front());
+    ASSERT_TRUE(split);
+    ASSERT_TRUE(split->RawConvertible());
+    ASSERT_EQ(split->DataFiles().size(), 1);
+
+    // With an unfiltered scan and row filtering disabled, only Parquet can prune this row group.
+    int64_t sequence = split->DataFiles().front()->max_sequence_number;
+    auto predicate =
+        PredicateBuilder::GreaterThan(2, "_SEQUENCE_NUMBER", FieldType::BIGINT, Literal(sequence));
+    ASSERT_OK_AND_ASSIGN(auto context, ReadContextBuilder(helper->TablePath())
+                                           .SetOptions(options)
+                                           .SetReadFieldNames({"val"})
+                                           .SetPredicate(predicate)
+                                           .EnablePredicateFilter(false)
+                                           .EnableLateMaterializing(false)
+                                           .Finish());
+    ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+    ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(splits));
+    ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_TRUE(!result);
+}
+
 TEST(PredicateReadInteTest, TestSequenceNumberFilterAfterPrimaryKeyMerge) {
     auto dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
@@ -780,6 +828,77 @@ TEST(PredicateReadInteTest, TestAppendSequenceNumberPredicateRequiresRowTracking
             auto array = SingleStructChunk(result);
             ASSERT_EQ(StructFieldNames(array), (std::vector<std::string>{"_VALUE_KIND", "val"}));
             AssertStructArrayEqualsJson(array, "[[0, 10]]");
+        }
+    }
+}
+
+TEST(PredicateReadInteTest, UnprojectedRowTrackingPredicates) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                 arrow::field("val", arrow::int32())};
+    std::map<std::string, std::string> options = {{Options::FILE_SYSTEM, "local"},
+                                                  {Options::FILE_FORMAT, "parquet"},
+                                                  {Options::BUCKET, "-1"},
+                                                  {Options::ROW_TRACKING_ENABLED, "true"}};
+    ASSERT_OK_AND_ASSIGN(auto helper, TestHelper::Create(dir->Str(), arrow::schema(fields),
+                                                         /*partition_keys=*/{}, /*primary_keys=*/{},
+                                                         options, /*is_streaming_mode=*/false));
+    ASSERT_OK_AND_ASSIGN(auto batch,
+                         TestHelper::MakeRecordBatch(arrow::struct_(fields), "[[1, 10], [2, 20]]",
+                                                     /*partition_map=*/{}, /*bucket=*/0, {}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), /*commit_identifier=*/0, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto splits, helper->NewScan(StartupMode::LatestFull(), std::nullopt,
+                                                      /*is_streaming=*/false));
+    for (const auto& field : {SpecialFields::RowId(), SpecialFields::SequenceNumber()}) {
+        // The whole OR must stay out of physical pushdown. The independent id predicate can
+        // still select the first row during late materialization.
+        auto tracking = PredicateBuilder::IsNotNull(2, field.Name(), FieldType::BIGINT);
+        auto absent = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(-1));
+        ASSERT_OK_AND_ASSIGN(auto disjunction, PredicateBuilder::Or({tracking, absent}));
+        auto id = PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(1));
+        ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({disjunction, id}));
+        ASSERT_OK_AND_ASSIGN(auto context, ReadContextBuilder(helper->TablePath())
+                                               .SetOptions(options)
+                                               .SetReadFieldNames({"id", "val"})
+                                               .SetPredicate(predicate)
+                                               .EnablePredicateFilter(false)
+                                               .EnableLateMaterializing(true)
+                                               .Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(splits));
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(result);
+        auto array = SingleStructChunk(result);
+        ASSERT_EQ(StructFieldNames(array), (std::vector<std::string>{"_VALUE_KIND", "id", "val"}));
+        AssertStructArrayEqualsJson(array, "[[0, 1, 10]]");
+    }
+
+    // Precise scalar fallback must evaluate the completed values even without a final row filter.
+    auto row_id = PredicateBuilder::Equal(2, "_ROW_ID", FieldType::BIGINT, Literal(int64_t{1}));
+    for (bool require_null_sequence : {false, true}) {
+        auto sequence = require_null_sequence
+                            ? PredicateBuilder::IsNull(3, "_SEQUENCE_NUMBER", FieldType::BIGINT)
+                            : PredicateBuilder::IsNotNull(3, "_SEQUENCE_NUMBER", FieldType::BIGINT);
+        ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({row_id, sequence}));
+        ASSERT_OK_AND_ASSIGN(auto context, ReadContextBuilder(helper->TablePath())
+                                               .SetOptions(options)
+                                               .AddOption(Options::FILE_INDEX_READ_ENABLED, "true")
+                                               .SetReadFieldNames({"val"})
+                                               .SetPredicate(predicate)
+                                               .EnablePredicateFilter(false)
+                                               .EnablePreciseFileIndexEvaluate(true)
+                                               .Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(splits));
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+        if (require_null_sequence) {
+            ASSERT_TRUE(!result);
+        } else {
+            ASSERT_TRUE(result);
+            auto array = SingleStructChunk(result);
+            ASSERT_EQ(StructFieldNames(array), (std::vector<std::string>{"_VALUE_KIND", "val"}));
+            AssertStructArrayEqualsJson(array, "[[0, 20]]");
         }
     }
 }
@@ -2742,6 +2861,22 @@ TEST_P(ReadInteTest, TestAppendReadWithPredicateOnlyPushdown) {
     ])"},
                                                                          &expected_array);
     ASSERT_TRUE(array_status.ok());
+    ASSERT_TRUE(result_array->Equals(*expected_array)) << result_array->ToString();
+
+    // f2 is outside the projection. Even with late materialization enabled, only statistics
+    // can prune this mixed predicate, so Bob remains a candidate with the matching rows.
+    auto f2_not_null = PredicateBuilder::IsNotNull(2, "f2", FieldType::INT);
+    ASSERT_OK_AND_ASSIGN(auto mixed, PredicateBuilder::And({predicate, f2_not_null}));
+    ReadContextBuilder projected_builder(path);
+    projected_builder.SetReadFieldNames({"f3", "f0", "f1"})
+        .SetPredicate(mixed)
+        .EnableLateMaterializing(true)
+        .EnablePrefetch(param.enable_prefetch);
+    ASSERT_OK_AND_ASSIGN(read_context, projected_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(table_read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(batch_reader, table_read->CreateReader(data_splits));
+    ASSERT_OK_AND_ASSIGN(result_array, ReadResultCollector::CollectResult(std::move(batch_reader)));
+    ASSERT_TRUE(result_array);
     ASSERT_TRUE(result_array->Equals(*expected_array)) << result_array->ToString();
 }
 

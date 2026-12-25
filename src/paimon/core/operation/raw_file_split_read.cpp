@@ -244,9 +244,10 @@ Result<std::unique_ptr<FileBatchReader>> RawFileSplitRead::CreatePreciseFileInde
     const std::map<std::string, std::string>& extra_format_options) const {
     // Evaluate against the complete read schema, including scalar fallback dependencies.
     // Materialization reads only output fields, without pushing the predicate down a second time.
+    const auto& plan = context_->GetReadSchemaPlan();
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(context_->GetReadSchemaPlan()->GetOutputSchema(),
+        FieldMappingBuilder::Create(plan->GetSourceSchema(), plan->GetOutputSchema(),
                                     context_->GetPartitionKeys(), /*predicate=*/nullptr));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<PreciseFileIndexRead> precise_read,
                            PreciseFileIndexRead::Create(*this, partition, file, read_schema,

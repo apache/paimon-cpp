@@ -60,7 +60,7 @@ TEST(InternalReadContext, SystemPredicatesResolveOnlyRequestedFields) {
             ReadContextBuilder builder("unused");
             auto predicate = PredicateBuilder::GreaterThan(77, field.Name(), FieldType::BIGINT,
                                                            Literal(int64_t{10}));
-            builder.SetReadFieldNames({"id"}).SetPredicate(predicate);
+            builder.SetReadFieldNames({"id"}).SetPredicate(predicate).EnablePredicateFilter(true);
             ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
             ASSERT_NOK_WITH_MSG(InternalReadContext::Create(context, table_schema, {}),
                                 "Predicate on system field");
@@ -73,6 +73,9 @@ TEST(InternalReadContext, SystemPredicatesResolveOnlyRequestedFields) {
             ASSERT_OK_AND_ASSIGN(std::shared_ptr<InternalReadContext> internal,
                                  InternalReadContext::Create(context, table_schema, options));
             ASSERT_EQ(internal->GetTableSchema()->Fields().size(), 1);
+            const auto& source_schema = internal->GetReadSchemaPlan()->GetSourceSchema();
+            ASSERT_EQ(source_schema->field_names(),
+                      (std::vector<std::string>{"id", "_ROW_ID", "_SEQUENCE_NUMBER"}));
             ASSERT_EQ(internal->GetReadSchemaPlan()->GetOutputSchema()->field_names(),
                       std::vector<std::string>{"id"});
             ASSERT_EQ(internal->GetReadSchema()->field_names(),
@@ -81,8 +84,36 @@ TEST(InternalReadContext, SystemPredicatesResolveOnlyRequestedFields) {
                 std::shared_ptr<InternalReadContext> count_context,
                 InternalReadContext::CreateWithSchema(
                     internal, arrow::schema({arrow::field("id", arrow::int32())})));
+            ASSERT_TRUE(count_context->GetReadSchemaPlan()->GetSourceSchema()->Equals(
+                *source_schema, /*check_metadata=*/true));
             ASSERT_EQ(count_context->GetReadSchema()->field_names(),
                       (std::vector<std::string>{"id", field.Name()}));
+        }
+    }
+}
+
+TEST(InternalReadContext, ReadsPredicateOnlyFieldsForExactFiltering) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("value", arrow::int32())});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema,
+                         TableSchema::Create(0, schema, {}, {}, {}));
+    for (bool precise : {false, true}) {
+        for (bool filter : {false, true}) {
+            ReadContextBuilder builder("unused");
+            builder.SetReadFieldNames({"id"})
+                .SetPredicate(PredicateBuilder::IsNotNull(77, "value", FieldType::INT))
+                .EnablePredicateFilter(filter)
+                .EnablePreciseFileIndexEvaluate(precise);
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<InternalReadContext> internal,
+                                 InternalReadContext::Create(context, table_schema, {}));
+            const auto& plan = internal->GetReadSchemaPlan();
+            ASSERT_EQ(plan->GetSourceSchema()->field_names(), schema->field_names());
+            ASSERT_EQ(plan->GetOutputSchema()->field_names(), std::vector<std::string>{"id"});
+            ASSERT_EQ(plan->NeedsProjection(), precise || filter);
+            ASSERT_EQ(plan->GetReadSchema()->field_names(),
+                      (precise || filter ? std::vector<std::string>{"id", "value"}
+                                         : std::vector<std::string>{"id"}));
         }
     }
 }

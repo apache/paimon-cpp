@@ -135,9 +135,8 @@ class ArrowRealtimeStore final : public TwoPhaseSealableRealtimeStore {
 
     static Result<bool> MayMatchStatistics(int64_t row_count,
                                            const std::optional<BatchStatistics>& statistics,
-                                           const std::shared_ptr<arrow::Schema>& read_schema,
+                                           const std::shared_ptr<arrow::Schema>& write_schema,
                                            const std::shared_ptr<PredicateFilter>& predicate_filter,
-                                           const std::vector<int32_t>& statistics_mapping,
                                            const std::shared_ptr<MemoryPool>& memory_pool);
 
     std::shared_ptr<arrow::Schema> write_schema_;

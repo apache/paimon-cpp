@@ -113,10 +113,10 @@ Result<std::vector<std::unique_ptr<KeyValueRecordReader>>> CreateMemoryReaders(
     ScopeGuard schema_guard([schema = c_schema.get()]() { ArrowSchemaRelease(schema); });
     std::map<std::string, int32_t> primary_key_name_to_index;
     for (const std::shared_ptr<arrow::Field>& key_field : key_schema->fields()) {
-        int32_t field_index = store_read_schema->GetFieldIndex(key_field->name());
+        int32_t field_index = schema_layout->StoreWriteSchema()->GetFieldIndex(key_field->name());
         if (field_index < 0) {
             return Status::Invalid(
-                "primary key field is missing from real-time store read schema: ",
+                "primary key field is missing from real-time store write schema: ",
                 key_field->name());
         }
         primary_key_name_to_index.emplace(key_field->name(), field_index);

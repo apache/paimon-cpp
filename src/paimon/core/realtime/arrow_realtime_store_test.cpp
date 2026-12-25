@@ -502,11 +502,11 @@ TEST_F(ArrowRealtimeStoreTest, TestQuerySelectionUsesStatisticsWithProjectedSche
         ASSERT_OK(store->Write(
             RealtimeWriteBatch{MakeBatch(R"([[2,5,"c"],[3,10,"d"]])"), OffsetRange(2, 4)}));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeReadView> view, store->AcquireReadView());
-        // Read field positions differ from those in the stored statistics.
+        // The predicate uses id's write position even though id is first in the projection.
         auto projected = arrow::schema({schema_->field(1), schema_->field(0)});
         auto read_schema = MakeReadSchema(projected);
         auto predicate =
-            PredicateBuilder::GreaterThan(0, "id", FieldType::BIGINT, Literal(int64_t{7}));
+            PredicateBuilder::GreaterThan(1, "id", FieldType::BIGINT, Literal(int64_t{7}));
         auto selection = std::make_shared<RoaringBitmap64>(RoaringBitmap64::From({0, 2, 3}));
         RealtimeQueryContext context{read_schema.get(),
                                      predicate,
@@ -686,7 +686,8 @@ TEST_F(ArrowRealtimeStoreTest, TestFullStatisticsPrunesNonMatchingTimeBatch) {
         MakeBatch(R"([[2, 10, 45296123], [3, 11, 86399999]])"), OffsetRange(2, 4)}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RealtimeReadView> view, store->AcquireReadView());
 
-    std::unique_ptr<ArrowSchema> read_schema = MakeReadSchema(schema_);
+    auto projected = arrow::schema({schema_->field(0), schema_->field(1)});
+    auto read_schema = MakeReadSchema(projected);
     std::shared_ptr<Predicate> predicate = PredicateBuilder::GreaterThan(
         /*field_index=*/2, /*field_name=*/"t", FieldType::TIME, Literal(FieldType::TIME, 1000));
     RealtimeQueryContext context{read_schema.get(),
@@ -701,6 +702,8 @@ TEST_F(ArrowRealtimeStoreTest, TestFullStatisticsPrunesNonMatchingTimeBatch) {
     ASSERT_EQ(1, readers.size());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> filtered,
                          ReadResultCollector::CollectResult(std::move(readers[0])));
+    ASSERT_NE(nullptr, filtered);
+    ASSERT_EQ(projected->field_names(), arrow::schema(filtered->type()->fields())->field_names());
     ASSERT_EQ(std::vector<int64_t>({10, 11}), ReadIds(filtered));
 }
 

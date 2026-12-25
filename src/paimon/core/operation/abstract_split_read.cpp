@@ -148,6 +148,18 @@ AbstractSplitRead::CreateRawFileReadersWithMeta(
         data_file_path_factory, extra_format_options, attach_blob_context);
 }
 
+Result<std::shared_ptr<Predicate>> AbstractSplitRead::CreatePushDownPredicate(
+    const std::shared_ptr<Predicate>& predicate) const {
+    if (!predicate || !options_.RowTrackingEnabled()) {
+        return predicate;
+    }
+    // Row tracking fills missing or null values from file metadata. Primary-key tables store
+    // _SEQUENCE_NUMBER directly and never enable row tracking.
+    static const std::set<std::string> kRowTrackingFields = {
+        SpecialFields::RowId().Name(), SpecialFields::SequenceNumber().Name()};
+    return PredicateUtils::ExcludePredicateWithFields(predicate, kRowTrackingFields);
+}
+
 Result<std::vector<AbstractSplitRead::RawFileReaderWithMeta>>
 AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
     const BinaryRow& partition, const std::vector<std::shared_ptr<DataFileMeta>>& data_files,
@@ -173,9 +185,12 @@ AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
                                        row_ranges, data_file_path_factory, extra_format_options));
             return RawFileReaderWithMeta{file, std::move(reader)};
         }
-        PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-            FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(), predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> push_down_predicate,
+                               CreatePushDownPredicate(predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+                               FieldMappingBuilder::Create(
+                                   context_->GetReadSchemaPlan()->GetSourceSchema(), read_schema,
+                                   context_->GetPartitionKeys(), push_down_predicate));
         return CreateRawFileReader(partition, file, field_mapping_builder.get(), dv_factory,
                                    row_ranges, data_file_path_factory, extra_format_options,
                                    attach_blob_context);

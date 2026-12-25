@@ -124,8 +124,9 @@ class FieldMappingReaderTest : public ::testing::Test {
                                 "bucket-0/"
                                 "data-1c547e5f-48b2-4917-a996-71d306377661-0.orc";
 
-        ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                             FieldMappingBuilder::Create(read_schema, partition_keys_, predicate));
+        ASSERT_OK_AND_ASSIGN(
+            auto mapping_builder,
+            FieldMappingBuilder::Create(read_schema, read_schema, partition_keys_, predicate));
         ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields_));
 
         auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(
@@ -168,8 +169,9 @@ class FieldMappingReaderTest : public ::testing::Test {
         auto fs = dir->GetFileSystem();
         std::string data_path = dir->Str() + "/test.data";
 
-        ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                             FieldMappingBuilder::Create(read_schema, partition_keys, predicate));
+        ASSERT_OK_AND_ASSIGN(
+            auto mapping_builder,
+            FieldMappingBuilder::Create(read_schema, read_schema, partition_keys, predicate));
         ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_schema));
 
         auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(
@@ -477,9 +479,9 @@ TEST_F(FieldMappingReaderTest, TestSchemaEvolutionAddedFieldInsideList) {
     ])")
             .ValueOrDie());
 
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{},
-                                                     /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(auto mapping_builder, FieldMappingBuilder::Create(read_schema, read_schema,
+                                                                           /*partition_keys=*/{},
+                                                                           /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
     auto mock = std::make_unique<MockFileBatchReader>(
         data_array, arrow::struct_(data_schema->fields()), /*read_batch_size=*/8);
@@ -639,9 +641,10 @@ TEST_F(FieldMappingReaderTest, TestBinaryDictionaryWithSchemaEvolution) {
     auto encoded = arrow::DictionaryArray::FromArrays(indices, dictionary).ValueOrDie()->Slice(1);
     auto data = arrow::StructArray::Make({encoded}, {"payload"}).ValueOrDie();
     auto file_type = arrow::struct_({arrow::field("payload", arrow::binary())});
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldMappingBuilder> mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{},
-                                                     /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<FieldMappingBuilder> mapping_builder,
+        FieldMappingBuilder::Create(read_schema, read_schema, /*partition_keys=*/{},
+                                    /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldMapping> mapping,
                          mapping_builder->CreateFieldMapping(data_fields));
     auto mock = std::make_unique<MockFileBatchReader>(data, file_type, /*read_batch_size=*/8);
@@ -883,9 +886,10 @@ TEST_F(FieldMappingReaderTest, TestReadInlineBlobAlreadyRestoredAsLargeBinary) {
     ])")
             .ValueOrDie();
 
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldMappingBuilder> mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{},
-                                                     /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<FieldMappingBuilder> mapping_builder,
+        FieldMappingBuilder::Create(read_schema, read_schema, /*partition_keys=*/{},
+                                    /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldMapping> mapping,
                          mapping_builder->CreateFieldMapping(data_fields));
     std::unique_ptr<FileBatchReader> mock = std::make_unique<MockFileBatchReader>(
@@ -974,9 +978,9 @@ TEST_F(FieldMappingReaderTest, TestCreateFailFastOnInvalidMapSelectedKeysMetadat
 TEST_F(FieldMappingReaderTest, TestWarmupForwardsToInnerReader) {
     std::vector<DataField> data_fields = {DataField(0, arrow::field("a", arrow::int32()))};
     auto data_schema = DataField::ConvertDataFieldsToArrowSchema(data_fields);
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(data_schema, /*partition_keys=*/{},
-                                                     /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(auto mapping_builder, FieldMappingBuilder::Create(data_schema, data_schema,
+                                                                           /*partition_keys=*/{},
+                                                                           /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
     auto mock = std::make_unique<MockFileBatchReader>(
         /*data=*/nullptr, arrow::struct_(data_schema->fields()), /*read_batch_size=*/1);

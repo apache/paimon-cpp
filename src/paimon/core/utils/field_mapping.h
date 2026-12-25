@@ -54,6 +54,7 @@ class LeafPredicateImpl;
 class FieldMappingBuilder {
  public:
     static Result<std::unique_ptr<FieldMappingBuilder>> Create(
+        const std::shared_ptr<arrow::Schema>& source_schema,
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::vector<std::string>& partition_keys,
         const std::shared_ptr<Predicate>& predicate);
@@ -83,8 +84,12 @@ class FieldMappingBuilder {
  private:
     FieldMappingBuilder(const std::vector<DataField>& read_fields,
                         const std::vector<std::string>& partition_keys,
-                        const std::shared_ptr<Predicate>& predicate)
-        : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {}
+                        const std::shared_ptr<Predicate>& predicate,
+                        const std::map<std::string, DataField>& predicate_fields)
+        : read_fields_(read_fields),
+          partition_keys_(partition_keys),
+          predicate_(predicate),
+          predicate_fields_(predicate_fields) {}
 
     std::optional<NonExistFieldInfo> CreateNonExistFieldInfo(
         const std::vector<DataField>& data_fields) const;
@@ -109,6 +114,7 @@ class FieldMappingBuilder {
     std::vector<DataField> read_fields_;
     std::vector<std::string> partition_keys_;
     std::shared_ptr<Predicate> predicate_;
+    std::map<std::string, DataField> predicate_fields_;
 };
 
 }  // namespace paimon

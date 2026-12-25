@@ -139,8 +139,9 @@ struct PAIMON_EXPORT RealtimeQueryContext {
     /// schema is borrowed and remains valid only during `CreateQueryReaders`; plugins must import
     /// or copy it synchronously.
     ::ArrowSchema* read_schema;
-    /// Optional predicate using field indexes from `read_schema`. A non-null predicate allows the
-    /// plugin to prune candidate rows. Exact filtering is applied by the Paimon read framework.
+    /// Optional predicate for pruning candidates. Field indexes refer to the physical write
+    /// schema supplied when the store was created. Predicate fields may be absent from
+    /// `read_schema`. The Paimon read framework handles exact filtering.
     std::shared_ptr<Predicate> predicate;
     /// Required visible bounds within [disk snapshot committed end, pinned memory end).
     /// Source-local reads may narrow this range. Pin memory before selecting the disk snapshot.

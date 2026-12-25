@@ -128,6 +128,9 @@ class AbstractSplitRead : public SplitRead {
         const std::map<std::string, std::string>& extra_format_options,
         bool attach_blob_context) const;
 
+    Result<std::shared_ptr<Predicate>> CreatePushDownPredicate(
+        const std::shared_ptr<Predicate>& predicate) const;
+
     Result<std::unique_ptr<BatchReader>> ApplyPredicateFilterIfNeeded(
         std::unique_ptr<BatchReader>&& reader, const std::shared_ptr<Predicate>& predicate) const;
 

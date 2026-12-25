@@ -355,7 +355,7 @@ class RealtimeSourceRead {
                 auto stored = layout_.StoreWriteSchema()->GetFieldByName(name);
                 if (physical && stored && field->type()->Equals(physical->type()) &&
                     field->type()->Equals(stored->type())) {
-                    field_indices.emplace(name, physical_schema->GetFieldIndex(name));
+                    field_indices.emplace(name, layout_.StoreWriteSchema()->GetFieldIndex(name));
                 }
             }
             PAIMON_ASSIGN_OR_RAISE(

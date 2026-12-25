@@ -412,6 +412,8 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
     if (split_impl == nullptr) {
         return Status::Invalid("unexpected error, split cast to impl failed");
     }
+    // TODO(lisizhuo.lsz): Support empty read schemas for data evolution tables, including
+    // file groups containing only BLOB files.
     assert(read_schema->num_fields() > 0);
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<DataFilePathFactory> data_file_path_factory,
@@ -419,7 +421,7 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
     auto metas = split_impl->DataFiles();
     DeletionVector::Factory split_dv_factory = CreateSplitDvFactory(*split_impl);
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> push_down_predicate,
-                           CreatePushDownPredicate(context_->GetPredicate(), read_schema));
+                           CreatePushDownPredicate(context_->GetPredicate()));
 
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::vector<std::shared_ptr<DataFileMeta>>> split_by_row_id,
                            MergeRangesAndSort(std::move(metas)));
@@ -493,19 +495,6 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
     return std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), arrow_pool_);
 }
 
-Result<std::shared_ptr<Predicate>> DataEvolutionSplitRead::CreatePushDownPredicate(
-    const std::shared_ptr<Predicate>& predicate,
-    const std::shared_ptr<arrow::Schema>& read_schema) {
-    std::map<std::string, int32_t> picked_field_name_to_idx;
-    for (int32_t i = 0; i < read_schema->num_fields(); ++i) {
-        const std::string& field_name = read_schema->field(i)->name();
-        if (!SpecialFields::IsSystemField(field_name)) {
-            picked_field_name_to_idx.emplace(field_name, i);
-        }
-    }
-    return PredicateUtils::CreatePickedFieldFilter(predicate, picked_field_name_to_idx);
-}
-
 Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectByFileIndex(
     const std::shared_ptr<Predicate>& predicate,
     const std::vector<std::shared_ptr<DataFileMeta>>& files,
@@ -548,7 +537,8 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectByFileIndex
 
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(), predicate));
+        FieldMappingBuilder::Create(context_->GetReadSchemaPlan()->GetSourceSchema(), read_schema,
+                                    context_->GetPartitionKeys(), predicate));
     std::optional<RoaringBitmap32> selection;
     std::set<int32_t> claimed_field_ids;
     for (const auto& file : files) {

@@ -7716,16 +7716,9 @@ class RealtimeHashIndexInteTest : public RealtimeWriteInteTest {
                              const std::vector<std::string>& read_fields,
                              bool enable_predicate_filter, const std::string& expected_json) const {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, CreatePlan(realtime_context, predicate));
-        std::map<std::string, int32_t> field_positions;
-        for (int32_t i = 0; i < static_cast<int32_t>(read_fields.size()); ++i) {
-            field_positions.emplace(read_fields[i], i);
-        }
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> read_predicate,
-                             PredicateUtils::CreatePickedFieldFilter(predicate, field_positions));
-        ASSERT_NE(nullptr, read_predicate);
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<arrow::ChunkedArray> actual,
-            ReadPlan(plan, realtime_context, read_fields, read_predicate, enable_predicate_filter));
+            ReadPlan(plan, realtime_context, read_fields, predicate, enable_predicate_filter));
         arrow::FieldVector fields = {arrow::field("_VALUE_KIND", arrow::int8())};
         for (const std::string& name : read_fields) {
             fields.push_back(schema_->GetFieldByName(name));
@@ -7814,6 +7807,10 @@ TEST_F(RealtimeHashIndexInteTest, TestIndexedFieldCombinesWithStatisticsOnAnothe
                 CheckProjectedQuery(realtime_context, predicates[i], {"id", "score"},
                                     /*enable_predicate_filter=*/false, expected[i]));
         }
+        // Both the hash index on id and the statistics on score can prune without reading either.
+        ASSERT_NO_FATAL_FAILURE(CheckProjectedQuery(realtime_context, combined, {"payload"},
+                                                    /*enable_predicate_filter=*/false,
+                                                    R"([[0, "match"]])"));
     };
     ASSERT_NO_FATAL_FAILURE(check_candidates());
     ASSERT_OK_AND_ASSIGN(std::vector<RealtimeCommitProgress> progress,

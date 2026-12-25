@@ -183,30 +183,6 @@ class DataEvolutionSplitReadTest : public ::testing::Test {
     std::shared_ptr<MemoryPool> pool_ = GetDefaultPool();
 };
 
-TEST_F(DataEvolutionSplitReadTest, TestCreatePushDownPredicate) {
-    auto f0_predicate =
-        PredicateBuilder::Equal(/*field_index=*/0, /*field_name=*/"f0", FieldType::INT, Literal(1));
-    auto f1_predicate =
-        PredicateBuilder::Equal(/*field_index=*/1, /*field_name=*/"f1", FieldType::INT, Literal(2));
-    auto row_id_predicate = PredicateBuilder::Equal(
-        /*field_index=*/2, SpecialFields::RowId().Name(), FieldType::BIGINT, Literal(int64_t{3}));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::And({f0_predicate, f1_predicate, row_id_predicate}));
-
-    auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
-        {DataField(0, arrow::field("f0", arrow::int32())), SpecialFields::RowId()});
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> push_down,
-                         DataEvolutionSplitRead::CreatePushDownPredicate(predicate, read_schema));
-    ASSERT_TRUE(push_down);
-    ASSERT_EQ(*push_down, *f0_predicate);
-
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> or_predicate,
-                         PredicateBuilder::Or({f0_predicate, f1_predicate}));
-    ASSERT_OK_AND_ASSIGN(
-        push_down, DataEvolutionSplitRead::CreatePushDownPredicate(or_predicate, read_schema));
-    ASSERT_FALSE(push_down);
-}
-
 TEST_F(DataEvolutionSplitReadTest, TestAddSingleBlobEntry) {
     auto blob_entry =
         CreateBlobFile("blob1", /*first_row_id=*/0, /*row_count=*/100,

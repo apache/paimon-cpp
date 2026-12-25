@@ -20,6 +20,7 @@
 #include "paimon/core/utils/field_mapping.h"
 
 #include <cstddef>
+#include <set>
 #include <vector>
 
 #include "arrow/type.h"
@@ -60,12 +61,30 @@ Result<std::shared_ptr<arrow::Schema>> FieldMapping::GetPartitionSchema(
 }
 
 Result<std::unique_ptr<FieldMappingBuilder>> FieldMappingBuilder::Create(
+    const std::shared_ptr<arrow::Schema>& source_schema,
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::vector<std::string>& partition_keys, const std::shared_ptr<Predicate>& predicate) {
+    if (!source_schema || !read_schema) {
+        return Status::Invalid("FieldMappingBuilder requires non-null source and read schemas");
+    }
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> read_fields,
                            DataField::ConvertArrowSchemaToDataFields(read_schema));
+    std::map<std::string, DataField> predicate_fields;
+    if (predicate) {
+        std::set<std::string> names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &names));
+        for (const auto& name : names) {
+            auto field = source_schema->GetFieldByName(name);
+            if (!field) {
+                return Status::Invalid("invalid predicate, cannot find field ", name);
+            }
+            PAIMON_ASSIGN_OR_RAISE(DataField predicate_field,
+                                   DataField::ConvertArrowFieldToDataField(field));
+            predicate_fields.emplace(name, std::move(predicate_field));
+        }
+    }
     return std::unique_ptr<FieldMappingBuilder>(
-        new FieldMappingBuilder(read_fields, partition_keys, predicate));
+        new FieldMappingBuilder(read_fields, partition_keys, predicate, predicate_fields));
 }
 
 Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
@@ -271,19 +290,14 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
         const auto& data_field = data_fields[i];
         field_id_to_data_fields.emplace(data_field.Id(), std::make_pair(i, data_field));
     }
-    // table schema mapping: name -> read field
-    std::map<std::string, DataField> field_name_to_read_fields;
-    for (const auto& read_field : read_fields_) {
-        field_name_to_read_fields.emplace(read_field.Name(), read_field);
-    }
     // reconstruct predicate (e.g., modify field idx, cast literal)
     auto split_predicates = PredicateUtils::SplitAnd(predicate_);
     std::vector<std::shared_ptr<Predicate>> converted_predicates;
     converted_predicates.reserve(split_predicates.size());
     for (const auto& predicate : split_predicates) {
         PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<Predicate>> converted,
-                               ReconstructPredicateWithDataFields(
-                                   predicate, field_name_to_read_fields, field_id_to_data_fields));
+                               ReconstructPredicateWithDataFields(predicate, predicate_fields_,
+                                                                  field_id_to_data_fields));
         if (converted != std::nullopt) {
             converted_predicates.push_back(converted.value());
         }
