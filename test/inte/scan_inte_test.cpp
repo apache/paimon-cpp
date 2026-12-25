@@ -1756,13 +1756,25 @@ TEST_P(ScanInteTest, TestScanPKWithSnapshot1WithBucketStats) {
 }
 
 TEST_P(ScanInteTest, TestScanPKWithInvalidOptions) {
-    std::string table_path = paimon::test::GetDataDir() +
-                             "orc/pk_table_with_total_buckets.db/pk_table_with_total_buckets";
-    ScanContextBuilder context_builder(table_path);
-    context_builder.AddOption(Options::BUCKET, "-1").WithStreamingMode(true);
-    ASSERT_OK_AND_ASSIGN(auto scan_context, FinishScanContext(context_builder));
-    ASSERT_NOK_WITH_MSG(TableScan::Create(std::move(scan_context)),
-                        "do not support pk table bucket=-1 in streaming scan process");
+    {
+        std::string table_path = paimon::test::GetDataDir() +
+                                 "orc/pk_table_with_total_buckets.db/pk_table_with_total_buckets";
+        ScanContextBuilder context_builder(table_path);
+        context_builder.AddOption(Options::BUCKET, "-3").WithStreamingMode(true);
+        ASSERT_OK_AND_ASSIGN(auto scan_context, FinishScanContext(context_builder));
+        ASSERT_NOK_WITH_MSG(TableScan::Create(std::move(scan_context)),
+                            "do not support bucket=-3 in scan process");
+    }
+    {
+        std::string table_path =
+            paimon::test::GetDataDir() + "parquet/pk_cross_partition_mor.db/pk_cross_partition_mor";
+        ScanContextBuilder context_builder(table_path);
+        context_builder.WithStreamingMode(true);
+        ASSERT_OK_AND_ASSIGN(auto scan_context, FinishScanContext(context_builder));
+        ASSERT_NOK_WITH_MSG(
+            TableScan::Create(std::move(scan_context)),
+            "do not support cross-partition pk table bucket=-1 in streaming scan process");
+    }
 }
 
 TEST_P(ScanInteTest, TestReadWithNoSnapshot) {

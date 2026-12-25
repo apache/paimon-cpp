@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "paimon/commit_message.h"
@@ -60,7 +61,24 @@ class ManifestEntryChanges {
         const std::vector<IndexManifestEntry>& index_file_changes);
 
  public:
+    /// Associates a single CommitMessage's added data files with its added HASH index files so
+    /// duplicate-file filtering discards stale HASH indexes per message regardless of message
+    /// order.
+    struct DynamicBucketHashMessageGroup {
+        BinaryRow partition;
+        int32_t bucket = 0;
+        std::vector<FileEntry::Identifier> added_data_files;
+        std::vector<std::shared_ptr<IndexFileMeta>> added_hash_index_files;
+    };
+
     std::optional<int64_t> check_from_snapshot;
+    // Known write mode observed on in-process CommitMessages (kAppend or kOverwrite), if any.
+    // Can coexist with `dynamic_bucket_unknown_mode_partitions` when a commit mixes local and
+    // deserialized (kUnknown) CommitMessages across partitions.
+    CommitMessageImpl::DynamicBucketWriteMode known_dynamic_bucket_write_mode =
+        CommitMessageImpl::DynamicBucketWriteMode::kUnknown;
+    std::unordered_set<BinaryRow> dynamic_bucket_unknown_mode_partitions;
+    std::vector<DynamicBucketHashMessageGroup> dynamic_bucket_hash_groups;
     std::vector<ManifestEntry> append_table_files;
     std::vector<ManifestEntry> append_changelog;
     std::vector<IndexManifestEntry> append_index_files;

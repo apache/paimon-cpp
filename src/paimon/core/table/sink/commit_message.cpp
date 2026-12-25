@@ -68,9 +68,11 @@ Result<std::shared_ptr<CommitMessage>> CommitMessage::WithCheckFromSnapshot(
     if (!message) {
         return Status::NotImplemented("Row-id conflict checks require a file-store commit message");
     }
-    return std::make_shared<CommitMessageImpl>(
+    auto copy = std::make_shared<CommitMessageImpl>(
         message->Partition(), message->Bucket(), message->TotalBuckets(),
         message->GetNewFilesIncrement(), message->GetCompactIncrement(), snapshot_id);
+    copy->SetDynamicBucketWriteMode(message->GetDynamicBucketWriteMode());
+    return copy;
 }
 
 Result<std::string> CommitMessage::Serialize(const std::shared_ptr<CommitMessage>& commit_message,

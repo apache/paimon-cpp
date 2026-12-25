@@ -22,6 +22,7 @@
 #include <functional>
 #include <optional>
 
+#include "fmt/format.h"
 #include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/status.h"
@@ -82,6 +83,31 @@ Result<std::vector<std::shared_ptr<IndexFileMeta>>> IndexFileHandler::Scan(
         return iter->second;
     }
     return std::vector<std::shared_ptr<IndexFileMeta>>{};
+}
+
+Result<std::optional<std::shared_ptr<IndexFileMeta>>> IndexFileHandler::ScanHashIndex(
+    const Snapshot& snapshot, const BinaryRow& partition, int32_t bucket) const {
+    PAIMON_ASSIGN_OR_RAISE(
+        std::vector<std::shared_ptr<IndexFileMeta>> result,
+        Scan(snapshot, std::string(HashIndexFile::HASH_INDEX), partition, bucket));
+    if (result.size() > 1) {
+        return Status::Invalid(
+            fmt::format("Find multiple hash index files ({}) for partition {} bucket {}.",
+                        result.size(), partition.ToString(), bucket));
+    }
+    if (result.empty()) {
+        return std::optional<std::shared_ptr<IndexFileMeta>>();
+    }
+    return std::optional<std::shared_ptr<IndexFileMeta>>(std::move(result[0]));
+}
+
+Result<std::vector<IndexManifestEntry>> IndexFileHandler::ScanEntries(
+    const Snapshot& snapshot, const std::string& index_type, const BinaryRow& partition) const {
+    std::function<Result<bool>(const IndexManifestEntry&)> filter =
+        [&index_type, &partition](const IndexManifestEntry& entry) -> bool {
+        return entry.index_file->IndexType() == index_type && entry.partition == partition;
+    };
+    return Scan(snapshot, filter);
 }
 
 Result<std::vector<std::shared_ptr<IndexFileMeta>>> IndexFileHandler::ScanPrimaryKeyIndexes(

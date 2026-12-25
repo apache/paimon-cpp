@@ -28,6 +28,7 @@
 #include "paimon/common/utils/linked_hash_map.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
 #include "paimon/core/global_index/centroid_index_meta.h"
+#include "paimon/core/index/hash_index_file.h"
 #include "paimon/core/index/index_file_handler.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/utils/row_range_index.h"
@@ -355,7 +356,8 @@ IndexManifestFileHandler::SeparateIndexEntries(
 Result<std::unique_ptr<IndexManifestFileHandler::IndexManifestFileCombiner>>
 IndexManifestFileHandler::GetIndexManifestFileCombine(const std::string& index_type,
                                                       BucketMode bucket_mode) {
-    if (index_type != DeletionVectorsIndexFile::DELETION_VECTORS_INDEX && index_type != "HASH") {
+    if (index_type != DeletionVectorsIndexFile::DELETION_VECTORS_INDEX &&
+        index_type != HashIndexFile::HASH_INDEX) {
         return std::make_unique<GlobalFileNameCombiner>();
     }
     // A dynamic bucket primary key table also has bucket=-1, but keeps one deletion vector index

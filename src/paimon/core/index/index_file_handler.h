@@ -29,6 +29,7 @@
 
 #include "paimon/common/data/binary_row.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
+#include "paimon/core/index/hash_index_file.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/index/index_path_factory.h"
 #include "paimon/core/manifest/index_manifest_entry.h"
@@ -68,6 +69,16 @@ class IndexFileHandler {
                                                              const BinaryRow& partition,
                                                              int32_t bucket) const;
 
+    /// Scan the single hash index file for a partition and bucket in a snapshot.
+    Result<std::optional<std::shared_ptr<IndexFileMeta>>> ScanHashIndex(const Snapshot& snapshot,
+                                                                        const BinaryRow& partition,
+                                                                        int32_t bucket) const;
+
+    /// Scan all index manifest entries for an index type and partition in a snapshot.
+    Result<std::vector<IndexManifestEntry>> ScanEntries(const Snapshot& snapshot,
+                                                        const std::string& index_type,
+                                                        const BinaryRow& partition) const;
+
     /// Scan primary-key source-backed index payloads for a partition and bucket.
     Result<std::vector<std::shared_ptr<IndexFileMeta>>> ScanPrimaryKeyIndexes(
         const Snapshot& snapshot, const BinaryRow& partition, int32_t bucket) const;
@@ -82,6 +93,13 @@ class IndexFileHandler {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexPathFactory> factory,
                                path_factories_->Get(partition, bucket));
         return factory->ToPath(file);
+    }
+
+    Result<std::unique_ptr<HashIndexFile>> HashIndex(const BinaryRow& partition,
+                                                     int32_t bucket) const {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexPathFactory> index_path_factory,
+                               path_factories_->Get(partition, bucket));
+        return std::make_unique<HashIndexFile>(fs_, index_path_factory);
     }
 
     Result<std::unique_ptr<DeletionVectorsIndexFile>> DvIndex(const BinaryRow& partition,

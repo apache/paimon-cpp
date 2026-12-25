@@ -60,6 +60,9 @@ class KeyValueFileStoreWrite : public AbstractFileStoreWrite {
         const std::shared_ptr<arrow::Schema>& schema,
         const std::shared_ptr<RealtimeSchemaLayout>& realtime_schema_layout,
         const std::shared_ptr<arrow::Schema>& partition_schema,
+        const std::shared_ptr<DynamicBucketIndexMaintainer::Factory>&
+            dynamic_bucket_maintainer_factory,
+        std::unique_ptr<BucketAssigner>&& bucket_assigner,
         const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
         const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>&
             primary_key_index_maintainer_factory,
