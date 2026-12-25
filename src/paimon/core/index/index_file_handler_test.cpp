@@ -349,4 +349,110 @@ TEST_F(IndexFileHandlerTest, TestScanByPartitionBucketAndReadAllDeletionVectors)
               1);
 }
 
+TEST_F(IndexFileHandlerTest, TestScanHashIndexAndEntries) {
+    std::string table_path =
+        paimon::test::GetDataDir() + "/parquet/pk_dynamic_bucket_dv.db/pk_dynamic_bucket_dv/";
+    ASSERT_OK_AND_ASSIGN(CoreOptions core_options,
+                         CoreOptions::FromMap({{Options::FILE_FORMAT, "parquet"}}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<IndexFileHandler> index_file_handler,
+                         CreateIndexFileHandler(table_path, core_options));
+
+    SnapshotManager snapshot_manager(core_options.GetFileSystem(), table_path);
+    ASSERT_OK_AND_ASSIGN(Snapshot snapshot, snapshot_manager.LoadSnapshot(/*snapshot_id=*/6));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<IndexManifestEntry> entries,
+        index_file_handler->ScanEntries(snapshot, std::string(HashIndexFile::HASH_INDEX),
+                                        BinaryRow::EmptyRow()));
+    ASSERT_EQ(entries.size(), 2u);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<std::shared_ptr<IndexFileMeta>> b0_hash,
+        index_file_handler->ScanHashIndex(snapshot, BinaryRow::EmptyRow(), /*bucket=*/0));
+    ASSERT_TRUE(b0_hash.has_value());
+    EXPECT_EQ((*b0_hash)->IndexType(), HashIndexFile::HASH_INDEX);
+    EXPECT_EQ((*b0_hash)->RowCount(), 3);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<std::shared_ptr<IndexFileMeta>> b1_hash,
+        index_file_handler->ScanHashIndex(snapshot, BinaryRow::EmptyRow(), /*bucket=*/1));
+    ASSERT_TRUE(b1_hash.has_value());
+    EXPECT_EQ((*b1_hash)->RowCount(), 3);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<std::shared_ptr<IndexFileMeta>> b2_hash,
+        index_file_handler->ScanHashIndex(snapshot, BinaryRow::EmptyRow(), /*bucket=*/2));
+    EXPECT_FALSE(b2_hash.has_value());
+
+    auto tmp_dir = UniqueTestDirectory::Create("local");
+    ASSERT_NE(tmp_dir, nullptr);
+    auto arrow_schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false)});
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<FileStorePathFactory> tmp_path_factory,
+        FileStorePathFactory::Create(
+            tmp_dir->Str(), arrow_schema, /*partition_keys=*/{},
+            core_options.GetPartitionDefaultName(), /*identifier=*/"parquet",
+            core_options.DataFilePrefix(), core_options.LegacyPartitionNameEnabled(),
+            /*external_paths=*/{}, /*global_index_external_paths=*/{},
+            /*index_file_in_data_file_dir=*/false, /*external_path_weights=*/{}, memory_pool_));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<IndexManifestFile> dup_manifest_file,
+        IndexManifestFile::Create(core_options.GetFileSystem(), core_options.GetManifestFormat(),
+                                  core_options.GetManifestCompression(), tmp_path_factory,
+                                  BucketMode::HASH_DYNAMIC, memory_pool_, core_options));
+    BinaryRow part1 = BinaryRowGenerator::GenerateRow({10}, memory_pool_.get());
+    std::vector<IndexManifestEntry> dup_entries = {
+        IndexManifestEntry(
+            FileKind::Add(), BinaryRow::EmptyRow(), /*bucket=*/0,
+            std::make_shared<IndexFileMeta>(std::string(HashIndexFile::HASH_INDEX), "index-hash-a",
+                                            /*file_size=*/4, /*row_count=*/1,
+                                            /*dv_ranges=*/std::nullopt,
+                                            /*external_path=*/std::nullopt)),
+        IndexManifestEntry(
+            FileKind::Add(), BinaryRow::EmptyRow(), /*bucket=*/0,
+            std::make_shared<IndexFileMeta>(std::string(HashIndexFile::HASH_INDEX), "index-hash-b",
+                                            /*file_size=*/4, /*row_count=*/1,
+                                            /*dv_ranges=*/std::nullopt,
+                                            /*external_path=*/std::nullopt)),
+        IndexManifestEntry(
+            FileKind::Add(), part1, /*bucket=*/0,
+            std::make_shared<IndexFileMeta>(std::string(HashIndexFile::HASH_INDEX), "index-hash-p1",
+                                            /*file_size=*/8, /*row_count=*/2,
+                                            /*dv_ranges=*/std::nullopt,
+                                            /*external_path=*/std::nullopt)),
+        IndexManifestEntry(
+            FileKind::Add(), part1, /*bucket=*/0,
+            std::make_shared<IndexFileMeta>(
+                std::string(DeletionVectorsIndexFile::DELETION_VECTORS_INDEX), "index-dv-p1",
+                /*file_size=*/16, /*row_count=*/1, /*dv_ranges=*/std::nullopt,
+                /*external_path=*/std::nullopt)),
+    };
+    ASSERT_OK_AND_ASSIGN(auto dup_manifest_written,
+                         dup_manifest_file->WriteWithoutRolling(dup_entries));
+    IndexFileHandler dup_handler(core_options.GetFileSystem(), std::move(dup_manifest_file),
+                                 std::make_shared<IndexFilePathFactories>(tmp_path_factory),
+                                 core_options.DeletionVectorsBitmap64(), memory_pool_);
+    Snapshot dup_snapshot(
+        std::optional<int32_t>(snapshot.Version()), snapshot.Id(), snapshot.SchemaId(),
+        snapshot.BaseManifestList(), snapshot.BaseManifestListSize(), snapshot.DeltaManifestList(),
+        snapshot.DeltaManifestListSize(), snapshot.ChangelogManifestList(),
+        snapshot.ChangelogManifestListSize(),
+        std::optional<std::string>(dup_manifest_written.first), snapshot.CommitUser(),
+        snapshot.CommitIdentifier(), snapshot.GetCommitKind(), snapshot.TimeMillis(),
+        snapshot.TotalRecordCount(), snapshot.DeltaRecordCount(), snapshot.ChangelogRecordCount(),
+        snapshot.Watermark(), snapshot.Statistics(), snapshot.Properties(), snapshot.NextRowId());
+    ASSERT_NOK_WITH_MSG(
+        dup_handler.ScanHashIndex(dup_snapshot, BinaryRow::EmptyRow(), /*bucket=*/0),
+        "Find multiple hash index files (2)");
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<IndexManifestEntry> part1_hash_entries,
+        dup_handler.ScanEntries(dup_snapshot, std::string(HashIndexFile::HASH_INDEX), part1));
+    ASSERT_EQ(part1_hash_entries.size(), 1u);
+    EXPECT_EQ(part1_hash_entries[0].index_file->FileName(), "index-hash-p1");
+    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<IndexFileMeta>> part1_hash,
+                         dup_handler.ScanHashIndex(dup_snapshot, part1, /*bucket=*/0));
+    ASSERT_TRUE(part1_hash.has_value());
+    EXPECT_EQ((*part1_hash)->FileName(), "index-hash-p1");
+}
+
 }  // namespace paimon::test

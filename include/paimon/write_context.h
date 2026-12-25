@@ -208,7 +208,11 @@ class PAIMON_EXPORT WriteContextBuilder {
     /// @return Reference to this builder for method chaining.
     WriteContextBuilder& WithIgnoreNumBucketCheck(bool ignore_num_bucket_check);
 
-    /// Set whether the write operation should ignore previously stored files. (default is false)
+    /// Set whether to ignore previously stored files. Defaults to false.
+    /// @note For HASH_DYNAMIC tables, this option is required for batch
+    /// overwrite and is unsupported in streaming mode. Use
+    /// BucketAssigner::CreateSimpleHashBucketAssigner() to skip loading
+    /// existing HASH indexes during overwrite.
     /// @return Reference to this builder for method chaining.
     WriteContextBuilder& WithIgnorePreviousFiles(bool ignore_previous_files);
 

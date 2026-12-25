@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "fmt/format.h"
+#include "paimon/bucket/bucket_assigner.h"
 #include "paimon/catalog/catalog.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/commit_context.h"
@@ -51,8 +52,11 @@
 #include "paimon/core/catalog/version_managed_catalog.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/disk/io_manager.h"
+#include "paimon/core/index/hash_bucket_assigner.h"
 #include "paimon/core/index/index_file_handler.h"
+#include "paimon/core/index/internal_bucket_assigner.h"
 #include "paimon/core/index/pk/primary_key_index_definitions.h"
+#include "paimon/core/index/simple_hash_bucket_assigner.h"
 #include "paimon/core/manifest/index_manifest_file.h"
 #include "paimon/core/operation/commit/realtime_commit_properties.h"
 #include "paimon/core/operation/expire_snapshots.h"
@@ -303,8 +307,9 @@ Result<CoreOptions> FileStoreTable::ResolveOptions(
             checked_cast<const TableSchema&>(*schema_).Fields(), options_));
         std::lock_guard<std::mutex> lock(options_mutex_);
         if (!core_options_) {
-            PAIMON_ASSIGN_OR_RAISE(core_options_,
-                                   CoreOptions::FromMap(options_, file_system_, fs_scheme_map_));
+            PAIMON_ASSIGN_OR_RAISE(
+                core_options_, CoreOptions::FromMap(options_, file_system_, fs_scheme_map_,
+                                                    &checked_cast<const TableSchema&>(*schema_)));
         }
         return *core_options_;
     }
@@ -323,7 +328,8 @@ Result<CoreOptions> FileStoreTable::ResolveOptions(
     }
     PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateGeospatialOptions(
         checked_cast<const TableSchema&>(*schema_).Fields(), options));
-    return CoreOptions::FromMap(options, file_system_, fs_scheme_map_);
+    return CoreOptions::FromMap(options, file_system_, fs_scheme_map_,
+                                &checked_cast<const TableSchema&>(*schema_));
 }
 
 Status FileStoreTable::RestoreRealtimeCommittedProgress(
@@ -524,6 +530,98 @@ Result<std::unique_ptr<FileStoreWrite>> FileStoreTable::NewWrite(
                        snapshot_manager, io_manager, ignore_previous_files);
 }
 
+Result<FileStoreTable::DynamicBucketAssignerContext>
+FileStoreTable::PrepareDynamicBucketAssignerContext(
+    const std::unique_ptr<WriteContext>& ctx) const {
+    PAIMON_RETURN_NOT_OK(ContextUtils::CheckOperatorContext(ctx, "bucket assigner"));
+    PAIMON_RETURN_NOT_OK(CheckContextNamesThisTable("bucket assigner", ctx->GetRootPath(),
+                                                    ctx->GetIdentifier(),
+                                                    /*context_table_id=*/std::nullopt));
+    if (AsVersionManaged(ctx->GetCatalog()) != nullptr) {
+        PAIMON_RETURN_NOT_OK(BranchManager::CheckCatalogAddressableBranch(CurrentBranch()));
+    }
+    PAIMON_RETURN_NOT_OK(CheckVersionManagementImplemented(ctx->GetCatalog()));
+    if (ctx->GetSpecificFileSystem() == nullptr &&
+        ctx->GetFileSystemSchemeToIdentifierMap().empty() && ctx->GetCatalog() != nullptr &&
+        !ctx->GetIdentifier()) {
+        return Status::Invalid("a catalog bucket assigner requires a table identifier");
+    }
+
+    std::shared_ptr<TableSchema> schema = checked_pointer_cast<TableSchema>(schema_);
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, ResolveOptions(ctx->GetOptions()));
+    const BucketMode bucket_mode = ResolveBucketMode(options.GetBucket(), schema);
+    if (bucket_mode == BucketMode::KEY_DYNAMIC) {
+        return Status::NotImplemented(
+            "Cross-partition dynamic-bucket (KEY_DYNAMIC) assignment is not supported yet.");
+    }
+    if (bucket_mode != BucketMode::HASH_DYNAMIC) {
+        return Status::Invalid(
+            "BucketAssigner is only supported for HASH_DYNAMIC primary-key tables.");
+    }
+
+    FileStore file_store(root_path_, options);
+    auto arrow_schema = DataField::ConvertDataFieldsToArrowSchema(schema->Fields());
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FileStorePathFactory> file_store_path_factory,
+        file_store.NewPathFactory(arrow_schema, schema->PartitionKeys(),
+                                  options.GetWriteFileFormat(/*level=*/0)->Identifier(),
+                                  ctx->GetMemoryPool()));
+    return DynamicBucketAssignerContext{std::move(schema), std::move(options),
+                                        std::move(file_store_path_factory)};
+}
+
+Result<std::unique_ptr<BucketAssigner>> FileStoreTable::NewHashBucketAssigner(
+    std::unique_ptr<WriteContext> ctx, int32_t num_channels, int32_t num_assigners,
+    int32_t assign_id) const {
+    PAIMON_RETURN_NOT_OK(
+        InternalBucketAssigner::ValidateTopology(num_channels, num_assigners, assign_id));
+    PAIMON_ASSIGN_OR_RAISE(DynamicBucketAssignerContext assigner_ctx,
+                           PrepareDynamicBucketAssignerContext(ctx));
+
+    std::optional<Identifier> catalog_identifier;
+    if (ctx->GetIdentifier()) {
+        PAIMON_ASSIGN_OR_RAISE(Identifier identifier, CatalogUtils::BranchIdentifier(
+                                                          *ctx->GetIdentifier(), CurrentBranch()));
+        catalog_identifier.emplace(std::move(identifier));
+    }
+    FileStore file_store(root_path_, assigner_ctx.options);
+    PAIMON_ASSIGN_OR_RAISE(
+        VersionManagedCatalog * snapshot_catalog,
+        ResolveSnapshotCatalog(ctx->GetCatalog(), catalog_identifier, CatalogUuid(), root_path_));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<SnapshotManager> snapshot_manager,
+        file_store.NewSnapshotManager(ctx->GetCatalog(), snapshot_catalog, catalog_identifier));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<IndexFileHandler> index_file_handler,
+        file_store.NewIndexFileHandler(BucketMode::HASH_DYNAMIC, assigner_ctx.path_factory,
+                                       ctx->GetMemoryPool()));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<HashBucketAssigner> hash_assigner,
+        HashBucketAssigner::Create(
+            snapshot_manager, ctx->GetCommitUser(), index_file_handler, num_channels, num_assigners,
+            assign_id, assigner_ctx.options.GetDynamicBucketTargetRowNum(),
+            assigner_ctx.options.GetDynamicBucketMaxBuckets(), ctx->GetMemoryPool()));
+    return InternalBucketAssigner::CreatePublicAssigner(
+        std::move(hash_assigner), assigner_ctx.schema, assigner_ctx.path_factory,
+        ctx->GetMemoryPool());
+}
+
+Result<std::unique_ptr<BucketAssigner>> FileStoreTable::NewSimpleHashBucketAssigner(
+    std::unique_ptr<WriteContext> ctx, int32_t num_assigners, int32_t assign_id) const {
+    PAIMON_RETURN_NOT_OK(
+        InternalBucketAssigner::ValidateTopology(std::nullopt, num_assigners, assign_id));
+    PAIMON_ASSIGN_OR_RAISE(DynamicBucketAssignerContext assigner_ctx,
+                           PrepareDynamicBucketAssignerContext(ctx));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<SimpleHashBucketAssigner> simple_assigner,
+        SimpleHashBucketAssigner::Create(
+            num_assigners, assign_id, assigner_ctx.options.GetDynamicBucketTargetRowNum(),
+            assigner_ctx.options.GetDynamicBucketMaxBuckets(), ctx->GetMemoryPool()));
+    return InternalBucketAssigner::CreatePublicAssigner(
+        std::move(simple_assigner), assigner_ctx.schema, assigner_ctx.path_factory,
+        ctx->GetMemoryPool());
+}
+
 Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
     std::unique_ptr<ScanContext> context) const {
     return NewScan(std::shared_ptr<ScanContext>(std::move(context)), false);
@@ -570,9 +668,13 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
         ValidateRealtimeScan(*table_schema, core_options, *context, read_optimized));
     if (core_options.GetBucket() == -1) {
         // Batch scans use the actual buckets recorded in the manifest.
-        if (!table_schema->PrimaryKeys().empty() && context->IsStreamingMode()) {
+        // Streaming scans support BUCKET_UNAWARE and HASH_DYNAMIC; cross-partition KEY_DYNAMIC
+        // remains unsupported in streaming mode.
+        if (ResolveBucketMode(core_options.GetBucket(), table_schema) == BucketMode::KEY_DYNAMIC &&
+            context->IsStreamingMode()) {
             return Status::NotImplemented(
-                fmt::format("do not support pk table bucket={} in streaming scan process",
+                fmt::format("do not support cross-partition pk table bucket={} in streaming scan "
+                            "process",
                             core_options.GetBucket()));
         }
     } else if (core_options.GetBucket() < 1 &&

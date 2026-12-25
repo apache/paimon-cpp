@@ -1435,6 +1435,49 @@ TEST(SchemaValidationTest, ValidateBucket) {
             SchemaValidation::ValidateTableSchema(*table_schema),
             "Nested type cannot be in bucket-key, in your table these keys are: f3");
     }
+    {
+        std::vector<std::string> primary_keys = {"f0", "f1"};
+        std::vector<std::string> partition_keys = {"f1"};
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> valid_dynamic,
+            TableSchema::Create(/*schema_id=*/0, schema, partition_keys, primary_keys,
+                                {{Options::BUCKET, "-1"},
+                                 {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "100"},
+                                 {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "4"}}));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*valid_dynamic));
+
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> bad_target,
+            TableSchema::Create(
+                /*schema_id=*/0, schema, partition_keys, primary_keys,
+                {{Options::BUCKET, "-1"}, {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "0"}}));
+        ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*bad_target),
+                            "dynamic-bucket.target-row-num");
+
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> bad_max_buckets,
+            TableSchema::Create(
+                /*schema_id=*/0, schema, partition_keys, primary_keys,
+                {{Options::BUCKET, "-1"}, {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "32769"}}));
+        ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*bad_max_buckets),
+                            "dynamic-bucket.max-buckets");
+
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> fixed_ignores_dynamic,
+            TableSchema::Create(/*schema_id=*/0, schema, partition_keys, primary_keys,
+                                {{Options::BUCKET, "2"},
+                                 {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "0"},
+                                 {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "0"}}));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*fixed_ignores_dynamic));
+
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> append_ignores_dynamic,
+            TableSchema::Create(/*schema_id=*/0, schema, partition_keys, /*primary_keys=*/{},
+                                {{Options::BUCKET, "-1"},
+                                 {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "0"},
+                                 {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "0"}}));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*append_ignores_dynamic));
+    }
 }
 
 TEST(SchemaValidationTest, ValidateDeletionVector) {

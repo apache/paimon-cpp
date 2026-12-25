@@ -119,6 +119,10 @@ class PAIMON_EXPORT FileStoreCommit {
     /// committed, so this method might be slower. A common usage of this method is to retry the
     /// commit process after a failure.
     ///
+    /// @note Include all pending checkpoints for this commit user through the recovery point.
+    ///       Later checkpoints can depend on earlier HASH indexes. Once a higher identifier is
+    ///       committed, this method skips all lower identifiers for the same user.
+    ///
     /// @param commit_identifier_and_messages A map containing all {@link CommitMessage}s in
     ///     question. The key is the commit_identifier.
     ///

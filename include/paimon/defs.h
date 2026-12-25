@@ -111,8 +111,10 @@ struct PAIMON_EXPORT Options {
     /// @}
 
     /// "bucket" - Bucket mode or bucket count for file store. Append tables support -1
-    /// (unaware-bucket mode), primary-key tables support -2 (postpone-bucket mode), and both
-    /// table types support values greater than 0 (fixed-bucket mode).
+    /// (unaware-bucket mode), primary-key tables support -1 (dynamic-bucket mode: HASH_DYNAMIC
+    /// when primary keys contain all partition fields, KEY_DYNAMIC otherwise) and -2
+    /// (postpone-bucket mode), and both table types support values greater than 0 (fixed-bucket
+    /// mode).
     static const char BUCKET[];
 
     /// "bucket-key" - Specify the paimon distribution policy. Data is assigned to each bucket
@@ -397,6 +399,28 @@ struct PAIMON_EXPORT Options {
     /// overwriting a partitioned table with dynamic partition columns. Works only when
     /// the table has partition keys. Default value is true.
     static const char DYNAMIC_PARTITION_OVERWRITE[];
+
+    /// "dynamic-bucket.target-row-num" - If the bucket is -1 for a primary-key table (dynamic
+    /// bucket mode), this option controls the target number of distinct primary-key HASH index
+    /// entries per bucket (keys that collide on the same 32-bit hash share one entry, and deleted
+    /// keys retain theirs, so the live row count in a bucket may differ). Default value is
+    /// 2000000.
+    static const char DYNAMIC_BUCKET_TARGET_ROW_NUM[];
+
+    /// "dynamic-bucket.initial-buckets" - Initial buckets for a partition in assigner operator
+    /// for dynamic bucket mode. No default value. Used by execution engines to configure the
+    /// logical assigner count passed to `BucketAssigner`.
+    static const char DYNAMIC_BUCKET_INITIAL_BUCKETS[];
+
+    /// "dynamic-bucket.max-buckets" - Max buckets for a partition in dynamic bucket mode. It should
+    /// either be -1 (no custom limit, still bounded by the 32768 buckets-per-partition hard limit)
+    /// or between 1 and 32768. Default value is -1.
+    static const char DYNAMIC_BUCKET_MAX_BUCKETS[];
+
+    /// "dynamic-bucket.assigner-parallelism" - Parallelism of assigner operator for dynamic bucket
+    /// mode. No default value. Used by execution engines to configure the number of assigner
+    /// channels passed to `BucketAssigner::CreateHashBucketAssigner()`.
+    static const char DYNAMIC_BUCKET_ASSIGNER_PARALLELISM[];
 
     /// "lookup-compact.max-interval" - The max interval for a gentle mode lookup compaction to be
     /// triggered. For every interval, a forced lookup compaction will be performed to flush L0

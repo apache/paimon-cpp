@@ -38,6 +38,7 @@
 
 namespace paimon {
 
+class BucketAssigner;
 class InternalReadContext;
 class IOManager;
 class ManifestFile;
@@ -107,6 +108,13 @@ class FileStoreTable : public Table {
     Result<std::unique_ptr<FileStoreWrite>> NewWrite(
         std::unique_ptr<WriteContext> context) const override;
 
+    Result<std::unique_ptr<BucketAssigner>> NewHashBucketAssigner(
+        std::unique_ptr<WriteContext> context, int32_t num_channels, int32_t num_assigners,
+        int32_t assign_id) const;
+
+    Result<std::unique_ptr<BucketAssigner>> NewSimpleHashBucketAssigner(
+        std::unique_ptr<WriteContext> context, int32_t num_assigners, int32_t assign_id) const;
+
     Result<std::unique_ptr<FileStoreCommit>> NewCommit(
         std::unique_ptr<CommitContext> context) const override;
 
@@ -120,6 +128,15 @@ class FileStoreTable : public Table {
         std::string uuid;
         bool manages_snapshots = true;
     };
+
+    struct DynamicBucketAssignerContext {
+        std::shared_ptr<TableSchema> schema;
+        CoreOptions options;
+        std::shared_ptr<FileStorePathFactory> path_factory;
+    };
+
+    Result<DynamicBucketAssignerContext> PrepareDynamicBucketAssignerContext(
+        const std::unique_ptr<WriteContext>& ctx) const;
 
     Result<VersionManagedCatalog*> ResolveSnapshotCatalog(
         const std::shared_ptr<Catalog>& catalog,

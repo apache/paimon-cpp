@@ -36,6 +36,7 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/options/expire_config.h"
 #include "paimon/core/options/lookup_strategy.h"
+#include "paimon/core/schema/table_schema.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/defs.h"
 #include "paimon/format/file_format.h"
@@ -441,6 +442,10 @@ struct CoreOptions::Impl {
 
     StatisticsMode realtime_store_statistics_mode = StatisticsMode::NONE;
     int32_t bucket = -1;
+    int64_t dynamic_bucket_target_row_num = 2000000L;
+    std::optional<int32_t> dynamic_bucket_initial_buckets;
+    int32_t dynamic_bucket_max_buckets = -1;
+    std::optional<int32_t> dynamic_bucket_assigner_parallelism;
     int32_t manifest_merge_min_count = 30;
     int32_t scan_manifest_entry_cache_max_snapshots = 0;
     int32_t read_batch_size = 1024;
@@ -539,11 +544,51 @@ struct CoreOptions::Impl {
     std::optional<bool> blob_split_by_file_size;
 
     // Parse basic table options: bucket, partition, file sizes, batch sizes, file system, etc.
-    Status ParseBasicOptions(
-        const ConfigParser& parser, const std::shared_ptr<FileSystem>& specified_file_system,
-        const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
-        // Parse bucket - bucket number, -1 for dynamic bucket mode, >0 for fixed bucket mode
+    Status ParseBasicOptions(const ConfigParser& parser,
+                             const std::shared_ptr<FileSystem>& specified_file_system,
+                             const std::map<std::string, std::string>& fs_scheme_to_identifier_map,
+                             const TableSchema* table_schema) {
+        // Parse bucket - -1 for dynamic-bucket primary-key tables or unaware-bucket append tables,
+        // -2 for postpone bucket mode, >0 for fixed bucket mode
         PAIMON_RETURN_NOT_OK(parser.Parse(Options::BUCKET, &bucket));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int64_t>(Options::DYNAMIC_BUCKET_TARGET_ROW_NUM,
+                                                   &dynamic_bucket_target_row_num));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::DYNAMIC_BUCKET_INITIAL_BUCKETS,
+                                                   &dynamic_bucket_initial_buckets));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::DYNAMIC_BUCKET_MAX_BUCKETS,
+                                                   &dynamic_bucket_max_buckets));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM,
+                                                   &dynamic_bucket_assigner_parallelism));
+        // Without a table schema, bucket = -1 is ambiguous between unaware-bucket append tables and
+        // dynamic-bucket primary-key tables, so dynamic-bucket range validation only applies when a
+        // primary-key schema is provided.
+        const bool validate_dynamic_bucket =
+            bucket == -1 && table_schema != nullptr && !table_schema->PrimaryKeys().empty();
+        if (validate_dynamic_bucket) {
+            if (dynamic_bucket_target_row_num <= 0) {
+                return Status::Invalid(fmt::format("'{}' must be greater than 0, but was {}.",
+                                                   Options::DYNAMIC_BUCKET_TARGET_ROW_NUM,
+                                                   dynamic_bucket_target_row_num));
+            }
+            if (dynamic_bucket_initial_buckets && *dynamic_bucket_initial_buckets <= 0) {
+                return Status::Invalid(fmt::format("'{}' must be greater than 0, but was {}.",
+                                                   Options::DYNAMIC_BUCKET_INITIAL_BUCKETS,
+                                                   *dynamic_bucket_initial_buckets));
+            }
+            if (dynamic_bucket_max_buckets != -1 &&
+                (dynamic_bucket_max_buckets <= 0 ||
+                 dynamic_bucket_max_buckets > CoreOptions::MAX_DYNAMIC_BUCKETS)) {
+                return Status::Invalid(
+                    fmt::format("'{}' must be -1 or between 1 and {}, but was {}.",
+                                Options::DYNAMIC_BUCKET_MAX_BUCKETS,
+                                CoreOptions::MAX_DYNAMIC_BUCKETS, dynamic_bucket_max_buckets));
+            }
+            if (dynamic_bucket_assigner_parallelism && *dynamic_bucket_assigner_parallelism <= 0) {
+                return Status::Invalid(fmt::format("'{}' must be greater than 0, but was {}.",
+                                                   Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM,
+                                                   *dynamic_bucket_assigner_parallelism));
+            }
+        }
         // Parse partition.default-name - default partition name for null/empty partition values
         PAIMON_RETURN_NOT_OK(
             parser.Parse(Options::PARTITION_DEFAULT_NAME, &partition_default_name));
@@ -1205,12 +1250,21 @@ Result<CoreOptions> CoreOptions::FromMap(
     const std::map<std::string, std::string>& options_map,
     const std::shared_ptr<FileSystem>& specified_file_system,
     const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
+    return FromMap(options_map, specified_file_system, fs_scheme_to_identifier_map,
+                   /*table_schema=*/nullptr);
+}
+
+Result<CoreOptions> CoreOptions::FromMap(
+    const std::map<std::string, std::string>& options_map,
+    const std::shared_ptr<FileSystem>& specified_file_system,
+    const std::map<std::string, std::string>& fs_scheme_to_identifier_map,
+    const TableSchema* table_schema) {
     auto impl = std::make_shared<Impl>();
     impl->raw_options = options_map;
     ConfigParser parser(options_map);
 
-    PAIMON_RETURN_NOT_OK(
-        impl->ParseBasicOptions(parser, specified_file_system, fs_scheme_to_identifier_map));
+    PAIMON_RETURN_NOT_OK(impl->ParseBasicOptions(parser, specified_file_system,
+                                                 fs_scheme_to_identifier_map, table_schema));
     PAIMON_RETURN_NOT_OK(impl->ParseFileFormatOptions(parser));
     PAIMON_RETURN_NOT_OK(impl->ParseManifestOptions(parser));
     PAIMON_RETURN_NOT_OK(impl->ParseExpireOptions(parser));
@@ -1250,6 +1304,22 @@ CoreOptions::~CoreOptions() = default;
 
 int32_t CoreOptions::GetBucket() const {
     return impl_->bucket;
+}
+
+int64_t CoreOptions::GetDynamicBucketTargetRowNum() const {
+    return impl_->dynamic_bucket_target_row_num;
+}
+
+std::optional<int32_t> CoreOptions::GetDynamicBucketInitialBuckets() const {
+    return impl_->dynamic_bucket_initial_buckets;
+}
+
+int32_t CoreOptions::GetDynamicBucketMaxBuckets() const {
+    return impl_->dynamic_bucket_max_buckets;
+}
+
+std::optional<int32_t> CoreOptions::GetDynamicBucketAssignerParallelism() const {
+    return impl_->dynamic_bucket_assigner_parallelism;
 }
 
 std::shared_ptr<FileFormat> CoreOptions::GetWriteFileFormat(int32_t level) const {

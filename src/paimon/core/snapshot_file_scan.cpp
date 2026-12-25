@@ -353,8 +353,10 @@ Result<std::set<std::string>> SnapshotFileScan::ListFiles(
         final_options[key] = value;
     }
     final_options[Options::BRANCH] = normalized_branch;
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options,
-                           CoreOptions::FromMap(final_options, file_system));
+    PAIMON_ASSIGN_OR_RAISE(
+        CoreOptions core_options,
+        CoreOptions::FromMap(final_options, file_system, /*fs_scheme_to_identifier_map=*/{},
+                             latest_schema.value().get()));
 
     std::shared_ptr<arrow::Schema> arrow_schema =
         DataField::ConvertDataFieldsToArrowSchema(latest_schema.value()->Fields());

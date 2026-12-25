@@ -873,7 +873,8 @@ Status ConflictDetection::CheckCentroidSourceChanges(
                         PAIMON_ASSIGN_OR_RAISE(schema, commit_scanner_->ReadSchema(file.schema_id));
                         PAIMON_ASSIGN_OR_RAISE(
                             source_options,
-                            CoreOptions::FromMap(schema->Options(), options_.GetFileSystem()));
+                            CoreOptions::FromMap(schema->Options(), options_.GetFileSystem(),
+                                                 /*fs_scheme_to_identifier_map=*/{}, schema.get()));
                     }
                     written->second = SourceFileFieldIds(*schema, source_options, file);
                 }

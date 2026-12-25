@@ -126,13 +126,22 @@ class PAIMON_EXPORT RecordBatchBuilder {
     RecordBatchBuilder& SetPartition(const std::map<std::string, std::string>& data);
 
     /// Set the bucket id for this record batch. If not set, default value is `-2147483648`
-    /// (i.e., `HasSpecifiedBucket()` returns false), and the bucket will be auto-resolved
-    /// at write time based on the table's bucket option:
+    /// (i.e., `HasSpecifiedBucket()` returns false); omitted buckets are only auto-resolved in
+    /// unaware-bucket and postpone-bucket modes, whereas fixed-bucket and dynamic-bucket
+    /// primary-key modes require calling `SetBucket()` explicitly:
     ///
     /// - **Unaware-bucket mode** (table option `bucket = -1`, append-only table without
     ///   primary keys): the bucket will be auto-filled with `UNAWARE_BUCKET (0)`. If the
     ///   caller does specify a bucket, it MUST be `UNAWARE_BUCKET (0)`, otherwise the
     ///   write fails.
+    /// - **Dynamic-bucket primary-key mode** (`HASH_DYNAMIC`, table option `bucket = -1` on a
+    ///   primary-key table whose primary keys contain all partition fields): the caller MUST
+    ///   explicitly call `SetBucket()` with a bucket in `[0, 32768)` assigned via
+    ///   `BucketAssigner` (matching Paimon Java's `TableWrite.write(row, bucket)`). Not calling
+    ///   `SetBucket()` or passing an out-of-range value causes the write to fail. The execution
+    ///   engine MUST preserve the bucket mapping for any given `(partition, trimmed primary-key
+    ///   hash)` across batches, restarts, and parallelism changes; routing an existing key to a
+    ///   different bucket can produce duplicate primary keys, matching Paimon Java.
     /// - **Postpone-bucket mode** (table option `bucket = -2`, primary-key table whose
     ///   bucket assignment is deferred): the bucket will be auto-filled with
     ///   `POSTPONE_BUCKET (-2)`. If the caller does specify a bucket, it MUST be

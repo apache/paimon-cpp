@@ -17,10 +17,10 @@
 
 Write
 =====
-Batch writing requires the compute engine to specify the target ``partition``.
-For fixed-bucket tables, the engine must also assign a valid bucket to every
-``RecordBatch``. In unaware-bucket and postpone-bucket modes, the writer can
-resolve the bucket automatically when it is omitted.
+The compute engine must specify the target ``partition`` for every
+``RecordBatch``. For fixed-bucket and ``HASH_DYNAMIC`` primary-key tables, it
+must also set the bucket explicitly. Only bucket-unaware and postpone modes can
+resolve an omitted bucket automatically.
 
 Paimon C++ uses Apache Arrow as the :ref:`in-memory columnar format<memory-format>`
 to more efficiently support writing to disk columnar formats such as ORC,
@@ -63,11 +63,45 @@ Bucketing Modes
 
 - PK tables:
 
+  * Support ``bucket = -1`` (``HASH_DYNAMIC`` dynamic-bucket mode, where primary
+    keys contain all partition fields)
   * Support ``bucket = -2`` (postpone bucket mode)
   * Support ``bucket > 0`` (fixed bucket mode)
 
-.. note::
-   PK tables do not support dynamic bucketing (``bucket = -1``).
+Dynamic-Bucket Primary-Key Tables (``HASH_DYNAMIC``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A primary-key table with ``bucket = -1`` whose primary keys contain all
+partition fields uses ``HASH_DYNAMIC`` mode (supports batch/streaming reads,
+batch/streaming writes, and batch overwrite):
+
+- **Usage**: assign buckets outside ``FileStoreWrite`` via ``BucketAssigner``
+  (``paimon/bucket/bucket_assigner.h`` — ``CreateHashBucketAssigner`` for
+  normal writes, ``CreateSimpleHashBucketAssigner`` for batch overwrite):
+  (1) shuffle records to assigner channels using ``ComputeKeyHashes()`` and
+  ``ComputeAssigner()``, call ``Assign()``, and call
+  ``PrepareCommit(commit_identifier)`` at checkpoint boundaries;
+  (2) shuffle by ``(partition, bucket)`` and set each assigned bucket in
+  ``[0, 32768)`` via ``RecordBatchBuilder::SetBucket`` (``BucketIdCalculator``
+  does not compute dynamic buckets).
+- **Key options**: ``dynamic-bucket.target-row-num`` (default ``2000000``;
+  counts distinct primary-key ``HASH`` entries per bucket—keys that collide on
+  the same 32-bit hash share one entry, and deleted keys retain theirs),
+  ``dynamic-bucket.max-buckets`` (default ``-1``, or ``[1, 32768]``),
+  ``dynamic-bucket.initial-buckets``, and
+  ``dynamic-bucket.assigner-parallelism`` (engine-configured assigner
+  parallelism).
+- **Constraints**:
+
+  * Batch overwrite must pair ``CreateSimpleHashBucketAssigner`` and
+    ``WithIgnorePreviousFiles(true)`` (unsupported in streaming mode) with
+    ``FileStoreCommit::Overwrite()`` / ``FilterAndOverwrite()``.
+  * Preserve bucket routing per ``(partition, trimmed primary-key hash)``
+    across batches, restarts, and parallelism changes, avoid concurrent
+    uncoordinated writes to the same partition, and follow `Failure Recovery`_.
+  * ``KEY_DYNAMIC`` (cross-partition primary-key tables) supports batch reads
+    only; real-time mode and primary-key BTree indexes are unsupported for
+    ``bucket = -1``.
 
 RecordBatch Construction
 ------------------------
@@ -81,6 +115,8 @@ RecordBatch Construction
 
 - In unaware-bucket mode (append table with ``bucket = -1``), an omitted bucket
   is resolved to ``0``.
+- In dynamic-bucket primary-key mode (``HASH_DYNAMIC``), assign buckets via
+  ``BucketAssigner`` and set each batch's bucket in ``[0, 32768)`` explicitly.
 - In postpone-bucket mode (primary-key table with ``bucket = -2``), an omitted
   bucket is resolved to ``-2``.
 
@@ -207,6 +243,29 @@ Triggering conditions depend on the engine's business needs and can follow eithe
 Once the compute engine collects ``CommitMessages`` from all writer nodes, it
 can issue a ``Commit`` request to the control plane (management path) to create
 a new ``Snapshot``.
+
+Failure Recovery
+~~~~~~~~~~~~~~~~
+
+- **Prepare or write failure**: ``PrepareCommit()`` may drain data increments
+  before writing index files (such as dynamic-bucket ``HASH`` indexes). On any
+  write or ``PrepareCommit()`` failure, close and recreate ``FileStoreWrite``
+  (and ``BucketAssigner``) from the latest committed snapshot and replay
+  uncommitted records.
+- **Uncertain commit outcome**: use a unique ``commit_user`` per independent
+  batch job (kept stable across retries of the same job), and a stable
+  ``commit_user`` with strictly increasing ``commit_identifier`` values for
+  streaming jobs. Within the snapshot retention window, pass all pending
+  checkpoints through the recovery point to ``FilterAndCommit()`` in order,
+  because a later update can depend on a ``HASH`` index prepared by an earlier
+  checkpoint. For overwrites, pass the original partition specification,
+  messages, and identifier to ``FilterAndOverwrite()``. Never replay an old
+  ``CommitMessage`` under a new ``commit_identifier`` (older ``HASH`` indexes
+  replace newer ones).
+- **Abort**: only call ``FileStoreCommit::Abort()`` on confirmed-unpublished
+  messages. Discard later prepared messages that depend on the aborted
+  checkpoint, recreate ``FileStoreWrite`` and ``BucketAssigner`` from the
+  latest committed snapshot, and replay the uncommitted input.
 
 Compatibility Goals
 ~~~~~~~~~~~~~~~~~~~

@@ -464,6 +464,19 @@ TEST(FileStoreWriteTest, TestCreatePrimaryKeyTable) {
     ASSERT_OK_AND_ASSIGN(auto trimmed_pk, table_schema.value()->TrimmedPrimaryKeys());
     auto key_value_file_store_write = dynamic_cast<KeyValueFileStoreWrite*>(file_store_write.get());
     ASSERT_TRUE(key_value_file_store_write);
+
+    ::ArrowSchema dynamic_schema;
+    ASSERT_TRUE(arrow::ExportSchema(typed_schema, &dynamic_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "dynamic_bar"), &dynamic_schema,
+                                   /*partition_keys=*/{"f0"}, /*primary_keys=*/{"f0", "f1", "f4"},
+                                   {{Options::BUCKET, "-1"}}, /*ignore_if_exists=*/false));
+    WriteContextBuilder dynamic_ctx_builder(PathUtil::JoinPath(dir->Str(), "foo.db/dynamic_bar"),
+                                            "commit_user_1");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> dynamic_write_context,
+                         dynamic_ctx_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreWrite> dynamic_write,
+                         FileStoreWrite::Create(std::move(dynamic_write_context)));
+    ASSERT_NE(dynamic_cast<KeyValueFileStoreWrite*>(dynamic_write.get()), nullptr);
 }
 
 TEST(FileStoreWriteTest, TestCreatePrimaryKeyTableWithInvalidBucket) {
@@ -487,7 +500,14 @@ TEST(FileStoreWriteTest, TestCreatePrimaryKeyTableWithInvalidBucket) {
                                         "commit_user_1");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context, context_builder.Finish());
     ASSERT_NOK_WITH_MSG(FileStoreWrite::Create(std::move(write_context)),
-                        "not support bucket -1 in key value table");
+                        "Cross-partition dynamic-bucket (KEY_DYNAMIC) writes are not supported");
+
+    WriteContextBuilder bad_bucket_builder(PathUtil::JoinPath(dir->Str(), "foo.db/bar"),
+                                           "commit_user_1");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> bad_bucket_ctx,
+                         bad_bucket_builder.AddOption(Options::BUCKET, "-3").Finish());
+    ASSERT_NOK_WITH_MSG(FileStoreWrite::Create(std::move(bad_bucket_ctx)),
+                        "not support bucket -3 in key value table");
 }
 
 }  // namespace paimon::test
