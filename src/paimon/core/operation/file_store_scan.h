@@ -175,7 +175,7 @@ class FileStoreScan {
     }
 
     bool HasNonPartitionFilter() const {
-        return predicates_ != nullptr || has_virtual_field_filter_;
+        return predicates_ != nullptr || has_residual_filter_;
     }
 
     const std::optional<RowRangeIndex>& GetRowRangeIndex() const {
@@ -365,6 +365,6 @@ class FileStoreScan {
     std::shared_ptr<Metrics> metrics_;
     std::string table_path_;
     bool drop_stats_ = false;
-    bool has_virtual_field_filter_ = false;
+    bool has_residual_filter_ = false;
 };
 }  // namespace paimon

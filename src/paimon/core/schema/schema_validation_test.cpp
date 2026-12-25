@@ -1482,6 +1482,24 @@ TEST(SchemaValidationTest, ValidateDeletionVector) {
     }
 }
 
+TEST(SchemaValidationTest, ValidateDeletionVectorsMergeOnRead) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("v", arrow::int32())});
+    std::map<std::string, std::string> options = {
+        {Options::BUCKET, "1"}, {Options::DELETION_VECTORS_MERGE_ON_READ, "true"}};
+    for (const auto* enabled : {"false", "true"}) {
+        options[Options::DELETION_VECTORS_ENABLED] = enabled;
+        ASSERT_OK_AND_ASSIGN(auto table_schema,
+                             TableSchema::Create(0, schema, {}, {"id"}, options));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*table_schema));
+    }
+
+    options[Options::PK_CLUSTERING_OVERRIDE] = "true";
+    ASSERT_OK_AND_ASSIGN(auto table_schema, TableSchema::Create(0, schema, {}, {"id"}, options));
+    ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*table_schema),
+                        "Paimon C++ only supports pk-clustering-override=false");
+}
+
 TEST(SchemaValidationTest, ValidatePrimaryKeyBTreeIndexes) {
     {
         std::map<std::string, std::string> options = {
@@ -1524,9 +1542,10 @@ TEST(SchemaValidationTest, ValidatePrimaryKeyBTreeIndexes) {
                             "require fixed or postpone bucket mode");
     }
     {
-        std::map<std::string, std::string> options = {{Options::BUCKET, "1"},
-                                                      {Options::DELETION_VECTORS_ENABLED, "true"},
-                                                      {"deletion-vectors.merge-on-read", "true"}};
+        std::map<std::string, std::string> options = {
+            {Options::BUCKET, "1"},
+            {Options::DELETION_VECTORS_ENABLED, "true"},
+            {Options::DELETION_VECTORS_MERGE_ON_READ, "true"}};
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> schema,
                              MakePrimaryKeyBTreeSchema(options));
         ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*schema),
@@ -1539,7 +1558,7 @@ TEST(SchemaValidationTest, ValidatePrimaryKeyBTreeIndexes) {
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> schema,
                              MakePrimaryKeyBTreeSchema(options));
         ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*schema),
-                            "unsupported by the C++ commit path");
+                            "Paimon C++ only supports pk-clustering-override=false");
     }
 }
 

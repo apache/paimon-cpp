@@ -249,6 +249,9 @@ Result<std::vector<ManifestEntry>> KeyValueFileStoreScan::FilterWholeBucketPerFi
 
 Result<std::vector<ManifestEntry>> KeyValueFileStoreScan::FilterWholeBucketAllFiles(
     std::vector<ManifestEntry>&& entries) const {
+    // TODO(xinyu.lxy): Check whether Java's whole-bucket pruning is safe for aggregation and
+    // partial updates with DV merge-on-read. A predicate may match only after merging files,
+    // e.g. v = 100 when the same key has 40 in a compacted file and 60 in L0 with SUM.
     if (!core_options_.DeletionVectorsEnabled() &&
         (core_options_.GetMergeEngine() == MergeEngine::AGGREGATE ||
          core_options_.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE)) {
