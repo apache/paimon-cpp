@@ -54,6 +54,7 @@ class LeafPredicateImpl;
 class FieldMappingBuilder {
  public:
     static Result<std::unique_ptr<FieldMappingBuilder>> Create(
+        const std::shared_ptr<arrow::Schema>& source_schema,
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::vector<std::string>& partition_keys,
         const std::shared_ptr<Predicate>& predicate);
@@ -81,10 +82,14 @@ class FieldMappingBuilder {
         const std::map<int32_t, std::pair<int32_t, DataField>>& field_id_to_data_fields);
 
  private:
-    FieldMappingBuilder(const std::vector<DataField>& read_fields,
+    FieldMappingBuilder(const std::shared_ptr<arrow::Schema>& source_schema,
+                        const std::vector<DataField>& read_fields,
                         const std::vector<std::string>& partition_keys,
                         const std::shared_ptr<Predicate>& predicate)
-        : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {}
+        : source_schema_(source_schema),
+          read_fields_(read_fields),
+          partition_keys_(partition_keys),
+          predicate_(predicate) {}
 
     std::optional<NonExistFieldInfo> CreateNonExistFieldInfo(
         const std::vector<DataField>& data_fields) const;
@@ -106,6 +111,7 @@ class FieldMappingBuilder {
         const std::map<std::string, int32_t>& partition_keys) const;
 
  private:
+    std::shared_ptr<arrow::Schema> source_schema_;
     std::vector<DataField> read_fields_;
     std::vector<std::string> partition_keys_;
     std::shared_ptr<Predicate> predicate_;

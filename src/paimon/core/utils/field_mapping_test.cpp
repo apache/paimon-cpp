@@ -32,6 +32,7 @@
 #include "gtest/gtest.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_type.h"
 #include "paimon/core/casting/cast_executor.h"
 #include "paimon/data/decimal.h"
@@ -167,6 +168,45 @@ TEST_F(FieldMappingTest, TestFullTextMatchInvalidField) {
                         "FullTextMatch field 'old_text' must have STRING or BINARY type");
 }
 
+TEST_F(FieldMappingTest, PushesDownRenamedPredicateFieldWithoutReadingIt) {
+    auto projection = DataField::ConvertDataFieldsToArrowSchema({fields_[0]});
+    auto predicate = PredicateBuilder::Equal(77, "f1", FieldType::INT, Literal(42));
+    ASSERT_OK_AND_ASSIGN(auto builder,
+                         FieldMappingBuilder::Create(schema_, projection, {}, predicate));
+    ASSERT_OK_AND_ASSIGN(auto mapping,
+                         builder->CreateFieldMapping(
+                             {DataField(1, arrow::field("old_f1", arrow::int32())), fields_[0]}));
+    const auto& info = mapping->non_partition_info;
+    ASSERT_EQ(info.non_partition_data_schema, std::vector<DataField>{fields_[0]});
+    ASSERT_TRUE(info.non_partition_filter);
+    ASSERT_EQ(*info.non_partition_filter,
+              *PredicateBuilder::Equal(0, "old_f1", FieldType::INT, Literal(42)));
+
+    // Reuse the builder for files where the predicate column is missing or has its current name.
+    ASSERT_OK_AND_ASSIGN(auto missing, builder->CreateFieldMapping(projection));
+    ASSERT_FALSE(missing->non_partition_info.non_partition_filter);
+    ASSERT_OK_AND_ASSIGN(auto current, builder->CreateFieldMapping(schema_));
+    ASSERT_TRUE(current->non_partition_info.non_partition_filter);
+    ASSERT_EQ(*current->non_partition_info.non_partition_filter,
+              *PredicateBuilder::Equal(1, "f1", FieldType::INT, Literal(42)));
+}
+
+TEST_F(FieldMappingTest, MapsUnprojectedPhysicalSequenceNumber) {
+    auto projection = DataField::ConvertDataFieldsToArrowSchema({fields_[0]});
+    const auto& sequence = SpecialFields::SequenceNumber();
+    auto source = DataField::ConvertDataFieldsToArrowSchema({fields_[0], sequence});
+    auto predicate = PredicateBuilder::IsNotNull(1, sequence.Name(), FieldType::BIGINT);
+    ASSERT_OK_AND_ASSIGN(auto builder,
+                         FieldMappingBuilder::Create(source, projection, {}, predicate));
+    ASSERT_OK_AND_ASSIGN(auto mapping, builder->CreateFieldMapping(
+                                           {sequence, SpecialFields::ValueKind(), fields_[0]}));
+    const auto& info = mapping->non_partition_info;
+    ASSERT_EQ(info.non_partition_data_schema, std::vector<DataField>{fields_[0]});
+    ASSERT_TRUE(info.non_partition_filter);
+    ASSERT_EQ(*info.non_partition_filter,
+              *PredicateBuilder::IsNotNull(0, sequence.Name(), FieldType::BIGINT));
+}
+
 TEST_F(FieldMappingTest, TestEmptyPartitionKeys) {
     // test no partition keys in schema
     std::string val("hello");
@@ -175,9 +215,9 @@ TEST_F(FieldMappingTest, TestEmptyPartitionKeys) {
     auto not_equal = PredicateBuilder::NotEqual(/*field_index=*/1, /*field_name=*/"f1",
                                                 FieldType::INT, Literal(20));
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({equal, not_equal}));
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(
-                             schema_, /*partition_keys=*/std::vector<std::string>(), predicate));
+    ASSERT_OK_AND_ASSIGN(
+        auto mapping_builder,
+        FieldMappingBuilder::Create(schema_, schema_, /*partition_keys=*/{}, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     ASSERT_EQ(mapping->partition_info, std::nullopt);
@@ -209,7 +249,7 @@ TEST_F(FieldMappingTest, TestCompoundPartitionPredicate) {
 
     std::vector<std::string> partition_keys = {"f0", "f1", "f2"};
     ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(schema_, partition_keys, predicate));
+                         FieldMappingBuilder::Create(schema_, schema_, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     PartitionInfo expected_part_info;
@@ -246,7 +286,7 @@ TEST_F(FieldMappingTest, TestPartitionKeysEqualSchema) {
     std::shared_ptr<arrow::Schema> schema = DataField::ConvertDataFieldsToArrowSchema(fields);
     std::vector<std::string> partition_keys = {"f0", "f1", "f2"};
     ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(schema, partition_keys, predicate));
+                         FieldMappingBuilder::Create(schema, schema, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema));
 
     PartitionInfo expected_part_info;
@@ -272,7 +312,7 @@ TEST_F(FieldMappingTest, TestAllPartitionKeysInSchema) {
 
     std::vector<std::string> partition_keys = {"f1", "f2"};
     ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(schema_, partition_keys, predicate));
+                         FieldMappingBuilder::Create(schema_, schema_, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     PartitionInfo expected_part_info;
@@ -298,7 +338,7 @@ TEST_F(FieldMappingTest, TestAllPartitionKeysInSchema2) {
 
     std::vector<std::string> partition_keys = {"f1", "f2"};
     ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(schema_, partition_keys, predicate));
+                         FieldMappingBuilder::Create(schema_, schema_, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     PartitionInfo expected_part_info;
@@ -335,7 +375,7 @@ TEST_F(FieldMappingTest, TestAllPartitionKeysInSchema3) {
 
     std::vector<std::string> partition_keys = {"f1", "f2"};
     ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(schema_, partition_keys, predicate));
+                         FieldMappingBuilder::Create(schema_, schema_, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     PartitionInfo expected_part_info;
@@ -377,8 +417,9 @@ TEST_F(FieldMappingTest, TestPartialPartitionKeysInSchema) {
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({equal, greater_than, less_than}));
 
     std::vector<std::string> partition_keys = {"f1", "f2"};
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, partition_keys, predicate));
+    ASSERT_OK_AND_ASSIGN(
+        auto mapping_builder,
+        FieldMappingBuilder::Create(schema_, read_schema, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     PartitionInfo expected_part_info;
@@ -421,8 +462,9 @@ TEST_F(FieldMappingTest, TestNoPartitionKeysInReadSchema) {
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({equal, less_than}));
 
     std::vector<std::string> partition_keys = {"f1", "f2"};
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, partition_keys, predicate));
+    ASSERT_OK_AND_ASSIGN(
+        auto mapping_builder,
+        FieldMappingBuilder::Create(schema_, read_schema, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(schema_));
 
     ASSERT_EQ(mapping->partition_info, std::nullopt);
@@ -464,9 +506,9 @@ TEST_F(FieldMappingTest, TestSchemaEvolution) {
         DataField::ConvertDataFieldsToArrowSchema(read_fields);
 
     std::vector<std::string> partition_keys = {"key0", "key1"};
-    ASSERT_OK_AND_ASSIGN(
-        auto mapping_builder,
-        FieldMappingBuilder::Create(read_schema, partition_keys, /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
+                         FieldMappingBuilder::Create(read_schema, read_schema, partition_keys,
+                                                     /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
 
     PartitionInfo expected_part_info;
@@ -550,8 +592,9 @@ TEST_F(FieldMappingTest, TestSchemaEvolutionWithPredicate) {
                                                not_equal, in, not_in}));
 
     std::vector<std::string> partition_keys = {"key0", "key1"};
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, partition_keys, predicate));
+    ASSERT_OK_AND_ASSIGN(
+        auto mapping_builder,
+        FieldMappingBuilder::Create(read_schema, read_schema, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
 
     PartitionInfo expected_part_info;
@@ -651,8 +694,9 @@ TEST_F(FieldMappingTest, TestSchemaEvolutionWithPredicate2) {
                                                not_equal, in, not_in}));
 
     std::vector<std::string> partition_keys = {"key0", "key1"};
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, partition_keys, predicate));
+    ASSERT_OK_AND_ASSIGN(
+        auto mapping_builder,
+        FieldMappingBuilder::Create(read_schema, read_schema, partition_keys, predicate));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
 
     PartitionInfo expected_part_info;
@@ -716,8 +760,9 @@ TEST_F(FieldMappingTest, TestCompoundPredicateWithoutPushDown) {
     ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({equal, or_predicate}));
 
     std::vector<std::string> partition_keys = {};
-    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
-                         FieldMappingBuilder::Create(read_schema, partition_keys, predicate));
+    ASSERT_OK_AND_ASSIGN(
+        auto mapping_builder,
+        FieldMappingBuilder::Create(read_schema, read_schema, partition_keys, predicate));
     ASSERT_TRUE(mapping_builder);
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
     ASSERT_FALSE(mapping->partition_info);
@@ -745,9 +790,9 @@ TEST_F(FieldMappingTest, TestMapSelectedKeysMetadataPropagatedToDataSchema) {
         DataField(0, arrow::field("m", map_type)),
     };
 
-    ASSERT_OK_AND_ASSIGN(
-        auto mapping_builder,
-        FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{}, /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(auto mapping_builder,
+                         FieldMappingBuilder::Create(read_schema, read_schema,
+                                                     /*partition_keys=*/{}, /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(auto mapping, mapping_builder->CreateFieldMapping(data_fields));
 
     ASSERT_EQ(mapping->non_partition_info.non_partition_data_schema.size(), 1);
@@ -766,8 +811,9 @@ TEST_F(FieldMappingTest, TestTimeCast) {
     std::vector<DataField> fields = {
         DataField(0, arrow::field("time", arrow::time32(arrow::TimeUnit::MILLI)))};
     auto schema = DataField::ConvertDataFieldsToArrowSchema(fields);
-    ASSERT_OK_AND_ASSIGN(auto builder, FieldMappingBuilder::Create(schema, /*partition_keys=*/{},
-                                                                   /*predicate=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(auto builder,
+                         FieldMappingBuilder::Create(schema, schema, /*partition_keys=*/{},
+                                                     /*predicate=*/nullptr));
     ASSERT_OK_AND_ASSIGN(auto mapping, builder->CreateFieldMapping(fields));
     const auto& info = mapping->non_partition_info;
     ASSERT_EQ(info.non_partition_read_schema, fields);

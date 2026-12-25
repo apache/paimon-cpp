@@ -294,10 +294,14 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
     if (!scalar_reader->filtered_reader) {
         PAIMON_ASSIGN_OR_RAISE(arrow::FieldVector fields,
                                PredicateNormalizer::GetPredicateFields(predicate, read_schema_));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> push_down_predicate,
+                               split_read_.CreatePushDownPredicate(predicate));
+        const auto& context = split_read_.context_;
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-            FieldMappingBuilder::Create(arrow::schema(std::move(fields)),
-                                        split_read_.context_->GetPartitionKeys(), predicate));
+            FieldMappingBuilder::Create(context->GetReadSchemaPlan()->GetSourceSchema(),
+                                        arrow::schema(std::move(fields)),
+                                        context->GetPartitionKeys(), push_down_predicate));
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingReader> reader,
                                CreateSelectedFileReader(input, field_mapping_builder.get()));
         if (!reader) {
@@ -305,10 +309,9 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
                 fmt::format("Null reader for scalar scan of file '{}'", file_->file_name));
         }
         scalar_reader->file_reader = reader.get();
-        PAIMON_ASSIGN_OR_RAISE(
-            scalar_reader->filtered_reader,
-            PredicateBatchReader::Create(std::move(reader), predicate,
-                                         split_read_.context_->GetArrowMemoryPool()));
+        PAIMON_ASSIGN_OR_RAISE(scalar_reader->filtered_reader,
+                               PredicateBatchReader::Create(std::move(reader), predicate,
+                                                            context->GetArrowMemoryPool()));
     } else {
         PAIMON_RETURN_NOT_OK(scalar_reader->file_reader->ResetSelection(input));
     }

@@ -40,8 +40,6 @@
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
-#include "paimon/common/utils/projected_array.h"
-#include "paimon/common/utils/projected_row.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/disk/io_manager.h"
 #include "paimon/core/io/arrow_ipc_file.h"
@@ -499,19 +497,22 @@ class ArrowRealtimeStore::SpillBatchReader : public BatchReader {
 
 class ArrowRealtimeStore::AppendQueryBatchReader : public BatchReader {
  public:
-    AppendQueryBatchReader(
-        const std::shared_ptr<ReadView>& view, const std::shared_ptr<arrow::Schema>& read_schema,
-        const std::shared_ptr<Predicate>& predicate, std::vector<int32_t>&& statistics_mapping,
-        const OffsetRange& offset_range, const std::shared_ptr<const RoaringBitmap64>& selection,
-        const std::shared_ptr<const RoaringBitmap64>& offset_deletions, bool enable_index_pruning,
-        const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
-        const std::shared_ptr<MemoryPool>& memory_pool)
+    AppendQueryBatchReader(const std::shared_ptr<ReadView>& view,
+                           const std::shared_ptr<arrow::Schema>& read_schema,
+                           const std::shared_ptr<arrow::Schema>& write_schema,
+                           const std::shared_ptr<Predicate>& predicate,
+                           const OffsetRange& offset_range,
+                           const std::shared_ptr<const RoaringBitmap64>& selection,
+                           const std::shared_ptr<const RoaringBitmap64>& offset_deletions,
+                           bool enable_index_pruning,
+                           const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+                           const std::shared_ptr<MemoryPool>& memory_pool)
         : view_(view),
           read_schema_(read_schema),
+          write_schema_(write_schema),
           arrow_pool_(arrow_pool),
           memory_pool_(memory_pool),
           predicate_filter_(std::dynamic_pointer_cast<PredicateFilter>(predicate)),
-          statistics_mapping_(std::move(statistics_mapping)),
           predicate_(predicate),
           offset_range_(offset_range),
           selection_(selection),
@@ -669,10 +670,9 @@ class ArrowRealtimeStore::AppendQueryBatchReader : public BatchReader {
             (candidates_ && !candidates_->ContainsAny(visible_range.begin, visible_range.end))) {
             return std::optional<ReadBatchWithBitmap>();
         }
-        PAIMON_ASSIGN_OR_RAISE(bool may_match,
-                               ArrowRealtimeStore::MayMatchStatistics(
-                                   row_count, *statistics, read_schema_, predicate_filter_,
-                                   statistics_mapping_, memory_pool_));
+        PAIMON_ASSIGN_OR_RAISE(bool may_match, ArrowRealtimeStore::MayMatchStatistics(
+                                                   row_count, *statistics, write_schema_,
+                                                   predicate_filter_, memory_pool_));
         if (!may_match) {
             return std::optional<ReadBatchWithBitmap>();
         }
@@ -773,10 +773,10 @@ class ArrowRealtimeStore::AppendQueryBatchReader : public BatchReader {
 
     std::shared_ptr<ReadView> view_;
     std::shared_ptr<arrow::Schema> read_schema_;
+    std::shared_ptr<arrow::Schema> write_schema_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::shared_ptr<MemoryPool> memory_pool_;
     std::shared_ptr<PredicateFilter> predicate_filter_;
-    std::vector<int32_t> statistics_mapping_;
     std::shared_ptr<Predicate> predicate_;
     OffsetRange offset_range_;
     std::shared_ptr<const RoaringBitmap64> selection_;
@@ -962,9 +962,8 @@ Result<std::optional<ArrowRealtimeStore::BatchStatistics>> ArrowRealtimeStore::C
 
 Result<bool> ArrowRealtimeStore::MayMatchStatistics(
     int64_t row_count, const std::optional<BatchStatistics>& statistics,
-    const std::shared_ptr<arrow::Schema>& read_schema,
+    const std::shared_ptr<arrow::Schema>& write_schema,
     const std::shared_ptr<PredicateFilter>& predicate_filter,
-    const std::vector<int32_t>& statistics_mapping,
     const std::shared_ptr<MemoryPool>& memory_pool) {
     if (!predicate_filter || !statistics) {
         return true;
@@ -973,18 +972,11 @@ Result<bool> ArrowRealtimeStore::MayMatchStatistics(
     // Keep Arrow's lazy field caches local while sharing the statistics buffers.
     auto min_values = std::make_shared<arrow::StructArray>(batch_statistics.min_values->data());
     auto max_values = std::make_shared<arrow::StructArray>(batch_statistics.max_values->data());
-    std::shared_ptr<InternalRow> min_row =
-        std::make_shared<ColumnarRow>(min_values, min_values->fields(), memory_pool, /*row_id=*/0);
-    std::shared_ptr<InternalRow> max_row =
-        std::make_shared<ColumnarRow>(max_values, max_values->fields(), memory_pool, /*row_id=*/0);
-    ProjectedRow projected_min(min_row, statistics_mapping);
-    ProjectedRow projected_max(max_row, statistics_mapping);
-    std::shared_ptr<InternalArray> null_counts =
-        std::make_shared<ColumnarArray>(batch_statistics.null_counts.get(), memory_pool,
-                                        /*offset=*/0, batch_statistics.null_counts->length());
-    ProjectedArray projected_null_counts(null_counts, statistics_mapping);
-    return predicate_filter->Test(read_schema, row_count, projected_min, projected_max,
-                                  projected_null_counts);
+    ColumnarRow min_row(min_values->fields(), memory_pool, /*row_id=*/0);
+    ColumnarRow max_row(max_values->fields(), memory_pool, /*row_id=*/0);
+    ColumnarArray null_counts(batch_statistics.null_counts.get(), memory_pool,
+                              /*offset=*/0, batch_statistics.null_counts->length());
+    return predicate_filter->Test(write_schema, row_count, min_row, max_row, null_counts);
 }
 
 Status ArrowRealtimeStore::Write(RealtimeWriteBatch&& write_batch) {
@@ -1214,11 +1206,6 @@ Result<std::vector<std::unique_ptr<BatchReader>>> ArrowRealtimeStore::CreateQuer
     if (!arrow_view->GetOffsetRange()) {
         return SliceQueryReaders(std::move(readers), context.read_batch_size, arrow_pool_);
     }
-    std::vector<int32_t> statistics_mapping;
-    statistics_mapping.reserve(read_schema->num_fields());
-    for (const std::shared_ptr<arrow::Field>& field : read_schema->fields()) {
-        statistics_mapping.push_back(write_schema_->GetFieldIndex(field->name()));
-    }
     if (mode_ == RealtimeStoreMode::PRIMARY_KEY) {
         auto predicate_filter = std::dynamic_pointer_cast<PredicateFilter>(context.predicate);
         for (const std::shared_ptr<Segment>& segment : arrow_view->GetSegments()) {
@@ -1228,8 +1215,8 @@ Result<std::vector<std::unique_ptr<BatchReader>>> ArrowRealtimeStore::CreateQuer
                 for (const StoredBatch& batch : memory_segment->GetBatches()) {
                     PAIMON_ASSIGN_OR_RAISE(
                         bool may_match,
-                        MayMatchStatistics(batch.data->length(), batch.statistics, read_schema,
-                                           predicate_filter, statistics_mapping, memory_pool_));
+                        MayMatchStatistics(batch.data->length(), batch.statistics, write_schema_,
+                                           predicate_filter, memory_pool_));
                     if (!may_match) {
                         continue;
                     }
@@ -1252,8 +1239,8 @@ Result<std::vector<std::unique_ptr<BatchReader>>> ArrowRealtimeStore::CreateQuer
                 const SpilledBatch& batch = spilled_segment->GetBatches()[i];
                 PAIMON_ASSIGN_OR_RAISE(
                     bool may_match,
-                    MayMatchStatistics(batch.row_count, batch.statistics, read_schema,
-                                       predicate_filter, statistics_mapping, memory_pool_));
+                    MayMatchStatistics(batch.row_count, batch.statistics, write_schema_,
+                                       predicate_filter, memory_pool_));
                 if (may_match) {
                     matching_indexes.push_back(i);
                 }
@@ -1281,9 +1268,8 @@ Result<std::vector<std::unique_ptr<BatchReader>>> ArrowRealtimeStore::CreateQuer
         return readers;
     }
     std::unique_ptr<BatchReader> reader = std::make_unique<AppendQueryBatchReader>(
-        arrow_view, read_schema, context.predicate, std::move(statistics_mapping), visible_range,
-        context.selection, context.offset_deletions, context.enable_index_pruning, arrow_pool_,
-        memory_pool_);
+        arrow_view, read_schema, write_schema_, context.predicate, visible_range, context.selection,
+        context.offset_deletions, context.enable_index_pruning, arrow_pool_, memory_pool_);
     readers.push_back(std::move(reader));
     return SliceQueryReaders(std::move(readers), context.read_batch_size, arrow_pool_);
 }

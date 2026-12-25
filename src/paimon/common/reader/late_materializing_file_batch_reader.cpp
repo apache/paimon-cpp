@@ -301,8 +301,10 @@ Status LateMaterializingFileBatchReader::SetReadSchema(
                 payload_fields.push_back(field);
             }
         }
-        // probing only pays off when the predicate fields are a strict subset of the read schema
-        if (!probe_fields.empty() && !payload_fields.empty()) {
+        // A pushdown predicate can reference unprojected columns. Only probe when the entire
+        // predicate can be evaluated from the requested columns and a payload remains.
+        if (!probe_fields.empty() && probe_fields.size() == probe_names.size() &&
+            !payload_fields.empty()) {
             probe_schema_ = arrow::schema(probe_fields, full_schema_->metadata());
             payload_schema_ = arrow::schema(payload_fields, full_schema_->metadata());
             PAIMON_RETURN_NOT_OK(

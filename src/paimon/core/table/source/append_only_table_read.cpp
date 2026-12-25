@@ -19,7 +19,9 @@
 
 #include "paimon/core/table/source/append_only_table_read.h"
 
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -216,13 +218,23 @@ Result<std::unique_ptr<BatchReader>> AppendOnlyTableRead::CreateRealtimeReader(
     auto c_read_schema = std::make_unique<ArrowSchema>();
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*store_read_schema, c_read_schema.get()));
     ScopeGuard schema_guard([schema = c_read_schema.get()]() { ArrowSchemaRelease(schema); });
-    std::map<std::string, int32_t> realtime_field_name_to_index;
-    for (int32_t i = 0; i < store_read_schema->num_fields(); ++i) {
-        realtime_field_name_to_index.emplace(store_read_schema->field(i)->name(), i);
+    std::shared_ptr<Predicate> realtime_predicate;
+    if (const auto& predicate = context_->GetPredicate()) {
+        const auto& store_write_schema = schema_layout->StoreWriteSchema();
+        std::set<std::string> names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &names));
+        std::map<std::string, int32_t> field_indices;
+        for (const auto& name : names) {
+            int32_t index = store_write_schema->GetFieldIndex(name);
+            if (index < 0) {
+                return Status::Invalid(
+                    "predicate field is missing from real-time store write schema: ", name);
+            }
+            field_indices.emplace(name, index);
+        }
+        PAIMON_ASSIGN_OR_RAISE(realtime_predicate,
+                               PredicateUtils::CreatePickedFieldFilter(predicate, field_indices));
     }
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> realtime_predicate,
-                           PredicateUtils::CreatePickedFieldFilter(context_->GetPredicate(),
-                                                                   realtime_field_name_to_index));
     RealtimeQueryContext query_context{
         c_read_schema.get(),
         std::move(realtime_predicate),

@@ -3010,6 +3010,17 @@ TEST_P(DataEvolutionTableTest, TestDataEvolutionPredicatePushDownBoundaries) {
                               /*row_ranges=*/{},
                               /*check_scan_plan_when_empty_result=*/true,
                               /*apply_predicate_to_scan=*/false));
+
+        // Pushing only f2 out of this OR would discard rows that match the sequence number.
+        auto sequence = PredicateBuilder::GreaterOrEqual(
+            /*field_index=*/2, SpecialFields::SequenceNumber().Name(), FieldType::BIGINT,
+            Literal(int64_t{0}));
+        auto data = PredicateBuilder::Equal(/*field_index=*/0, "f2", FieldType::INT, Literal(103));
+        ASSERT_OK_AND_ASSIGN(auto disjunction, PredicateBuilder::Or({sequence, data}));
+        ASSERT_OK(ScanAndRead(table_path, {"f2", "_ROW_ID"}, expected_array, disjunction,
+                              /*row_ranges=*/{},
+                              /*check_scan_plan_when_empty_result=*/true,
+                              /*apply_predicate_to_scan=*/false));
     }
     {
         // Dropping a system-field conjunct must not drop a pushable data conjunct.
@@ -3067,7 +3078,7 @@ TEST_P(DataEvolutionTableTest, TestDataEvolutionPredicatePushDownBoundaries) {
                               /*row_ranges=*/{Range(0l, 4l)},
                               /*check_scan_plan_when_empty_result=*/true,
                               /*apply_predicate_to_scan=*/false));
-        // The indexed predicate column is an internal dependency when only row ids are requested.
+        // The index can still prune on f2 when the read requests only row ids.
         expected_array = std::dynamic_pointer_cast<arrow::StructArray>(
             arrow::ipc::internal::json::ArrayFromJSON(
                 arrow::struct_({SpecialFields::RowId().ArrowField()}), "[[4]]")

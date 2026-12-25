@@ -752,9 +752,9 @@ Status FileStoreScan::SplitAndSetFilter(const std::vector<std::string>& partitio
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> stats_predicate,
                                PredicateUtils::ExcludePredicateWithFields(
                                    scan_filters->GetPredicate(), virtual_fields));
-        PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<FieldMappingBuilder> mapping_builder,
-            FieldMappingBuilder::Create(arrow_schema, partition_keys, stats_predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> mapping_builder,
+                               FieldMappingBuilder::Create(arrow_schema, arrow_schema,
+                                                           partition_keys, stats_predicate));
         PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> data_fields,
                                DataField::ConvertArrowSchemaToDataFields(arrow_schema));
         auto converted_fields = BlobUtils::ConvertBlobInlineDataFields(

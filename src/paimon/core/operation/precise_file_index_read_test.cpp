@@ -215,9 +215,11 @@ class PreciseFileIndexReadTest : public ::testing::Test {
         auto path_factory = std::make_shared<DataFilePathFactory>();
         PAIMON_RETURN_NOT_OK(path_factory->Init(bucket_path, "orc", "data-", nullptr));
         const auto& context = split_read->context_;
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-                               FieldMappingBuilder::Create(context->GetReadSchema(),
-                                                           context->GetPartitionKeys(), nullptr));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+            FieldMappingBuilder::Create(context->GetReadSchemaPlan()->GetSourceSchema(),
+                                        context->GetReadSchema(), context->GetPartitionKeys(),
+                                        /*predicate=*/nullptr));
         const BinaryRow partition = BinaryRowGenerator::GenerateRow({10, 0}, pool_.get());
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<PreciseFileIndexRead> precise_read,
