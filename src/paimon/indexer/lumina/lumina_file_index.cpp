@@ -31,8 +31,11 @@
 #include "paimon/common/io/byte_array_output_stream.h"
 #include "paimon/common/io/memory_segment_output_stream.h"
 #include "paimon/common/io/offset_input_stream.h"
+#include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
+#include "paimon/common/utils/options_utils.h"
 #include "paimon/file_index/file_index_result.h"
+#include "paimon/indexer/lumina/lumina_defs.h"
 #include "paimon/indexer/lumina/lumina_file_writer.h"
 #include "paimon/indexer/lumina/lumina_utils.h"
 #include "paimon/memory/bytes.h"
@@ -68,13 +71,15 @@ LuminaFileIndexWriter::LuminaFileIndexWriter(std::string field_name,
                                              const LuminaIndexInfo& index_info,
                                              ::lumina::api::BuilderOptions&& builder_options,
                                              std::vector<LuminaTagField>&& tag_fields,
+                                             bool copy_vectors,
                                              std::shared_ptr<LuminaMemoryPool> pool)
     : field_name_(std::move(field_name)),
       arrow_type_(std::move(arrow_type)),
       index_info_(index_info),
       builder_options_(std::move(builder_options)),
       tag_fields_(std::move(tag_fields)),
-      pool_(std::move(pool)) {}
+      pool_(std::move(pool)),
+      accumulator_(copy_vectors ? GetArrowPool(pool_->GetPaimonPool()) : nullptr) {}
 
 Status LuminaFileIndexWriter::AddBatch(::ArrowArray* batch) {
     if (serialized_) {
@@ -187,6 +192,8 @@ Result<std::shared_ptr<FileIndexWriter>> LuminaFileIndexer::CreateWriter(
     }
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> schema,
                            ImportVectorSchema(c_schema, "Lumina File Index writer"));
+    PAIMON_ASSIGN_OR_RAISE(bool copy_vectors, OptionsUtils::GetValueFromMap<bool>(
+                                                  options_, LuminaDefines::kCopyVectors, false));
     PAIMON_ASSIGN_OR_RAISE(LuminaIndexInfo index_info, LuminaIndexOptions::GetIndexInfo(options_));
     PAIMON_ASSIGN_OR_RAISE(std::vector<LuminaTagField> tag_fields,
                            LuminaTagUtils::ParseTagSchema(options_));
@@ -196,9 +203,9 @@ Result<std::shared_ptr<FileIndexWriter>> LuminaFileIndexer::CreateWriter(
     PAIMON_ASSIGN_OR_RAISE(::lumina::api::BuilderOptions builder_options,
                            LuminaIndexOptions::CreateBuilderOptions(options_));
     auto lumina_pool = std::make_shared<LuminaMemoryPool>(/*track_memory=*/false, pool);
-    return std::make_shared<LuminaFileIndexWriter>(schema->field(0)->name(), std::move(struct_type),
-                                                   index_info, std::move(builder_options),
-                                                   std::move(tag_fields), std::move(lumina_pool));
+    return std::make_shared<LuminaFileIndexWriter>(
+        schema->field(0)->name(), std::move(struct_type), index_info, std::move(builder_options),
+        std::move(tag_fields), copy_vectors, std::move(lumina_pool));
 }
 
 Result<std::shared_ptr<FileIndexReader>> LuminaFileIndexer::CreateReader(

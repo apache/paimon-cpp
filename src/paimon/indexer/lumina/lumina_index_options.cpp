@@ -25,6 +25,7 @@
 #include "lumina/api/OptionsNormalize.h"
 #include "lumina/core/Constants.h"
 #include "paimon/common/utils/options_utils.h"
+#include "paimon/indexer/lumina/lumina_defs.h"
 #include "paimon/indexer/lumina/lumina_utils.h"
 
 namespace paimon::lumina {

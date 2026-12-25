@@ -52,6 +52,10 @@ struct LuminaIndexBuildContext {
 /// Accumulates the non-null vector segments shared by Lumina Global Index and File Index writers.
 class LuminaIndexAccumulator {
  public:
+    LuminaIndexAccumulator() = default;
+    explicit LuminaIndexAccumulator(std::shared_ptr<arrow::MemoryPool> copy_pool)
+        : copy_pool_(std::move(copy_pool)) {}
+
     Status AddBatch(const std::shared_ptr<arrow::StructArray>& struct_array,
                     const std::shared_ptr<arrow::Array>& vectors, uint32_t dimension,
                     const std::vector<LuminaTagField>& tag_fields,
@@ -74,6 +78,8 @@ class LuminaIndexAccumulator {
                       const std::vector<int64_t>& relative_row_ids);
 
     int64_t indexed_count_ = 0;
+    // When set, this pool must outlive the copied buffers in arrays_.
+    std::shared_ptr<arrow::MemoryPool> copy_pool_;
     std::vector<std::shared_ptr<arrow::FloatArray>> arrays_;
     std::vector<std::vector<int64_t>> segment_ids_;
     std::vector<std::vector<::lumina::extensions::experimental::TagDimensionData>> tag_data_vec_;

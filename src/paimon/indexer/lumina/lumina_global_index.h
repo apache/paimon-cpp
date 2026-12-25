@@ -31,12 +31,12 @@
 #include "lumina/extensions/experimental/DatasetWithTag.h"
 #include "paimon/global_index/global_indexer.h"
 #include "paimon/global_index/io/global_index_checkpoint_file_manager.h"
+#include "paimon/indexer/lumina/lumina_defs.h"
 #include "paimon/indexer/lumina/lumina_index_accumulator.h"
 #include "paimon/indexer/lumina/lumina_index_options.h"
 #include "paimon/indexer/lumina/lumina_index_searcher.h"
 #include "paimon/indexer/lumina/lumina_memory_pool.h"
 #include "paimon/indexer/lumina/lumina_tag_utils.h"
-#include "paimon/indexer/lumina/lumina_utils.h"
 
 namespace paimon::lumina {
 
