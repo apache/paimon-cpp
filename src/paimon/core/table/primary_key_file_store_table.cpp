@@ -34,9 +34,13 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
+#include "paimon/core/index/bucket_assigner.h"
+#include "paimon/core/index/dynamic_bucket_index_maintainer.h"
+#include "paimon/core/index/hash_bucket_assigner.h"
 #include "paimon/core/index/index_file_handler.h"
 #include "paimon/core/index/pk/bucketed_primary_key_index_maintainer.h"
 #include "paimon/core/index/pk/primary_key_index_definitions.h"
+#include "paimon/core/index/simple_hash_bucket_assigner.h"
 #include "paimon/core/manifest/index_manifest_entry.h"
 #include "paimon/core/mergetree/compact/lookup_merge_function.h"
 #include "paimon/core/mergetree/compact/merge_function.h"
@@ -120,14 +124,23 @@ Result<std::unique_ptr<FileStoreWrite>> PrimaryKeyFileStoreTable::CreateWrite(
         PAIMON_RETURN_NOT_OK(
             RestoreRealtimeCommittedProgress(ctx.GetRealtimeContext(), snapshot_manager, options));
     }
-    if (options.GetBucket() == BucketModeDefine::POSTPONE_BUCKET) {
+    const BucketMode bucket_mode = ResolveBucketMode(options.GetBucket(), schema);
+    if (bucket_mode == BucketMode::POSTPONE_MODE) {
         return PostponeBucketFileStoreWrite::Create(
             snapshot_manager, schema_manager, ctx.GetCommitUser(), root_path_, schema, arrow_schema,
             partition_schema, io_manager, options, ctx.IsStreamingMode(),
             ctx.IgnoreNumBucketCheck(), ctx.GetWriteId(), fs_scheme_map_, ctx.GetExecutor(),
             ctx.GetMemoryPool(), file_system_);
     }
-    if (options.GetBucket() <= 0) {
+    if (bucket_mode == BucketMode::KEY_DYNAMIC) {
+        return Status::NotImplemented(
+            "Cross-partition dynamic-bucket (KEY_DYNAMIC) writes are not supported yet.");
+    }
+    if (bucket_mode != BucketMode::HASH_FIXED && bucket_mode != BucketMode::HASH_DYNAMIC) {
+        return Status::Invalid(
+            fmt::format("not support bucket {} in key value table", options.GetBucket()));
+    }
+    if (bucket_mode == BucketMode::HASH_FIXED && options.GetBucket() <= 0) {
         return Status::Invalid(
             fmt::format("not support bucket {} in key value table", options.GetBucket()));
     }
@@ -176,11 +189,38 @@ Result<std::unique_ptr<FileStoreWrite>> PrimaryKeyFileStoreTable::CreateWrite(
         }
     }
     std::shared_ptr<IndexFileHandler> index_file_handler;
-    if (options.DeletionVectorsEnabled() || has_btree_index || has_existing_index_manifest) {
-        PAIMON_ASSIGN_OR_RAISE(
-            index_file_handler,
-            file_store.NewIndexFileHandler(ResolveBucketMode(options.GetBucket(), schema),
-                                           file_store_path_factory, ctx.GetMemoryPool()));
+    if (bucket_mode == BucketMode::HASH_DYNAMIC || options.DeletionVectorsEnabled() ||
+        has_btree_index || has_existing_index_manifest) {
+        PAIMON_ASSIGN_OR_RAISE(index_file_handler,
+                               file_store.NewIndexFileHandler(bucket_mode, file_store_path_factory,
+                                                              ctx.GetMemoryPool()));
+    }
+    std::shared_ptr<DynamicBucketIndexMaintainer::Factory> dynamic_bucket_maintainer_factory;
+    std::unique_ptr<BucketAssigner> bucket_assigner;
+    if (bucket_mode == BucketMode::HASH_DYNAMIC) {
+        if (ignore_previous_files && ctx.IsStreamingMode()) {
+            return Status::Invalid(
+                "Dynamic-bucket primary-key tables do not support ignore_previous_files in "
+                "streaming mode; ignore_previous_files is only valid for batch overwrite.");
+        }
+        dynamic_bucket_maintainer_factory =
+            std::make_shared<DynamicBucketIndexMaintainer::Factory>(index_file_handler);
+        if (ignore_previous_files) {
+            PAIMON_ASSIGN_OR_RAISE(
+                std::unique_ptr<SimpleHashBucketAssigner> simple_assigner,
+                SimpleHashBucketAssigner::Create(
+                    /*num_assigners=*/1, /*assign_id=*/0, options.GetDynamicBucketTargetRowNum(),
+                    options.GetDynamicBucketMaxBuckets(), ctx.GetMemoryPool()));
+            bucket_assigner = std::move(simple_assigner);
+        } else {
+            PAIMON_ASSIGN_OR_RAISE(
+                std::unique_ptr<HashBucketAssigner> hash_assigner,
+                HashBucketAssigner::Create(
+                    snapshot_manager, ctx.GetCommitUser(), index_file_handler, /*num_channels=*/1,
+                    /*num_assigners=*/1, /*assign_id=*/0, options.GetDynamicBucketTargetRowNum(),
+                    options.GetDynamicBucketMaxBuckets(), ctx.GetMemoryPool()));
+            bucket_assigner = std::move(hash_assigner);
+        }
     }
     bool has_restored_btree_index = false;
     if (!has_btree_index && has_existing_index_manifest) {
@@ -216,7 +256,8 @@ Result<std::unique_ptr<FileStoreWrite>> PrimaryKeyFileStoreTable::CreateWrite(
 
     return std::make_unique<KeyValueFileStoreWrite>(
         file_store_path_factory, snapshot_manager, schema_manager, ctx.GetCommitUser(), root_path_,
-        schema, arrow_schema, realtime_schema_layout, partition_schema, dv_maintainer_factory,
+        schema, arrow_schema, realtime_schema_layout, partition_schema,
+        dynamic_bucket_maintainer_factory, std::move(bucket_assigner), dv_maintainer_factory,
         primary_key_index_maintainer_factory, io_manager, key_comparator,
         sequence_fields_comparator, merge_function_wrapper, options, ignore_previous_files,
         ctx.IsStreamingMode(), ctx.IgnoreNumBucketCheck(), ctx.EnableMultiThreadSpill(),

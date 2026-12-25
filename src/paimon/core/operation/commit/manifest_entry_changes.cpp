@@ -24,6 +24,7 @@
 #include "fmt/format.h"
 #include "fmt/ranges.h"
 #include "paimon/core/deletionvectors/deletion_vectors_index_file.h"
+#include "paimon/core/index/hash_index_file.h"
 #include "paimon/core/io/compact_increment.h"
 #include "paimon/core/io/data_increment.h"
 
@@ -39,9 +40,11 @@ Status ManifestEntryChanges::Collect(const std::shared_ptr<CommitMessage>& messa
     }
 
     DataIncrement new_files_increment = commit_message->GetNewFilesIncrement();
+    const size_t append_table_start = append_table_files.size();
     for (const std::shared_ptr<DataFileMeta>& file : new_files_increment.NewFiles()) {
         append_table_files.push_back(MakeEntry(FileKind::Add(), commit_message, file));
     }
+    const size_t append_table_added_end = append_table_files.size();
     for (const std::shared_ptr<DataFileMeta>& file : new_files_increment.DeletedFiles()) {
         append_table_files.push_back(MakeEntry(FileKind::Delete(), commit_message, file));
     }
@@ -52,9 +55,23 @@ Status ManifestEntryChanges::Collect(const std::shared_ptr<CommitMessage>& messa
         append_index_files.emplace_back(FileKind::Delete(), commit_message->Partition(),
                                         commit_message->Bucket(), file);
     }
+    std::vector<std::shared_ptr<IndexFileMeta>> message_added_hash_files;
     for (const std::shared_ptr<IndexFileMeta>& file : new_files_increment.NewIndexFiles()) {
+        if (file != nullptr && file->IndexType() == HashIndexFile::HASH_INDEX) {
+            message_added_hash_files.push_back(file);
+        }
         append_index_files.emplace_back(FileKind::Add(), commit_message->Partition(),
                                         commit_message->Bucket(), file);
+    }
+    if (!message_added_hash_files.empty()) {
+        std::vector<FileEntry::Identifier> message_added_data_files;
+        message_added_data_files.reserve(append_table_added_end - append_table_start);
+        for (size_t i = append_table_start; i < append_table_added_end; ++i) {
+            message_added_data_files.push_back(append_table_files[i].CreateIdentifier());
+        }
+        dynamic_bucket_hash_groups.push_back(DynamicBucketHashMessageGroup{
+            commit_message->Partition(), commit_message->Bucket(),
+            std::move(message_added_data_files), std::move(message_added_hash_files)});
     }
 
     CompactIncrement compact_increment = commit_message->GetCompactIncrement();

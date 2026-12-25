@@ -251,6 +251,7 @@ set(PAIMON_CORE_SRCS
     core/bucket/hive_bucket_function.cpp
     core/bucket/mod_bucket_function.cpp
     core/bucket/bucket_id_calculator.cpp
+    core/bucket/binary_row_key_hasher.cpp
     core/casting/binary_to_blob_cast_executor.cpp
     core/casting/binary_to_string_cast_executor.cpp
     core/casting/boolean_to_decimal_cast_executor.cpp
@@ -305,9 +306,14 @@ set(PAIMON_CORE_SRCS
     core/global_index/global_index_write_task.cpp
     core/global_index/live_row_global_index_reader.cpp
     core/index/data_evolution_index_source_meta.cpp
+    core/index/dynamic_bucket_index_maintainer.cpp
+    core/index/hash_bucket_assigner.cpp
+    core/index/hash_index_file.cpp
     core/index/index_file_handler.cpp
     core/index/global_index_meta.cpp
     core/index/index_file_meta_serializer.cpp
+    core/index/partition_index.cpp
+    core/index/simple_hash_bucket_assigner.cpp
     core/index/pk/primary_key_index_source_meta.cpp
     core/index/pk/primary_key_index_definitions.cpp
     core/index/pk/bucketed_primary_key_index_maintainer.cpp
@@ -903,6 +909,7 @@ if(PAIMON_BUILD_TESTS)
                     core/bucket/default_bucket_function_test.cpp
                     core/bucket/hive_bucket_function_test.cpp
                     core/bucket/hive_hasher_test.cpp
+                    core/bucket/binary_row_key_hasher_test.cpp
                     core/bucket/bucket_id_calculator_test.cpp
                     core/bucket/mod_bucket_function_test.cpp
                     core/casting/cast_executor_factory_test.cpp
@@ -934,6 +941,8 @@ if(PAIMON_BUILD_TESTS)
                     core/disk/io_manager_test.cpp
                     core/index/index_in_data_file_dir_path_factory_test.cpp
                     core/index/deletion_vector_meta_test.cpp
+                    core/index/dynamic_bucket_assigner_test.cpp
+                    core/index/hash_index_file_test.cpp
                     core/index/index_file_meta_serializer_test.cpp
                     core/index/pk/primary_key_index_source_meta_test.cpp
                     core/index/pk/primary_key_index_definitions_test.cpp

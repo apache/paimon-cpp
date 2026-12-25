@@ -52,6 +52,7 @@
 #include "paimon/core/index/data_evolution_index_source_meta.h"
 #include "paimon/core/index/deletion_vector_meta.h"
 #include "paimon/core/index/global_index_meta.h"
+#include "paimon/core/index/hash_index_file.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/index/index_path_factory.h"
 #include "paimon/core/io/compact_increment.h"
@@ -5305,6 +5306,126 @@ TEST_F(FileStoreCommitImplTest, WithCheckFromSnapshotCopiesMessage) {
     ASSERT_EQ(std::static_pointer_cast<CommitMessageImpl>(original)->CheckFromSnapshot(),
               std::nullopt);
     ASSERT_EQ(std::static_pointer_cast<CommitMessageImpl>(tagged)->CheckFromSnapshot(), 5);
+}
+
+TEST_F(FileStoreCommitImplTest, DynamicBucketCommitOverwritePairingAndDiscardDuplicateFiles) {
+    ASSERT_OK_AND_ASSIGN(auto catalog, Catalog::Create(test_root_, {}));
+    arrow::FieldVector pk_fields = {arrow::field("id", arrow::int32(), /*nullable=*/false),
+                                    arrow::field("v", arrow::utf8())};
+    arrow::Schema pk_schema(pk_fields);
+    ::ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(pk_schema, &c_schema).ok());
+    ASSERT_OK(catalog->CreateTable(
+        Identifier("foo", "dyn_pk"), &c_schema,
+        /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+        {{Options::BUCKET, "-1"}, {Options::COMMIT_DISCARD_DUPLICATE_FILES, "true"}},
+        /*ignore_if_exists=*/false));
+    const std::string dyn_table_path = PathUtil::JoinPath(test_root_, "foo.db/dyn_pk");
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> commit_ctx,
+                         CommitContextBuilder(dyn_table_path, "commit_user_1")
+                             .AddOption(Options::FILE_SYSTEM, "local")
+                             .AddOption(Options::COMMIT_DISCARD_DUPLICATE_FILES, "true")
+                             .Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileStoreCommit> commit,
+                         FileStoreCommit::Create(std::move(commit_ctx)));
+    auto commit_impl = std::dynamic_pointer_cast<FileStoreCommitImpl>(
+        std::shared_ptr<FileStoreCommit>(std::move(commit)));
+    ASSERT_NE(commit_impl, nullptr);
+
+    auto make_msg = [this](const std::string& data_name, int32_t key_id, int64_t seq,
+                           const std::string& hash_name, int64_t hash_count,
+                           CommitMessageImpl::DynamicBucketWriteMode mode) {
+        auto data_file = CreateAppendDataFileMeta(data_name, /*row_count=*/1);
+        data_file->min_key = CreateIntRow(key_id);
+        data_file->max_key = CreateIntRow(key_id);
+        data_file->schema_id = 0;
+        data_file->level = 0;
+        data_file->min_sequence_number = seq;
+        data_file->max_sequence_number = seq;
+        std::vector<std::shared_ptr<IndexFileMeta>> hash_files;
+        if (!hash_name.empty()) {
+            hash_files.push_back(std::make_shared<IndexFileMeta>(
+                HashIndexFile::HASH_INDEX, hash_name, hash_count * 4, hash_count,
+                /*dv_ranges=*/std::nullopt, /*external_path=*/std::nullopt));
+        }
+        auto msg = std::make_shared<CommitMessageImpl>(
+            BinaryRow::EmptyRow(), /*bucket=*/0, /*total_buckets=*/std::nullopt,
+            DataIncrement({data_file}, {}, {}, std::move(hash_files), {}),
+            CompactIncrement({}, {}, {}));
+        msg->SetDynamicBucketWriteMode(mode);
+        return msg;
+    };
+
+    using Mode = CommitMessageImpl::DynamicBucketWriteMode;
+    auto msg_append_1 = make_msg("data-1.parquet", 1, 0, "index-h1", 1, Mode::kAppend);
+    auto msg_overwrite = make_msg("data-ov.parquet", 1, 0, "index-ov", 1, Mode::kOverwrite);
+
+    ASSERT_NOK_WITH_MSG(commit_impl->Commit({msg_overwrite}, /*commit_identifier=*/1),
+                        "WithIgnorePreviousFiles(true)");
+    ASSERT_NOK_WITH_MSG(
+        commit_impl->Overwrite(/*partition=*/{}, {msg_append_1}, /*commit_identifier=*/1),
+        "ignore_previous_files=false");
+    ASSERT_NOK_WITH_MSG(commit_impl->Commit({msg_append_1, msg_overwrite}, /*commit_identifier=*/1),
+                        "Cannot mix");
+
+    ASSERT_OK(commit_impl->Commit({msg_append_1}, /*commit_identifier=*/1));
+    ASSERT_OK(commit_impl->Commit({msg_append_1}, /*commit_identifier=*/2));
+
+    auto msg_append_2 = make_msg("data-2.parquet", 2, 1, "index-h2", 2, Mode::kAppend);
+    ASSERT_OK(commit_impl->Commit({msg_append_2}, /*commit_identifier=*/3));
+    ASSERT_OK(commit_impl->Commit({msg_append_1}, /*commit_identifier=*/4));
+
+    auto msg_append_3 = make_msg("data-3.parquet", 3, 2, "index-h3", 3, Mode::kAppend);
+    ASSERT_OK(commit_impl->Commit({msg_append_3, msg_append_1}, /*commit_identifier=*/5));
+
+    auto msg_update_only = make_msg("data-upd.parquet", 1, 3, "", 0, Mode::kAppend);
+    ASSERT_OK(commit_impl->Commit({msg_append_1, msg_update_only}, /*commit_identifier=*/6));
+
+    ASSERT_OK_AND_ASSIGN(std::optional<Snapshot> latest,
+                         commit_impl->snapshot_manager_->LatestSnapshot());
+    ASSERT_TRUE(latest.has_value());
+    ASSERT_TRUE(latest->IndexManifest().has_value());
+    std::vector<IndexManifestEntry> entries;
+    ASSERT_OK(commit_impl->index_manifest_file_->Read(latest->IndexManifest().value(),
+                                                      /*filter=*/nullptr,
+                                                      /*file_size=*/std::nullopt, &entries));
+    ASSERT_EQ(entries.size(), 1u);
+    EXPECT_EQ(entries[0].index_file->FileName(), "index-h3");
+    EXPECT_EQ(entries[0].index_file->RowCount(), 3);
+
+    ASSERT_OK_AND_ASSIGN(std::string serialized,
+                         CommitMessage::Serialize(msg_append_3, GetDefaultPool()));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<CommitMessage> deserialized,
+        CommitMessage::Deserialize(CommitMessage::CurrentVersion(), serialized.data(),
+                                   serialized.size(), GetDefaultPool()));
+    auto deserialized_impl = std::dynamic_pointer_cast<CommitMessageImpl>(deserialized);
+    ASSERT_NE(deserialized_impl, nullptr);
+    EXPECT_EQ(deserialized_impl->GetDynamicBucketWriteMode(), Mode::kUnknown);
+
+    auto msg_no_hash = make_msg("data-no-hash.parquet", 1, 0, "", 0, Mode::kUnknown);
+    ASSERT_NOK_WITH_MSG(
+        commit_impl->Overwrite(/*partition=*/{}, {msg_no_hash}, /*commit_identifier=*/7),
+        "requires a complete HASH index file for every written bucket");
+
+    ASSERT_NOK_WITH_MSG(
+        commit_impl->Overwrite(/*partition=*/{}, {deserialized}, /*commit_identifier=*/7),
+        "exceeding the 1 written rows");
+
+    auto msg_shrinking = make_msg("data-4.parquet", 4, 4, "index-h4", 2, Mode::kUnknown);
+    ASSERT_NOK_WITH_MSG(commit_impl->Commit({msg_shrinking}, /*commit_identifier=*/7),
+                        "would shrink or drop existing HASH index entries");
+
+    auto msg_ckpt_a = make_msg("data-5a.parquet", 5, 5, "index-h5a", 4, Mode::kAppend);
+    auto msg_ckpt_b = make_msg("data-5b.parquet", 6, 6, "index-h5b", 5, Mode::kAppend);
+    ASSERT_NOK_WITH_MSG(commit_impl->Commit({msg_ckpt_b, msg_ckpt_a}, /*commit_identifier=*/8),
+                        "Multiple pending HASH index files");
+    auto msg_ov_a = make_msg("data-ov-a.parquet", 1, 0, "index-ova", 1, Mode::kOverwrite);
+    auto msg_ov_b = make_msg("data-ov-b.parquet", 2, 1, "index-ovb", 2, Mode::kOverwrite);
+    ASSERT_NOK_WITH_MSG(
+        commit_impl->Overwrite(/*partition=*/{}, {msg_ov_a, msg_ov_b}, /*commit_identifier=*/8),
+        "Multiple pending HASH index files");
 }
 
 }  // namespace paimon::test

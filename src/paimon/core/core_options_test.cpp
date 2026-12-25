@@ -867,6 +867,46 @@ TEST(CoreOptionsTest, TestDynamicPartitionOverwriteOption) {
     }
 }
 
+TEST(CoreOptionsTest, TestDynamicBucketOptions) {
+    {
+        ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap({}));
+        ASSERT_EQ(core_options.GetDynamicBucketTargetRowNum(), 2000000L);
+        ASSERT_EQ(core_options.GetDynamicBucketMaxBuckets(), -1);
+        ASSERT_FALSE(core_options.GetDynamicBucketInitialBuckets().has_value());
+        ASSERT_FALSE(core_options.GetDynamicBucketAssignerParallelism().has_value());
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(CoreOptions core_options,
+                             CoreOptions::FromMap({
+                                 {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "128"},
+                                 {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "16"},
+                                 {Options::DYNAMIC_BUCKET_INITIAL_BUCKETS, "4"},
+                                 {Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM, "2"},
+                             }));
+        ASSERT_EQ(core_options.GetDynamicBucketTargetRowNum(), 128L);
+        ASSERT_EQ(core_options.GetDynamicBucketMaxBuckets(), 16);
+        ASSERT_EQ(core_options.GetDynamicBucketInitialBuckets(), 4);
+        ASSERT_EQ(core_options.GetDynamicBucketAssignerParallelism(), 2);
+    }
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "0"}}),
+                        "dynamic-bucket.target-row-num");
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "-1"}}),
+                        "dynamic-bucket.target-row-num");
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "0"}}),
+                        "dynamic-bucket.max-buckets");
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "-2"}}),
+                        "dynamic-bucket.max-buckets");
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "32769"}}),
+                        "dynamic-bucket.max-buckets");
+    ASSERT_OK_AND_ASSIGN(CoreOptions max_bucket_boundary,
+                         CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "32768"}}));
+    ASSERT_EQ(max_bucket_boundary.GetDynamicBucketMaxBuckets(), 32768);
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_INITIAL_BUCKETS, "0"}}),
+                        "dynamic-bucket.initial-buckets");
+    ASSERT_NOK_WITH_MSG(CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM, "0"}}),
+                        "dynamic-bucket.assigner-parallelism");
+}
+
 TEST(CoreOptionsTest, TestNumSortedRunsStopTriggerFloorAndDefault) {
     {
         std::map<std::string, std::string> options = {

@@ -209,6 +209,12 @@ class PAIMON_EXPORT WriteContextBuilder {
     WriteContextBuilder& WithIgnoreNumBucketCheck(bool ignore_num_bucket_check);
 
     /// Set whether the write operation should ignore previously stored files. (default is false)
+    /// @note For dynamic-bucket primary-key tables (`HASH_DYNAMIC`), enabling this option is
+    /// required for batch `FileStoreCommit::Overwrite()` / `FilterAndOverwrite()` writes and is
+    /// rejected in streaming mode. In-process `FileStoreCommit` enforces overwrite/append pairing
+    /// strictly; when `CommitMessage` objects are serialized with Java v14 wire format, callers
+    /// must keep overwrite configuration consistent between writers and committers (matching Java
+    /// `BatchWriteBuilder`), in addition to best-effort `HASH` validation on the committer.
     /// @return Reference to this builder for method chaining.
     WriteContextBuilder& WithIgnorePreviousFiles(bool ignore_previous_files);
 

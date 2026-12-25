@@ -31,6 +31,15 @@
 namespace paimon {
 class CommitMessageImpl : public CommitMessage {
  public:
+    /// In-memory dynamic-bucket write mode attached by `AbstractFileStoreWrite::PrepareCommit`.
+    /// Not serialized into the Java-compatible v14 `CommitMessage` binary format; deserialized
+    /// messages have `kUnknown` and rely on content-based HASH validation in `FileStoreCommitImpl`.
+    enum class DynamicBucketWriteMode : uint8_t {
+        kUnknown = 0,
+        kAppend = 1,
+        kOverwrite = 2,
+    };
+
     CommitMessageImpl(const BinaryRow& partition, int32_t bucket,
                       const std::optional<int32_t>& total_buckets,
                       const DataIncrement& data_increment,
@@ -44,6 +53,14 @@ class CommitMessageImpl : public CommitMessage {
 
     std::optional<int64_t> CheckFromSnapshot() const {
         return check_from_snapshot_;
+    }
+
+    DynamicBucketWriteMode GetDynamicBucketWriteMode() const {
+        return dynamic_bucket_write_mode_;
+    }
+
+    void SetDynamicBucketWriteMode(DynamicBucketWriteMode mode) {
+        dynamic_bucket_write_mode_ = mode;
     }
 
     ~CommitMessageImpl() override = default;
@@ -87,6 +104,8 @@ class CommitMessageImpl : public CommitMessage {
     DataIncrement data_increment_;
     CompactIncrement compact_increment_;
     std::optional<int64_t> check_from_snapshot_;
+    // In-memory writer mode metadata (not serialized into Java-compatible CommitMessage bytes).
+    DynamicBucketWriteMode dynamic_bucket_write_mode_ = DynamicBucketWriteMode::kUnknown;
 };
 
 }  // namespace paimon

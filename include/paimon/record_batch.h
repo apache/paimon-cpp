@@ -133,6 +133,15 @@ class PAIMON_EXPORT RecordBatchBuilder {
     ///   primary keys): the bucket will be auto-filled with `UNAWARE_BUCKET (0)`. If the
     ///   caller does specify a bucket, it MUST be `UNAWARE_BUCKET (0)`, otherwise the
     ///   write fails.
+    /// - **Dynamic-bucket primary-key mode** (`HASH_DYNAMIC`, table option `bucket = -1` on a
+    ///   primary-key table whose primary keys contain all partition fields): if omitted, the
+    ///   writer assigns buckets statefully per row from the trimmed primary-key hash and splits
+    ///   the batch across target buckets automatically. Alternatively, callers running an
+    ///   external assigner may pass an explicit bucket in `[0, 32768)`; the external assigner
+    ///   MUST keep the same bucket mapping for any given `(partition, trimmed primary-key hash)`
+    ///   across batches, restarts, and parallelism changes (violating this can produce duplicate
+    ///   primary keys, matching Paimon Java). Mixing omitted-bucket and explicit-bucket writes on
+    ///   the same `FileStoreWrite` instance is rejected.
     /// - **Postpone-bucket mode** (table option `bucket = -2`, primary-key table whose
     ///   bucket assignment is deferred): the bucket will be auto-filled with
     ///   `POSTPONE_BUCKET (-2)`. If the caller does specify a bucket, it MUST be

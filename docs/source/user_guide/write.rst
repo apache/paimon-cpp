@@ -19,8 +19,9 @@ Write
 =====
 Batch writing requires the compute engine to specify the target ``partition``.
 For fixed-bucket tables, the engine must also assign a valid bucket to every
-``RecordBatch``. In unaware-bucket and postpone-bucket modes, the writer can
-resolve the bucket automatically when it is omitted.
+``RecordBatch``. In unaware-bucket, postpone-bucket, and dynamic-bucket
+(``HASH_DYNAMIC``) modes, the writer can resolve the bucket automatically when
+it is omitted.
 
 Paimon C++ uses Apache Arrow as the :ref:`in-memory columnar format<memory-format>`
 to more efficiently support writing to disk columnar formats such as ORC,
@@ -63,11 +64,123 @@ Bucketing Modes
 
 - PK tables:
 
+  * Support ``bucket = -1`` (``HASH_DYNAMIC`` dynamic-bucket mode, where primary
+    keys contain all partition fields)
   * Support ``bucket = -2`` (postpone bucket mode)
   * Support ``bucket > 0`` (fixed bucket mode)
 
-.. note::
-   PK tables do not support dynamic bucketing (``bucket = -1``).
+Dynamic-Bucket Primary-Key Tables (``HASH_DYNAMIC``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A primary-key table with ``bucket = -1`` whose primary keys contain all
+partition fields uses ``HASH_DYNAMIC`` mode:
+
+- **Supported operations**: batch reads, streaming reads (including snapshots
+  that introduce new buckets, incremental/changelog scans, and deletion
+  vectors), batch/streaming writes (insert, upsert, delete, flush,
+  prepare-commit, commit, overwrite, abort, and writer restart from committed
+  snapshots), compaction, snapshot expiration, and orphan file cleanup.
+- **Java-compatible options**:
+
+  * ``dynamic-bucket.target-row-num`` (default ``2000000``): target number of
+    key hashes per bucket before allocating a new bucket.
+  * ``dynamic-bucket.max-buckets`` (default ``-1`` for no custom limit, or
+    ``[1, 32768]``): upper bound on buckets per partition. Even with ``-1``,
+    each partition is still bounded by the hard limit of ``32768`` buckets
+    (bucket IDs in ``[0, 32768)``), matching Paimon Java.
+  * ``dynamic-bucket.initial-buckets`` and
+    ``dynamic-bucket.assigner-parallelism``: parsed and validated for Java
+    schema compatibility. Because the embedded assigner runs as a single
+    instance per ``FileStoreWrite`` (parallel distributed assignment uses
+    explicit buckets), these two parallelism options do not spawn multiple
+    embedded assigners in C++.
+
+- **Assignment ownership and writer topology**:
+
+  * *Embedded assigner (omitted bucket)*: omit ``RecordBatchBuilder::SetBucket``
+    to let ``FileStoreWrite`` route rows using its stateful primary-key hash
+    assigner (restoring committed ``HASH`` index files per partition on normal
+    writes, or starting fresh when ``WithIgnorePreviousFiles(true)`` is enabled
+    for batch overwrite). Use a single writer per table/partition for embedded
+    assignment, matching Java's single-assigner ownership.
+  * *External assigner (explicit bucket)*: callers running a distributed
+    assigner (such as a partitioned multi-writer topology where each assigner
+    owns disjoint ``bucket % num_assigners == assign_id % num_assigners``
+    buckets) may pass an explicit bucket in ``[0, 32768)`` via
+    ``RecordBatchBuilder::SetBucket``; ``FileStoreWrite`` still maintains and
+    commits the Java-compatible ``HASH`` index files per ``(partition, bucket)``.
+    The external assigner is responsible for keeping the same bucket mapping
+    for any given ``(partition, trimmed primary-key hash)`` across batches,
+    writer restarts, and parallelism changes; routing an existing key to a
+    different bucket can produce duplicate primary keys, matching Paimon Java.
+  * Mixing omitted-bucket and explicit-bucket writes on the same
+    ``FileStoreWrite`` instance is rejected.
+  * ``BucketIdCalculator`` remains stateless and does not compute dynamic
+    buckets for primary-key tables (``bucket = -1``).
+
+- **Overwrite, recovery, and persistence**:
+
+  * Each bucket persists its Java-compatible ``HASH`` index file (big-endian
+    32-bit trimmed-primary-key hash codes) in the snapshot's index manifest,
+    scoped independently of ``DELETION_VECTORS`` indexes by
+    ``(partition, bucket, index_type)``.
+  * **Overwrite pairing**: ``FileStoreCommit::Overwrite()`` and
+    ``FilterAndOverwrite()`` on a ``HASH_DYNAMIC`` table require a batch writer
+    configured with ``WriteContextBuilder::WithIgnorePreviousFiles(true)`` so
+    every overwritten bucket emits a fresh, complete ``HASH`` index file.
+    Conversely, ``WithIgnorePreviousFiles(true)`` is rejected in streaming mode
+    and for in-process non-overwrite ``Commit()`` calls. In distributed
+    pipelines where ``CommitMessage`` objects cross Java-compatible v14 binary
+    serialization, the wire format does not carry write-mode metadata: callers
+    must keep overwrite configuration consistent between workers and committers
+    (matching Java ``BatchWriteBuilder``). For deserialized (unknown-mode)
+    partitions—even when mixed with local messages for other partitions in the
+    same commit—the committer performs best-effort ``HASH`` subset and
+    cross-bucket conflict checks on ``Commit()`` and row-count checks on
+    ``Overwrite()``, though heuristics alone cannot detect every misconfiguration (such as an overwrite
+    whose historical ``HASH`` count equals written rows, or a superset append
+    with reset sequence numbers).
+  * **Failure, abort, and checkpoint ordering**: ``FileStoreWrite`` and
+    ``FileStoreCommit`` are independent components. Input validation errors
+    (such as out-of-range explicit buckets, mixed routing modes, or nullability
+    mismatches) are rejected before mutating writer state. Once execution
+    enters ``Write()``, ``Compact()``, or ``PrepareCommit()``, a failure may
+    clear or mutate buffered data or assigner state, so the writer is poisoned
+    and cannot be reused. After ``FileStoreCommit::Abort()`` or any poisoned
+    failure, close the writer, create a new writer so data files, ``HASH``
+    indexes, and deletion-vector indexes are restored from the latest committed
+    snapshot, and replay uncommitted records. Reusing an active bucket whose
+    previously prepared ``HASH`` index file was removed by ``Abort()`` is also
+    rejected. Multiple uncommitted checkpoints for the same ``(partition,
+    bucket)`` must be committed separately preserving their original
+    ``commit_identifier`` (for example via ``FilterAndCommit()``); merging
+    multiple pending ``HASH`` index files for the same bucket into a single
+    commit is rejected as ambiguous.
+  * **Duplicate-file commits vs. failure recovery**:
+    ``commit.discard-duplicate-files = true`` only deduplicates
+    already-committed ``APPEND`` data files (and their associated duplicate
+    ``HASH`` index entries from the same ``CommitMessage``, independent of
+    message order) before ``HASH`` consistency checks. It does not provide full
+    commit idempotency: replaying under a new commit identifier can still
+    conflict on ``COMPACT`` / deletion-vector commits or duplicate
+    ``changelog-producer = input`` changelogs, matching Paimon Java. For
+    commit failure recovery, use ``FileStoreCommit::FilterAndCommit()`` with
+    the original ``commit_identifier``.
+
+- **Current restrictions**:
+
+  * Cross-partition upserts (``KEY_DYNAMIC``, where primary keys do not contain
+    all partition fields) remain unsupported for writes and streaming reads
+    (batch reads are supported).
+  * Real-time mode (``realtime.enabled = true``) requires fixed positive
+    buckets (``bucket > 0``) and rejects ``bucket = -1``.
+  * Primary-key BTree indexes require fixed or postpone buckets (``bucket > 0``
+    or ``bucket = -2``) and reject ``bucket = -1``.
+  * ``OrphanFilesCleaner`` retains live ``HASH`` index files on standard tables
+    but currently does not support cleaning tables with tags, branches,
+    external data paths, or changelog manifests.
+  * Concurrent uncoordinated writers assigning keys to the same partition are
+    unsupported, consistent with Paimon Java.
 
 RecordBatch Construction
 ------------------------
@@ -81,6 +194,11 @@ RecordBatch Construction
 
 - In unaware-bucket mode (append table with ``bucket = -1``), an omitted bucket
   is resolved to ``0``.
+- In dynamic-bucket primary-key mode (``HASH_DYNAMIC``, primary-key table with
+  ``bucket = -1``), omitting the bucket lets ``FileStoreWrite`` assign buckets
+  statefully per row and split the batch across target buckets automatically;
+  alternatively, an external assigner may pass an explicit bucket in
+  ``[0, 32768)``.
 - In postpone-bucket mode (primary-key table with ``bucket = -2``), an omitted
   bucket is resolved to ``-2``.
 

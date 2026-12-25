@@ -86,7 +86,13 @@ class PAIMON_EXPORT CoreOptions {
     CoreOptions& operator=(const CoreOptions&);
     ~CoreOptions();
 
+    static constexpr int32_t MAX_DYNAMIC_BUCKETS = 32768;
+
     int32_t GetBucket() const;
+    int64_t GetDynamicBucketTargetRowNum() const;
+    std::optional<int32_t> GetDynamicBucketInitialBuckets() const;
+    int32_t GetDynamicBucketMaxBuckets() const;
+    std::optional<int32_t> GetDynamicBucketAssignerParallelism() const;
     std::shared_ptr<FileFormat> GetFileFormat() const;
     std::shared_ptr<FileFormat> GetVectorFileFormat() const;
     std::shared_ptr<FileFormat> GetWriteFileFormat(int32_t level) const;

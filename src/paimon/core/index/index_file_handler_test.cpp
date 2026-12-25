@@ -349,4 +349,40 @@ TEST_F(IndexFileHandlerTest, TestScanByPartitionBucketAndReadAllDeletionVectors)
               1);
 }
 
+TEST_F(IndexFileHandlerTest, TestScanHashIndexAndEntries) {
+    std::string table_path =
+        paimon::test::GetDataDir() + "/parquet/pk_dynamic_bucket_dv.db/pk_dynamic_bucket_dv/";
+    ASSERT_OK_AND_ASSIGN(CoreOptions core_options,
+                         CoreOptions::FromMap({{Options::FILE_FORMAT, "parquet"}}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<IndexFileHandler> index_file_handler,
+                         CreateIndexFileHandler(table_path, core_options));
+
+    SnapshotManager snapshot_manager(core_options.GetFileSystem(), table_path);
+    ASSERT_OK_AND_ASSIGN(Snapshot snapshot, snapshot_manager.LoadSnapshot(/*snapshot_id=*/6));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<IndexManifestEntry> entries,
+        index_file_handler->ScanEntries(snapshot, std::string(HashIndexFile::HASH_INDEX),
+                                        BinaryRow::EmptyRow()));
+    ASSERT_EQ(entries.size(), 2u);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<std::shared_ptr<IndexFileMeta>> b0_hash,
+        index_file_handler->ScanHashIndex(snapshot, BinaryRow::EmptyRow(), /*bucket=*/0));
+    ASSERT_TRUE(b0_hash.has_value());
+    EXPECT_EQ((*b0_hash)->IndexType(), HashIndexFile::HASH_INDEX);
+    EXPECT_EQ((*b0_hash)->RowCount(), 3);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<std::shared_ptr<IndexFileMeta>> b1_hash,
+        index_file_handler->ScanHashIndex(snapshot, BinaryRow::EmptyRow(), /*bucket=*/1));
+    ASSERT_TRUE(b1_hash.has_value());
+    EXPECT_EQ((*b1_hash)->RowCount(), 3);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<std::shared_ptr<IndexFileMeta>> b2_hash,
+        index_file_handler->ScanHashIndex(snapshot, BinaryRow::EmptyRow(), /*bucket=*/2));
+    EXPECT_FALSE(b2_hash.has_value());
+}
+
 }  // namespace paimon::test

@@ -442,6 +442,10 @@ struct CoreOptions::Impl {
 
     StatisticsMode realtime_store_statistics_mode = StatisticsMode::NONE;
     int32_t bucket = -1;
+    int64_t dynamic_bucket_target_row_num = 2000000L;
+    std::optional<int32_t> dynamic_bucket_initial_buckets;
+    int32_t dynamic_bucket_max_buckets = -1;
+    std::optional<int32_t> dynamic_bucket_assigner_parallelism;
     int32_t manifest_merge_min_count = 30;
     int32_t scan_manifest_entry_cache_max_snapshots = 0;
     int32_t read_batch_size = 1024;
@@ -544,6 +548,40 @@ struct CoreOptions::Impl {
         const std::map<std::string, std::string>& fs_scheme_to_identifier_map) {
         // Parse bucket - bucket number, -1 for dynamic bucket mode, >0 for fixed bucket mode
         PAIMON_RETURN_NOT_OK(parser.Parse(Options::BUCKET, &bucket));
+        PAIMON_RETURN_NOT_OK(parser.Parse<int64_t>(Options::DYNAMIC_BUCKET_TARGET_ROW_NUM,
+                                                   &dynamic_bucket_target_row_num));
+        if (dynamic_bucket_target_row_num <= 0) {
+            return Status::Invalid(fmt::format("'{}' must be greater than 0, but was {}.",
+                                               Options::DYNAMIC_BUCKET_TARGET_ROW_NUM,
+                                               dynamic_bucket_target_row_num));
+        }
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::DYNAMIC_BUCKET_INITIAL_BUCKETS,
+                                                   &dynamic_bucket_initial_buckets));
+        if (dynamic_bucket_initial_buckets &&
+            (*dynamic_bucket_initial_buckets <= 0 ||
+             *dynamic_bucket_initial_buckets > CoreOptions::MAX_DYNAMIC_BUCKETS)) {
+            return Status::Invalid(fmt::format("'{}' must be between 1 and {}, but was {}.",
+                                               Options::DYNAMIC_BUCKET_INITIAL_BUCKETS,
+                                               CoreOptions::MAX_DYNAMIC_BUCKETS,
+                                               *dynamic_bucket_initial_buckets));
+        }
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::DYNAMIC_BUCKET_MAX_BUCKETS,
+                                                   &dynamic_bucket_max_buckets));
+        if (dynamic_bucket_max_buckets != -1 &&
+            (dynamic_bucket_max_buckets <= 0 ||
+             dynamic_bucket_max_buckets > CoreOptions::MAX_DYNAMIC_BUCKETS)) {
+            return Status::Invalid(fmt::format("'{}' must be -1 or between 1 and {}, but was {}.",
+                                               Options::DYNAMIC_BUCKET_MAX_BUCKETS,
+                                               CoreOptions::MAX_DYNAMIC_BUCKETS,
+                                               dynamic_bucket_max_buckets));
+        }
+        PAIMON_RETURN_NOT_OK(parser.Parse<int32_t>(Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM,
+                                                   &dynamic_bucket_assigner_parallelism));
+        if (dynamic_bucket_assigner_parallelism && *dynamic_bucket_assigner_parallelism <= 0) {
+            return Status::Invalid(fmt::format("'{}' must be greater than 0, but was {}.",
+                                               Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM,
+                                               *dynamic_bucket_assigner_parallelism));
+        }
         // Parse partition.default-name - default partition name for null/empty partition values
         PAIMON_RETURN_NOT_OK(
             parser.Parse(Options::PARTITION_DEFAULT_NAME, &partition_default_name));
@@ -1247,6 +1285,22 @@ CoreOptions::~CoreOptions() = default;
 
 int32_t CoreOptions::GetBucket() const {
     return impl_->bucket;
+}
+
+int64_t CoreOptions::GetDynamicBucketTargetRowNum() const {
+    return impl_->dynamic_bucket_target_row_num;
+}
+
+std::optional<int32_t> CoreOptions::GetDynamicBucketInitialBuckets() const {
+    return impl_->dynamic_bucket_initial_buckets;
+}
+
+int32_t CoreOptions::GetDynamicBucketMaxBuckets() const {
+    return impl_->dynamic_bucket_max_buckets;
+}
+
+std::optional<int32_t> CoreOptions::GetDynamicBucketAssignerParallelism() const {
+    return impl_->dynamic_bucket_assigner_parallelism;
 }
 
 std::shared_ptr<FileFormat> CoreOptions::GetWriteFileFormat(int32_t level) const {

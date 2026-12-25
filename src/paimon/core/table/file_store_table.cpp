@@ -570,9 +570,13 @@ Result<std::unique_ptr<TableScan>> FileStoreTable::NewScan(
         ValidateRealtimeScan(*table_schema, core_options, *context, read_optimized));
     if (core_options.GetBucket() == -1) {
         // Batch scans use the actual buckets recorded in the manifest.
-        if (!table_schema->PrimaryKeys().empty() && context->IsStreamingMode()) {
+        // Streaming scans support BUCKET_UNAWARE and HASH_DYNAMIC; cross-partition KEY_DYNAMIC
+        // remains unsupported in streaming mode.
+        if (ResolveBucketMode(core_options.GetBucket(), table_schema) == BucketMode::KEY_DYNAMIC &&
+            context->IsStreamingMode()) {
             return Status::NotImplemented(
-                fmt::format("do not support pk table bucket={} in streaming scan process",
+                fmt::format("do not support cross-partition pk table bucket={} in streaming scan "
+                            "process",
                             core_options.GetBucket()));
         }
     } else if (core_options.GetBucket() < 1 &&

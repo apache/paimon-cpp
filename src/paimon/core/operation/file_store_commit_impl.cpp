@@ -46,6 +46,7 @@
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/catalog/snapshot_commit.h"
+#include "paimon/core/index/hash_index_file.h"
 #include "paimon/core/index/index_file_meta.h"
 #include "paimon/core/io/compact_increment.h"
 #include "paimon/core/io/data_file_meta.h"
@@ -82,6 +83,7 @@
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/duration.h"
 #include "paimon/core/utils/file_store_path_factory.h"
+#include "paimon/core/utils/index_file_path_factories.h"
 #include "paimon/core/utils/partition_utils.h"
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/file_store_write.h"
@@ -703,6 +705,7 @@ Status FileStoreCommitImpl::ExecuteOverwrite(
     const std::shared_ptr<ManifestCommittable>& committable, int32_t* generated_snapshot,
     int32_t* attempt) {
     auto baseline_guard = conflict_detection_.UseMessageBaseline(changes->check_from_snapshot);
+    PAIMON_RETURN_NOT_OK(ValidateDynamicBucketOverwriteIndexes(*changes));
     if (!changes->append_changelog.empty() || !changes->compact_changelog.empty()) {
         std::string warning =
             "Overwrite mode currently does not commit any changelog.\n"
@@ -933,6 +936,15 @@ Status FileStoreCommitImpl::Commit(
             commit_kind = Snapshot::CommitKind::Overwrite();
             check_append_files = true;
         }
+        if (bucket_mode_ == BucketMode::HASH_DYNAMIC &&
+            commit_kind == Snapshot::CommitKind::Append() &&
+            changes.known_dynamic_bucket_write_mode ==
+                CommitMessageImpl::DynamicBucketWriteMode::kOverwrite) {
+            return Status::Invalid(
+                "Non-overwrite Commit() on a dynamic-bucket primary-key table cannot accept "
+                "CommitMessages produced with WriteContextBuilder::WithIgnorePreviousFiles(true); "
+                "use Overwrite() or FilterAndOverwrite() instead.");
+        }
         if (conflict_detection_.HasRowIdCheckFromSnapshot()) {
             check_append_files = true;
         }
@@ -947,7 +959,9 @@ Status FileStoreCommitImpl::Commit(
                       committable->Watermark(), committable->Properties(), realtime_ranges,
                       commit_kind,
                       /*reset_all_realtime_progress=*/false,
-                      /*removed_realtime_partitions=*/{}, check_append_files, retry_on_conflict));
+                      /*removed_realtime_partitions=*/{}, check_append_files, retry_on_conflict,
+                      &changes.dynamic_bucket_unknown_mode_partitions,
+                      &changes.dynamic_bucket_hash_groups));
         attempt += result.attempts;
         if (result.already_committed) {
             return Status::OK();
@@ -1104,12 +1118,16 @@ Result<FileStoreCommitImpl::TryCommitResult> FileStoreCommitImpl::TryCommit(
     const std::map<RealtimePartitionBucket, OffsetRange>& realtime_ranges,
     Snapshot::CommitKind commit_kind, bool reset_all_realtime_progress,
     const std::vector<std::map<std::string, std::string>>& removed_realtime_partitions,
-    bool detect_conflicts, bool retry_on_conflict) {
+    bool detect_conflicts, bool retry_on_conflict,
+    const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions,
+    const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+        dynamic_bucket_hash_groups) {
     std::shared_ptr<CommitChangesProvider> changes_provider =
         CommitChangesProvider::Provider(delta_files, changelog_files, index_entries);
     return TryCommit(changes_provider, identifier, watermark, properties, realtime_ranges,
                      commit_kind, reset_all_realtime_progress, removed_realtime_partitions,
-                     detect_conflicts, retry_on_conflict);
+                     detect_conflicts, retry_on_conflict, dynamic_bucket_unknown_mode_partitions,
+                     dynamic_bucket_hash_groups);
 }
 
 Result<FileStoreCommitImpl::TryCommitResult> FileStoreCommitImpl::TryCommit(
@@ -1118,7 +1136,10 @@ Result<FileStoreCommitImpl::TryCommitResult> FileStoreCommitImpl::TryCommit(
     const std::map<RealtimePartitionBucket, OffsetRange>& realtime_ranges,
     Snapshot::CommitKind commit_kind, bool reset_all_realtime_progress,
     const std::vector<std::map<std::string, std::string>>& removed_realtime_partitions,
-    bool detect_conflicts, bool retry_on_conflict) {
+    bool detect_conflicts, bool retry_on_conflict,
+    const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions,
+    const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+        dynamic_bucket_hash_groups) {
     int32_t retry_count = 0;
     int64_t start_millis = DateTimeUtils::GetCurrentUTCTimeUs() / 1000;
     while (true) {
@@ -1160,7 +1181,8 @@ Result<FileStoreCommitImpl::TryCommitResult> FileStoreCommitImpl::TryCommit(
             TryCommitOnce(commit_changes->delta_files, commit_changes->changelog_files,
                           commit_changes->index_entries, identifier, watermark, snapshot_properties,
                           commit_kind, latest_snapshot, detect_conflicts, lock_scope.get(),
-                          &lock_failure));
+                          &lock_failure, dynamic_bucket_unknown_mode_partitions,
+                          dynamic_bucket_hash_groups));
         if (commit_success) {
             // Request-only commits have not published a snapshot yet. Never clean these files
             // on a lost race or an uncertain publication outcome, so the commit can be retried.
@@ -1233,6 +1255,297 @@ Result<FileStoreCommitImpl::TryCommitResult> FileStoreCommitImpl::TryCommit(
         retry_count++;
     }
     return TryCommitResult{retry_count + 1, /*already_committed=*/false};
+}
+
+std::string FileStoreCommitImpl::FormatPartitionForLog(const BinaryRow& partition) const {
+    if (table_schema_->PartitionKeys().empty()) {
+        return "{}";
+    }
+    Result<std::map<std::string, std::string>> part_map = PartitionToMap(partition);
+    if (!part_map.ok()) {
+        return partition.ToString();
+    }
+    return fmt::format("{}", part_map.value());
+}
+
+Status FileStoreCommitImpl::ValidateDynamicBucketOverwriteIndexes(
+    const ManifestEntryChanges& changes) const {
+    if (bucket_mode_ != BucketMode::HASH_DYNAMIC) {
+        return Status::OK();
+    }
+    if (changes.known_dynamic_bucket_write_mode ==
+        CommitMessageImpl::DynamicBucketWriteMode::kAppend) {
+        return Status::Invalid(
+            "Overwrite on a dynamic-bucket primary-key table requires a batch writer configured "
+            "with WriteContextBuilder::WithIgnorePreviousFiles(true); refusing CommitMessage "
+            "produced with ignore_previous_files=false.");
+    }
+    std::unordered_map<std::pair<BinaryRow, int32_t>, int64_t> written_rows_by_bucket;
+    for (const ManifestEntry& entry : changes.append_table_files) {
+        if (entry.Kind() == FileKind::Add() && entry.File() != nullptr) {
+            written_rows_by_bucket[{entry.Partition(), entry.Bucket()}] += entry.File()->row_count;
+        }
+    }
+    if (written_rows_by_bucket.empty()) {
+        return Status::OK();
+    }
+    std::unordered_map<std::pair<BinaryRow, int32_t>, std::shared_ptr<IndexFileMeta>>
+        hash_index_by_bucket;
+    for (const IndexManifestEntry& entry : changes.append_index_files) {
+        if (entry.kind == FileKind::Add() && entry.index_file != nullptr &&
+            entry.index_file->IndexType() == HashIndexFile::HASH_INDEX) {
+            const std::pair<BinaryRow, int32_t> key{entry.partition, entry.bucket};
+            auto [iter, inserted] = hash_index_by_bucket.emplace(key, entry.index_file);
+            if (!inserted) {
+                return Status::Invalid(fmt::format(
+                    "Multiple pending HASH index files ({} and {}) for partition {} bucket {} in "
+                    "a single overwrite commit are ambiguous; commit each checkpoint separately "
+                    "with its original commit_identifier.",
+                    iter->second->FileName(), entry.index_file->FileName(),
+                    FormatPartitionForLog(entry.partition), entry.bucket));
+            }
+        }
+    }
+    for (const auto& [key, total_written_rows] : written_rows_by_bucket) {
+        const auto& [partition, bucket] = key;
+        auto hash_iter = hash_index_by_bucket.find(key);
+        if (hash_iter == hash_index_by_bucket.end()) {
+            return Status::Invalid(fmt::format(
+                "Overwrite on a dynamic-bucket primary-key table requires a complete HASH index "
+                "file for every written bucket (missing HASH index for partition {} bucket {}). "
+                "Configure WriteContextBuilder::WithIgnorePreviousFiles(true) in batch mode for "
+                "overwrite writes.",
+                FormatPartitionForLog(partition), bucket));
+        }
+        // Best-effort check for deserialized (kUnknown) CommitMessages: catches non-overwrite
+        // writers that carried over historical HASH entries exceeding newly written rows, though
+        // distributed callers must still keep overwrite configuration consistent across workers
+        // and committers.
+        if (changes.dynamic_bucket_unknown_mode_partitions.count(partition) > 0 &&
+            !options_.IgnoreDelete() && hash_iter->second->RowCount() > total_written_rows) {
+            return Status::Invalid(fmt::format(
+                "Overwrite on a dynamic-bucket primary-key table received a HASH index with {} "
+                "entries for partition {} bucket {}, exceeding the {} written rows; this indicates "
+                "a CommitMessage from a non-overwrite writer (ignore_previous_files=false). "
+                "Configure WriteContextBuilder::WithIgnorePreviousFiles(true) in batch mode for "
+                "overwrite writes.",
+                hash_iter->second->RowCount(), FormatPartitionForLog(partition), bucket,
+                total_written_rows));
+        }
+    }
+    return Status::OK();
+}
+
+Status FileStoreCommitImpl::DiscardDuplicateDynamicBucketHashIndexes(
+    const std::unordered_set<FileEntry::Identifier>& base_identifiers,
+    const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+        dynamic_bucket_hash_groups,
+    const Snapshot& latest_snapshot, std::vector<IndexManifestEntry>* index_entries) const {
+    if (index_entries == nullptr || index_entries->empty()) {
+        return Status::OK();
+    }
+    std::unordered_set<std::pair<BinaryRow, int32_t>> hash_buckets;
+    for (const IndexManifestEntry& entry : *index_entries) {
+        if (entry.kind == FileKind::Add() && entry.index_file != nullptr &&
+            entry.index_file->IndexType() == HashIndexFile::HASH_INDEX) {
+            hash_buckets.emplace(entry.partition, entry.bucket);
+        }
+    }
+    if (hash_buckets.empty()) {
+        return Status::OK();
+    }
+
+    std::unordered_map<std::pair<BinaryRow, int32_t>, std::unordered_set<std::string>>
+        discarded_hash_names;
+    if (latest_snapshot.IndexManifest().has_value()) {
+        std::vector<IndexManifestEntry> prev_entries;
+        PAIMON_RETURN_NOT_OK(index_manifest_file_->Read(
+            latest_snapshot.IndexManifest().value(),
+            [&hash_buckets](const IndexManifestEntry& entry) -> Result<bool> {
+                return entry.index_file != nullptr &&
+                       entry.index_file->IndexType() == HashIndexFile::HASH_INDEX &&
+                       hash_buckets.count({entry.partition, entry.bucket}) > 0;
+            },
+            /*file_size=*/std::nullopt, &prev_entries));
+        for (const IndexManifestEntry& prev : prev_entries) {
+            discarded_hash_names[{prev.partition, prev.bucket}].insert(prev.index_file->FileName());
+        }
+    }
+    if (dynamic_bucket_hash_groups != nullptr) {
+        for (const ManifestEntryChanges::DynamicBucketHashMessageGroup& group :
+             *dynamic_bucket_hash_groups) {
+            if (group.added_data_files.empty()) {
+                continue;
+            }
+            const bool all_data_files_duplicate =
+                std::all_of(group.added_data_files.begin(), group.added_data_files.end(),
+                            [&base_identifiers](const FileEntry::Identifier& id) {
+                                return base_identifiers.count(id) > 0;
+                            });
+            if (all_data_files_duplicate) {
+                auto& names = discarded_hash_names[{group.partition, group.bucket}];
+                for (const std::shared_ptr<IndexFileMeta>& hash_file :
+                     group.added_hash_index_files) {
+                    if (hash_file != nullptr) {
+                        names.insert(hash_file->FileName());
+                    }
+                }
+            }
+        }
+    }
+
+    index_entries->erase(
+        std::remove_if(index_entries->begin(), index_entries->end(),
+                       [&](const IndexManifestEntry& entry) {
+                           if (entry.kind != FileKind::Add() || entry.index_file == nullptr ||
+                               entry.index_file->IndexType() != HashIndexFile::HASH_INDEX) {
+                               return false;
+                           }
+                           auto iter = discarded_hash_names.find({entry.partition, entry.bucket});
+                           return iter != discarded_hash_names.end() &&
+                                  iter->second.count(entry.index_file->FileName()) > 0;
+                       }),
+        index_entries->end());
+    return Status::OK();
+}
+
+Status FileStoreCommitImpl::ValidateDynamicBucketAppendIndexes(
+    const std::vector<IndexManifestEntry>& index_entries,
+    const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions,
+    const std::optional<Snapshot>& latest_snapshot) const {
+    const int64_t base_snapshot_id = latest_snapshot.has_value() ? latest_snapshot->Id() : 0;
+    std::unordered_map<BinaryRow, std::unordered_map<int32_t, std::shared_ptr<IndexFileMeta>>>
+        new_hash_by_partition;
+    for (const IndexManifestEntry& entry : index_entries) {
+        if (entry.kind == FileKind::Add() && entry.index_file != nullptr &&
+            entry.index_file->IndexType() == HashIndexFile::HASH_INDEX) {
+            auto [iter, inserted] =
+                new_hash_by_partition[entry.partition].emplace(entry.bucket, entry.index_file);
+            if (!inserted) {
+                return Status::Invalid(fmt::format(
+                    "Multiple pending HASH index files ({} and {}) for partition {} bucket {} "
+                    "(base snapshot #{}) in a single commit are ambiguous; commit each checkpoint "
+                    "separately with its original commit_identifier (or use FilterAndCommit()).",
+                    iter->second->FileName(), entry.index_file->FileName(),
+                    FormatPartitionForLog(entry.partition), entry.bucket, base_snapshot_id));
+            }
+        }
+    }
+    if (new_hash_by_partition.empty()) {
+        return Status::OK();
+    }
+
+    std::unordered_map<BinaryRow, std::unordered_map<int32_t, std::shared_ptr<IndexFileMeta>>>
+        prev_hash_by_partition;
+    if (latest_snapshot.has_value() && latest_snapshot->IndexManifest().has_value()) {
+        std::vector<IndexManifestEntry> prev_entries;
+        PAIMON_RETURN_NOT_OK(index_manifest_file_->Read(
+            latest_snapshot->IndexManifest().value(),
+            [&new_hash_by_partition](const IndexManifestEntry& entry) -> Result<bool> {
+                return entry.index_file != nullptr &&
+                       entry.index_file->IndexType() == HashIndexFile::HASH_INDEX &&
+                       new_hash_by_partition.count(entry.partition) > 0;
+            },
+            /*file_size=*/std::nullopt, &prev_entries));
+        for (const IndexManifestEntry& prev : prev_entries) {
+            prev_hash_by_partition[prev.partition][prev.bucket] = prev.index_file;
+        }
+    }
+
+    for (const auto& [partition, new_buckets] : new_hash_by_partition) {
+        auto prev_part_iter = prev_hash_by_partition.find(partition);
+        if (prev_part_iter == prev_hash_by_partition.end()) {
+            continue;
+        }
+        for (const auto& [bucket, next_file] : new_buckets) {
+            auto prev_bucket_iter = prev_part_iter->second.find(bucket);
+            if (prev_bucket_iter != prev_part_iter->second.end() &&
+                next_file->RowCount() <= prev_bucket_iter->second->RowCount()) {
+                return Status::Invalid(fmt::format(
+                    "Non-overwrite commit on dynamic-bucket primary-key table would shrink or drop "
+                    "existing HASH index entries for partition {} bucket {} (base snapshot #{}, "
+                    "previous={}, new={}). Do not use WithIgnorePreviousFiles(true) with Commit(); "
+                    "use Overwrite() instead.",
+                    FormatPartitionForLog(partition), bucket, base_snapshot_id,
+                    prev_bucket_iter->second->RowCount(), next_file->RowCount()));
+            }
+        }
+    }
+
+    // For partitions containing deserialized (kUnknown) CommitMessages, verify in O(H_new + H_old)
+    // using a single hash->bucket map that updated buckets retain all previously committed hashes
+    // and no hash migrates across buckets within the same partition.
+    IndexFilePathFactories path_factories(path_factory_);
+    for (const auto& [partition, new_buckets] : new_hash_by_partition) {
+        if (dynamic_bucket_unknown_mode_partitions != nullptr &&
+            dynamic_bucket_unknown_mode_partitions->count(partition) == 0) {
+            continue;
+        }
+        const std::string partition_label = FormatPartitionForLog(partition);
+        size_t total_new_hashes = 0;
+        for (const auto& [_, next_file] : new_buckets) {
+            if (next_file->RowCount() > 0) {
+                total_new_hashes += static_cast<size_t>(next_file->RowCount());
+            }
+        }
+        std::unordered_map<int32_t, int32_t> new_bucket_by_hash;
+        new_bucket_by_hash.reserve(total_new_hashes);
+        for (const auto& [bucket, next_file] : new_buckets) {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexPathFactory> bucket_path_factory,
+                                   path_factories.Get(partition, bucket));
+            HashIndexFile hash_index_file(fs_, bucket_path_factory);
+            PAIMON_RETURN_NOT_OK(hash_index_file.Read(
+                next_file,
+                [&new_bucket_by_hash, &partition_label, bucket,
+                 base_snapshot_id](int32_t hash) -> Status {
+                    auto [iter, inserted] = new_bucket_by_hash.emplace(hash, bucket);
+                    if (!inserted && iter->second != bucket) {
+                        return Status::Invalid(fmt::format(
+                            "Non-overwrite commit on dynamic-bucket primary-key table assigns the "
+                            "same key hash to multiple buckets ({} and {}) in partition {} (base "
+                            "snapshot #{}). Do not use WithIgnorePreviousFiles(true) with "
+                            "Commit(); use Overwrite() instead.",
+                            iter->second, bucket, partition_label, base_snapshot_id));
+                    }
+                    return Status::OK();
+                }));
+        }
+
+        auto prev_part_iter = prev_hash_by_partition.find(partition);
+        if (prev_part_iter == prev_hash_by_partition.end()) {
+            continue;
+        }
+        for (const auto& [prev_bucket, prev_file] : prev_part_iter->second) {
+            const bool prev_bucket_updated = new_buckets.count(prev_bucket) > 0;
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<IndexPathFactory> prev_path_factory,
+                                   path_factories.Get(partition, prev_bucket));
+            HashIndexFile prev_hash_index_file(fs_, prev_path_factory);
+            PAIMON_RETURN_NOT_OK(prev_hash_index_file.Read(
+                prev_file,
+                [&new_bucket_by_hash, &partition_label, prev_bucket, prev_bucket_updated,
+                 base_snapshot_id](int32_t hash) -> Status {
+                    auto iter = new_bucket_by_hash.find(hash);
+                    if (prev_bucket_updated && iter == new_bucket_by_hash.end()) {
+                        return Status::Invalid(fmt::format(
+                            "Non-overwrite commit on dynamic-bucket primary-key table is missing "
+                            "previously committed HASH index entries for partition {} bucket {} "
+                            "(base snapshot #{}). Do not use WithIgnorePreviousFiles(true) with "
+                            "Commit(); use Overwrite() instead.",
+                            partition_label, prev_bucket, base_snapshot_id));
+                    }
+                    if (iter != new_bucket_by_hash.end() && iter->second != prev_bucket) {
+                        return Status::Invalid(fmt::format(
+                            "Non-overwrite commit on dynamic-bucket primary-key table reassigned "
+                            "an existing key hash from bucket {} to bucket {} in partition {} "
+                            "(base snapshot #{}). Do not use WithIgnorePreviousFiles(true) with "
+                            "Commit(); use Overwrite() instead.",
+                            prev_bucket, iter->second, partition_label, base_snapshot_id));
+                    }
+                    return Status::OK();
+                }));
+        }
+    }
+    return Status::OK();
 }
 
 Status FileStoreCommitImpl::CheckSameBucketFromSnapshot(
@@ -1329,11 +1642,15 @@ Result<std::unique_ptr<CommitLockScope>> FileStoreCommitImpl::AcquireLockScope(
 Result<bool> FileStoreCommitImpl::TryCommitOnce(
     const std::vector<ManifestEntry>& delta_entries,
     const std::vector<ManifestEntry>& changelog_entries,
-    const std::vector<IndexManifestEntry>& index_entries, int64_t identifier,
+    const std::vector<IndexManifestEntry>& index_manifest_entries, int64_t identifier,
     std::optional<int64_t> watermark, const std::map<std::string, std::string>& properties,
     Snapshot::CommitKind commit_kind, const std::optional<Snapshot>& latest_snapshot,
-    bool detect_conflicts, CommitLockScope* lock_scope, Status* lock_failure) {
+    bool detect_conflicts, CommitLockScope* lock_scope, Status* lock_failure,
+    const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions,
+    const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+        dynamic_bucket_hash_groups) {
     std::vector<ManifestEntry> delta_files = delta_entries;
+    std::vector<IndexManifestEntry> index_entries = index_manifest_entries;
     int64_t start_millis = DateTimeUtils::GetCurrentUTCTimeUs() / 1000;
 
     int64_t new_snapshot_id = Snapshot::FIRST_SNAPSHOT_ID;
@@ -1393,6 +1710,12 @@ Result<bool> FileStoreCommitImpl::TryCommitOnce(
                                           base_identifiers.end();
                                }),
                 delta_files.end());
+
+            if (bucket_mode_ == BucketMode::HASH_DYNAMIC) {
+                PAIMON_RETURN_NOT_OK(DiscardDuplicateDynamicBucketHashIndexes(
+                    base_identifiers, dynamic_bucket_hash_groups, latest_snapshot.value(),
+                    &index_entries));
+            }
         }
 
         std::optional<std::shared_ptr<RowIdColumnConflictChecker>> row_id_column_conflict_checker =
@@ -1415,6 +1738,11 @@ Result<bool> FileStoreCommitImpl::TryCommitOnce(
         PAIMON_RETURN_NOT_OK(conflict_detection_.CheckConflicts(
             latest_snapshot.value(), base_data_files, delta_files, index_entries,
             row_id_column_conflict_checker, commit_kind));
+    }
+
+    if (bucket_mode_ == BucketMode::HASH_DYNAMIC && commit_kind == Snapshot::CommitKind::Append()) {
+        PAIMON_RETURN_NOT_OK(ValidateDynamicBucketAppendIndexes(
+            index_entries, dynamic_bucket_unknown_mode_partitions, latest_snapshot));
     }
 
     std::vector<ManifestFileMeta> merge_before_manifests;
@@ -1781,10 +2109,28 @@ Result<ManifestEntryChanges> FileStoreCommitImpl::CollectChanges(
     bool untagged_row_id_changes = false;
     for (const auto& message : commit_messages) {
         PAIMON_RETURN_NOT_OK(changes.Collect(message));
+        const auto& impl = static_cast<const CommitMessageImpl&>(*message);
+        if (bucket_mode_ == BucketMode::HASH_DYNAMIC) {
+            const CommitMessageImpl::DynamicBucketWriteMode mode = impl.GetDynamicBucketWriteMode();
+            if (mode == CommitMessageImpl::DynamicBucketWriteMode::kUnknown) {
+                if (!impl.GetNewFilesIncrement().IsEmpty()) {
+                    changes.dynamic_bucket_unknown_mode_partitions.insert(impl.Partition());
+                }
+            } else {
+                if (changes.known_dynamic_bucket_write_mode !=
+                        CommitMessageImpl::DynamicBucketWriteMode::kUnknown &&
+                    changes.known_dynamic_bucket_write_mode != mode) {
+                    return Status::Invalid(
+                        "Cannot mix CommitMessages from overwrite (ignore_previous_files=true) "
+                        "and non-overwrite (ignore_previous_files=false) dynamic-bucket writers "
+                        "in the same commit.");
+                }
+                changes.known_dynamic_bucket_write_mode = mode;
+            }
+        }
         if (!options_.DataEvolutionEnabled()) {
             continue;
         }
-        const auto& impl = static_cast<const CommitMessageImpl&>(*message);
         const std::optional<int64_t> baseline = impl.CheckFromSnapshot();
         if (baseline) {
             if (*baseline < 0) {

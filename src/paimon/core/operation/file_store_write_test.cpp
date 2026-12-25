@@ -487,7 +487,7 @@ TEST(FileStoreWriteTest, TestCreatePrimaryKeyTableWithInvalidBucket) {
                                         "commit_user_1");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context, context_builder.Finish());
     ASSERT_NOK_WITH_MSG(FileStoreWrite::Create(std::move(write_context)),
-                        "not support bucket -1 in key value table");
+                        "Cross-partition dynamic-bucket (KEY_DYNAMIC) writes are not supported");
 }
 
 }  // namespace paimon::test

@@ -209,7 +209,10 @@ class FileStoreCommitImpl : public FileStoreCommit {
         const std::map<RealtimePartitionBucket, OffsetRange>& realtime_ranges,
         Snapshot::CommitKind commit_kind, bool reset_all_realtime_progress,
         const std::vector<std::map<std::string, std::string>>& removed_realtime_partitions,
-        bool detect_conflicts, bool retry_on_conflict);
+        bool detect_conflicts, bool retry_on_conflict,
+        const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions = nullptr,
+        const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+            dynamic_bucket_hash_groups = nullptr);
 
     Result<TryCommitResult> TryCommit(
         const std::shared_ptr<CommitChangesProvider>& changes_provider, int64_t identifier,
@@ -217,7 +220,10 @@ class FileStoreCommitImpl : public FileStoreCommit {
         const std::map<RealtimePartitionBucket, OffsetRange>& realtime_ranges,
         Snapshot::CommitKind commit_kind, bool reset_all_realtime_progress,
         const std::vector<std::map<std::string, std::string>>& removed_realtime_partitions,
-        bool detect_conflicts, bool retry_on_conflict);
+        bool detect_conflicts, bool retry_on_conflict,
+        const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions = nullptr,
+        const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+            dynamic_bucket_hash_groups = nullptr);
 
     /// Acquires the lock scope of the next publication attempt. A failed acquisition has prepared
     /// and published nothing, so it is retried within the same `commit.max-retries` and
@@ -229,15 +235,16 @@ class FileStoreCommitImpl : public FileStoreCommit {
     /// publication takes no lock. An invalid scope fails the attempt like a conflict.
     /// @param lock_failure Set to why `lock_scope` was found invalid, when that is why the
     /// attempt returned false.
-    Result<bool> TryCommitOnce(const std::vector<ManifestEntry>& delta_files,
-                               const std::vector<ManifestEntry>& changelog_files,
-                               const std::vector<IndexManifestEntry>& index_entries,
-                               int64_t commit_identifier, std::optional<int64_t> watermark,
-                               const std::map<std::string, std::string>& properties,
-                               Snapshot::CommitKind commit_kind,
-                               const std::optional<Snapshot>& latest_snapshot,
-                               bool detect_conflicts, CommitLockScope* lock_scope,
-                               Status* lock_failure);
+    Result<bool> TryCommitOnce(
+        const std::vector<ManifestEntry>& delta_files,
+        const std::vector<ManifestEntry>& changelog_files,
+        const std::vector<IndexManifestEntry>& index_entries, int64_t commit_identifier,
+        std::optional<int64_t> watermark, const std::map<std::string, std::string>& properties,
+        Snapshot::CommitKind commit_kind, const std::optional<Snapshot>& latest_snapshot,
+        bool detect_conflicts, CommitLockScope* lock_scope, Status* lock_failure,
+        const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions = nullptr,
+        const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+            dynamic_bucket_hash_groups = nullptr);
 
     /// Requires schemas for files carrying row IDs to be available in the table directory.
     Status CheckRowIdSchemasArePublished(
@@ -286,6 +293,21 @@ class FileStoreCommitImpl : public FileStoreCommit {
 
     Status CheckFilesExistence(
         const std::vector<std::shared_ptr<ManifestCommittable>>& committables) const;
+
+    std::string FormatPartitionForLog(const BinaryRow& partition) const;
+
+    Status ValidateDynamicBucketOverwriteIndexes(const ManifestEntryChanges& changes) const;
+
+    Status DiscardDuplicateDynamicBucketHashIndexes(
+        const std::unordered_set<FileEntry::Identifier>& base_identifiers,
+        const std::vector<ManifestEntryChanges::DynamicBucketHashMessageGroup>*
+            dynamic_bucket_hash_groups,
+        const Snapshot& latest_snapshot, std::vector<IndexManifestEntry>* index_entries) const;
+
+    Status ValidateDynamicBucketAppendIndexes(
+        const std::vector<IndexManifestEntry>& index_entries,
+        const std::unordered_set<BinaryRow>* dynamic_bucket_unknown_mode_partitions,
+        const std::optional<Snapshot>& latest_snapshot) const;
 
  private:
     std::shared_ptr<MemoryPool> memory_pool_;

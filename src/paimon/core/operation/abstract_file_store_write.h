@@ -36,6 +36,8 @@
 #include "paimon/common/io/cache/cache_manager.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
+#include "paimon/core/index/bucket_assigner.h"
+#include "paimon/core/index/dynamic_bucket_index_maintainer.h"
 #include "paimon/core/index/pk/bucketed_primary_key_index_maintainer.h"
 #include "paimon/core/memory/writer_memory_manager.h"
 #include "paimon/core/realtime/realtime_context_impl.h"
@@ -49,6 +51,7 @@
 struct ArrowSchema;
 
 namespace arrow {
+class MemoryPool;
 class Schema;
 }  // namespace arrow
 
@@ -87,6 +90,9 @@ class AbstractFileStoreWrite : public FileStoreWrite {
         const std::shared_ptr<arrow::Schema>& write_schema,
         const std::shared_ptr<RealtimeSchemaLayout>& realtime_schema_layout,
         const std::shared_ptr<arrow::Schema>& partition_schema,
+        const std::shared_ptr<DynamicBucketIndexMaintainer::Factory>&
+            dynamic_bucket_maintainer_factory,
+        std::unique_ptr<BucketAssigner>&& bucket_assigner,
         const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
         const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>&
             primary_key_index_maintainer_factory,
@@ -119,15 +125,18 @@ class AbstractFileStoreWrite : public FileStoreWrite {
         WriterContainer(
             const std::shared_ptr<T>& writer, int32_t total_buckets,
             const std::optional<int64_t>& base_snapshot_id,
+            const std::shared_ptr<DynamicBucketIndexMaintainer>& dynamic_bucket_maintainer,
             const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer>& primary_key_index_maintainer)
             : writer(writer),
               total_buckets(total_buckets),
               base_snapshot_id(base_snapshot_id),
+              dynamic_bucket_maintainer(dynamic_bucket_maintainer),
               primary_key_index_maintainer(primary_key_index_maintainer) {}
         std::shared_ptr<T> writer;
         int64_t last_modified_commit_identifier = std::numeric_limits<int64_t>::min();
         int32_t total_buckets = -1;
         std::optional<int64_t> base_snapshot_id;
+        std::shared_ptr<DynamicBucketIndexMaintainer> dynamic_bucket_maintainer;
         std::shared_ptr<BucketedPrimaryKeyIndexMaintainer> primary_key_index_maintainer;
     };
 
@@ -181,6 +190,7 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     int32_t GetDefaultBucketNum() const;
 
     std::shared_ptr<MemoryPool> pool_;
+    std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     std::shared_ptr<Executor> executor_;
     std::shared_ptr<FileStorePathFactory> file_store_path_factory_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
@@ -192,6 +202,8 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     std::shared_ptr<RealtimeSchemaLayout> realtime_schema_layout_;
     std::shared_ptr<TableSchema> table_schema_;
     std::shared_ptr<arrow::Schema> partition_schema_;
+    std::shared_ptr<DynamicBucketIndexMaintainer::Factory> dynamic_bucket_maintainer_factory_;
+    std::unique_ptr<BucketAssigner> bucket_assigner_;
     std::shared_ptr<BucketedDvMaintainer::Factory> dv_maintainer_factory_;
     std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>
         primary_key_index_maintainer_factory_;
@@ -204,6 +216,36 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     std::shared_ptr<CompactionMetrics> compaction_metrics_;
 
  private:
+    enum class DynamicBucketRoutingMode {
+        kUnset = 0,
+        kAutoAssign,
+        kExplicitBucket,
+    };
+
+    struct WriterHandle {
+        std::shared_ptr<BatchWriter> writer;
+        std::shared_ptr<DynamicBucketIndexMaintainer> dynamic_bucket_maintainer;
+    };
+
+    Result<WriterHandle> GetWriterHandle(const BinaryRow& partition, int32_t bucket);
+    Status ValidateDynamicBucketRoutingMode(bool has_specified_bucket) const;
+    void UpdateDynamicBucketRoutingMode(bool has_specified_bucket);
+    std::string FormatPartitionForLog(const BinaryRow& partition) const;
+    Result<std::map<int32_t, std::vector<int32_t>>> AssignDynamicBuckets(
+        const BinaryRow& partition, const std::vector<int32_t>& key_hashes);
+    Status SplitAndWriteDynamicBucketBatch(
+        const BinaryRow& partition, const std::shared_ptr<arrow::StructArray>& struct_array,
+        const std::map<std::string, std::string>& partition_map,
+        const std::vector<RecordBatch::RowKind>& row_kinds, const std::vector<int32_t>& key_hashes,
+        const std::map<int32_t, std::vector<int32_t>>& bucket_to_rows);
+    Status WriteDynamicBucketBatch(std::unique_ptr<RecordBatch>&& batch,
+                                   const std::shared_ptr<arrow::Array>& imported_data);
+    Status WriteToBucket(const BinaryRow& partition, int32_t bucket,
+                         std::unique_ptr<RecordBatch>&& batch,
+                         const std::vector<int32_t>* key_hashes);
+
+    Status CheckDynamicBucketWriteUsable() const;
+    Status PoisonDynamicBucketWrite(const Status& cause);
     Status CheckRealtimeWriteUsable() const;
     void InvalidateRealtimeContext();
     Status PoisonRealtimeWrite(const Status& cause);
@@ -225,6 +267,8 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     bool is_streaming_mode_ = false;
     bool ignore_num_bucket_check_ = false;
     bool batch_committed_ = false;
+    DynamicBucketRoutingMode dynamic_bucket_routing_mode_ = DynamicBucketRoutingMode::kUnset;
+    bool dynamic_bucket_write_poisoned_ = false;
     std::atomic<bool> realtime_write_poisoned_{false};
 
     std::shared_ptr<MetricsImpl> metrics_;

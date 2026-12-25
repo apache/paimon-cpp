@@ -24,9 +24,18 @@
 #include <optional>
 #include <utility>
 
+#include "arrow/api.h"
+#include "arrow/c/abi.h"
+#include "arrow/c/bridge.h"
+#include "arrow/compute/api.h"
 #include "fmt/format.h"
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/metrics/metrics_impl.h"
+#include "paimon/common/utils/arrow/mem_utils.h"
+#include "paimon/common/utils/checked_cast.h"
+#include "paimon/core/bucket/binary_row_key_hasher.h"
+#include "paimon/core/index/hash_index_file.h"
+#include "paimon/core/index/partition_index.h"
 #include "paimon/core/operation/file_store_scan.h"
 #include "paimon/core/operation/file_system_write_restore.h"
 #include "paimon/core/operation/metrics/compaction_metrics.h"
@@ -62,6 +71,8 @@ AbstractFileStoreWrite::AbstractFileStoreWrite(
     const std::shared_ptr<arrow::Schema>& write_schema,
     const std::shared_ptr<RealtimeSchemaLayout>& realtime_schema_layout,
     const std::shared_ptr<arrow::Schema>& partition_schema,
+    const std::shared_ptr<DynamicBucketIndexMaintainer::Factory>& dynamic_bucket_maintainer_factory,
+    std::unique_ptr<BucketAssigner>&& bucket_assigner,
     const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
     const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>&
         primary_key_index_maintainer_factory,
@@ -69,6 +80,7 @@ AbstractFileStoreWrite::AbstractFileStoreWrite(
     bool ignore_previous_files, bool is_streaming_mode, bool ignore_num_bucket_check,
     const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool)
     : pool_(pool),
+      arrow_pool_(GetArrowPool(pool)),
       executor_(executor),
       file_store_path_factory_(file_store_path_factory),
       snapshot_manager_(snapshot_manager),
@@ -80,6 +92,8 @@ AbstractFileStoreWrite::AbstractFileStoreWrite(
       realtime_schema_layout_(realtime_schema_layout),
       table_schema_(table_schema),
       partition_schema_(partition_schema),
+      dynamic_bucket_maintainer_factory_(dynamic_bucket_maintainer_factory),
+      bucket_assigner_(std::move(bucket_assigner)),
       dv_maintainer_factory_(dv_maintainer_factory),
       primary_key_index_maintainer_factory_(primary_key_index_maintainer_factory),
       io_manager_(io_manager),
@@ -112,9 +126,11 @@ Status AbstractFileStoreWrite::Write(std::unique_ptr<RecordBatch>&& batch) {
         write_lock.lock();
     }
     PAIMON_RETURN_NOT_OK(CheckRealtimeWriteUsable());
+    PAIMON_RETURN_NOT_OK(CheckDynamicBucketWriteUsable());
     // in FileStoreWrite::Create() we have checked the table kind and bucket mode, here we only
     // check the bucket id in batch
-    if (options_.GetBucket() == -1) {
+    const BucketMode bucket_mode = ResolveBucketMode(options_.GetBucket(), table_schema_);
+    if (bucket_mode == BucketMode::BUCKET_UNAWARE) {
         assert(table_schema_->PrimaryKeys().empty());
         if (!batch->HasSpecifiedBucket()) {
             batch->SetBucket(BucketModeDefine::UNAWARE_BUCKET);
@@ -122,7 +138,7 @@ Status AbstractFileStoreWrite::Write(std::unique_ptr<RecordBatch>&& batch) {
             return Status::Invalid(
                 fmt::format("batch bucket is {} while options bucket is -1", batch->GetBucket()));
         }
-    } else if (options_.GetBucket() == BucketModeDefine::POSTPONE_BUCKET) {
+    } else if (bucket_mode == BucketMode::POSTPONE_MODE) {
         assert(!table_schema_->PrimaryKeys().empty());
         if (!batch->HasSpecifiedBucket()) {
             batch->SetBucket(BucketModeDefine::POSTPONE_BUCKET);
@@ -130,6 +146,14 @@ Status AbstractFileStoreWrite::Write(std::unique_ptr<RecordBatch>&& batch) {
             return Status::Invalid(
                 fmt::format("batch bucket is {} while options bucket is -2", batch->GetBucket()));
         }
+    } else if (bucket_mode == BucketMode::HASH_DYNAMIC) {
+        assert(!table_schema_->PrimaryKeys().empty());
+        if (batch->HasSpecifiedBucket()) {
+            PAIMON_RETURN_NOT_OK(PartitionIndex::ToBucketShort(batch->GetBucket()).status());
+        }
+    } else if (bucket_mode == BucketMode::KEY_DYNAMIC) {
+        return Status::NotImplemented(
+            "Cross-partition dynamic-bucket (KEY_DYNAMIC) writes are not supported yet.");
     } else {
         assert(options_.GetBucket() > 0);
         if (!(batch->GetBucket() >= 0 && batch->GetBucket() < options_.GetBucket())) {
@@ -149,21 +173,204 @@ Status AbstractFileStoreWrite::Write(std::unique_ptr<RecordBatch>&& batch) {
         std::shared_ptr<arrow::Array> data,
         arrow::ImportArray(batch->GetData(), arrow::struct_(input_schema->fields())));
     PAIMON_RETURN_NOT_OK(ArrowUtils::CheckNullabilityMatch(input_schema, data));
+
+    if (bucket_mode == BucketMode::HASH_DYNAMIC) {
+        return WriteDynamicBucketBatch(std::move(batch), data);
+    }
+
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*data, batch->GetData()));
 
     PAIMON_ASSIGN_OR_RAISE(BinaryRow partition,
                            file_store_path_factory_->ToBinaryRow(batch->GetPartition()));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<BatchWriter> writer,
-                           GetWriter(partition, batch->GetBucket()));
-    assert(writer);
-    Status status = writer->Write(std::move(batch));
+    return WriteToBucket(partition, batch->GetBucket(), std::move(batch),
+                         /*key_hashes=*/nullptr);
+}
+
+Status AbstractFileStoreWrite::ValidateDynamicBucketRoutingMode(bool has_specified_bucket) const {
+    if (has_specified_bucket) {
+        if (dynamic_bucket_routing_mode_ == DynamicBucketRoutingMode::kAutoAssign) {
+            return Status::Invalid(
+                "Cannot mix omitted-bucket and explicit-bucket writes on the same dynamic-bucket "
+                "FileStoreWrite.");
+        }
+        return Status::OK();
+    }
+    if (dynamic_bucket_routing_mode_ == DynamicBucketRoutingMode::kExplicitBucket) {
+        return Status::Invalid(
+            "Cannot mix omitted-bucket and explicit-bucket writes on the same dynamic-bucket "
+            "FileStoreWrite.");
+    }
+    if (bucket_assigner_ == nullptr) {
+        return Status::Invalid("Dynamic bucket writer has no bucket assigner configured.");
+    }
+    return Status::OK();
+}
+
+void AbstractFileStoreWrite::UpdateDynamicBucketRoutingMode(bool has_specified_bucket) {
+    dynamic_bucket_routing_mode_ = has_specified_bucket ? DynamicBucketRoutingMode::kExplicitBucket
+                                                        : DynamicBucketRoutingMode::kAutoAssign;
+}
+
+std::string AbstractFileStoreWrite::FormatPartitionForLog(const BinaryRow& partition) const {
+    if (table_schema_->PartitionKeys().empty()) {
+        return "{}";
+    }
+    Result<std::string> part_str = file_store_path_factory_->GetPartitionString(partition);
+    return part_str.ok() ? part_str.value() : partition.ToString();
+}
+
+Result<std::map<int32_t, std::vector<int32_t>>> AbstractFileStoreWrite::AssignDynamicBuckets(
+    const BinaryRow& partition, const std::vector<int32_t>& key_hashes) {
+    std::map<int32_t, std::vector<int32_t>> bucket_to_rows;
+    for (int32_t row = 0; row < static_cast<int32_t>(key_hashes.size()); ++row) {
+        PAIMON_ASSIGN_OR_RAISE(int32_t assigned_bucket,
+                               bucket_assigner_->Assign(partition, key_hashes[row]));
+        bucket_to_rows[assigned_bucket].push_back(row);
+    }
+    return bucket_to_rows;
+}
+
+Status AbstractFileStoreWrite::SplitAndWriteDynamicBucketBatch(
+    const BinaryRow& partition, const std::shared_ptr<arrow::StructArray>& struct_array,
+    const std::map<std::string, std::string>& partition_map,
+    const std::vector<RecordBatch::RowKind>& row_kinds, const std::vector<int32_t>& key_hashes,
+    const std::map<int32_t, std::vector<int32_t>>& bucket_to_rows) {
+    arrow::compute::ExecContext exec_context(arrow_pool_.get());
+    for (const auto& [target_bucket, row_indices] : bucket_to_rows) {
+        arrow::Int32Builder index_builder(arrow_pool_.get());
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(index_builder.AppendValues(row_indices));
+        std::shared_ptr<arrow::Array> indices_array;
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(index_builder.Finish(&indices_array));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            arrow::Datum taken_datum,
+            arrow::compute::Take(arrow::Datum(struct_array), arrow::Datum(indices_array),
+                                 arrow::compute::TakeOptions::NoBoundsCheck(), &exec_context));
+        std::shared_ptr<arrow::Array> sub_array = taken_datum.make_array();
+
+        std::vector<RecordBatch::RowKind> sub_row_kinds;
+        if (!row_kinds.empty()) {
+            sub_row_kinds.reserve(row_indices.size());
+            for (int32_t row_idx : row_indices) {
+                sub_row_kinds.push_back(row_kinds[row_idx]);
+            }
+        }
+        std::vector<int32_t> sub_hashes;
+        sub_hashes.reserve(row_indices.size());
+        for (int32_t row_idx : row_indices) {
+            sub_hashes.push_back(key_hashes[row_idx]);
+        }
+
+        ::ArrowArray c_array;
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*sub_array, &c_array));
+        RecordBatchBuilder sub_builder(&c_array);
+        sub_builder.SetPartition(partition_map).SetBucket(target_bucket);
+        if (!sub_row_kinds.empty()) {
+            sub_builder.SetRowKinds(sub_row_kinds);
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<RecordBatch> sub_batch, sub_builder.Finish());
+        PAIMON_RETURN_NOT_OK(
+            WriteToBucket(partition, target_bucket, std::move(sub_batch), &sub_hashes));
+    }
+    return Status::OK();
+}
+
+Status AbstractFileStoreWrite::WriteDynamicBucketBatch(
+    std::unique_ptr<RecordBatch>&& batch, const std::shared_ptr<arrow::Array>& imported_data) {
+    if (!imported_data || imported_data->type_id() != arrow::Type::STRUCT) {
+        return Status::Invalid("invalid RecordBatch: cannot cast to StructArray");
+    }
+    auto struct_array = checked_pointer_cast<arrow::StructArray>(imported_data);
+    const bool has_specified_bucket = batch->HasSpecifiedBucket();
+    PAIMON_RETURN_NOT_OK(ValidateDynamicBucketRoutingMode(has_specified_bucket));
+
+    PAIMON_ASSIGN_OR_RAISE(BinaryRow partition,
+                           file_store_path_factory_->ToBinaryRow(batch->GetPartition()));
+
+    if (struct_array->length() == 0) {
+        UpdateDynamicBucketRoutingMode(has_specified_bucket);
+        if (has_specified_bucket) {
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*imported_data, batch->GetData()));
+            return WriteToBucket(partition, batch->GetBucket(), std::move(batch),
+                                 /*key_hashes=*/nullptr);
+        }
+        return Status::OK();
+    }
+
+    PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_primary_keys,
+                           table_schema_->TrimmedPrimaryKeys());
+    PAIMON_ASSIGN_OR_RAISE(
+        std::vector<int32_t> key_hashes,
+        BinaryRowKeyHasher::ComputeHashes(struct_array, trimmed_primary_keys, pool_.get()));
+
+    UpdateDynamicBucketRoutingMode(has_specified_bucket);
+    if (has_specified_bucket) {
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*imported_data, batch->GetData()));
+        return WriteToBucket(partition, batch->GetBucket(), std::move(batch), &key_hashes);
+    }
+
+    Result<std::map<int32_t, std::vector<int32_t>>> assign_result =
+        AssignDynamicBuckets(partition, key_hashes);
+    if (!assign_result.ok()) {
+        return PoisonDynamicBucketWrite(assign_result.status());
+    }
+    const std::map<int32_t, std::vector<int32_t>>& bucket_to_rows = assign_result.value();
+
+    Status write_status;
+    if (bucket_to_rows.size() == 1) {
+        const int32_t target_bucket = bucket_to_rows.begin()->first;
+        write_status = ToPaimonStatus(arrow::ExportArray(*imported_data, batch->GetData()));
+        if (write_status.ok()) {
+            batch->SetBucket(target_bucket);
+            write_status = WriteToBucket(partition, target_bucket, std::move(batch), &key_hashes);
+        }
+    } else {
+        write_status =
+            SplitAndWriteDynamicBucketBatch(partition, struct_array, batch->GetPartition(),
+                                            batch->GetRowKind(), key_hashes, bucket_to_rows);
+    }
+    if (!write_status.ok()) {
+        return PoisonDynamicBucketWrite(write_status);
+    }
+    return Status::OK();
+}
+
+Status AbstractFileStoreWrite::WriteToBucket(const BinaryRow& partition, int32_t bucket,
+                                             std::unique_ptr<RecordBatch>&& batch,
+                                             const std::vector<int32_t>* key_hashes) {
+    Result<WriterHandle> handle_res = GetWriterHandle(partition, bucket);
+    if (!handle_res.ok()) {
+        if (dynamic_bucket_maintainer_factory_ != nullptr) {
+            PAIMON_LOG_WARN(logger_,
+                            "Dynamic-bucket writer failed at stage Write::GetWriterHandle for "
+                            "partition %s bucket %d: %s",
+                            FormatPartitionForLog(partition).c_str(), bucket,
+                            handle_res.status().ToString().c_str());
+            return PoisonDynamicBucketWrite(handle_res.status());
+        }
+        return handle_res.status();
+    }
+    WriterHandle handle = std::move(handle_res).value();
+    assert(handle.writer);
+    Status status = handle.writer->Write(std::move(batch));
+    const char* fail_stage = "Write::BucketWrite";
+    if (status.ok() && handle.dynamic_bucket_maintainer != nullptr && key_hashes != nullptr) {
+        handle.dynamic_bucket_maintainer->NotifyNewHashes(*key_hashes);
+    }
     if (status.ok()) {
-        status = writer_memory_manager_->OnWriteCompleted(writer.get());
+        fail_stage = "Write::OnWriteCompleted";
+        status = writer_memory_manager_->OnWriteCompleted(handle.writer.get());
     }
     if (!status.ok() && IsRealtimeWrite()) {
         // Bucket writes and memory flushing can fail after changing buffered data or indexes.
         // Fence the shared context so no retry or prepare can publish that partial state.
         return PoisonRealtimeWrite(status);
+    }
+    if (!status.ok() && dynamic_bucket_maintainer_factory_ != nullptr) {
+        PAIMON_LOG_WARN(logger_,
+                        "Dynamic-bucket writer failed at stage %s for partition %s bucket %d: %s",
+                        fail_stage, FormatPartitionForLog(partition).c_str(), bucket,
+                        status.ToString().c_str());
+        return PoisonDynamicBucketWrite(status);
     }
     return status;
 }
@@ -197,10 +404,22 @@ Status AbstractFileStoreWrite::Seal() {
 Status AbstractFileStoreWrite::Compact(const std::map<std::string, std::string>& partition,
                                        int32_t bucket, bool full_compaction) {
     PAIMON_RETURN_NOT_OK(CheckRealtimeWriteUsable());
+    PAIMON_RETURN_NOT_OK(CheckDynamicBucketWriteUsable());
+    if (dynamic_bucket_maintainer_factory_ != nullptr) {
+        PAIMON_RETURN_NOT_OK(PartitionIndex::ToBucketShort(bucket).status());
+    }
     PAIMON_ASSIGN_OR_RAISE(BinaryRow part, file_store_path_factory_->ToBinaryRow(partition));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<BatchWriter> writer, GetWriter(part, bucket));
     assert(writer);
-    return writer->Compact(full_compaction);
+    Status status = writer->Compact(full_compaction);
+    if (!status.ok() && dynamic_bucket_maintainer_factory_ != nullptr) {
+        PAIMON_LOG_WARN(logger_,
+                        "Dynamic-bucket writer failed at stage Compact for partition %s bucket "
+                        "%d: %s",
+                        FormatPartitionForLog(part).c_str(), bucket, status.ToString().c_str());
+        return PoisonDynamicBucketWrite(status);
+    }
+    return status;
 }
 
 Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::PrepareCommit(
@@ -209,6 +428,7 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
         return Status::Invalid(
             "real-time writer must use PrepareCommitWithProgress to preserve offset ranges");
     }
+    PAIMON_RETURN_NOT_OK(CheckDynamicBucketWriteUsable());
     if (batch_committed_) {
         return Status::Invalid("batch write mode only support one-time committing.");
     }
@@ -246,6 +466,32 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
     }
 
     std::vector<std::shared_ptr<CommitMessage>> result;
+    std::vector<std::string> created_hash_index_paths;
+    auto fail_prepare = [&](const Status& cause, const char* stage, const BinaryRow& partition,
+                            int32_t bucket) -> Status {
+        if (dynamic_bucket_maintainer_factory_ != nullptr) {
+            PAIMON_LOG_WARN(logger_,
+                            "Dynamic-bucket PrepareCommit failed (commit_identifier=%ld, "
+                            "partition=%s, bucket=%d, stage=%s): %s",
+                            commit_identifier, FormatPartitionForLog(partition).c_str(), bucket,
+                            stage, cause.ToString().c_str());
+        }
+        for (const std::string& index_path : created_hash_index_paths) {
+            Status cleanup_status = options_.GetFileSystem()->Delete(index_path);
+            if (!cleanup_status.ok()) {
+                PAIMON_LOG_WARN(logger_,
+                                "Failed to clean up dynamic-bucket HASH index file %s after "
+                                "PrepareCommit error (commit_identifier=%ld, stage=%s): %s",
+                                index_path.c_str(), commit_identifier, stage,
+                                cleanup_status.ToString().c_str());
+            }
+        }
+        if (dynamic_bucket_maintainer_factory_ != nullptr) {
+            return PoisonDynamicBucketWrite(cause);
+        }
+        return cause;
+    };
+
     auto metrics = compaction_metrics_->GetMetrics();
     for (auto partition_iter = writers_.begin(); partition_iter != writers_.end();) {
         auto& partition = partition_iter->first;
@@ -253,15 +499,55 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
         for (auto bucket_iter = buckets.begin(); bucket_iter != buckets.end();) {
             int32_t bucket = bucket_iter->first;
             WriterContainer<BatchWriter>& writer_container = bucket_iter->second;
-            PAIMON_ASSIGN_OR_RAISE(CommitIncrement increment,
-                                   writer_container.writer->PrepareCommit(wait_compaction));
+            Result<CommitIncrement> increment_res =
+                writer_container.writer->PrepareCommit(wait_compaction);
+            if (!increment_res.ok()) {
+                return fail_prepare(increment_res.status(), "BucketWriter::PrepareCommit",
+                                    partition, bucket);
+            }
+            CommitIncrement increment = std::move(increment_res).value();
             writer_memory_manager_->RefreshWriterMemory(writer_container.writer.get());
             auto compact_deletion_file = increment.GetCompactDeletionFile();
+            auto& new_files_increment = increment.GetNewFilesIncrement();
             auto& compact_increment = increment.GetCompactIncrement();
+            if (writer_container.dynamic_bucket_maintainer) {
+                const bool has_bucket_activity =
+                    !new_files_increment.IsEmpty() || !compact_increment.IsEmpty() ||
+                    writer_container.dynamic_bucket_maintainer->Modified();
+                Result<std::vector<std::shared_ptr<IndexFileMeta>>> hash_index_result =
+                    writer_container.dynamic_bucket_maintainer->PrepareCommit(
+                        /*check_previous_file_exists=*/has_bucket_activity);
+                if (!hash_index_result.ok()) {
+                    return fail_prepare(hash_index_result.status(), "HashIndex::PrepareCommit",
+                                        partition, bucket);
+                }
+                std::vector<std::shared_ptr<IndexFileMeta>> dynamic_bucket_index_files =
+                    std::move(hash_index_result).value();
+                for (const std::shared_ptr<IndexFileMeta>& index_file :
+                     dynamic_bucket_index_files) {
+                    if (index_file != nullptr &&
+                        index_file->IndexType() == HashIndexFile::HASH_INDEX) {
+                        Result<std::string> path_res =
+                            dynamic_bucket_maintainer_factory_->GetIndexFileHandler()->FilePath(
+                                partition, bucket, index_file);
+                        if (path_res.ok()) {
+                            created_hash_index_paths.push_back(std::move(path_res).value());
+                        }
+                    }
+                }
+                if (!dynamic_bucket_index_files.empty()) {
+                    new_files_increment.AddNewIndexFiles(std::move(dynamic_bucket_index_files));
+                }
+            }
             if (compact_deletion_file) {
-                PAIMON_ASSIGN_OR_RAISE(
-                    std::optional<std::shared_ptr<IndexFileMeta>> dv_index_file_meta,
-                    compact_deletion_file->GetOrCompute());
+                Result<std::optional<std::shared_ptr<IndexFileMeta>>> dv_res =
+                    compact_deletion_file->GetOrCompute();
+                if (!dv_res.ok()) {
+                    return fail_prepare(dv_res.status(), "DeletionVector::GetOrCompute", partition,
+                                        bucket);
+                }
+                std::optional<std::shared_ptr<IndexFileMeta>> dv_index_file_meta =
+                    std::move(dv_res).value();
                 if (dv_index_file_meta) {
                     compact_increment.AddNewIndexFiles({dv_index_file_meta.value()});
                 }
@@ -286,13 +572,19 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
                             }
                         }
                     }
-                    return index_status;
+                    return fail_prepare(index_status, "PrimaryKeyIndex::PrepareCommit", partition,
+                                        bucket);
                 }
             }
 
             auto committable = std::make_shared<CommitMessageImpl>(
-                partition, bucket, writer_container.total_buckets, increment.GetNewFilesIncrement(),
+                partition, bucket, writer_container.total_buckets, new_files_increment,
                 compact_increment);
+            if (dynamic_bucket_maintainer_factory_ != nullptr) {
+                committable->SetDynamicBucketWriteMode(
+                    ignore_previous_files_ ? CommitMessageImpl::DynamicBucketWriteMode::kOverwrite
+                                           : CommitMessageImpl::DynamicBucketWriteMode::kAppend);
+            }
             result.push_back(committable);
             if (!committable->IsEmpty()) {
                 writer_container.last_modified_commit_identifier = commit_identifier;
@@ -310,8 +602,12 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
             // Condition 3: The writer has no postponed compaction like gentle lookup
             // compaction.
             if (writer_container.last_modified_commit_identifier < latest_committed_identifier) {
-                PAIMON_ASSIGN_OR_RAISE(bool has_pending_compaction,
-                                       writer_container.writer->CompactNotCompleted());
+                Result<bool> pending_res = writer_container.writer->CompactNotCompleted();
+                if (!pending_res.ok()) {
+                    return fail_prepare(pending_res.status(), "BucketWriter::CompactNotCompleted",
+                                        partition, bucket);
+                }
+                bool has_pending_compaction = pending_res.value();
                 if (!has_pending_compaction) {
                     // Clear writer if no update, and if its latest modification has committed.
                     //
@@ -326,7 +622,10 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
                                      writer_container.last_modified_commit_identifier,
                                      latest_committed_identifier, commit_identifier);
                     writer_memory_manager_->UnregisterWriter(writer_container.writer.get());
-                    PAIMON_RETURN_NOT_OK(writer_container.writer->Close());
+                    Status close_status = writer_container.writer->Close();
+                    if (!close_status.ok()) {
+                        return fail_prepare(close_status, "BucketWriter::Close", partition, bucket);
+                    }
                     bucket_iter = buckets.erase(bucket_iter);
                     continue;
                 }
@@ -339,6 +638,14 @@ Result<std::vector<std::shared_ptr<CommitMessage>>> AbstractFileStoreWrite::Prep
             partition_iter = writers_.erase(partition_iter);
         } else {
             ++partition_iter;
+        }
+    }
+
+    if (bucket_assigner_ != nullptr) {
+        Status assigner_status = bucket_assigner_->PrepareCommit(commit_identifier);
+        if (!assigner_status.ok()) {
+            return fail_prepare(assigner_status, "BucketAssigner::PrepareCommit",
+                                BinaryRow::EmptyRow(), /*bucket=*/-1);
         }
     }
 
@@ -567,6 +874,27 @@ Result<std::optional<int64_t>> AbstractFileStoreWrite::GetBaseSnapshotId(
     return snapshot_id;
 }
 
+Status AbstractFileStoreWrite::CheckDynamicBucketWriteUsable() const {
+    if (dynamic_bucket_write_poisoned_) {
+        return Status::Invalid(
+            "dynamic-bucket writer cannot be reused after a Write, Compact, or PrepareCommit "
+            "failure; close and recreate FileStoreWrite from the latest committed snapshot and "
+            "replay uncommitted records");
+    }
+    return Status::OK();
+}
+
+Status AbstractFileStoreWrite::PoisonDynamicBucketWrite(const Status& cause) {
+    if (dynamic_bucket_write_poisoned_) {
+        return cause;
+    }
+    dynamic_bucket_write_poisoned_ = true;
+    return cause.WithMessage(
+        cause.message(),
+        "; close and recreate FileStoreWrite from the latest committed snapshot and replay "
+        "uncommitted records");
+}
+
 Status AbstractFileStoreWrite::CheckRealtimeWriteUsable() const {
     if (IsRealtimeWrite() && realtime_write_poisoned_.load()) {
         return Status::Invalid(
@@ -623,7 +951,13 @@ Result<std::shared_ptr<RestoreFiles>> AbstractFileStoreWrite::ScanExistingFileMe
 
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileStoreScan> scan, CreateFileStoreScan(scan_filter));
     std::shared_ptr<IndexFileHandler> index_file_handler;
-    if (dv_maintainer_factory_) {
+    if (dynamic_bucket_maintainer_factory_) {
+        index_file_handler = dynamic_bucket_maintainer_factory_->GetIndexFileHandler();
+        assert(!dv_maintainer_factory_ ||
+               index_file_handler == dv_maintainer_factory_->GetIndexFileHandler());
+        assert(!primary_key_index_maintainer_factory_ ||
+               index_file_handler == primary_key_index_maintainer_factory_->GetIndexFileHandler());
+    } else if (dv_maintainer_factory_) {
         index_file_handler = dv_maintainer_factory_->GetIndexFileHandler();
         assert(!primary_key_index_maintainer_factory_ ||
                index_file_handler == primary_key_index_maintainer_factory_->GetIndexFileHandler());
@@ -637,7 +971,8 @@ Result<std::shared_ptr<RestoreFiles>> AbstractFileStoreWrite::ScanExistingFileMe
     FileSystemWriteRestore restore(snapshot_manager_, std::move(scan), index_file_handler);
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<RestoreFiles> restore_files,
-        restore.GetRestoreFiles(partition, bucket, dv_maintainer_factory_ != nullptr,
+        restore.GetRestoreFiles(partition, bucket, dynamic_bucket_maintainer_factory_ != nullptr,
+                                dv_maintainer_factory_ != nullptr,
                                 primary_key_index_maintainer_factory_ != nullptr));
 
     std::optional<int32_t> restored_total_buckets = restore_files->TotalBuckets();
@@ -658,13 +993,20 @@ Result<std::shared_ptr<RestoreFiles>> AbstractFileStoreWrite::ScanExistingFileMe
 
 Result<std::shared_ptr<BatchWriter>> AbstractFileStoreWrite::GetWriter(const BinaryRow& partition,
                                                                        int32_t bucket) {
+    PAIMON_ASSIGN_OR_RAISE(WriterHandle handle, GetWriterHandle(partition, bucket));
+    return handle.writer;
+}
+
+Result<AbstractFileStoreWrite::WriterHandle> AbstractFileStoreWrite::GetWriterHandle(
+    const BinaryRow& partition, int32_t bucket) {
     std::lock_guard<std::mutex> lock(writers_mutex_);
     auto partition_iter = writers_.find(partition);
     if (partition_iter != writers_.end()) {
         auto& buckets = partition_iter->second;
         auto bucket_iter = buckets.find(bucket);
         if (PAIMON_LIKELY(bucket_iter != buckets.end())) {
-            return bucket_iter->second.writer;
+            return WriterHandle{bucket_iter->second.writer,
+                                bucket_iter->second.dynamic_bucket_maintainer};
         }
     }
 
@@ -682,6 +1024,12 @@ Result<std::shared_ptr<BatchWriter>> AbstractFileStoreWrite::GetWriter(const Bin
 
     auto restore_data_files = restored->DataFiles();
     int64_t max_sequence_number = DataFileMeta::GetMaxSequenceNumber(restore_data_files);
+    std::shared_ptr<DynamicBucketIndexMaintainer> dynamic_bucket_maintainer;
+    if (dynamic_bucket_maintainer_factory_) {
+        PAIMON_ASSIGN_OR_RAISE(dynamic_bucket_maintainer,
+                               dynamic_bucket_maintainer_factory_->Create(
+                                   partition, bucket, restored->DynamicBucketIndex()));
+    }
     std::shared_ptr<BucketedDvMaintainer> dv_maintainer;
     if (dv_maintainer_factory_) {
         PAIMON_ASSIGN_OR_RAISE(
@@ -710,15 +1058,17 @@ Result<std::shared_ptr<BatchWriter>> AbstractFileStoreWrite::GetWriter(const Bin
             partition,
             std::unordered_map<int32_t, WriterContainer<BatchWriter>>(
                 {{bucket, WriterContainer<BatchWriter>(writer, total_buckets, base_snapshot_id,
+                                                       dynamic_bucket_maintainer,
                                                        primary_key_index_maintainer)}}));
     } else {
         partition_iter->second.emplace(
-            bucket, WriterContainer<BatchWriter>(writer, total_buckets, base_snapshot_id,
-                                                 primary_key_index_maintainer));
+            bucket,
+            WriterContainer<BatchWriter>(writer, total_buckets, base_snapshot_id,
+                                         dynamic_bucket_maintainer, primary_key_index_maintainer));
     }
     writer_memory_manager_->RegisterWriter(writer.get());
 
-    return writer;
+    return WriterHandle{writer, dynamic_bucket_maintainer};
 }
 
 int64_t AbstractFileStoreWrite::GetActiveWriterCountLocked() const {
