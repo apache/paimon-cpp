@@ -187,6 +187,7 @@ TEST(CoreOptionsTest, TestDefaultValue) {
               core_options.GetMapSharedShreddingColumnPlacementPolicy("any_col").value());
     ASSERT_FALSE(core_options.DeletionVectorsEnabled());
     ASSERT_FALSE(core_options.DeletionVectorsBitmap64());
+    ASSERT_FALSE(core_options.RangePartitionRuleBasedPruningEnabled());
     ASSERT_EQ(2 * 1024 * 1024, core_options.DeletionVectorTargetFileSize());
     ASSERT_EQ(ChangelogProducer::NONE, core_options.GetChangelogProducer());
     ASSERT_FALSE(core_options.ChangelogRowDeduplicate());
@@ -330,6 +331,7 @@ TEST(CoreOptionsTest, TestFromMap) {
         {"fields.f3.count-limit", "10"},
         {Options::DELETION_VECTORS_ENABLED, "true"},
         {Options::DELETION_VECTOR_BITMAP64, "true"},
+        {Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED, "true"},
         {Options::DELETION_VECTOR_INDEX_FILE_TARGET_SIZE, "4MB"},
         {Options::CHANGELOG_PRODUCER, "full-compaction"},
         {Options::CHANGELOG_PRODUCER_ROW_DEDUPLICATE, "true"},
@@ -501,6 +503,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(10, core_options.FieldNestedUpdateAggCountLimit("f3").value());
     ASSERT_TRUE(core_options.DeletionVectorsEnabled());
     ASSERT_TRUE(core_options.DeletionVectorsBitmap64());
+    ASSERT_TRUE(core_options.RangePartitionRuleBasedPruningEnabled());
     ASSERT_EQ(4 * 1024 * 1024, core_options.DeletionVectorTargetFileSize());
     ASSERT_EQ(ChangelogProducer::FULL_COMPACTION, core_options.GetChangelogProducer());
     ASSERT_TRUE(core_options.ChangelogRowDeduplicate());

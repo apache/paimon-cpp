@@ -185,6 +185,13 @@ struct PAIMON_EXPORT Options {
     /// value is null/empty string. Default is "__DEFAULT_PARTITION__".
     static const char PARTITION_DEFAULT_NAME[];
 
+    /// "range-partition.rule-based-pruning.enabled" - Whether a scan of a table with a dynamic
+    /// range partition skips partitions by decoding their labels with the grouping rules in the
+    /// table options. Rows are lost if the rules have changed since the partitions were written, so
+    /// only enable it if they have not. Default value is false. Apache Java Paimon does not have
+    /// this option.
+    static const char RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED[];
+
     /// "file.compression" - The default file compression is zstd. For faster read and write, it is
     /// recommended to use zstd.
     static const char FILE_COMPRESSION[];

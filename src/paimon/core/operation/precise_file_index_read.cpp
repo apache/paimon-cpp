@@ -297,7 +297,8 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
             FieldMappingBuilder::Create(arrow::schema(std::move(fields)),
-                                        split_read_.context_->GetPartitionKeys(), predicate));
+                                        split_read_.context_->GetPartitionKeys(),
+                                        split_read_.context_->GetRangePartitionKeys(), predicate));
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingReader> reader,
                                CreateSelectedFileReader(input, field_mapping_builder.get()));
         if (!reader) {

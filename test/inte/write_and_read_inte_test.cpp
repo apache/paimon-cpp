@@ -386,6 +386,94 @@ TEST_P(WriteAndReadInteTest, TestAppendSimple) {
     ASSERT_TRUE(success);
 }
 
+TEST_P(WriteAndReadInteTest, TestReadRangePartitionTable) {
+    // `event` precedes `dt` in the schema but follows it in the partition.
+    arrow::FieldVector fields = {arrow::field("event", arrow::utf8()),
+                                 arrow::field("dt", arrow::utf8()),
+                                 arrow::field("v", arrow::int32())};
+    auto schema = arrow::schema(fields);
+    auto [file_format, file_system] = GetParam();
+    std::map<std::string, std::string> options = {
+        {Options::FILE_FORMAT, file_format},
+        {Options::BUCKET, "-1"},
+        {Options::FILE_SYSTEM, file_system},
+        {"paimon.dynamic.range.partition.conf.0", R"({"cols":[{"event":"~"}],)"},
+        {"paimon.dynamic.range.partition.conf.1", R"("rules":[[["a","b"]],[["aa","c"]]]})"}};
+    if (file_system == "jindo") {
+        options = AddOptionsForJindo(options);
+    }
+    ASSERT_OK_AND_ASSIGN(auto helper,
+                         TestHelper::Create(test_dir_, schema, /*partition_keys=*/{"dt", "event"},
+                                            /*primary_keys=*/{}, options,
+                                            /*is_streaming_mode=*/false));
+    // A range partition writer encodes the label only in the partition, not in the file.
+    std::vector<std::pair<std::string, std::string>> label_and_data = {
+        {"~b", R"([["a", "d1", 1], ["b", "d1", 2]])"},
+        {"~c", R"([["aa", "d1", 3], ["c", "d1", 4]])"},
+        {"~", R"([["ab", "d1", 5], ["x", "d1", 6]])"}};
+    std::vector<std::unique_ptr<RecordBatch>> batches;
+    for (const auto& [label, data] : label_and_data) {
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<RecordBatch> batch,
+            TestHelper::MakeRecordBatch(arrow::struct_(fields), data,
+                                        /*partition_map=*/{{"dt", "d1"}, {"event", label}},
+                                        /*bucket=*/0, {}));
+        batches.push_back(std::move(batch));
+    }
+    ASSERT_OK(helper->WriteAndCommit(std::move(batches), /*commit_identifier=*/0,
+                                     /*expected_commit_messages=*/std::nullopt));
+
+    auto equal = [](int32_t field_idx, const std::string& name, const std::string& value) {
+        return PredicateBuilder::Equal(field_idx, name, FieldType::STRING,
+                                       Literal(FieldType::STRING, value.data(), value.size()));
+    };
+    auto check = [&](const std::shared_ptr<Predicate>& predicate, bool rule_based_pruning,
+                     size_t expected_split_count, const std::string& expected_data) {
+        SCOPED_TRACE(expected_data);
+        auto read_options = options;
+        read_options[Options::RANGE_PARTITION_RULE_BASED_PRUNING_ENABLED] =
+            rule_based_pruning ? "true" : "false";
+        std::string table_path = PathUtil::JoinPath(test_dir_, "foo.db/bar");
+        ScanContextBuilder scan_context_builder(table_path);
+        scan_context_builder.SetOptions(read_options).SetPredicate(predicate);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ScanContext> scan_context,
+                             scan_context_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableScan> table_scan,
+                             TableScan::Create(std::move(scan_context)));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, table_scan->CreatePlan());
+        ASSERT_EQ(plan->Splits().size(), expected_split_count);
+
+        ReadContextBuilder read_context_builder(table_path);
+        read_context_builder.SetOptions(read_options)
+            .SetPredicate(predicate)
+            .EnablePredicateFilter(true);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context,
+                             read_context_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> table_read,
+                             TableRead::Create(std::move(read_context)));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> batch_reader,
+                             table_read->CreateReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                             ReadResultCollector::CollectResult(std::move(batch_reader)));
+        arrow::FieldVector result_fields = fields;
+        result_fields.insert(result_fields.begin(), arrow::field("_VALUE_KIND", arrow::int8()));
+        auto expected =
+            arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(result_fields), expected_data)
+                .ValueOrDie();
+        ASSERT_TRUE(std::make_shared<arrow::ChunkedArray>(expected)->Equals(actual))
+            << actual->ToString();
+    };
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                         PredicateBuilder::And({equal(0, "event", "x"), equal(1, "dt", "d1")}));
+    check(predicate, /*rule_based_pruning=*/true, /*expected_split_count=*/1,
+          R"([[0, "x", "d1", 6]])");
+    // "b" is within the file statistics of every partition, but only "~b" can hold it.
+    check(equal(0, "event", "b"), /*rule_based_pruning=*/true, /*expected_split_count=*/1,
+          R"([[0, "b", "d1", 2]])");
+    check(equal(0, "event", "b"), /*rule_based_pruning=*/false,
+          /*expected_split_count=*/3, R"([[0, "b", "d1", 2]])");
+}
+
 TEST_P(WriteAndReadInteTest, TestOrcDictionaryStringExceedsOffsetLimit) {
     auto [file_format, file_system] = GetParam();
     if (file_format != "orc" || file_system != "local") {

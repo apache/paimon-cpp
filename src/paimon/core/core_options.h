@@ -102,6 +102,7 @@ class PAIMON_EXPORT CoreOptions {
     bool BlobSplitByFileSize() const;
     int64_t GetCompactionFileSize(bool has_primary_key) const;
     std::string GetPartitionDefaultName() const;
+    bool RangePartitionRuleBasedPruningEnabled() const;
 
     std::shared_ptr<FileFormat> GetManifestFormat() const;
     const std::string& GetManifestCompression() const;

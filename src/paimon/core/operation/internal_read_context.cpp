@@ -44,6 +44,7 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/common/utils/url_utils.h"
 #include "paimon/core/options/map_storage_layout.h"
+#include "paimon/core/partition/range_partition.h"
 #include "paimon/core/realtime/realtime_utils.h"
 #include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/schema/schema_manager.h"
@@ -447,8 +448,11 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
         return Status::Invalid("memory pool is null");
     }
     std::shared_ptr<arrow::MemoryPool> arrow_pool = GetArrowPool(context->GetMemoryPool());
-    auto internal_context = std::unique_ptr<InternalReadContext>(new InternalReadContext(
-        context, table_schema, std::move(schema_plan), core_options, arrow_pool));
+    PAIMON_ASSIGN_OR_RAISE(std::set<std::string> range_partition_keys,
+                           RangePartition::GetPartitionKeys(core_options.ToMap()));
+    auto internal_context = std::unique_ptr<InternalReadContext>(
+        new InternalReadContext(context, table_schema, std::move(schema_plan), core_options,
+                                range_partition_keys, arrow_pool));
     PAIMON_RETURN_NOT_OK(internal_context->BindIndexScores());
     return internal_context;
 }
@@ -528,12 +532,14 @@ InternalReadContext::InternalReadContext(const std::shared_ptr<ReadContext>& rea
                                          const std::shared_ptr<TableSchema>& table_schema,
                                          std::shared_ptr<ReadSchemaPlan> schema_plan,
                                          const CoreOptions& options,
+                                         const std::set<std::string>& range_partition_keys,
                                          const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : read_context_(read_context),
       table_schema_(table_schema),
       schema_plan_(std::move(schema_plan)),
       arrow_pool_(arrow_pool),
       options_(options),
+      range_partition_keys_(range_partition_keys),
       fs_scheme_map_(read_context->GetFileSystemSchemeToIdentifierMap()) {}
 
 Result<std::shared_ptr<InternalReadContext>> InternalReadContext::CreateWithSchema(
@@ -548,9 +554,9 @@ Result<std::shared_ptr<InternalReadContext>> InternalReadContext::CreateWithSche
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<ReadSchemaPlan> schema_plan,
         CreateReadSchemaPlan(original->GetReadSchema(), new_read_schema, original->GetPredicate()));
-    auto result = std::shared_ptr<InternalReadContext>(
-        new InternalReadContext(original->read_context_, original->table_schema_,
-                                std::move(schema_plan), original->options_, original->arrow_pool_));
+    auto result = std::shared_ptr<InternalReadContext>(new InternalReadContext(
+        original->read_context_, original->table_schema_, std::move(schema_plan),
+        original->options_, original->range_partition_keys_, original->arrow_pool_));
     result->path_ = original->path_;
     result->fs_scheme_map_ = original->fs_scheme_map_;
     return result;

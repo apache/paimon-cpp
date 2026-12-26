@@ -443,6 +443,7 @@ set(PAIMON_CORE_SRCS
     core/manifest/snapshot_live_manifest_entries.cpp
     core/operation/write_context.cpp
     core/operation/write_restore.cpp
+    core/partition/range_partition.cpp
     core/realtime/precise_realtime_index_read.cpp
     core/realtime/arrow_realtime_store.cpp
     core/realtime/arrow_deduplicate_realtime_store.cpp
@@ -1095,6 +1096,7 @@ if(PAIMON_BUILD_TESTS)
                     core/operation/write_restore_test.cpp
                     core/operation/write_context_test.cpp
                     core/partition/partition_statistics_test.cpp
+                    core/partition/range_partition_test.cpp
                     core/postpone/postpone_bucket_writer_test.cpp
                     core/schema/schema_manager_test.cpp
                     core/schema/schema_validation_test.cpp
