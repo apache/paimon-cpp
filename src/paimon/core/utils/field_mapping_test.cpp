@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,7 +33,9 @@
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/types/data_type.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/core/casting/cast_executor.h"
+#include "paimon/core/casting/cast_executor_factory.h"
 #include "paimon/data/decimal.h"
 #include "paimon/defs.h"
 #include "paimon/predicate/full_text_match.h"
@@ -112,30 +115,47 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     RoaringBitmap64 candidates;
     candidates.Add(3);
     candidates.Add(9);
-    auto match =
-        std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})", candidates);
+    std::map<FieldType, std::shared_ptr<arrow::DataType>> types = {
+        {FieldType::STRING, arrow::utf8()}, {FieldType::BINARY, arrow::binary()}};
+    for (const auto& [read_type, read_arrow_type] : types) {
+        auto match =
+            std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})", candidates);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                             PredicateBuilder::FullTextMatch(1, read_type, match));
+        auto original = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
+        ASSERT_TRUE(original);
+        for (const auto& [file_type, file_arrow_type] : types) {
+            ASSERT_OK_AND_ASSIGN(
+                std::optional<std::shared_ptr<Predicate>> reconstructed,
+                FieldMappingBuilder::ReconstructPredicateWithDataFields(
+                    predicate, {{"text", DataField(7, arrow::field("text", read_arrow_type))}},
+                    {{7, {3, DataField(7, arrow::field("old_text", file_arrow_type))}}}));
+            ASSERT_TRUE(reconstructed);
+            auto mapped = std::dynamic_pointer_cast<FullTextMatchPredicate>(*reconstructed);
+            ASSERT_TRUE(mapped);
+            ASSERT_EQ(mapped->FieldName(), "old_text");
+            ASSERT_EQ(mapped->FieldIndex(), 3);
+            ASSERT_EQ(mapped->GetFieldType(), file_type);
+            ASSERT_EQ(mapped->GetFullTextMatch()->field_name, "old_text");
+            ASSERT_EQ(mapped->GetFullTextMatch()->query, match->query);
+            ASSERT_EQ(mapped->GetFullTextMatch()->include_row_ids, candidates);
+            ASSERT_NE(mapped->GetFullTextMatch(), match);
+            ASSERT_EQ(match->field_name, "text");
+            ASSERT_EQ(original->FieldName(), "text");
+            ASSERT_EQ(original->FieldIndex(), 1);
+            ASSERT_EQ(original->GetFieldType(), read_type);
+        }
+    }
+}
+
+TEST_F(FieldMappingTest, TestFullTextMatchInvalidField) {
+    auto match = std::make_shared<FullTextMatch>("text", R"({"match":{"query":"apple"}})");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
     std::map<std::string, DataField> read_fields = {
-        {"text", DataField(7, arrow::field("text", arrow::utf8()))}};
+        {"text", DataField(7, arrow::field("text", arrow::binary()))}};
     std::map<int32_t, std::pair<int32_t, DataField>> data_fields = {
-        {7, {3, DataField(7, arrow::field("old_text", arrow::utf8()))}}};
-    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<Predicate>> reconstructed,
-                         FieldMappingBuilder::ReconstructPredicateWithDataFields(
-                             predicate, read_fields, data_fields));
-    ASSERT_TRUE(reconstructed);
-    auto full_text = std::dynamic_pointer_cast<FullTextMatchPredicate>(reconstructed.value());
-    ASSERT_TRUE(full_text);
-    ASSERT_EQ(full_text->FieldName(), "old_text");
-    ASSERT_EQ(full_text->FieldIndex(), 3);
-    ASSERT_EQ(full_text->GetFullTextMatch()->field_name, "old_text");
-    ASSERT_EQ(full_text->GetFullTextMatch()->query, match->query);
-    ASSERT_EQ(full_text->GetFullTextMatch()->include_row_ids, match->include_row_ids);
-    ASSERT_NE(full_text->GetFullTextMatch(), match);
-    ASSERT_EQ(match->field_name, "text");
-    auto original = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
-    ASSERT_EQ(original->FieldName(), "text");
-    ASSERT_EQ(original->FieldIndex(), 1);
+        {7, {3, DataField(7, arrow::field("old_text", arrow::binary()))}}};
 
     ASSERT_NOK_WITH_MSG(
         FieldMappingBuilder::ReconstructPredicateWithDataFields(predicate, {}, data_fields),
@@ -146,7 +166,7 @@ TEST_F(FieldMappingTest, TestFullTextMatchRenameAndReorder) {
     data_fields = {{7, {0, DataField(7, arrow::field("old_text", arrow::int32()))}}};
     ASSERT_NOK_WITH_MSG(FieldMappingBuilder::ReconstructPredicateWithDataFields(
                             predicate, read_fields, data_fields),
-                        "FullTextMatch field 'old_text' must have STRING type");
+                        "FullTextMatch field 'old_text' must have STRING or BINARY type");
 }
 
 TEST_F(FieldMappingTest, TestEmptyPartitionKeys) {
@@ -776,6 +796,55 @@ TEST_F(FieldMappingTest, TestTimeCast) {
                          FieldMappingBuilder::CreateDataCastExecutors(fields, string_fields));
     ASSERT_EQ(to_time.size(), 1);
     ASSERT_TRUE(to_time[0]);
+}
+
+TEST_F(FieldMappingTest, GeospatialCastAndPredicateMapping) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("geo"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("geo"));
+    ASSERT_OK_AND_ASSIGN(auto crs, GeospatialType::GeometryField("geo", "EPSG:3857"));
+    ASSERT_OK_AND_ASSIGN(auto same, GeospatialType::GeometryField("geo", "ogc:crs84"));
+    ASSERT_OK(
+        FieldMappingBuilder::CreateDataCastExecutors({DataField(0, same)}, {DataField(0, geom)}));
+    for (const auto& other :
+         {geog, crs, arrow::field("geo", arrow::binary()), arrow::field("geo", arrow::utf8())}) {
+        ASSERT_NOK_WITH_MSG(FieldMappingBuilder::CreateDataCastExecutors({DataField(0, other)},
+                                                                         {DataField(0, geom)}),
+                            "Incompatible geospatial type change");
+        std::vector<DataField> source = {DataField(0, arrow::field("arr", arrow::list(other)))};
+        std::vector<DataField> target = {DataField(0, arrow::field("arr", arrow::list(geom)))};
+        ASSERT_NOK(FieldMappingBuilder::CreateDataCastExecutors(source, target));
+        ASSERT_OK_AND_ASSIGN(auto builder,
+                             FieldMappingBuilder::Create(
+                                 DataField::ConvertDataFieldsToArrowSchema(target), {}, nullptr));
+        ASSERT_NOK_WITH_MSG(builder->CreateFieldMapping(source), "Incompatible geospatial type");
+    }
+    ASSERT_OK_AND_ASSIGN(auto cast, CastExecutorFactory::GetCastExecutorFactory()->GetCastExecutor(
+                                        DataField(0, geom), FieldType::STRING));
+    ASSERT_FALSE(cast);
+
+    auto predicate = PredicateBuilder::IsNull(0, "geo", FieldType::GEOGRAPHY);
+    ASSERT_OK_AND_ASSIGN(auto reconstructed,
+                         FieldMappingBuilder::ReconstructPredicateWithDataFields(
+                             predicate, {{"geo", DataField(7, geog)}},
+                             {{7, {3, DataField(7, geog->WithName("previous_geo"))}}}));
+    ASSERT_TRUE(reconstructed);
+    auto leaf = std::dynamic_pointer_cast<LeafPredicate>(reconstructed.value());
+    ASSERT_TRUE(leaf);
+    ASSERT_EQ(leaf->FieldName(), "previous_geo");
+    ASSERT_EQ(leaf->FieldIndex(), 3);
+    ASSERT_EQ(leaf->GetFieldType(), FieldType::GEOGRAPHY);
+    ASSERT_NOK_WITH_MSG(
+        FieldMappingBuilder::ReconstructPredicateWithDataFields(
+            predicate, {{"geo", DataField(7, geog)}}, {{7, {3, DataField(7, crs)}}}),
+        "Incompatible geospatial type change");
+    ASSERT_OK_AND_ASSIGN(auto full_text,
+                         PredicateBuilder::FullTextMatch(
+                             0, FieldType::BINARY,
+                             std::make_shared<FullTextMatch>("geo", R"({"match":{"query":"a"}})")));
+    ASSERT_NOK_WITH_MSG(
+        FieldMappingBuilder::ReconstructPredicateWithDataFields(
+            full_text, {{"geo", DataField(7, geog)}}, {{7, {3, DataField(7, geog)}}}),
+        "FullTextMatch field 'geo' must have STRING or BINARY type");
 }
 
 }  // namespace paimon::test

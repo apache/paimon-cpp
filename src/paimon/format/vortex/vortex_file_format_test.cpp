@@ -45,6 +45,7 @@
 #include "gtest/gtest.h"
 #include "paimon/common/factories/io_hook.h"
 #include "paimon/common/predicate/predicate_filter.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -2102,6 +2103,39 @@ TEST_F(VortexFileFormatTest, MembershipMaximumIsReaderLocalAndAppliesWithProject
     ASSERT_EQ(rows, (std::vector<uint64_t>{1}));
 }
 
+TEST_F(VortexFileFormatTest, FilterPushdownOnBinaryColumn) {
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append("").ok());
+    ASSERT_TRUE(builder.Append("a").ok());
+    ASSERT_TRUE(builder.Append("a\0\x7f", 3).ok());
+    ASSERT_TRUE(builder.Append("a\0\xff", 3).ok());
+    ASSERT_TRUE(builder.Append("\xff", 1).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    const auto schema = arrow::schema({arrow::field("value", arrow::binary())});
+    const auto data =
+        arrow::StructArray::Make({builder.Finish().ValueOrDie()}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "binary-predicates.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/6));
+
+    auto check = [&](const std::shared_ptr<Predicate>& predicate,
+                     const std::vector<uint64_t>& expected) {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreatePredicateReader(path, schema, predicate, /*max_values=*/""));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, expected, expected);
+    };
+    constexpr FieldType kType = FieldType::BINARY;
+    const Literal value(kType, "a\0\xff", 3);
+    check(PredicateBuilder::Equal(0, "value", kType, value), {3});
+    check(PredicateBuilder::NotEqual(0, "value", kType, value), {0, 1, 2, 4});
+    check(PredicateBuilder::LessThan(0, "value", kType, value), {0, 1, 2});
+    check(PredicateBuilder::LessOrEqual(0, "value", kType, value), {0, 1, 2, 3});
+    check(PredicateBuilder::GreaterThan(0, "value", kType, value), {4});
+    check(PredicateBuilder::GreaterOrEqual(0, "value", kType, value), {3, 4});
+    const std::vector<Literal> literals = {Literal(kType, "", 0), value};
+    check(PredicateBuilder::In(0, "value", kType, literals), {0, 3});
+    check(PredicateBuilder::NotIn(0, "value", kType, literals), {1, 2, 4});
+}
+
 TEST_F(VortexFileFormatTest, FilterPushdownOnDateColumn) {
     constexpr int64_t kRows = 10;
     arrow::Date32Builder date_builder;
@@ -2663,6 +2697,18 @@ TEST_F(VortexFileFormatTest, EmptyFileAndZeroMatchFilterReturnEof) {
     ASSERT_OK_AND_ASSIGN(batch, ReadNextBatch(reader.get()));
     ASSERT_EQ(batch, nullptr);
     ASSERT_NOK_WITH_MSG(reader->GetPreviousBatchFileRowId(0), "no Vortex batch has been read yet");
+}
+
+TEST_F(VortexFileFormatTest, RejectsGeospatialSchema) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema = {};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
 }
 
 }  // namespace paimon::vortex::test

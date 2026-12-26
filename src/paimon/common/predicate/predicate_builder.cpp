@@ -34,6 +34,7 @@
 #include "paimon/common/predicate/less_or_equal.h"
 #include "paimon/common/predicate/less_than.h"
 #include "paimon/common/predicate/like.h"
+#include "paimon/common/predicate/like_optimization.h"
 #include "paimon/common/predicate/not_equal.h"
 #include "paimon/common/predicate/not_in.h"
 #include "paimon/common/predicate/or.h"
@@ -47,7 +48,11 @@ namespace paimon {
 enum class FieldType;
 
 Result<std::shared_ptr<Predicate>> PredicateBuilder::FullTextMatch(
-    int32_t field_index, const std::shared_ptr<paimon::FullTextMatch>& match) {
+    int32_t field_index, const FieldType& field_type,
+    const std::shared_ptr<paimon::FullTextMatch>& match) {
+    if (field_type != FieldType::STRING && field_type != FieldType::BINARY) {
+        return Status::Invalid("FullTextMatch field type must be STRING or BINARY");
+    }
     if (!match) {
         return Status::Invalid("FullTextMatch request must not be null");
     }
@@ -57,7 +62,7 @@ Result<std::shared_ptr<Predicate>> PredicateBuilder::FullTextMatch(
     if (match->query.empty()) {
         return Status::Invalid("FullTextMatch query must not be empty");
     }
-    return std::make_shared<FullTextMatchPredicate>(field_index, match);
+    return std::make_shared<FullTextMatchPredicate>(field_index, field_type, match);
 }
 
 // TODO(xinyu.lxy): predicate field_index use index in read schema now, but java paimon use index
@@ -230,6 +235,21 @@ Result<std::shared_ptr<Predicate>> PredicateBuilder::Like(int32_t field_index,
     if (field_type != FieldType::STRING || literal.GetType() != FieldType::STRING) {
         return Status::Invalid(
             "There must be STRING type field and literal to construct a Like predicate");
+    }
+    if (std::optional<OptimizedLike> optimized = LikeOptimization::TryOptimize(literal);
+        optimized.has_value()) {
+        switch (optimized->function->GetType()) {
+            case Function::Type::EQUAL:
+                return Equal(field_index, field_name, field_type, optimized->literal);
+            case Function::Type::STARTS_WITH:
+                return StartsWith(field_index, field_name, field_type, optimized->literal);
+            case Function::Type::ENDS_WITH:
+                return EndsWith(field_index, field_name, field_type, optimized->literal);
+            case Function::Type::CONTAINS:
+                return Contains(field_index, field_name, field_type, optimized->literal);
+            default:
+                break;
+        }
     }
     return std::make_shared<LeafPredicateImpl>(Like::Instance(), field_index, field_name,
                                                field_type, std::vector<Literal>({literal}));

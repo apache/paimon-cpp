@@ -19,9 +19,9 @@
 
 #include "paimon/core/table/source/filtered_row_id_reader.h"
 
-#include <algorithm>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +29,7 @@
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
+#include "fmt/ranges.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -41,9 +42,10 @@
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/core/utils/tag_manager.h"
+#include "paimon/defs.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
-#include "paimon/predicate/compound_predicate.h"
-#include "paimon/predicate/leaf_predicate.h"
+#include "paimon/logging.h"
+#include "paimon/predicate/predicate_utils.h"
 #include "paimon/read_context.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/scan_context.h"
@@ -52,25 +54,24 @@
 #include "paimon/table/source/table_scan.h"
 
 namespace paimon {
-namespace {
-/// Returns whether `predicate` has a leaf that a global index may answer with candidates only.
-bool HasCandidateOnlyLeaf(const std::shared_ptr<Predicate>& predicate) {
-    if (auto compound = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
-        const auto& children = compound->Children();
-        return std::any_of(children.begin(), children.end(), HasCandidateOnlyLeaf);
-    }
-    if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
-        Function::Type type = leaf->GetFunction().GetType();
-        return type == Function::Type::CONTAINS || type == Function::Type::ENDS_WITH ||
-               type == Function::Type::LIKE;
-    }
-    return false;
-}
-}  // namespace
 
 Result<Snapshot> FilteredRowIdReader::LoadSnapshot(const CoreOptions& options,
                                                    const std::string& root_path,
                                                    int64_t snapshot_id) {
+    return LoadSnapshot(options, root_path, snapshot_id, std::nullopt);
+}
+
+Result<Snapshot> FilteredRowIdReader::LoadSnapshot(
+    const CoreOptions& options, const std::string& root_path, int64_t snapshot_id,
+    const std::optional<Snapshot>& planned_snapshot) {
+    if (planned_snapshot) {
+        if (planned_snapshot->Id() != snapshot_id) {
+            return Status::Invalid(
+                fmt::format("planned snapshot {} does not match requested snapshot {}",
+                            planned_snapshot->Id(), snapshot_id));
+        }
+        return *planned_snapshot;
+    }
     std::string branch = BranchManager::NormalizeBranch(options.GetBranch());
     SnapshotManager snapshot_manager(options.GetFileSystem(), root_path, branch);
     Result<Snapshot> snapshot = snapshot_manager.LoadSnapshot(snapshot_id);
@@ -108,9 +109,8 @@ Result<Snapshot> FilteredRowIdReader::LoadSnapshot(const CoreOptions& options,
             return tag.value()->TrimToSnapshot();
         }
     }
-    return Status::NotExist(fmt::format(
-        "snapshot {} that the full-text search splits were planned from no longer exists",
-        snapshot_id));
+    return Status::NotExist(
+        fmt::format("snapshot {} that the search was planned from no longer exists", snapshot_id));
 }
 
 FilteredRowIdReader::FilteredRowIdReader(
@@ -118,6 +118,15 @@ FilteredRowIdReader::FilteredRowIdReader(
     const CoreOptions& options, const std::shared_ptr<PredicateFilter>& partition_filter,
     const std::shared_ptr<Predicate>& filter, int64_t snapshot_id,
     const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool)
+    : FilteredRowIdReader(root_path, table_schema, options, partition_filter, filter, snapshot_id,
+                          executor, pool, std::nullopt) {}
+
+FilteredRowIdReader::FilteredRowIdReader(
+    const std::string& root_path, const std::shared_ptr<TableSchema>& table_schema,
+    const CoreOptions& options, const std::shared_ptr<PredicateFilter>& partition_filter,
+    const std::shared_ptr<Predicate>& filter, int64_t snapshot_id,
+    const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool,
+    std::optional<Snapshot> planned_snapshot)
     : root_path_(root_path),
       table_schema_(table_schema),
       options_(options),
@@ -125,18 +134,38 @@ FilteredRowIdReader::FilteredRowIdReader(
       filter_(filter),
       snapshot_id_(snapshot_id),
       executor_(executor),
-      pool_(pool) {}
+      pool_(pool),
+      planned_snapshot_(std::move(planned_snapshot)) {}
 
-Result<bool> FilteredRowIdReader::IsExact(const TableSchema& table_schema,
-                                          const std::shared_ptr<Predicate>& filter,
-                                          const std::set<int32_t>& contributing_field_ids) {
-    PAIMON_ASSIGN_OR_RAISE(std::set<int32_t> filter_field_ids,
-                           GlobalIndexEvaluatorImpl::CollectFieldIds(table_schema, filter));
-    if (!std::includes(contributing_field_ids.begin(), contributing_field_ids.end(),
-                       filter_field_ids.begin(), filter_field_ids.end())) {
-        return false;
+bool FilteredRowIdReader::IsExact(const GlobalIndexEvaluatorImpl::Evaluation& evaluation) {
+    return evaluation.IsExact();
+}
+
+std::string FilteredRowIdReader::DescribeFilterFields(const std::shared_ptr<Predicate>& filter) {
+    std::set<std::string> field_names;
+    if (!filter || !PredicateUtils::GetAllNames(filter, &field_names).ok() || field_names.empty()) {
+        return "<unknown>";
     }
-    return !HasCandidateOnlyLeaf(filter);
+    return fmt::format("[{}]", fmt::join(field_names, ", "));
+}
+
+Result<RoaringBitmap64> FilteredRowIdReader::RefineCandidates(RoaringBitmap64 candidates,
+                                                              bool refine_from_data) const {
+    if (candidates.IsEmpty()) {
+        return candidates;
+    }
+    if (!refine_from_data) {
+        static auto logger = Logger::GetLogger("FilteredRowIdReader");
+        PAIMON_LOG_WARN(
+            logger,
+            "Excluding %ld scalar index candidates for row filter on columns %s on table %s in "
+            "snapshot %ld because %s is false. Set it to true to verify candidates against table "
+            "data, or build an index that answers the filter exactly.",
+            candidates.Cardinality(), DescribeFilterFields(filter_).c_str(), root_path_.c_str(),
+            snapshot_id_, Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA);
+        return RoaringBitmap64();
+    }
+    return MatchingRowIds(std::move(candidates));
 }
 
 Result<RoaringBitmap64> FilteredRowIdReader::MatchingRowIds(RoaringBitmap64 rows) const {
@@ -151,7 +180,8 @@ Result<RoaringBitmap64> FilteredRowIdReader::MatchingRowIds(const RowRangeIndex&
     if (row_ranges.Ranges().empty()) {
         return matching;
     }
-    PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot, LoadSnapshot(options_, root_path_, snapshot_id_));
+    PAIMON_ASSIGN_OR_RAISE(Snapshot snapshot,
+                           LoadSnapshot(options_, root_path_, snapshot_id_, planned_snapshot_));
     PAIMON_RETURN_NOT_OK(
         ReadRows(root_path_, table_schema_, options_, partition_filter_, snapshot, row_ranges,
                  /*read_fields=*/{}, filter_, executor_, pool_,

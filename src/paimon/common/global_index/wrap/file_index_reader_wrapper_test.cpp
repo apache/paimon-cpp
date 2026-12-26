@@ -49,6 +49,7 @@ TEST(FileIndexReaderWrapperTest, TestToGlobalIndexResult) {
     {
         ASSERT_OK_AND_ASSIGN(auto global_result,
                              FileIndexReaderWrapper::ToGlobalIndexResult(FileIndexResult::Skip()));
+        ASSERT_TRUE(global_result->IsExact());
         check_result(global_result, {});
     }
     {
@@ -64,7 +65,17 @@ TEST(FileIndexReaderWrapperTest, TestToGlobalIndexResult) {
         std::weak_ptr<BitmapIndexResult> weak_file_result = file_result;
         file_result.reset();
         ASSERT_TRUE(weak_file_result.expired());
+        ASSERT_FALSE(global_result->IsExact());
         check_result(global_result, {1l, 4l, 2147483647l});
+    }
+    {
+        auto exact_file_result = std::make_shared<BitmapIndexResult>(
+            []() -> Result<RoaringBitmap32> { return RoaringBitmap32::From({2, 5}); },
+            /*is_exact=*/true);
+        ASSERT_OK_AND_ASSIGN(auto global_result,
+                             FileIndexReaderWrapper::ToGlobalIndexResult(exact_file_result));
+        ASSERT_TRUE(global_result->IsExact());
+        check_result(global_result, {2l, 5l});
     }
     {
         class FakeFileIndexResult : public FileIndexResult {

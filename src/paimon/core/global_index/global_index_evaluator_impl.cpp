@@ -23,64 +23,45 @@
 #include <utility>
 
 #include "fmt/format.h"
+#include "paimon/common/global_index/global_index_utils.h"
+#include "paimon/common/global_index/union_global_index_reader.h"
+#include "paimon/common/predicate/predicate_normalizer.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/predicate/leaf_predicate.h"
-#include "paimon/predicate/predicate_builder.h"
 #include "paimon/predicate/predicate_utils.h"
 
 namespace paimon {
 namespace {
-void FlattenChildren(const std::shared_ptr<CompoundPredicate>& compound_predicate,
-                     std::vector<std::shared_ptr<Predicate>>* flattened) {
-    for (const std::shared_ptr<Predicate>& child : compound_predicate->Children()) {
-        auto compound_child = std::dynamic_pointer_cast<CompoundPredicate>(child);
-        if (compound_child != nullptr && compound_child->GetFunction().GetType() ==
-                                             compound_predicate->GetFunction().GetType()) {
-            FlattenChildren(compound_child, flattened);
-        } else {
-            flattened->push_back(child);
-        }
+Result<GlobalIndexEvaluatorImpl::Evaluation> RestrictToEligibleRows(
+    GlobalIndexEvaluatorImpl::Evaluation evaluation, const std::optional<RowRangeIndex>& row_ranges,
+    const RoaringBitmap64* live_rows) {
+    if (!row_ranges && !live_rows) {
+        return evaluation;
     }
-}
-
-/// A predicate is null-rejecting when it cannot match a row whose tested field is null.
-/// Under SQL three-valued logic every comparison and match predicate rejects null; only
-/// IS NULL accepts it, and IS NOT NULL is the predicate being pruned.
-bool IsNullRejecting(const std::shared_ptr<Predicate>& predicate) {
-    auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicate>(predicate);
-    if (leaf_predicate == nullptr) {
-        return false;
+    PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 matches, GlobalIndexUtils::ToBitmap(evaluation.result));
+    if (row_ranges) {
+        matches = GlobalIndexUtils::RowIdsWithin(matches, row_ranges->Ranges());
     }
-    switch (leaf_predicate->GetFunction().GetType()) {
-        case Function::Type::EQUAL:
-        case Function::Type::NOT_EQUAL:
-        case Function::Type::GREATER_THAN:
-        case Function::Type::GREATER_OR_EQUAL:
-        case Function::Type::LESS_THAN:
-        case Function::Type::LESS_OR_EQUAL:
-        case Function::Type::IN:
-        case Function::Type::NOT_IN:
-        case Function::Type::STARTS_WITH:
-        case Function::Type::ENDS_WITH:
-        case Function::Type::CONTAINS:
-        case Function::Type::LIKE:
-            return true;
-        default:
-            return false;
+    if (live_rows) {
+        matches &= *live_rows;
     }
-}
-
-bool IsIsNotNull(const std::shared_ptr<Predicate>& predicate) {
-    auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicate>(predicate);
-    return leaf_predicate != nullptr &&
-           leaf_predicate->GetFunction().GetType() == Function::Type::IS_NOT_NULL;
+    evaluation.uncertain_rows &= matches;
+    evaluation.result = std::make_shared<BitmapGlobalIndexResult>(
+        std::move(matches), evaluation.uncertain_rows.IsEmpty());
+    return evaluation;
 }
 }  // namespace
 
 Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexEvaluatorImpl::Evaluate(
     const std::shared_ptr<Predicate>& predicate) {
+    if (!predicate) {
+        return std::shared_ptr<GlobalIndexResult>(nullptr);
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> normalized_predicate,
+                           NormalizePredicate(predicate));
     PAIMON_ASSIGN_OR_RAISE(std::optional<Evaluation> evaluation,
-                           EvaluateWithContributingFields(predicate));
+                           EvaluatePredicate(normalized_predicate, std::nullopt, nullptr,
+                                             /*track_exactness=*/false));
     if (!evaluation) {
         return std::shared_ptr<GlobalIndexResult>(nullptr);
     }
@@ -88,14 +69,21 @@ Result<std::shared_ptr<GlobalIndexResult>> GlobalIndexEvaluatorImpl::Evaluate(
 }
 
 Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>>
-GlobalIndexEvaluatorImpl::EvaluateWithContributingFields(
-    const std::shared_ptr<Predicate>& predicate) {
+GlobalIndexEvaluatorImpl::EvaluateWithExactness(const std::shared_ptr<Predicate>& predicate) {
+    return EvaluateWithExactness(predicate, std::nullopt, nullptr);
+}
+
+Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>>
+GlobalIndexEvaluatorImpl::EvaluateWithExactness(const std::shared_ptr<Predicate>& predicate,
+                                                const std::optional<RowRangeIndex>& row_ranges,
+                                                const RoaringBitmap64* live_rows) {
     if (!predicate) {
         return std::optional<Evaluation>();
     }
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> normalized_predicate,
                            NormalizePredicate(predicate));
-    return EvaluatePredicate(normalized_predicate);
+    return EvaluatePredicate(normalized_predicate, row_ranges, live_rows,
+                             /*track_exactness=*/true);
 }
 
 Result<std::set<int32_t>> GlobalIndexEvaluatorImpl::CollectFieldIds(
@@ -116,51 +104,7 @@ Result<std::set<int32_t>> GlobalIndexEvaluatorImpl::CollectFieldIds(
 
 Result<std::shared_ptr<Predicate>> GlobalIndexEvaluatorImpl::NormalizePredicate(
     const std::shared_ptr<Predicate>& predicate) {
-    auto compound_predicate = std::dynamic_pointer_cast<CompoundPredicate>(predicate);
-    if (compound_predicate == nullptr) {
-        return predicate;
-    }
-    std::vector<std::shared_ptr<Predicate>> children;
-    FlattenChildren(compound_predicate, &children);
-
-    bool is_and = compound_predicate->GetFunction().GetType() == Function::Type::AND;
-    if (is_and) {
-        std::set<std::string> constrained_fields;
-        for (const std::shared_ptr<Predicate>& child : children) {
-            auto leaf = std::dynamic_pointer_cast<LeafPredicate>(child);
-            if (leaf != nullptr && IsNullRejecting(child)) {
-                constrained_fields.insert(leaf->FieldName());
-            }
-        }
-        if (!constrained_fields.empty()) {
-            std::vector<std::shared_ptr<Predicate>> pruned;
-            pruned.reserve(children.size());
-            for (const std::shared_ptr<Predicate>& child : children) {
-                auto leaf = std::dynamic_pointer_cast<LeafPredicate>(child);
-                if (leaf != nullptr && IsIsNotNull(child) &&
-                    constrained_fields.count(leaf->FieldName()) > 0) {
-                    continue;
-                }
-                pruned.push_back(child);
-            }
-            children = std::move(pruned);
-        }
-    }
-
-    std::vector<std::shared_ptr<Predicate>> normalized_children;
-    normalized_children.reserve(children.size());
-    for (const std::shared_ptr<Predicate>& child : children) {
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> normalized_child,
-                               NormalizePredicate(child));
-        normalized_children.push_back(std::move(normalized_child));
-    }
-    if (normalized_children.size() == 1) {
-        return normalized_children[0];
-    }
-    if (is_and) {
-        return PredicateBuilder::And(normalized_children);
-    }
-    return PredicateBuilder::Or(normalized_children);
+    return PredicateNormalizer::Normalize(predicate, /*prune_redundant_is_not_null=*/true);
 }
 
 Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexEvaluatorImpl::GetIndexReaders(
@@ -178,13 +122,25 @@ Result<std::vector<std::shared_ptr<GlobalIndexReader>>> GlobalIndexEvaluatorImpl
 }
 
 Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>>
-GlobalIndexEvaluatorImpl::EvaluatePredicate(const std::shared_ptr<Predicate>& predicate) {
+GlobalIndexEvaluatorImpl::EvaluatePredicate(const std::shared_ptr<Predicate>& predicate,
+                                            const std::optional<RowRangeIndex>& row_ranges,
+                                            const RoaringBitmap64* live_rows,
+                                            bool track_exactness) {
     if (predicate == nullptr) {
         return std::optional<Evaluation>();
     }
 
     if (auto compound_predicate = std::dynamic_pointer_cast<CompoundPredicate>(predicate)) {
-        return EvaluateCompoundPredicate(compound_predicate);
+        PAIMON_ASSIGN_OR_RAISE(
+            std::optional<Evaluation> evaluation,
+            EvaluateCompoundPredicate(compound_predicate, row_ranges, live_rows, track_exactness));
+        if (!evaluation) {
+            return evaluation;
+        }
+        PAIMON_ASSIGN_OR_RAISE(
+            Evaluation restricted,
+            RestrictToEligibleRows(std::move(*evaluation), row_ranges, live_rows));
+        return std::optional<Evaluation>(std::move(restricted));
     } else if (auto leaf_predicate = std::dynamic_pointer_cast<LeafPredicate>(predicate)) {
         PAIMON_ASSIGN_OR_RAISE(DataField field,
                                table_schema_->GetField(leaf_predicate->FieldName()));
@@ -196,34 +152,132 @@ GlobalIndexEvaluatorImpl::EvaluatePredicate(const std::shared_ptr<Predicate>& pr
             // wrongly producing an empty result.
             return std::optional<Evaluation>();
         }
-        // calculate compound result as field may has multiple indexes
-        std::shared_ptr<GlobalIndexResult> compound_result;
-        for (const auto& index_reader : readers) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<GlobalIndexResult> sub_result,
-                PredicateUtils::VisitPredicate<std::shared_ptr<GlobalIndexResult>>(leaf_predicate,
-                                                                                   index_reader));
-            if (sub_result) {
-                if (!compound_result) {
-                    compound_result = sub_result;
-                } else {
-                    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> and_result,
-                                           compound_result->And(sub_result));
-                    compound_result = and_result;
+        auto visit_leaf = [&leaf_predicate](const std::shared_ptr<GlobalIndexReader>& reader) {
+            return PredicateUtils::VisitPredicate<std::shared_ptr<GlobalIndexResult>>(
+                leaf_predicate, reader);
+        };
+        if (!track_exactness && !row_ranges && !live_rows) {
+            std::shared_ptr<GlobalIndexResult> leaf_result;
+            bool any_exact = false;
+            for (const auto& index_reader : readers) {
+                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> sub_result,
+                                       visit_leaf(index_reader));
+                if (!sub_result) {
+                    continue;
                 }
-            }
-            if (compound_result) {
-                PAIMON_ASSIGN_OR_RAISE(bool is_empty, compound_result->IsEmpty());
+                any_exact = any_exact || sub_result->IsExact();
+                if (!leaf_result) {
+                    leaf_result = std::move(sub_result);
+                } else {
+                    PAIMON_ASSIGN_OR_RAISE(leaf_result, leaf_result->And(sub_result));
+                }
+                PAIMON_ASSIGN_OR_RAISE(bool is_empty, leaf_result->IsEmpty());
                 if (is_empty) {
+                    if (!leaf_result->IsExact()) {
+                        leaf_result = std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64(),
+                                                                                /*is_exact=*/true);
+                    }
                     break;
                 }
             }
+            if (!leaf_result) {
+                return std::optional<Evaluation>();
+            }
+            if (any_exact && !leaf_result->IsExact()) {
+                PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 rows,
+                                       GlobalIndexUtils::ToBitmap(leaf_result));
+                leaf_result =
+                    std::make_shared<BitmapGlobalIndexResult>(std::move(rows), /*is_exact=*/true);
+            }
+            return std::optional<Evaluation>(Evaluation{std::move(leaf_result), RoaringBitmap64()});
         }
-        if (!compound_result) {
+        if (!row_ranges && !live_rows && readers.size() == 1 &&
+            !std::dynamic_pointer_cast<UnionGlobalIndexReader>(readers[0])) {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> sub_result,
+                                   visit_leaf(readers[0]));
+            if (!sub_result) {
+                return std::optional<Evaluation>();
+            }
+            RoaringBitmap64 uncertain_rows;
+            if (!sub_result->IsExact()) {
+                PAIMON_ASSIGN_OR_RAISE(uncertain_rows, GlobalIndexUtils::ToBitmap(sub_result));
+                if (uncertain_rows.IsEmpty()) {
+                    sub_result = std::make_shared<BitmapGlobalIndexResult>(RoaringBitmap64(),
+                                                                           /*is_exact=*/true);
+                }
+            }
+            return std::optional<Evaluation>(
+                Evaluation{std::move(sub_result), std::move(uncertain_rows)});
+        }
+
+        // Evaluate each reader after restricting to eligible rows so inexact sub-readers that only
+        // match deleted or out-of-range rows do not force refinement.
+        auto restrict_bitmap =
+            [&row_ranges, live_rows](
+                const std::shared_ptr<GlobalIndexResult>& result) -> Result<RoaringBitmap64> {
+            PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 bitmap, GlobalIndexUtils::ToBitmap(result));
+            if (row_ranges) {
+                bitmap = GlobalIndexUtils::RowIdsWithin(bitmap, row_ranges->Ranges());
+            }
+            if (live_rows) {
+                bitmap &= *live_rows;
+            }
+            return bitmap;
+        };
+        std::optional<RoaringBitmap64> leaf_matches;
+        RoaringBitmap64 leaf_uncertain;
+        for (const auto& index_reader : readers) {
+            std::vector<std::shared_ptr<GlobalIndexResult>> evaluated_results;
+            if (auto union_reader =
+                    std::dynamic_pointer_cast<UnionGlobalIndexReader>(index_reader)) {
+                PAIMON_ASSIGN_OR_RAISE(
+                    std::optional<std::vector<std::shared_ptr<GlobalIndexResult>>> evaluated,
+                    union_reader->EvaluateReaders(visit_leaf));
+                if (!evaluated) {
+                    continue;
+                }
+                evaluated_results = std::move(*evaluated);
+            } else {
+                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> sub_result,
+                                       visit_leaf(index_reader));
+                if (!sub_result) {
+                    continue;
+                }
+                evaluated_results.push_back(std::move(sub_result));
+            }
+            RoaringBitmap64 reader_matches;
+            RoaringBitmap64 reader_certain;
+            for (const auto& sub : evaluated_results) {
+                PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 sub_bitmap, restrict_bitmap(sub));
+                if (!sub_bitmap.IsEmpty()) {
+                    reader_matches |= sub_bitmap;
+                    if (sub->IsExact()) {
+                        reader_certain |= sub_bitmap;
+                    }
+                }
+            }
+            RoaringBitmap64 reader_uncertain = reader_matches;
+            reader_uncertain -= reader_certain;
+            if (!leaf_matches) {
+                leaf_matches = std::move(reader_matches);
+                leaf_uncertain = std::move(reader_uncertain);
+            } else {
+                *leaf_matches &= reader_matches;
+                // A row proved by either reader for the same leaf predicate is certain.
+                leaf_uncertain &= reader_uncertain;
+            }
+            if (leaf_matches->IsEmpty()) {
+                leaf_uncertain = RoaringBitmap64();
+                break;
+            }
+        }
+        if (!leaf_matches) {
             return std::optional<Evaluation>();
         }
-        return std::optional<Evaluation>(
-            Evaluation{compound_result, {field.Id()}, /*declined_field_ids=*/{}});
+        const bool is_exact = leaf_uncertain.IsEmpty();
+        return std::optional<Evaluation>(Evaluation{
+            std::make_shared<BitmapGlobalIndexResult>(std::move(*leaf_matches), is_exact),
+            std::move(leaf_uncertain)});
     }
     return Status::Invalid(fmt::format(
         "cannot cast predicate {} to CompoundPredicate or LeafPredicate", predicate->ToString()));
@@ -231,20 +285,18 @@ GlobalIndexEvaluatorImpl::EvaluatePredicate(const std::shared_ptr<Predicate>& pr
 
 Result<std::optional<GlobalIndexEvaluatorImpl::Evaluation>>
 GlobalIndexEvaluatorImpl::EvaluateCompoundPredicate(
-    const std::shared_ptr<CompoundPredicate>& compound_predicate) {
+    const std::shared_ptr<CompoundPredicate>& compound_predicate,
+    const std::optional<RowRangeIndex>& row_ranges, const RoaringBitmap64* live_rows,
+    bool track_exactness) {
     std::shared_ptr<GlobalIndexResult> compound_result;
-    std::set<int32_t> contributing_field_ids;
-    std::set<int32_t> declined_field_ids;
-    auto merge_fields = [&](const Evaluation& evaluation) {
-        contributing_field_ids.insert(evaluation.contributing_field_ids.begin(),
-                                      evaluation.contributing_field_ids.end());
-        declined_field_ids.insert(evaluation.declined_field_ids.begin(),
-                                  evaluation.declined_field_ids.end());
-    };
+    RoaringBitmap64 uncertain_rows;
     if (compound_predicate->GetFunction().GetType() == Function::Type::OR) {
+        std::vector<Evaluation> child_evaluations;
+        bool any_child_uncertain = false;
         for (const auto& child : compound_predicate->Children()) {
-            PAIMON_ASSIGN_OR_RAISE(std::optional<Evaluation> sub_evaluation,
-                                   EvaluatePredicate(child));
+            PAIMON_ASSIGN_OR_RAISE(
+                std::optional<Evaluation> sub_evaluation,
+                EvaluatePredicate(child, row_ranges, live_rows, track_exactness));
             if (!sub_evaluation) {
                 return std::optional<Evaluation>();
             }
@@ -255,12 +307,35 @@ GlobalIndexEvaluatorImpl::EvaluateCompoundPredicate(
                                        compound_result->Or(sub_evaluation->result));
                 compound_result = or_result;
             }
-            merge_fields(*sub_evaluation);
+            if (track_exactness) {
+                if (!sub_evaluation->uncertain_rows.IsEmpty()) {
+                    any_child_uncertain = true;
+                }
+                child_evaluations.push_back(std::move(*sub_evaluation));
+            }
+        }
+        if (track_exactness && any_child_uncertain) {
+            RoaringBitmap64 union_rows;
+            RoaringBitmap64 certain_rows;
+            for (const Evaluation& child_eval : child_evaluations) {
+                PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 child_rows,
+                                       GlobalIndexUtils::ToBitmap(child_eval.result));
+                union_rows |= child_rows;
+                if (!child_eval.uncertain_rows.IsEmpty()) {
+                    child_rows -= child_eval.uncertain_rows;
+                }
+                certain_rows |= child_rows;
+            }
+            uncertain_rows = std::move(union_rows);
+            uncertain_rows -= certain_rows;
         }
     } else if (compound_predicate->GetFunction().GetType() == Function::Type::AND) {
+        bool has_declined_child = false;
+        RoaringBitmap64 child_uncertain_union;
         for (const auto& child : compound_predicate->Children()) {
-            PAIMON_ASSIGN_OR_RAISE(std::optional<Evaluation> sub_evaluation,
-                                   EvaluatePredicate(child));
+            PAIMON_ASSIGN_OR_RAISE(
+                std::optional<Evaluation> sub_evaluation,
+                EvaluatePredicate(child, row_ranges, live_rows, track_exactness));
             if (sub_evaluation) {
                 if (!compound_result) {
                     compound_result = sub_evaluation->result;
@@ -269,18 +344,42 @@ GlobalIndexEvaluatorImpl::EvaluateCompoundPredicate(
                                            compound_result->And(sub_evaluation->result));
                     compound_result = and_result;
                 }
-                merge_fields(*sub_evaluation);
+                if (track_exactness) {
+                    child_uncertain_union |= sub_evaluation->uncertain_rows;
+                }
             } else {
-                PAIMON_ASSIGN_OR_RAISE(std::set<int32_t> child_field_ids,
-                                       CollectFieldIds(*table_schema_, child));
-                declined_field_ids.insert(child_field_ids.begin(), child_field_ids.end());
+                has_declined_child = true;
             }
 
             if (compound_result) {
                 PAIMON_ASSIGN_OR_RAISE(bool is_empty, compound_result->IsEmpty());
                 if (is_empty) {
+                    // An empty intersection decides this branch regardless of other conjuncts.
+                    has_declined_child = false;
+                    child_uncertain_union = RoaringBitmap64();
+                    if (!compound_result->IsExact()) {
+                        compound_result = std::make_shared<BitmapGlobalIndexResult>(
+                            RoaringBitmap64(), /*is_exact=*/true);
+                    }
                     break;
                 }
+            }
+        }
+        if (compound_result && (has_declined_child || !child_uncertain_union.IsEmpty())) {
+            if (track_exactness) {
+                PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 surviving_rows,
+                                       GlobalIndexUtils::ToBitmap(compound_result));
+                if (has_declined_child) {
+                    uncertain_rows = std::move(surviving_rows);
+                } else {
+                    uncertain_rows = std::move(child_uncertain_union);
+                    uncertain_rows &= surviving_rows;
+                }
+            } else if (has_declined_child && compound_result->IsExact()) {
+                PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 surviving_rows,
+                                       GlobalIndexUtils::ToBitmap(compound_result));
+                compound_result = std::make_shared<BitmapGlobalIndexResult>(
+                    std::move(surviving_rows), /*is_exact=*/false);
             }
         }
     } else {
@@ -289,12 +388,13 @@ GlobalIndexEvaluatorImpl::EvaluateCompoundPredicate(
     if (!compound_result) {
         return std::optional<Evaluation>();
     }
-    for (int32_t declined_field_id : declined_field_ids) {
-        contributing_field_ids.erase(declined_field_id);
+    if (track_exactness && compound_result->IsExact() != uncertain_rows.IsEmpty()) {
+        PAIMON_ASSIGN_OR_RAISE(RoaringBitmap64 rows, GlobalIndexUtils::ToBitmap(compound_result));
+        compound_result =
+            std::make_shared<BitmapGlobalIndexResult>(std::move(rows), uncertain_rows.IsEmpty());
     }
-    return std::optional<Evaluation>(Evaluation{std::move(compound_result),
-                                                std::move(contributing_field_ids),
-                                                std::move(declined_field_ids)});
+    return std::optional<Evaluation>(
+        Evaluation{std::move(compound_result), std::move(uncertain_rows)});
 }
 
 }  // namespace paimon

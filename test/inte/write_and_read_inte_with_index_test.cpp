@@ -1165,6 +1165,107 @@ class WriteAndReadInteWithIndexTest
         }
     }
 
+    void WriteFullTextMatchIndex(TestHelper* helper,
+                                 const std::shared_ptr<arrow::Schema>& schema) const {
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<RecordBatch> batch,
+            TestHelper::MakeRecordBatch(arrow::struct_(schema->fields()),
+                                        R"([["Alice",0],["Bob",1],["Alice",2]])", {}, 0, {}));
+        ASSERT_OK(helper->write_->Write(std::move(batch)));
+        ASSERT_OK_AND_ASSIGN(auto pending,
+                             helper->write_->PrepareCommit(/*wait_compaction=*/true, 0));
+        ASSERT_EQ(pending.size(), 1u);
+        const auto bucket = PathUtil::JoinPath(helper->TablePath(), "bucket-0");
+        ASSERT_OK_AND_ASSIGN(auto files, pending.front()->GetAddedDataFiles(bucket));
+        ASSERT_EQ(files.size(), 1u);
+
+        // Publish the mock index with the original data file, before any schema change.
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Bytes> payload,
+            MockSearchFileIndex::MakeQueryPayload(
+                {{R"({"match":{"query":"Alice"}})", {{{2, 0.75f}, {0, 0.25f}}}}}, pool_));
+        auto input = std::make_shared<ByteArrayInputStream>(payload->data(), payload->size());
+        FileIndexInput index{schema->field(0)->name(), statistics_index_type_, input};
+        ASSERT_OK_AND_ASSIGN(
+            auto indexed, AppendFileIndexWrite::AttachIndexes(
+                              helper->TablePath(), "main", {}, pending,
+                              {{files.front().file_name, {index}}}, dir_->GetFileSystem(), pool_));
+        ASSERT_OK(helper->commit_->Commit(indexed, 0));
+    }
+
+    void CheckFullTextMatchResult(const std::string& path,
+                                  const std::shared_ptr<DataSplitImpl>& split, FieldType field_type,
+                                  bool evolved) const {
+        statistics_->executions.clear();
+        const std::string field = evolved ? "f4" : "f0";
+        const std::string score = "_" + field + "_INDEX_SCORE";
+        auto match = std::make_shared<FullTextMatch>(field, R"({"match":{"query":"Alice"}})");
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                             PredicateBuilder::FullTextMatch(evolved ? 1 : 0, field_type, match));
+        ReadContextBuilder builder(path);
+        builder.EnablePreciseFileIndexEvaluate(true)
+            .SetReadFieldNames({"id", field, score})
+            .SetPredicate(predicate)
+            .EnableLateMaterializing(false);
+        if (enable_prefetch_) {
+            builder.EnablePrefetch(true).SetPrefetchBatchCount(3);
+        }
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> context, builder.Finish());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> read,
+                             TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader, read->CreateReader(split));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> actual,
+                             ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(actual);
+        // The renamed field must still use the index on the original file column.
+        ASSERT_EQ(statistics_->executions.size(), 1u);
+        EXPECT_EQ(statistics_->executions.front().field_name, "f0");
+
+        auto type = field_type == FieldType::STRING ? arrow::utf8() : arrow::binary();
+        auto expected = arrow::ipc::internal::json::ArrayFromJSON(
+            arrow::struct_({SpecialFields::ValueKind().ArrowField(),
+                            arrow::field("id", arrow::int32()), arrow::field(field, type),
+                            arrow::field(score, arrow::float32())}),
+            R"([[0,0,"Alice",0.25],[0,2,"Alice",0.75]])");
+        ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+        ASSERT_TRUE(actual->Equals(arrow::ChunkedArray(expected.ValueOrDie())))
+            << actual->ToString();
+    }
+
+    void CheckFullTextMatchWithSchemaEvolution(FieldType write_type, FieldType read_type) const {
+        if (data_source_ == IndexDataSource::Java) {
+            GTEST_SKIP() << "This test writes a file index before changing the table schema";
+        }
+        // AttachIndexes writes an external index for a fixed-bucket append table.
+        auto options = CppOptions({{Options::BUCKET, "1"}, {Options::BUCKET_KEY, "id"}});
+        auto source = write_type == FieldType::STRING ? arrow::utf8() : arrow::binary();
+        auto schema =
+            arrow::schema({arrow::field("f0", source), arrow::field("id", arrow::int32())});
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<TestHelper> helper,
+            TestHelper::Create(dir_->Str(), schema, {}, {}, options, /*is_streaming_mode=*/false));
+        ASSERT_NO_FATAL_FAILURE(WriteFullTextMatchIndex(helper.get(), schema));
+        const std::string& path = helper->TablePath();
+        ASSERT_OK_AND_ASSIGN(auto splits, helper->NewScan(StartupMode::LatestFull(), std::nullopt,
+                                                          /*is_streaming=*/false));
+        ASSERT_EQ(splits.size(), 1u);
+        auto split = std::dynamic_pointer_cast<DataSplitImpl>(splits.front());
+        ASSERT_TRUE(split);
+        ASSERT_EQ(split->DataFiles().size(), 1u);
+        ASSERT_EQ(split->DataFiles()[0]->schema_id, 0);
+        ASSERT_EQ(split->DataFiles()[0]->extra_files.size(), 1u);
+        ASSERT_NO_FATAL_FAILURE(
+            CheckFullTextMatchResult(path, split, write_type, /*evolved=*/false));
+
+        // Rename and reorder field 0, keeping the original data file and its index.
+        auto target = read_type == FieldType::STRING ? arrow::utf8() : arrow::binary();
+        ASSERT_OK(TestHelper::WriteNextSchema(
+            dir_->GetFileSystem(), path,
+            {DataField(1, schema->field(1)), DataField(0, arrow::field("f4", target))},
+            /*highest_field_id=*/1, options));
+        CheckFullTextMatchResult(path, split, read_type, /*evolved=*/true);
+    }
+
     Result<std::unique_ptr<TableRead>> CreateRootSearchRead(
         const std::string& path, const std::shared_ptr<VectorSearch>& vector_search,
         const std::shared_ptr<FullTextSearch>& full_text_search, bool project_score) const {
@@ -2089,7 +2190,8 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvMixedFilePredicatesAndScores) {
     {
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> text,
-            PredicateBuilder::FullTextMatch(2, std::make_shared<FullTextMatch>("f0", query)));
+            PredicateBuilder::FullTextMatch(2, FieldType::STRING,
+                                            std::make_shared<FullTextMatch>("f0", query)));
         auto scalar = PredicateBuilder::GreaterThan(3, "f3", FieldType::DOUBLE, Literal(15.0));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                              PredicateBuilder::And({text, scalar}));
@@ -2106,7 +2208,8 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvMixedFilePredicatesAndScores) {
     {
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> text,
-            PredicateBuilder::FullTextMatch(1, std::make_shared<FullTextMatch>("f0", query)));
+            PredicateBuilder::FullTextMatch(1, FieldType::STRING,
+                                            std::make_shared<FullTextMatch>("f0", query)));
         auto scalar = PredicateBuilder::GreaterThan(2, "f3", FieldType::DOUBLE, Literal(15.0));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
                              PredicateBuilder::Or({text, scalar}));
@@ -2172,9 +2275,9 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvFullTextAndVectorTopKScoreAlignmen
                          MockSearchFileIndex::Serialize(indexes, pool_));
     std::shared_ptr<DataSplitImpl> split;
     ASSERT_NO_FATAL_FAILURE(CreatePkDvSplit(&split, index));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> text,
-        PredicateBuilder::FullTextMatch(2, std::make_shared<FullTextMatch>("f0", query)));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> text,
+                         PredicateBuilder::FullTextMatch(
+                             2, FieldType::STRING, std::make_shared<FullTextMatch>("f0", query)));
     auto search = std::make_shared<VectorSearch>(
         "f3", /*limit=*/2, std::vector<float>{1.0f}, nullptr, nullptr,
         VectorSearch::DistanceType::EUCLIDEAN, std::map<std::string, std::string>{});
@@ -2187,6 +2290,14 @@ TEST_P(WriteAndReadInteWithIndexTest, TestPkDvFullTextAndVectorTopKScoreAlignmen
          arrow::field("f0", arrow::utf8()), arrow::field("_f0_INDEX_SCORE", arrow::float32())},
         R"([[0,0.5,7,"Alice",0.25],[0,0.625,2,"Emily",0.75]])", text, search);
     ASSERT_FALSE(search->pre_filter);
+}
+
+TEST_P(WriteAndReadInteWithIndexTest, TestFullTextMatchStringToBinary) {
+    CheckFullTextMatchWithSchemaEvolution(FieldType::STRING, FieldType::BINARY);
+}
+
+TEST_P(WriteAndReadInteWithIndexTest, TestFullTextMatchBinaryToString) {
+    CheckFullTextMatchWithSchemaEvolution(FieldType::BINARY, FieldType::STRING);
 }
 
 TEST_P(WriteAndReadInteWithIndexTest, TestRootFullTextTopKAcrossFilesAndSplits) {

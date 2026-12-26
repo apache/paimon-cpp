@@ -77,9 +77,13 @@ class FieldMappingReader : public FileBatchReader {
         return Status::Invalid("FieldMappingReader does not support GetFileSchema");
     }
 
-    /// Resets selection using the existing mapping. Both read_schema and predicate must be nullptr.
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
-                         const std::optional<RoaringBitmap32>& selection_bitmap) override;
+                         const std::optional<RoaringBitmap32>& selection_bitmap) override {
+        return Status::Invalid("FieldMappingReader does not support SetReadSchema");
+    }
+
+    /// Restart reading the selected file rows with the existing field mapping and predicate.
+    Status ResetSelection(const RoaringBitmap32& selection);
 
     Result<uint64_t> GetPreviousBatchFileRowId(uint64_t batch_row_id) const override {
         return reader_->GetPreviousBatchFileRowId(batch_row_id);
@@ -116,8 +120,7 @@ class FieldMappingReader : public FileBatchReader {
     Status MappingFields(const std::shared_ptr<arrow::Array>& src_array,
                          const std::vector<DataField>& read_fields_of_data_array,
                          const std::vector<int32_t>& idx_in_target_schema,
-                         arrow::ArrayVector* target_array,
-                         std::vector<std::string>* target_field_names);
+                         arrow::ArrayVector* target_array, arrow::FieldVector* target_fields);
 
  private:
     bool need_mapping_ = false;

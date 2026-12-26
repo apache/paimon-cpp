@@ -42,7 +42,7 @@ std::shared_ptr<FullTextMatch> MakeMatch(
 TEST(FullTextMatchPredicateTest, TestBasicAndComposesWithScalarPredicates) {
     auto match = MakeMatch();
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
     auto text = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
     ASSERT_TRUE(text);
     ASSERT_EQ(text->GetFullTextMatch(), match);
@@ -72,17 +72,19 @@ TEST(FullTextMatchPredicateTest, TestRebind) {
     auto match = std::make_shared<FullTextMatch>("title", R"({"match":{"query":"apple"}})",
                                                  RoaringBitmap64::From({1, 3, 9}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
     auto text = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
     ASSERT_TRUE(text);
 
     auto picked = text->NewLeafPredicate(0);
     ASSERT_EQ(picked->FieldIndex(), 0);
+    ASSERT_EQ(picked->GetFieldType(), FieldType::BINARY);
     ASSERT_EQ(picked->GetFullTextMatch(), match);
     ASSERT_EQ(text->FieldIndex(), 1);
 
     auto renamed = text->NewLeafPredicate("stored_title");
     ASSERT_EQ(renamed->FieldIndex(), 1);
+    ASSERT_EQ(renamed->GetFieldType(), FieldType::BINARY);
     ASSERT_EQ(renamed->FieldName(), "stored_title");
     ASSERT_EQ(renamed->GetFullTextMatch()->field_name, "stored_title");
     ASSERT_EQ(renamed->GetFullTextMatch()->query, match->query);
@@ -95,39 +97,46 @@ TEST(FullTextMatchPredicateTest, TestRebind) {
 TEST(FullTextMatchPredicateTest, TestEquality) {
     auto match = MakeMatch();
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
-                         PredicateBuilder::FullTextMatch(1, match));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, match));
     auto text = std::dynamic_pointer_cast<FullTextMatchPredicate>(predicate);
     ASSERT_TRUE(text);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> same,
-                         PredicateBuilder::FullTextMatch(1, MakeMatch()));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, MakeMatch()));
     ASSERT_TRUE(*predicate == *same);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> binary,
+                         PredicateBuilder::FullTextMatch(1, FieldType::BINARY, match));
+    ASSERT_FALSE(*predicate == *binary);
 
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> other_query,
-        PredicateBuilder::FullTextMatch(1, MakeMatch("title", R"({"match":{"query":"orange"}})")));
+        PredicateBuilder::FullTextMatch(1, FieldType::STRING,
+                                        MakeMatch("title", R"({"match":{"query":"orange"}})")));
     ASSERT_FALSE(*predicate == *other_query);
     auto restricted = std::make_shared<FullTextMatch>("title", R"({"match":{"query":"apple"}})",
                                                       RoaringBitmap64::From({3, 9}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> candidates,
-                         PredicateBuilder::FullTextMatch(1, restricted));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, restricted));
     ASSERT_FALSE(*predicate == *candidates);
     ASSERT_NE(candidates->ToString().find(restricted->include_row_ids->ToString()),
               std::string::npos);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> other_field,
-                         PredicateBuilder::FullTextMatch(1, MakeMatch("body")));
+                         PredicateBuilder::FullTextMatch(1, FieldType::STRING, MakeMatch("body")));
     ASSERT_FALSE(*predicate == *other_field);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> other_index,
-                         PredicateBuilder::FullTextMatch(0, MakeMatch()));
+                         PredicateBuilder::FullTextMatch(0, FieldType::STRING, MakeMatch()));
     ASSERT_FALSE(*predicate == *other_index);
 }
 
 TEST(FullTextMatchPredicateTest, TestRejectsInvalidRequests) {
-    ASSERT_NOK_WITH_MSG(PredicateBuilder::FullTextMatch(0, nullptr),
+    ASSERT_NOK_WITH_MSG(PredicateBuilder::FullTextMatch(0, FieldType::INT, MakeMatch()),
+                        "FullTextMatch field type must be STRING or BINARY");
+    ASSERT_NOK_WITH_MSG(PredicateBuilder::FullTextMatch(0, FieldType::STRING, nullptr),
                         "FullTextMatch request must not be null");
-    ASSERT_NOK_WITH_MSG(PredicateBuilder::FullTextMatch(0, MakeMatch("")),
+    ASSERT_NOK_WITH_MSG(PredicateBuilder::FullTextMatch(0, FieldType::STRING, MakeMatch("")),
                         "FullTextMatch field name must not be empty");
-    ASSERT_NOK_WITH_MSG(PredicateBuilder::FullTextMatch(0, MakeMatch("title", "")),
-                        "FullTextMatch query must not be empty");
+    ASSERT_NOK_WITH_MSG(
+        PredicateBuilder::FullTextMatch(0, FieldType::STRING, MakeMatch("title", "")),
+        "FullTextMatch query must not be empty");
 }
 
 TEST(FullTextMatchPredicateTest, TestFunctionCannotEvaluateRowsOrStatistics) {

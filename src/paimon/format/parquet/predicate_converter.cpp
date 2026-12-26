@@ -29,6 +29,7 @@
 #include "arrow/util/decimal.h"
 #include "fmt/format.h"
 #include "paimon/common/predicate/literal_converter.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/data/decimal.h"
@@ -215,6 +216,10 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
     const auto& literals = leaf_predicate->Literals();
     const auto& function = leaf_predicate->GetFunction();
     auto function_type = function.GetType();
+    if (GeospatialType::IsGeospatial(leaf_predicate->GetFieldType()) &&
+        function_type != Function::Type::IS_NULL && function_type != Function::Type::IS_NOT_NULL) {
+        return AlwaysTrue();
+    }
     if (function_type == Function::Type::IN || function_type == Function::Type::NOT_IN) {
         PAIMON_RETURN_NOT_OK(CheckLiteralNotEmpty(literals, function, field_name));
         return ConvertInPredicate(*leaf_predicate, function_type == Function::Type::NOT_IN,

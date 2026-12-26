@@ -105,6 +105,7 @@ const char Options::FALLBACK_DEDUPLICATE_IGNORE_DELETE[] = "deduplicate.ignore-d
 const char Options::FALLBACK_PARTIAL_UPDATE_IGNORE_DELETE[] = "partial-update.ignore-delete";
 const char Options::FIELDS_DEFAULT_AGG_FUNC[] = "fields.default-aggregate-function";
 const char Options::DELETION_VECTORS_ENABLED[] = "deletion-vectors.enabled";
+const char Options::DELETION_VECTORS_MERGE_ON_READ[] = "deletion-vectors.merge-on-read";
 const char Options::PK_CLUSTERING_OVERRIDE[] = "pk-clustering-override";
 const char Options::DELETION_VECTOR_INDEX_FILE_TARGET_SIZE[] =
     "deletion-vector.index-file.target-size";
@@ -179,7 +180,10 @@ const char Options::GLOBAL_INDEX_EXTERNAL_PATHS[] = "global-index.external-paths
 const char Options::GLOBAL_INDEX_SEARCH_MODE[] = "global-index.search-mode";
 const char Options::FULL_TEXT_INDEX_SEARCH_MODE[] = "full-text-index.search-mode";
 const char Options::SCALAR_INDEX_SEARCH_MODE[] = "scalar-index.search-mode";
+const char Options::SCALAR_INDEX_PREFILTER_SEARCH_MODE[] = "scalar-index.prefilter.search-mode";
 const char Options::VECTOR_INDEX_SEARCH_MODE[] = "vector-index.search-mode";
+const char Options::VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR[] =
+    "vector-index.post-filter.candidates-factor";
 const char Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA[] = "global-index.filter.refine-from-data";
 const char Options::PK_BTREE_INDEX_COLUMNS[] = "pk-btree.index.columns";
 const char Options::PK_BITMAP_INDEX_COLUMNS[] = "pk-bitmap.index.columns";

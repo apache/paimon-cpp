@@ -217,9 +217,9 @@ Result<std::shared_ptr<GlobalIndexResult>> LazyFilteredBTreeReader::VisitGreater
 Result<std::shared_ptr<GlobalIndexResult>> LazyFilteredBTreeReader::FullResult() const {
     assert(total_row_count_ > 0);
     if (row_id_filter_) {
-        return std::make_shared<BitmapGlobalIndexResult>(row_id_filter_.value());
+        return std::make_shared<BitmapGlobalIndexResult>(row_id_filter_.value(), /*is_exact=*/true);
     }
-    return BitmapGlobalIndexResult::FromRanges({Range(0, total_row_count_ - 1)});
+    return BitmapGlobalIndexResult::FromRanges({Range(0, total_row_count_ - 1)}, /*is_exact=*/true);
 }
 
 Result<bool> LazyFilteredBTreeReader::AllKeysMatch(

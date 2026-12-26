@@ -71,7 +71,13 @@ TEST_F(OffsetGlobalIndexReaderTest, TestVisitEqualWithOffset) {
     Literal literal_5(5);
     ASSERT_OK_AND_ASSIGN(auto result, offset_reader->VisitEqual(literal_5));
     // row ids {0, 1, 3} + offset 100 -> {100, 101, 103}
+    ASSERT_TRUE(result->IsExact());
     CheckResult(result, {100, 101, 103});
+
+    fake_reader->SetExact(false);
+    ASSERT_OK_AND_ASSIGN(auto inexact_result, offset_reader->VisitEqual(literal_5));
+    ASSERT_FALSE(inexact_result->IsExact());
+    CheckResult(inexact_result, {100, 101, 103});
 }
 
 TEST_F(OffsetGlobalIndexReaderTest, TestVisitIsNotNullWithOffset) {

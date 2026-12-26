@@ -159,9 +159,17 @@ TEST(PredicateConverterTest, TestSimple) {
         ASSERT_OK_AND_ASSIGN(
             const auto predicate,
             PredicateBuilder::Like(/*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
-                                   Literal(FieldType::STRING, "abc", 3)));
+                                   Literal(FieldType::STRING, "a_c", 3)));
         ASSERT_OK_AND_ASSIGN(auto search_arg, PredicateConverter::Convert(*orc_type, predicate));
         ASSERT_EQ("expr = YES", search_arg->toString());
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(
+            const auto predicate,
+            PredicateBuilder::Like(/*field_index=*/0, /*field_name=*/"f0", FieldType::STRING,
+                                   Literal(FieldType::STRING, "abc", 3)));
+        ASSERT_OK_AND_ASSIGN(auto search_arg, PredicateConverter::Convert(*orc_type, predicate));
+        ASSERT_EQ("leaf-0 = (column(id=1) = abc), expr = leaf-0", search_arg->toString());
     }
     {
         auto predicate = PredicateBuilder::NotIn(

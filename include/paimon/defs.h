@@ -55,6 +55,10 @@ enum class FieldType {
     /// TIME(p) without time zone, stored as milliseconds of the day in an int32 (Arrow
     /// `time32[ms]`) whatever p is, matching Paimon Java.
     TIME = 19,
+    /// Planar OGC WKB in Arrow Binary with geoarrow.wkb field metadata.
+    GEOMETRY = 20,
+    /// Geodetic OGC WKB, including CRS and edge interpolation metadata.
+    GEOGRAPHY = 21,
     UNKNOWN = 128,
 };
 
@@ -441,10 +445,17 @@ struct PAIMON_EXPORT Options {
     /// a table is never compacted.
     static const char DELETION_VECTORS_ENABLED[];
 
+    /// "deletion-vectors.merge-on-read" - When deletion vectors are enabled, uncompacted files
+    /// are not visible by default. Set this to true to enable merge-on-read, which makes
+    /// uncompacted data visible at the cost of read performance. This option only affects batch
+    /// scan visibility of DV level-0 files. It does not change streaming scan or changelog
+    /// behavior. Default value is false.
+    static const char DELETION_VECTORS_MERGE_ON_READ[];
+
     /// "pk-clustering-override" - Enables clustering by non-primary key fields. When set to true,
     /// the physical sort order of data files is determined by the configured 'clustering.columns'
     /// instead of the primary key, optimizing query performance for non-PK columns.
-    /// Default value is false. The C++ commit path does not support this mode.
+    /// Default value is false. Paimon C++ currently only supports false.
     static const char PK_CLUSTERING_OVERRIDE[];
 
     /// "deletion-vector.index-file.target-size" - The target size of deletion vector index file.
@@ -688,20 +699,34 @@ struct PAIMON_EXPORT Options {
     /// search the gaps if a selected partition has a full-text index for the column.
     /// Defaults to "global-index.search-mode", then "fast".
     static const char FULL_TEXT_INDEX_SEARCH_MODE[];
-    /// "scalar-index.search-mode" - Controls row filtering on full-text index shards. "fast"
-    /// uses scalar index candidates. "full" and "detail" also read the filter columns for gaps
-    /// in scalar index coverage. Defaults to "global-index.search-mode", then "fast".
+    /// "scalar-index.search-mode" - Controls the scalar prefilter for vector and full-text
+    /// searches when "scalar-index.prefilter.search-mode" is unset. "fast" uses scalar index
+    /// candidates; for full-text search, "full" and "detail" also read the filter columns for gaps
+    /// in scalar index coverage. Filtered vector searches currently support "fast".
+    /// Defaults to "global-index.search-mode", then "fast".
     static const char SCALAR_INDEX_SEARCH_MODE[];
-    /// "vector-index.search-mode" - Reserved for table-level vector search. Accepts "fast",
-    /// "full" or "detail". Defaults to "global-index.search-mode", then "fast".
+    /// "scalar-index.prefilter.search-mode" - Controls the scalar prefilter for vector and
+    /// full-text searches. Falls back to an explicit "scalar-index.search-mode", then an explicit
+    /// "global-index.search-mode", then "fast". For full-text search, "full" and "detail" also
+    /// read the filter columns for gaps in scalar index coverage; filtered vector searches
+    /// currently support "fast".
+    static const char SCALAR_INDEX_PREFILTER_SEARCH_MODE[];
+    /// "vector-index.search-mode" - Vector search coverage. Defaults to "global-index.search-mode"
+    /// or "fast". Table-level vector searches currently support "fast".
     static const char VECTOR_INDEX_SEARCH_MODE[];
+    /// "vector-index.post-filter.candidates-factor" - Positive multiplier of the original Top-K
+    /// for a single ANN query when scalar indexes cannot evaluate a data-evolution vector search
+    /// filter. The candidate count is capped by the shard size and integer limit. Candidates are
+    /// checked against the pinned data; fewer than Top-K matches are returned without retry or raw
+    /// scoring of indexed ranges. Defaults to 10.
+    static const char VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR[];
     /// "global-index.filter.refine-from-data" - Whether a vector, hybrid or full-text search may
     /// read the filter columns of candidate rows to verify a row filter that the scalar global
     /// index can only answer with a superset, such as contains, ends-with or like on a BTree index
     /// or a conjunction with a member no index can evaluate. When false, such candidates are
     /// excluded from the search, which never returns a non-matching row but may return fewer than
     /// the requested top-k. When true, the read runs on the caller and may cover every candidate
-    /// row. Default value is "false". Paimon C++ reads it only in full-text search so far.
+    /// row. Default value is "false".
     static const char GLOBAL_INDEX_FILTER_REFINE_FROM_DATA[];
     /// "pk-btree.index.columns" - Comma-separated columns indexed by primary-key BTree indexes.
     /// No default value.

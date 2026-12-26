@@ -696,9 +696,6 @@ TEST(VortexPredicateConverterTest, NotInDuplicatesMissesAndAllExcludedFilterNati
 TEST(VortexPredicateConverterTest, MembershipUnsupportedInputsFallBack) {
     const auto schema = TestSchema();
     ASSERT_FALSE(Pushed(PredicateBuilder::In(0, "i", FieldType::INT, {}), schema));
-    ASSERT_FALSE(Pushed(
-        PredicateBuilder::In(0, "value", FieldType::BINARY, {Literal(FieldType::BINARY, "x", 1)}),
-        arrow::schema({arrow::field("value", arrow::binary())})));
     ASSERT_FALSE(Pushed(PredicateBuilder::In(0, "value", FieldType::FLOAT, {Literal(1.5F)}),
                         arrow::schema({arrow::field("value", arrow::float32())})));
 }
