@@ -22,19 +22,27 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "arrow/result.h"
 #include "arrow/type_fwd.h"
+#include "paimon/result.h"
 #include "parquet/schema.h"
 #include "parquet/types.h"
 
-namespace parquet::schema {
+namespace parquet {
+class ArrowWriterProperties;
+class WriterProperties;
+namespace schema {
 class PrimitiveNode;
-}  // namespace parquet::schema
+}  // namespace schema
+}  // namespace parquet
 
 namespace arrow {
+class Array;
 class DataType;
-}
+class Schema;
+}  // namespace arrow
 
 namespace paimon::parquet {
 
@@ -54,5 +62,17 @@ namespace paimon::parquet {
 ::arrow::Result<std::shared_ptr<::arrow::DataType>> GetArrowType(
     const ::parquet::schema::PrimitiveNode& primitive,
     ::arrow::TimeUnit::type int96_arrow_time_unit = ::arrow::TimeUnit::NANO);
+
+Result<std::shared_ptr<::parquet::SchemaDescriptor>> ToParquetSchemaWithGeospatial(
+    const ::arrow::Schema& schema, const ::parquet::WriterProperties& properties,
+    const ::parquet::ArrowWriterProperties& arrow_properties);
+
+Result<std::shared_ptr<::arrow::Schema>> RestoreGeospatialMetadata(
+    const std::shared_ptr<::arrow::Schema>& schema,
+    const ::parquet::SchemaDescriptor& parquet_schema);
+
+Result<std::shared_ptr<::arrow::Array>> RestoreArrayGeospatialMetadata(
+    const std::shared_ptr<::arrow::Array>& array, const ::parquet::SchemaDescriptor& parquet_schema,
+    const std::vector<int32_t>& column_indices);
 
 }  // namespace paimon::parquet

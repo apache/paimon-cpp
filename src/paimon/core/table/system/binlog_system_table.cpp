@@ -29,6 +29,7 @@
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
+#include "paimon/common/utils/checked_cast.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/utils/context_utils.h"
@@ -42,8 +43,9 @@ namespace {
 class BinlogBatchConverter : public ChangelogBatchConverter {
  public:
     Result<std::shared_ptr<arrow::Array>> ConvertDataColumn(
-        const std::shared_ptr<arrow::Array>& array, const std::vector<int32_t>& row_group_lengths,
-        arrow::MemoryPool* pool) const override {
+        const std::shared_ptr<arrow::Array>& array,
+        const std::shared_ptr<arrow::Field>& output_field,
+        const std::vector<int32_t>& row_group_lengths, arrow::MemoryPool* pool) const override {
         arrow::Int32Builder offsets_builder(pool);
         PAIMON_RETURN_NOT_OK_FROM_ARROW(offsets_builder.Reserve(row_group_lengths.size() + 1));
         int32_t offset = 0;
@@ -54,9 +56,14 @@ class BinlogBatchConverter : public ChangelogBatchConverter {
         }
         std::shared_ptr<arrow::Array> offsets_array;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(offsets_builder.Finish(&offsets_array));
+        std::shared_ptr<arrow::DataType> list_type = arrow::list(array->type());
+        if (output_field && output_field->type()->id() == arrow::Type::LIST) {
+            auto output_list_type = checked_pointer_cast<arrow::ListType>(output_field->type());
+            list_type = arrow::list(output_list_type->value_field()->WithType(array->type()));
+        }
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
             std::shared_ptr<arrow::Array> list_array,
-            arrow::ListArray::FromArrays(*offsets_array, *array, pool));
+            arrow::ListArray::FromArrays(list_type, *offsets_array, *array, pool));
         return list_array;
     }
 
@@ -89,7 +96,8 @@ Result<std::shared_ptr<arrow::Schema>> BinlogSystemTable::ChangelogSchema(
     }
     for (const auto& field : table_schema_->Fields()) {
         auto arrow_field = field.ArrowField();
-        fields.push_back(arrow::field(arrow_field->name(), arrow::list(arrow_field->type()),
+        fields.push_back(arrow::field(arrow_field->name(),
+                                      arrow::list(arrow_field->WithName("item")),
                                       arrow_field->nullable()));
     }
     return arrow::schema(fields);

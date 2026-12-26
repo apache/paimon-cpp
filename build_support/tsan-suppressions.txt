@@ -81,3 +81,9 @@ race:sketches_ddsketch*shift_bins
 race:vortex_arrow*executor
 race:arrow_array*record_batch*RecordBatch
 race:arrow_array*ffi_stream*get_next
+# Rust scan workers can drop the split iterator and Arrow fields on a different thread
+# from the one that allocated them. Match the drop paths, including Rust v0 symbols.
+race:drop_glue*ArrowBatchConverter*split_batch
+race:drop_glue::<arrow_schema*field*Field>
+race:drop_glueNtNt*arrow_schema5field5Field*vortex_ffi
+race:Arc*arrow_schema*field*Field*drop_slow

@@ -62,6 +62,28 @@ TEST(CoreOptionsTest, TestPrimaryKeyIndexOptions) {
     ASSERT_NOK(CoreOptions::FromMap({{Options::PK_CLUSTERING_OVERRIDE, "invalid"}}));
 }
 
+TEST(CoreOptionsTest, TestBatchScanSkipLevel0) {
+    ASSERT_OK_AND_ASSIGN(CoreOptions defaults, CoreOptions::FromMap({}));
+    ASSERT_FALSE(defaults.DeletionVectorsMergeOnRead());
+    ASSERT_FALSE(defaults.BatchScanSkipLevel0());
+
+    ASSERT_OK_AND_ASSIGN(CoreOptions dv,
+                         CoreOptions::FromMap({{Options::DELETION_VECTORS_ENABLED, "true"}}));
+    ASSERT_TRUE(dv.BatchScanSkipLevel0());
+    ASSERT_OK_AND_ASSIGN(CoreOptions mor,
+                         CoreOptions::FromMap({{Options::DELETION_VECTORS_ENABLED, "true"},
+                                               {Options::DELETION_VECTORS_MERGE_ON_READ, "true"}}));
+    ASSERT_TRUE(mor.DeletionVectorsMergeOnRead());
+    ASSERT_FALSE(mor.BatchScanSkipLevel0());
+
+    // Without deletion vectors the merge engine alone determines L0 visibility.
+    ASSERT_OK_AND_ASSIGN(CoreOptions first_row,
+                         CoreOptions::FromMap({{Options::MERGE_ENGINE, "first-row"},
+                                               {Options::DELETION_VECTORS_MERGE_ON_READ, "true"}}));
+    ASSERT_TRUE(first_row.BatchScanSkipLevel0());
+    ASSERT_NOK(CoreOptions::FromMap({{Options::DELETION_VECTORS_MERGE_ON_READ, "invalid"}}));
+}
+
 TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap({}));
     std::shared_ptr<FileFormat> manifest_format = core_options.GetManifestFormat();

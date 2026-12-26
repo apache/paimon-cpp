@@ -496,6 +496,7 @@ struct CoreOptions::Impl {
     bool write_only = false;
     bool bucket_append_ordered = true;
     bool deletion_vectors_enabled = false;
+    bool deletion_vectors_merge_on_read = false;
     bool pk_clustering_override = false;
     bool deletion_vectors_bitmap64 = false;
     bool force_lookup = false;
@@ -868,6 +869,8 @@ struct CoreOptions::Impl {
         // Parse deletion-vectors.enabled - whether to enable deletion vectors mode, default false
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DELETION_VECTORS_ENABLED, &deletion_vectors_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::DELETION_VECTORS_MERGE_ON_READ,
+                                                &deletion_vectors_merge_on_read));
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::PK_CLUSTERING_OVERRIDE, &pk_clustering_override));
         // Parse deletion-vector.index-file.target-size - target size of dv index file, default 2MB
@@ -1806,6 +1809,15 @@ bool CoreOptions::DeletionVectorsEnabled() const {
     return impl_->deletion_vectors_enabled;
 }
 
+bool CoreOptions::DeletionVectorsMergeOnRead() const {
+    return impl_->deletion_vectors_merge_on_read;
+}
+
+bool CoreOptions::BatchScanSkipLevel0() const {
+    return DeletionVectorsEnabled() ? !DeletionVectorsMergeOnRead()
+                                    : GetMergeEngine() == MergeEngine::FIRST_ROW;
+}
+
 bool CoreOptions::PkClusteringOverrideEnabled() const {
     return impl_->pk_clustering_override;
 }
@@ -1889,9 +1901,13 @@ bool CoreOptions::CompactionForceUpLevel0() const {
 }
 
 std::map<std::string, std::string> CoreOptions::GetFieldsSequenceGroups() const {
-    auto raw_options = impl_->raw_options;
+    return ParseFieldsSequenceGroups(impl_->raw_options);
+}
+
+std::map<std::string, std::string> CoreOptions::ParseFieldsSequenceGroups(
+    const std::map<std::string, std::string>& options) {
     std::map<std::string, std::string> sequence_groups;
-    for (const auto& [key, value] : raw_options) {
+    for (const auto& [key, value] : options) {
         if (StringUtils::StartsWith(key, Options::FIELDS_PREFIX, /*start_pos=*/0) &&
             StringUtils::EndsWith(key, Options::SEQUENCE_GROUP)) {
             std::string seq_fields_str =
