@@ -138,7 +138,6 @@ void AssertNativeRows(
                 if (sink != nullptr) {
                     vx_callback_sink_abort(std::exchange(sink, nullptr));
                 }
-                output_context->WaitForIdleCallbacks();
                 [[maybe_unused]] Status close_status = output->Close();
             }
         });
@@ -163,10 +162,10 @@ void AssertNativeRows(
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system.Open(path));
     ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
     auto input_context = std::make_shared<VortexInputContext>(input);
-    VxDataSourcePtr source(vx_data_source_new_callback_with_coalesce(
-        session.get(), VortexInputContext::MakeCallbacks(input_context),
-        static_cast<uint64_t>(length), kDefaultVortexReadIoCoalesceMaxGap,
-        kDefaultVortexReadIoCoalesceMaxSize, &error));
+    VxDataSourceHandle source =
+        OpenVxCallbackDataSource(session.get(), VortexInputContext::MakeCallbacks(input_context),
+                                 static_cast<uint64_t>(length), kDefaultVortexReadIoCoalesceMaxGap,
+                                 kDefaultVortexReadIoCoalesceMaxSize, &error);
     ASSERT_OK(VortexFfiError("open Vortex callback data source", error));
     ASSERT_NE(source, nullptr);
     ASSERT_OK_AND_ASSIGN(VxExpressionPtr filter,

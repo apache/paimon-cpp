@@ -24,6 +24,7 @@
 #include "arrow/array/array_nested.h"
 #include "arrow/array/data.h"
 #include "arrow/c/bridge.h"
+#include "arrow/c/helpers.h"
 #include "arrow/compute/api.h"
 #include "arrow/memory_pool.h"
 #include "arrow/scalar.h"
@@ -35,6 +36,7 @@
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/arrow/vector_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/core/schema/schema_validation.h"
 #include "paimon/format/vortex/vortex_ffi_util.h"
 #include "paimon/fs/file_system.h"
@@ -43,6 +45,11 @@ namespace paimon::vortex {
 namespace {
 
 constexpr double COMPRESSION_RATIO = 0.25;
+
+struct BatchLifetime {
+    VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free> sink_lifetime;
+    std::shared_ptr<arrow::MemoryPool> pool;
+};
 
 // Match Java's UTC LTZ storage without changing the epoch values or timestamp units.
 std::shared_ptr<arrow::DataType> NormalizeTimestampTimezones(
@@ -188,6 +195,10 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
         &error));
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
                                              writer->output_context_->GetCallbackStatus()));
+    writer->batch_lifetime_ = std::make_shared<BatchLifetime>(
+        BatchLifetime{VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free>(
+                          vx_callback_sink_retain(writer->sink_.get())),
+                      arrow_pool});
     return writer;
 }
 
@@ -196,8 +207,8 @@ VortexFormatWriter::~VortexFormatWriter() {
         // Not finished: abort so Vortex drops the sink without a footer; the caller discards the
         // partial output.
         output_context_->MarkAborted();
+        batch_lifetime_.reset();
         sink_.reset();
-        output_context_->WaitForIdleCallbacks();
     }
 }
 
@@ -222,14 +233,17 @@ Status VortexFormatWriter::AddBatch(::ArrowArray* batch) {
     normalized = arrow::MakeArray(normalized_data);
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t batch_bytes,
                                       arrow::util::ReferencedBufferSize(*normalized));
+    ::ArrowSchema ffi_schema{};
+    ScopeGuard release([&]() {
+        ArrowArrayRelease(&rebased_batch);
+        ArrowSchemaRelease(&ffi_schema);
+    });
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*normalized, &rebased_batch));
-    // The rebased buffers belong to arrow_pool_, which dies with this writer; keep it alive until
-    // Rust releases the exported array.
-    PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(&rebased_batch, nullptr, arrow_pool_));
-    ::ArrowSchema ffi_schema = {};
     PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*schema_, &ffi_schema));
+    PAIMON_RETURN_NOT_OK(AddArrowArrayLifetime(&rebased_batch, &ffi_schema, batch_lifetime_));
     vx_error* error = nullptr;
-    // vx_array_from_arrow consumes both `vortex_batch` and `ffi_schema` on success and on failure.
+    // vx_array_from_arrow consumes both C Data handles, even on failure.
+    release.Release();
     VxArrayPtr array(vx_array_from_arrow(session_.get(), &rebased_batch, &ffi_schema,
                                          /*nullable=*/false, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("convert Arrow batch to Vortex array", error));
@@ -252,6 +266,7 @@ Status VortexFormatWriter::Finish() {
     if (sink_ == nullptr) {
         return Status::Invalid("Vortex writer sink is not open");
     }
+    batch_lifetime_.reset();
     vx_error* error = nullptr;
     vx_callback_sink_close(sink_.release(), &error);
     PAIMON_RETURN_NOT_OK(

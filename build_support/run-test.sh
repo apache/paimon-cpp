@@ -43,14 +43,14 @@ TEST_NAME=$(echo $TEST_FILENAME | perl -pe 's/\..+?$//') # Remove path and exten
 
 # We run each test in its own subdir to avoid core file related races.
 TEST_WORKDIR=$OUTPUT_ROOT/build/test-work/$TEST_NAME
-mkdir -p $TEST_WORKDIR
-pushd $TEST_WORKDIR >/dev/null || exit 1
+mkdir -p "$TEST_WORKDIR"
+pushd "$TEST_WORKDIR" >/dev/null || exit 1
 # copy test data before run test
 TEST_DATA_SRC_DIR=$OUTPUT_ROOT/../test/test_data
 TEST_DATA_DST_DIR=$TEST_WORKDIR/test
 mkdir -p $TEST_DATA_DST_DIR
 cp -r $TEST_DATA_SRC_DIR $TEST_DATA_DST_DIR
-rm -f *
+rm -f -- *
 
 set -o pipefail
 
@@ -129,39 +129,17 @@ function run_test() {
 }
 
 function print_coredumps() {
-  # The script expects core files relative to the build directory with unique
-  # names per test executable because of the parallel running. So the corefile
-  # patterns must be set with prefix `core.{test-executable}*`:
-  #
-  # In case of macOS:
-  #   sudo sysctl -w kern.corefile=core.%N.%P
-  # On Linux:
-  #   sudo sysctl -w kernel.core_pattern=core.%e.%p
-  #
-  # and the ulimit must be increased:
-  #   ulimit -c unlimited
-
-  # filename is truncated to the first 15 characters in case of linux, so limit
-  # the pattern for the first 15 characters
-  FILENAME=$(basename "${TEST_EXECUTABLE}")
-  FILENAME=$(echo ${FILENAME} | cut -c-15)
-  PATTERN="^core\.${FILENAME}"
-
-  COREFILES=$(ls | grep $PATTERN)
-  if [ -n "$COREFILES" ]; then
-    echo "Found core dump, printing backtrace:"
-
-    for COREFILE in $COREFILES; do
-      # Print backtrace
-      if [ "$(uname)" == "Darwin" ]; then
-        lldb -c "${COREFILE}" --batch --one-line "thread backtrace all -e true"
-      else
-        gdb -c "${COREFILE}" $TEST_EXECUTABLE -ex "thread apply all bt" -ex "set pagination 0" -batch
-      fi
-      # Remove the coredump, regenerate it via running the test case directly
-      rm "${COREFILE}"
-    done
-  fi
+  # Linux core.%e.%p can use the crashing thread's name, not the executable's.
+  local corefile
+  for corefile in core.*; do
+    [[ -f "$corefile" && ! -L "$corefile" ]] || continue
+    printf 'Found core dump, printing backtrace: %s\n' "$corefile"
+    if [ "$(uname)" == "Darwin" ]; then
+      lldb -c "$corefile" --batch --one-line "thread backtrace all -e true"
+    else
+      gdb -batch -ex "set pagination off" -ex "thread apply all bt" "$TEST_EXECUTABLE" "$corefile"
+    fi
+  done
 }
 
 function post_process_tests() {
@@ -243,6 +221,6 @@ fi
 print_coredumps
 
 popd
-rm -Rf $TEST_WORKDIR
+rm -Rf "$TEST_WORKDIR"
 
 exit $STATUS
