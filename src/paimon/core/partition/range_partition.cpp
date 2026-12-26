@@ -47,9 +47,10 @@ struct RangeColumn {
     std::string label_prefix;
 };
 
-/// Join the pieces `<prefix><n>` in the order of n and parse them, nullopt if there is none.
-Result<std::optional<rapidjson::Document>> ParseConf(
-    const std::map<std::string, std::string>& options, const std::string& prefix) {
+/// Join the pieces `<prefix><n>` in the order of n and parse them. `conf` stays null if there is
+/// none.
+Status ParseConf(const std::map<std::string, std::string>& options, const std::string& prefix,
+                 rapidjson::Document* conf) {
     std::multimap<int32_t, std::string> pieces;
     for (auto iter = options.lower_bound(prefix);
          iter != options.end() && StringUtils::StartsWith(iter->first, prefix); ++iter) {
@@ -59,18 +60,17 @@ Result<std::optional<rapidjson::Document>> ParseConf(
         pieces.emplace(idx.value_or(std::numeric_limits<int32_t>::max()), iter->second);
     }
     if (pieces.empty()) {
-        return std::optional<rapidjson::Document>();
+        return Status::OK();
     }
     std::string json;
     for (const auto& [_, piece] : pieces) {
         json += piece;
     }
-    rapidjson::Document conf;
-    conf.Parse(json);
-    if (conf.HasParseError() || !conf.IsObject()) {
+    conf->Parse(json);
+    if (conf->HasParseError() || !conf->IsObject()) {
         return Status::Invalid(fmt::format("invalid range partition conf {}*: {}", prefix, json));
     }
-    return std::optional<rapidjson::Document>(std::move(conf));
+    return Status::OK();
 }
 
 Result<std::vector<RangeColumn>> ParseColumns(const rapidjson::Document& conf) {
@@ -146,14 +146,14 @@ std::optional<std::set<std::string>> GetMatchingValues(const std::shared_ptr<Pre
 
 Result<std::set<std::string>> RangePartition::GetPartitionKeys(
     const std::map<std::string, std::string>& options) {
-    PAIMON_ASSIGN_OR_RAISE(std::optional<rapidjson::Document> conf,
-                           ParseConf(options, kDynamicConfPrefix));
-    if (!conf) {
-        PAIMON_ASSIGN_OR_RAISE(conf, ParseConf(options, kStaticConfPrefix));
+    rapidjson::Document conf;
+    PAIMON_RETURN_NOT_OK(ParseConf(options, kDynamicConfPrefix, &conf));
+    if (conf.IsNull()) {
+        PAIMON_RETURN_NOT_OK(ParseConf(options, kStaticConfPrefix, &conf));
     }
     std::set<std::string> partition_keys;
-    if (conf) {
-        PAIMON_ASSIGN_OR_RAISE(std::vector<RangeColumn> columns, ParseColumns(*conf));
+    if (!conf.IsNull()) {
+        PAIMON_ASSIGN_OR_RAISE(std::vector<RangeColumn> columns, ParseColumns(conf));
         for (const auto& column : columns) {
             partition_keys.insert(column.name);
         }
@@ -167,12 +167,12 @@ Result<std::unique_ptr<RangePartitionPruner>> RangePartitionPruner::Create(
     if (!options.RangePartitionRuleBasedPruningEnabled()) {
         return std::unique_ptr<RangePartitionPruner>();
     }
-    PAIMON_ASSIGN_OR_RAISE(std::optional<rapidjson::Document> conf,
-                           ParseConf(options.ToMap(), kDynamicConfPrefix));
-    if (!conf) {
+    rapidjson::Document conf;
+    PAIMON_RETURN_NOT_OK(ParseConf(options.ToMap(), kDynamicConfPrefix, &conf));
+    if (conf.IsNull()) {
         return std::unique_ptr<RangePartitionPruner>();
     }
-    PAIMON_ASSIGN_OR_RAISE(std::vector<RangeColumn> columns, ParseColumns(*conf));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<RangeColumn> columns, ParseColumns(conf));
     // With several range columns, the label of a column also depends on the columns before it.
     if (columns.size() != 1) {
         return std::unique_ptr<RangePartitionPruner>();
@@ -180,8 +180,8 @@ Result<std::unique_ptr<RangePartitionPruner>> RangePartitionPruner::Create(
     const auto& [name, label_prefix] = columns[0];
     auto key_iter = std::find(partition_keys.begin(), partition_keys.end(), name);
     std::optional<std::set<std::string>> matching_values = GetMatchingValues(predicate, name);
-    auto rules = conf->FindMember("rules");
-    if (key_iter == partition_keys.end() || !matching_values || rules == conf->MemberEnd() ||
+    auto rules = conf.FindMember("rules");
+    if (key_iter == partition_keys.end() || !matching_values || rules == conf.MemberEnd() ||
         !rules->value.IsArray()) {
         return std::unique_ptr<RangePartitionPruner>();
     }
