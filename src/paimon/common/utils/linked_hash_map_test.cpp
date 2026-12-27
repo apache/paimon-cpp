@@ -48,6 +48,7 @@ TEST(LinkedHashMapTest, TestCopy) {
         ASSERT_EQ(result, expected);
         ASSERT_EQ(std::unordered_set<int32_t>({3, 1, 2}), hash_map.key_set());
         ASSERT_EQ(std::vector<int32_t>({3, 1, 2}), hash_map.key_vec());
+        ASSERT_EQ(std::vector<std::string>({"c", "a", "b"}), hash_map.value_vec());
     };
     check(hash_map);
     check(hash_map_2);
@@ -103,6 +104,18 @@ TEST(LinkedHashMapTest, TestErase) {
     iter = hash_map.erase(2);
     ASSERT_TRUE(iter == hash_map.end());
     ASSERT_EQ(hash_map.size(), 1);
+
+    hash_map.clear();
+    ASSERT_TRUE(hash_map.empty());
+    ASSERT_EQ(hash_map.size(), 0);
+    ASSERT_TRUE(hash_map.value_vec().empty());
+    ASSERT_TRUE(hash_map.find(3) == hash_map.end());
+    ASSERT_EQ(hash_map.begin(), hash_map.end());
+
+    hash_map.insert(4, "d");
+    ASSERT_EQ(hash_map.size(), 1);
+    ASSERT_EQ(hash_map.find(4)->second, "d");
+    ASSERT_EQ(std::vector<std::string>({"d"}), hash_map.value_vec());
 }
 
 TEST(LinkedHashMapTest, TestSimple) {
