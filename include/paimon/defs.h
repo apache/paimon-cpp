@@ -582,6 +582,9 @@ struct PAIMON_EXPORT Options {
     /// "data-evolution.write-cols-optimization.enabled" - Omit write columns from file metadata
     /// when a data file contains all non-dedicated columns. C++ only supports the default "false".
     static const char DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED[];
+    /// "data-evolution.merged-read.stats-pushdown.enabled" - Use file statistics to select
+    /// candidate rows shared by the files of a merged data-evolution group. Default is "true".
+    static const char DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED[];
     /// "partition.legacy-name" - The legacy partition name is using `ToString` for all types. If
     /// false, using casting to string for all types. Default value is "true".
     static const char PARTITION_GENERATE_LEGACY_NAME[];

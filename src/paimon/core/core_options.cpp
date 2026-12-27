@@ -517,6 +517,7 @@ struct CoreOptions::Impl {
     bool data_evolution_enabled = false;
     bool data_evolution_nested_field_enabled = false;
     bool data_evolution_write_cols_optimization_enabled = false;
+    bool data_evolution_merged_read_stats_pushdown_enabled = true;
     bool variant_infer_shredding_schema = false;
     bool blob_view_resolve_enabled = true;
     bool blob_as_descriptor = false;
@@ -640,6 +641,9 @@ struct CoreOptions::Impl {
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED,
                                &data_evolution_write_cols_optimization_enabled));
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED,
+                               &data_evolution_merged_read_stats_pushdown_enabled));
         // Parse bucket-function - bucket function type, default "DEFAULT"
         PAIMON_RETURN_NOT_OK(parser.ParseBucketFunctionType(&bucket_function_type));
         // Parse blob-field - column names to store as blob type, comma separated
@@ -2056,6 +2060,10 @@ bool CoreOptions::DataEvolutionNestedFieldEnabled() const {
 
 bool CoreOptions::DataEvolutionWriteColsOptimizationEnabled() const {
     return impl_->data_evolution_write_cols_optimization_enabled;
+}
+
+bool CoreOptions::DataEvolutionMergedReadStatsPushdownEnabled() const {
+    return impl_->data_evolution_merged_read_stats_pushdown_enabled;
 }
 
 bool CoreOptions::LegacyPartitionNameEnabled() const {

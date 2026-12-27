@@ -19,12 +19,15 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "paimon/predicate/predicate.h"
 #include "paimon/reader/batch_reader.h"
+#include "paimon/utils/range.h"
 #include "paimon/utils/roaring_bitmap32.h"
 namespace paimon {
 /// The batch reader for a single file supports returning the line number of the last batch read for
@@ -50,7 +53,8 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
     using BatchReader::NextBatchWithBitmap;
 
     /// Get the file-level row ID for a given batch-relative row index
-    /// in the previously read batch.
+    /// in the previously read batch. Bitmap filtering and prefetch range lookup rely on these
+    /// IDs increasing strictly within a batch. Filtering can leave gaps between IDs.
     ///
     /// @param batch_row_id  Zero-based index within the current batch.
     /// @return The corresponding file-level row ID, or Status::Invalid
@@ -83,6 +87,30 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
     /// @warning Whatever it starts, the call itself is not thread-safe: make it from the same
     /// thread that reads this reader, and not concurrently with any other call on it.
     virtual void Warmup() {}
+};
+
+/// Optional statistics filtering interface for an open file reader.
+class PAIMON_EXPORT RowGroupFilter {
+ public:
+    virtual ~RowGroupFilter();
+
+    /// Uses metadata without configuring the reader or reading column data. The caller must
+    /// still evaluate the predicate on candidate rows.
+    ///
+    /// @param expected_row_count Row count from the file manifest.
+    /// @param predicate Filter expressed using physical column names.
+    /// @return Sorted, disjoint, inclusive file-local row ranges. An empty vector rules out
+    ///         all rows. `std::nullopt` means no narrower selection is available.
+    virtual Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
+        int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const = 0;
+
+    /// Records metadata I/O for an open reader discarded before scanning rows.
+    ///
+    /// @param count_row_groups Whether to count row groups. Prefetch wrappers count them once.
+    /// @param storage_read_bytes Bytes read through a shared cache, if available.
+    /// @return Metrics for the skipped reader.
+    virtual std::shared_ptr<Metrics> GetSkippedReaderMetrics(
+        bool count_row_groups, std::optional<uint64_t> storage_read_bytes) const = 0;
 };
 
 }  // namespace paimon

@@ -338,16 +338,15 @@ Result<AbstractSplitRead::RawFileReaderWithMeta> AbstractSplitRead::CreateRawFil
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
     const std::map<std::string, std::string>& extra_format_options,
     bool attach_blob_context) const {
-    auto data_file_path = data_file_path_factory->ToPath(file);
     PAIMON_ASSIGN_OR_RAISE(std::string data_file_identifier, file->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
                            PrepareReaderBuilder(data_file_identifier, extra_format_options));
     auto blob_context = attach_blob_context ? std::make_shared<BlobReadContext>() : nullptr;
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
-                           CreateFieldMappingReader(
-                               data_file_path, file, partition, std::move(reader_builder),
-                               field_mapping_builder, dv_factory, row_ranges,
-                               data_file_path_factory, /*exact_selection=*/nullptr, blob_context));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FileBatchReader> reader,
+        CreateFieldMappingReader(std::move(reader_builder), file, partition, field_mapping_builder,
+                                 dv_factory, row_ranges, data_file_path_factory,
+                                 /*exact_selection=*/nullptr, blob_context));
     return RawFileReaderWithMeta{file, std::move(reader), std::move(blob_context)};
 }
 
@@ -414,9 +413,35 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReade
                                        options_.GetFileSystem(), executor_, pool_, arrow_pool_);
 }
 
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::OpenRowGroupFilterReader(
+    const std::shared_ptr<DataFileMeta>& file,
+    const DataFilePathFactory& data_file_path_factory) const {
+    PAIMON_ASSIGN_OR_RAISE(std::string format_identifier, file->FileFormat());
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
+                           PrepareReaderBuilder(format_identifier, /*extra_format_options=*/{}));
+    if (!dynamic_cast<RowGroupFilterReaderBuilder*>(reader_builder.get())) {
+        return std::unique_ptr<FileBatchReader>();
+    }
+    return CreateFileBatchReader(format_identifier, data_file_path_factory.ToPath(file),
+                                 file->file_size, std::move(reader_builder));
+}
+
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ConfigureOpenedFileReader(
+    const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
+    const std::shared_ptr<arrow::Schema>& read_schema, DeletionVector::Factory dv_factory,
+    const std::optional<std::vector<Range>>& row_ranges,
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+    std::unique_ptr<FileBatchReader> file_reader) const {
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+                           FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(),
+                                                       /*predicate=*/nullptr));
+    return CreateFieldMappingReader(
+        std::move(file_reader), file, partition, field_mapping_builder.get(), dv_factory,
+        row_ranges, data_file_path_factory, /*exact_selection=*/nullptr, /*blob_context=*/nullptr);
+}
+
 Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappingReader(
-    const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
-    const BinaryRow& partition, std::unique_ptr<ReaderBuilder> reader_builder,
+    ReaderSource source, const std::shared_ptr<DataFileMeta>& file_meta, const BinaryRow& partition,
     const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
     const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
@@ -477,22 +502,30 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
             }
         }
     }
-    if (blob_context) {
-        auto* builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
-        if (!builder) {
-            return Status::Invalid("Blob read context requires a context-aware reader builder.");
+    std::unique_ptr<FileBatchReader> file_reader;
+    if (auto* opened = std::get_if<std::unique_ptr<FileBatchReader>>(&source)) {
+        file_reader = std::move(*opened);
+    } else {
+        auto& reader_builder = std::get<std::unique_ptr<ReaderBuilder>>(source);
+        if (blob_context) {
+            auto* builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
+            if (!builder) {
+                return Status::Invalid(
+                    "Blob read context requires a context-aware reader builder.");
+            }
+            builder->SetBlobReadContext(blob_context);
         }
-        builder->SetBlobReadContext(blob_context);
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
-                           CreateFileBatchReader(file_format_identifier, data_file_path,
-                                                 file_meta->file_size, std::move(reader_builder)));
-    if (is_video) {
-        PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
-        if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
-            return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
-                                               data_file_path, file_meta->row_count, actual));
+        auto data_file_path = data_file_path_factory->ToPath(file_meta);
+        PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
+        PAIMON_ASSIGN_OR_RAISE(
+            file_reader, CreateFileBatchReader(file_format_identifier, data_file_path,
+                                               file_meta->file_size, std::move(reader_builder)));
+        if (is_video) {
+            PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
+            if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
+                return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
+                                                   data_file_path, file_meta->row_count, actual));
+            }
         }
     }
     if (VectorFileBatchReader::ContainsVector(read_schema)) {
