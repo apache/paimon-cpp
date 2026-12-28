@@ -26,8 +26,9 @@ Commit Process Overview
 --------------------------
 
 The input to Commit is a ``CommitMessage``, which is produced by the write
-operation through ``PrepareCommit``. It records all data files generated during
-the write phase.
+operation through ``PrepareCommit``. It records the net file changes produced
+during the write phase (new files and finalized compaction increments, excluding
+intermediate compaction outputs already superseded before ``PrepareCommit``).
 
 The Commit process consists of the following steps:
 

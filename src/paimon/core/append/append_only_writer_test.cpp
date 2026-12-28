@@ -57,8 +57,13 @@
 #include "paimon/core/io/compact_increment.h"
 #include "paimon/core/io/data_file_path_factory.h"
 #include "paimon/core/io/data_increment.h"
+#include "paimon/core/manifest/file_entry.h"
+#include "paimon/core/manifest/file_kind.h"
 #include "paimon/core/manifest/file_source.h"
+#include "paimon/core/manifest/manifest_entry.h"
+#include "paimon/core/operation/commit/manifest_entry_changes.h"
 #include "paimon/core/stats/simple_stats.h"
+#include "paimon/core/table/sink/commit_message_impl.h"
 #include "paimon/core/utils/commit_increment.h"
 #include "paimon/data/blob_descriptor.h"
 #include "paimon/defs.h"
@@ -318,6 +323,21 @@ class AppendOnlyWriterTest : public testing::Test {
         ASSERT_OK_AND_ASSIGN(auto deserialized_meta,
                              MapSharedShreddingUtils::DeserializeMetadata(metadata->Copy()));
         ASSERT_EQ(expected_meta, deserialized_meta);
+    }
+
+    std::shared_ptr<DataFileMeta> CreateAppendFileOnDisk(
+        const std::shared_ptr<FileSystem>& fs,
+        const std::shared_ptr<DataFilePathFactory>& path_factory, const std::string& name,
+        int64_t row_count, int64_t min_seq, int64_t max_seq, bool with_index = false) const {
+        auto meta = NewAppendFile(name, row_count, min_seq, max_seq);
+        if (with_index) {
+            meta->extra_files = {name + ".index"};
+        }
+        for (const std::string& file_path : path_factory->CollectFiles(meta)) {
+            EXPECT_OK_AND_ASSIGN(auto out, fs->Create(file_path, /*overwrite=*/true));
+            EXPECT_OK(out->Close());
+        }
+        return meta;
     }
 
     Result<std::unique_ptr<AppendOnlyWriter>> CreateAppendOnlyWriter(
@@ -643,27 +663,143 @@ TEST_F(AppendOnlyWriterTest,
     ASSERT_OK(writer->Close());
 }
 
+TEST_F(AppendOnlyWriterTest, TestRepeatedCompaction) {
+    for (bool prepare_commit_between_compactions : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "prepare_commit_between_compactions="
+                                          << prepare_commit_between_compactions);
+        auto options = CreateOptions({{Options::FILE_FORMAT, "orc"}});
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto path_factory = CreatePathFactory(dir->Str(), "orc", options);
+        auto compact_manager = std::make_shared<FakeCompactManager>();
+        auto fs = options.GetFileSystem();
+
+        auto input_a = CreateAppendFileOnDisk(fs, path_factory, "input-a.orc", 1, 0, 0);
+        auto input_b = CreateAppendFileOnDisk(fs, path_factory, "input-b.orc", 1, 1, 1);
+        auto input_c = CreateAppendFileOnDisk(fs, path_factory, "input-c.orc", 1, 2, 2);
+        auto retained_output =
+            CreateAppendFileOnDisk(fs, path_factory, "compact-kept.orc", 1, 0, 0, true);
+        auto intermediate =
+            CreateAppendFileOnDisk(fs, path_factory, "compact-intermediate.orc", 1, 1, 1, true);
+        auto output = CreateAppendFileOnDisk(fs, path_factory, "compact-output.orc", 2, 1, 2, true);
+
+        auto first_result = std::make_shared<CompactResult>(
+            std::vector<std::shared_ptr<DataFileMeta>>{input_a, input_b},
+            std::vector<std::shared_ptr<DataFileMeta>>{retained_output, intermediate});
+        auto second_result = std::make_shared<CompactResult>(
+            std::vector<std::shared_ptr<DataFileMeta>>{intermediate, input_c},
+            std::vector<std::shared_ptr<DataFileMeta>>{output});
+
+        arrow::FieldVector fields = {arrow::field("f0", arrow::utf8())};
+        auto schema = arrow::schema(fields);
+        ASSERT_OK_AND_ASSIGN(auto writer,
+                             CreateAppendOnlyWriter(options, /*schema_id=*/0, schema,
+                                                    /*write_cols=*/std::nullopt,
+                                                    /*max_sequence_number=*/-1, path_factory,
+                                                    compact_manager, memory_pool_));
+
+        compact_manager->queued_results.push_back(
+            std::optional<std::shared_ptr<CompactResult>>(first_result));
+        ASSERT_OK(writer->Sync());
+
+        std::vector<CommitIncrement> increments;
+        if (prepare_commit_between_compactions) {
+            ASSERT_OK_AND_ASSIGN(CommitIncrement first_increment,
+                                 writer->PrepareCommit(/*wait_compaction=*/false));
+            ASSERT_EQ(first_increment.GetCompactIncrement().CompactBefore().size(), 2);
+            ASSERT_EQ(*first_increment.GetCompactIncrement().CompactBefore()[0], *input_a);
+            ASSERT_EQ(*first_increment.GetCompactIncrement().CompactBefore()[1], *input_b);
+            ASSERT_EQ(first_increment.GetCompactIncrement().CompactAfter().size(), 2);
+            ASSERT_EQ(*first_increment.GetCompactIncrement().CompactAfter()[0], *retained_output);
+            ASSERT_EQ(*first_increment.GetCompactIncrement().CompactAfter()[1], *intermediate);
+            increments.push_back(std::move(first_increment));
+        }
+
+        compact_manager->queued_results.push_back(
+            std::optional<std::shared_ptr<CompactResult>>(second_result));
+        ASSERT_OK(writer->Sync());
+        ASSERT_OK_AND_ASSIGN(CommitIncrement last_increment,
+                             writer->PrepareCommit(/*wait_compaction=*/false));
+
+        const auto& compact_before = last_increment.GetCompactIncrement().CompactBefore();
+        const auto& compact_after = last_increment.GetCompactIncrement().CompactAfter();
+        if (prepare_commit_between_compactions) {
+            ASSERT_EQ(compact_before.size(), 2);
+            ASSERT_EQ(*compact_before[0], *intermediate);
+            ASSERT_EQ(*compact_before[1], *input_c);
+            ASSERT_EQ(compact_after.size(), 1);
+            ASSERT_EQ(*compact_after[0], *output);
+        } else {
+            ASSERT_EQ(compact_before.size(), 3);
+            ASSERT_EQ(*compact_before[0], *input_a);
+            ASSERT_EQ(*compact_before[1], *input_b);
+            ASSERT_EQ(*compact_before[2], *input_c);
+            ASSERT_EQ(compact_after.size(), 2);
+            ASSERT_EQ(*compact_after[0], *retained_output);
+            ASSERT_EQ(*compact_after[1], *output);
+        }
+        increments.push_back(std::move(last_increment));
+
+        for (const std::string& file_path : path_factory->CollectFiles(intermediate)) {
+            ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+            ASSERT_EQ(exists, prepare_commit_between_compactions) << file_path;
+        }
+        for (const auto& file : {input_a, input_b, input_c, retained_output, output}) {
+            for (const std::string& file_path : path_factory->CollectFiles(file)) {
+                ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+                ASSERT_TRUE(exists) << file_path;
+            }
+        }
+
+        std::vector<ManifestEntry> entries;
+        for (const auto& file : {input_a, input_b, input_c}) {
+            entries.emplace_back(FileKind::Add(), BinaryRow::EmptyRow(), /*bucket=*/0,
+                                 /*total_buckets=*/1, file);
+        }
+        ManifestEntryChanges changes(/*default_num_bucket=*/1,
+                                     /*drop_delete_file_stats=*/false);
+        for (const CommitIncrement& inc : increments) {
+            auto msg = std::make_shared<CommitMessageImpl>(
+                BinaryRow::EmptyRow(), /*bucket=*/0, /*total_buckets=*/1,
+                inc.GetNewFilesIncrement(), inc.GetCompactIncrement());
+            ASSERT_OK(changes.Collect(msg));
+        }
+        entries.insert(entries.end(), changes.compact_table_files.begin(),
+                       changes.compact_table_files.end());
+        std::vector<ManifestEntry> merged_entries;
+        ASSERT_OK(FileEntry::MergeEntries(entries, &merged_entries));
+        ASSERT_EQ(merged_entries.size(), 2);
+        ASSERT_EQ(*merged_entries[0].File(), *retained_output);
+        ASSERT_EQ(*merged_entries[1].File(), *output);
+
+        ASSERT_OK(writer->Close());
+    }
+}
+
 TEST_F(AppendOnlyWriterTest, TestCloseDeletesCompactAfterFiles) {
     auto options = CreateOptions({{Options::FILE_FORMAT, "orc"}});
     auto dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);
     auto path_factory = CreatePathFactory(dir->Str(), "orc", options);
     auto compact_manager = std::make_shared<FakeCompactManager>();
+    auto fs = options.GetFileSystem();
 
-    auto compact_after = NewAppendFile("compact-after.orc", 1, 0, 0);
-    compact_after->extra_files = {"compact-after.orc.index"};
-    auto compact_after_path = path_factory->ToPath(compact_after->file_name);
-    auto compact_after_index_path = path_factory->ToPath(compact_after->extra_files[0].value());
-    ASSERT_OK_AND_ASSIGN(auto output, options.GetFileSystem()->Create(compact_after_path, true));
-    ASSERT_OK(output->Close());
-    ASSERT_OK_AND_ASSIGN(output, options.GetFileSystem()->Create(compact_after_index_path, true));
-    ASSERT_OK(output->Close());
+    auto compact_before = CreateAppendFileOnDisk(fs, path_factory, "compact-before.orc", 1, 0, 0);
+    auto intermediate =
+        CreateAppendFileOnDisk(fs, path_factory, "compact-intermediate.orc", 1, 0, 0, true);
+    auto compact_after =
+        CreateAppendFileOnDisk(fs, path_factory, "compact-after.orc", 1, 0, 0, true);
 
-    auto result =
-        std::make_shared<CompactResult>(std::vector<std::shared_ptr<DataFileMeta>>{},
+    auto first_result =
+        std::make_shared<CompactResult>(std::vector<std::shared_ptr<DataFileMeta>>{compact_before},
+                                        std::vector<std::shared_ptr<DataFileMeta>>{intermediate});
+    auto second_result =
+        std::make_shared<CompactResult>(std::vector<std::shared_ptr<DataFileMeta>>{intermediate},
                                         std::vector<std::shared_ptr<DataFileMeta>>{compact_after});
     compact_manager->queued_results.push_back(
-        std::optional<std::shared_ptr<CompactResult>>(result));
+        std::optional<std::shared_ptr<CompactResult>>(first_result));
+    compact_manager->queued_results.push_back(
+        std::optional<std::shared_ptr<CompactResult>>(second_result));
 
     arrow::FieldVector fields = {arrow::field("f0", arrow::utf8())};
     auto schema = arrow::schema(fields);
@@ -673,11 +809,27 @@ TEST_F(AppendOnlyWriterTest, TestCloseDeletesCompactAfterFiles) {
                          /*max_sequence_number=*/-1, path_factory, compact_manager, memory_pool_));
 
     ASSERT_OK(writer->Sync());
-    ASSERT_TRUE(options.GetFileSystem()->Exists(compact_after_path).value());
-    ASSERT_TRUE(options.GetFileSystem()->Exists(compact_after_index_path).value());
+    for (const std::string& file_path : path_factory->CollectFiles(intermediate)) {
+        ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+        ASSERT_TRUE(exists);
+    }
+    ASSERT_OK(writer->Sync());
+    for (const std::string& file_path : path_factory->CollectFiles(intermediate)) {
+        ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+        ASSERT_FALSE(exists);
+    }
+    for (const std::string& file_path : path_factory->CollectFiles(compact_after)) {
+        ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+        ASSERT_TRUE(exists);
+    }
     ASSERT_OK(writer->Close());
-    ASSERT_FALSE(options.GetFileSystem()->Exists(compact_after_path).value());
-    ASSERT_FALSE(options.GetFileSystem()->Exists(compact_after_index_path).value());
+    for (const std::string& file_path : path_factory->CollectFiles(compact_after)) {
+        ASSERT_OK_AND_ASSIGN(bool exists, fs->Exists(file_path));
+        ASSERT_FALSE(exists);
+    }
+    ASSERT_OK_AND_ASSIGN(bool before_exists,
+                         fs->Exists(path_factory->ToPath(compact_before->file_name)));
+    ASSERT_TRUE(before_exists);
     ASSERT_TRUE(compact_manager->request_cancel_called);
     ASSERT_TRUE(compact_manager->wait_called);
     ASSERT_TRUE(compact_manager->close_called);

@@ -72,6 +72,11 @@ class LinkedHashMap {
         return order_.empty();
     }
 
+    void clear() {
+        map_.clear();
+        order_.clear();
+    }
+
     IteratorType erase(const K& key) {
         auto map_iter = map_.find(key);
         if (map_iter == map_.end()) {
@@ -140,6 +145,15 @@ class LinkedHashMap {
             key_vec.push_back(key);
         }
         return key_vec;
+    }
+
+    std::vector<V> value_vec() const {
+        std::vector<V> value_vec;
+        value_vec.reserve(order_.size());
+        for (const auto& [_, value] : order_) {
+            value_vec.push_back(value);
+        }
+        return value_vec;
     }
 
  private:
