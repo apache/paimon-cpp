@@ -184,10 +184,12 @@ class RealtimeSourceRead {
             });
         PAIMON_ASSIGN_OR_RAISE(Evaluation evaluated, evaluator.Evaluate(predicate_, candidates));
         if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
+            OffsetRange range = source_->GetOffsetRange();
             PAIMON_ASSIGN_OR_RAISE(
                 std::shared_ptr<ScoredRealtimeIndexResult> scored,
                 IndexReaderUtils::Search(root_search_reader_, context_->GetVectorSearch(),
-                                         context_->GetFullTextSearch(), evaluated.rows));
+                                         context_->GetFullTextSearch(), evaluated.rows,
+                                         range.end - range.begin));
             PAIMON_RETURN_NOT_OK(IndexResultUtils::ApplySearchResult(
                 *root_search_field_name_, std::move(scored), &evaluated.rows, &evaluated.scores));
         }
