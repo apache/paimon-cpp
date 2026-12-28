@@ -190,8 +190,8 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
         &error));
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
                                              writer->output_context_->GetCallbackStatus()));
-    writer->batch_lifetime_ = std::make_shared<BatchLifetime>(
-        BatchLifetime(vx_callback_sink_retain(writer->sink_.get())));
+    writer->batch_lifetime_ = std::make_shared<VxBatchLifetimePtr>(
+        VxBatchLifetimePtr(vx_callback_sink_retain(writer->sink_.get())));
     return writer;
 }
 
