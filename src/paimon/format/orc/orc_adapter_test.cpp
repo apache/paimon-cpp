@@ -40,6 +40,7 @@
 #include "orc/Type.hh"
 #include "orc/Vector.hh"
 #include "orc/Writer.hh"
+#include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/format/orc/orc_format_defs.h"
 #include "paimon/format/orc/orc_input_stream_impl.h"
@@ -337,6 +338,31 @@ TEST_F(OrcAdapterTest, TestAppendAndWriteBatchWithComplexType) {
     ASSERT_TRUE(array->Equals(array2));
 }
 
+TEST_F(OrcAdapterTest, TestSlicedNullableStructWithNullableChild) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto schema = arrow::schema({arrow::field("x", arrow::int32())});
+    auto values =
+        ArrayFromJSON(arrow::int32(), "[0, 1, 2, 3, 4, 5, 6, 7, 8, null, 42, 11]").ValueOrDie();
+    // The slice starts in the second bitmap byte. Row 8 is null only in the parent,
+    // row 9 is null only in x, and row 10 is valid in both.
+    auto validity = arrow::Buffer::FromVector<uint8_t>({0xff, 0xfe});
+    auto rows = arrow::StructArray::Make({values}, schema->fields(), validity, 1).ValueOrDie();
+    auto input = rows->Slice(8, 3);
+    ASSERT_TRUE(input->ValidateFull().ok());
+
+    ASSERT_OK_AND_ASSIGN(auto orc_type, OrcAdapter::GetOrcType(*schema));
+    auto batch = orc_type->createRowBatch(3, *::orc::getDefaultPool(), /*encoded=*/false,
+                                          /*useTightNumericVector=*/true);
+    ASSERT_OK(OrcAdapter::WriteBatch(input, batch.get()));
+    ASSERT_OK_AND_ASSIGN(auto actual, OrcAdapter::AppendBatch(input->type(), batch.get(),
+                                                              arrow::default_memory_pool()));
+    ASSERT_TRUE(actual->Equals(input)) << actual->ToString();
+    // Struct equality ignores the field under a null parent. Check its validity directly.
+    auto field = checked_pointer_cast<arrow::StructArray>(actual)->field(0);
+    auto expected = ArrayFromJSON(arrow::int32(), "[null, null, 42]").ValueOrDie();
+    ASSERT_TRUE(field->Equals(expected)) << field->ToString();
+}
+
 TEST_F(OrcAdapterTest, TestRejectNullCollectionsWithChildValues) {
     auto values =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::int32(), "[10, 20, 30]").ValueOrDie();
@@ -359,13 +385,25 @@ TEST_F(OrcAdapterTest, TestRejectNullCollectionsWithChildValues) {
         ASSERT_OK_AND_ASSIGN(auto orc_type, OrcAdapter::GetOrcType(*schema));
         auto batch = orc_type->createRowBatch(4, *::orc::getDefaultPool(), /*encoded=*/false,
                                               /*useTightNumericVector=*/true);
+        auto* struct_batch = dynamic_cast<::orc::StructVectorBatch*>(batch.get());
+        ASSERT_NE(struct_batch, nullptr);
+        ASSERT_EQ(struct_batch->fields.size(), 1);
+        auto* collection_batch = struct_batch->fields[0];
+        ASSERT_NE(collection_batch, nullptr);
         // Slice(0, 2) yields [[10], null] or [{10: 10}, null]. The null spans no children.
         ASSERT_OK(OrcAdapter::WriteBatch(input->Slice(0, 2), batch.get()));
+        ASSERT_EQ(collection_batch->numElements, 2);
         // Slice(1) yields [null, null, [30]] or [null, null, {30: 30}].
         // Original row 2, the null with a hidden child, is now row 1.
         ASSERT_NOK_WITH_MSG(OrcAdapter::WriteBatch(input->Slice(1), batch.get()),
                             "with child values at row 1");
         ASSERT_EQ(batch->numElements, 0);
+        ASSERT_EQ(collection_batch->numElements, 0);
+
+        // The same failure must leave the collection empty when written directly.
+        ASSERT_NOK_WITH_MSG(OrcAdapter::WriteBatch(column->Slice(1), collection_batch),
+                            "with child values at row 1");
+        ASSERT_EQ(collection_batch->numElements, 0);
     }
 }
 
