@@ -23,7 +23,9 @@
 #include <limits>
 #include <string>
 
+#include "arrow/util/crc32.h"
 #include "fmt/format.h"
+#include "paimon/common/utils/math.h"
 #include "paimon/core/deletionvectors/bitmap64_deletion_vector.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
@@ -95,52 +97,43 @@ Result<PAIMON_UNIQUE_PTR<DeletionVector>> DeletionVector::Read(DataInputStream* 
     PAIMON_ASSIGN_OR_RAISE(int32_t bitmap_length, input_stream->ReadValue<int32_t>());
     PAIMON_ASSIGN_OR_RAISE(int32_t magic_number, input_stream->ReadValue<int32_t>());
 
-    if (magic_number == BitmapDeletionVector::MAGIC_NUMBER) {
-        if (length.has_value() && bitmap_length != length.value()) {
-            return Status::Invalid(fmt::format("Size not match, actual size: {}, expected size: {}",
-                                               bitmap_length, length.value()));
-        }
-
-        int32_t payload_length = bitmap_length - BitmapDeletionVector::MAGIC_NUMBER_SIZE_BYTES;
-        if (payload_length < 0) {
-            return Status::Invalid(fmt::format("Invalid bitmap length: {}", bitmap_length));
-        }
-
-        auto bytes = Bytes::AllocateBytes(payload_length, pool);
-        PAIMON_RETURN_NOT_OK(input_stream->ReadBytes(bytes.get()));
-        // skip crc (4 bytes)
-        PAIMON_ASSIGN_OR_RAISE([[maybe_unused]] int32_t unused_crc,
-                               input_stream->ReadValue<int32_t>());
-
-        return BitmapDeletionVector::DeserializeWithoutMagicNumber(bytes->data(), bytes->size(),
-                                                                   pool);
-    } else if (EndianSwapValue(magic_number) == Bitmap64DeletionVector::MAGIC_NUMBER) {
-        if (bitmap_length < Bitmap64DeletionVector::MAGIC_NUMBER_SIZE_BYTES ||
-            bitmap_length > std::numeric_limits<int32_t>::max() -
-                                Bitmap64DeletionVector::LENGTH_SIZE_BYTES -
-                                Bitmap64DeletionVector::CRC_SIZE_BYTES) {
-            return Status::Invalid(fmt::format("Invalid bitmap length: {}", bitmap_length));
-        }
-        int64_t record_length = static_cast<int64_t>(bitmap_length) +
-                                Bitmap64DeletionVector::LENGTH_SIZE_BYTES +
-                                Bitmap64DeletionVector::CRC_SIZE_BYTES;
-        if (length.has_value() && record_length != length.value()) {
-            return Status::Invalid(fmt::format("Size not match, actual size: {}, expected size: {}",
-                                               record_length, length.value()));
-        }
-        auto bytes = Bytes::AllocateBytes(
-            bitmap_length - Bitmap64DeletionVector::MAGIC_NUMBER_SIZE_BYTES, pool);
-        PAIMON_RETURN_NOT_OK(input_stream->ReadBytes(bytes.get()));
-        // skip crc (4 bytes)
-        PAIMON_ASSIGN_OR_RAISE([[maybe_unused]] int32_t unused_crc,
-                               input_stream->ReadValue<int32_t>());
+    const bool is_bitmap64 = EndianSwapValue(magic_number) == Bitmap64DeletionVector::MAGIC_NUMBER;
+    if (!is_bitmap64 && magic_number != BitmapDeletionVector::MAGIC_NUMBER) {
+        return Status::Invalid(fmt::format(
+            "Invalid magic number: {}, v1 dv magic number: {}, v2 magic number: {}", magic_number,
+            BitmapDeletionVector::MAGIC_NUMBER, Bitmap64DeletionVector::MAGIC_NUMBER));
+    }
+    // Only DV64 includes the length prefix and CRC in the metadata length.
+    const int32_t overhead = is_bitmap64 ? Bitmap64DeletionVector::LENGTH_SIZE_BYTES +
+                                               Bitmap64DeletionVector::CRC_SIZE_BYTES
+                                         : 0;
+    constexpr int32_t magic_size = sizeof(magic_number);
+    if (bitmap_length < magic_size ||
+        bitmap_length > std::numeric_limits<int32_t>::max() - overhead) {
+        return Status::Invalid(fmt::format("Invalid bitmap length: {}", bitmap_length));
+    }
+    const int32_t record_length = bitmap_length + overhead;
+    if (length && record_length != *length) {
+        return Status::Invalid(fmt::format("Size not match, actual size: {}, expected size: {}",
+                                           record_length, *length));
+    }
+    auto bytes = Bytes::AllocateBytes(bitmap_length - magic_size, pool);
+    PAIMON_RETURN_NOT_OK(input_stream->ReadBytes(bytes.get()));
+    PAIMON_ASSIGN_OR_RAISE(int32_t stored_crc, input_stream->ReadValue<int32_t>());
+    // Both writers checksum the original magic bytes followed by the serialized bitmap.
+    const int32_t encoded_magic = ToBigEndian(magic_number);
+    uint32_t crc = arrow::internal::crc32(0, &encoded_magic, magic_size);
+    if (bytes->size() > 0) {
+        crc = arrow::internal::crc32(crc, bytes->data(), bytes->size());
+    }
+    if (crc != static_cast<uint32_t>(stored_crc)) {
+        return Status::Invalid("Deletion vector CRC32 mismatch");
+    }
+    if (is_bitmap64) {
         return Bitmap64DeletionVector::DeserializeWithoutMagicNumber(bytes->data(), bytes->size(),
                                                                      pool);
     }
-
-    return Status::Invalid(fmt::format(
-        "Invalid magic number: {}, v1 dv magic number: {}, v2 magic number: {}", magic_number,
-        BitmapDeletionVector::MAGIC_NUMBER, Bitmap64DeletionVector::MAGIC_NUMBER));
+    return BitmapDeletionVector::DeserializeWithoutMagicNumber(bytes->data(), bytes->size(), pool);
 }
 
 PAIMON_UNIQUE_PTR<DeletionVector> DeletionVector::FromPrimitiveArray(

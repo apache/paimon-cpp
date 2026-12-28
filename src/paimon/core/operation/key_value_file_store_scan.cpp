@@ -33,12 +33,12 @@
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/data_file_meta.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/stats/simple_stats.h"
 #include "paimon/core/stats/simple_stats_evolution.h"
 #include "paimon/core/stats/simple_stats_evolutions.h"
+#include "paimon/options/merge_engine.h"
 #include "paimon/predicate/predicate.h"
 #include "paimon/predicate/predicate_utils.h"
 

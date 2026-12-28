@@ -36,10 +36,11 @@
 #include "paimon/core/options/lookup_strategy.h"
 #include "paimon/core/options/map_shared_shredding_column_placement_policy.h"
 #include "paimon/core/options/map_storage_layout.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/options/sort_engine.h"
 #include "paimon/format/file_format.h"
 #include "paimon/fs/file_system.h"
+#include "paimon/options/merge_engine.h"
+#include "paimon/options/sort_order.h"
 #include "paimon/result.h"
 #include "paimon/statistics_mode.h"
 #include "paimon/table/source/startup_mode.h"
@@ -170,6 +171,7 @@ class PAIMON_EXPORT CoreOptions {
     int32_t GetLookupCompactMaxInterval() const;
 
     const std::vector<std::string>& GetSequenceField() const;
+    SortOrder GetSequenceFieldSortOrder() const;
     bool SequenceFieldSortOrderIsAscending() const;
     MergeEngine GetMergeEngine() const;
     SortEngine GetSortEngine() const;

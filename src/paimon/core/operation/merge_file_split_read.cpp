@@ -21,9 +21,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <map>
 #include <optional>
-#include <set>
 #include <utility>
 
 #include "arrow/type.h"
@@ -46,14 +44,12 @@
 #include "paimon/core/mergetree/compact/interval_partition.h"
 #include "paimon/core/mergetree/compact/lookup_merge_function.h"
 #include "paimon/core/mergetree/compact/merge_function.h"
-#include "paimon/core/mergetree/compact/partial_update_merge_function.h"
 #include "paimon/core/mergetree/compact/reducer_merge_function_wrapper.h"
 #include "paimon/core/mergetree/compact/sort_merge_reader_with_loser_tree.h"
 #include "paimon/core/mergetree/compact/sort_merge_reader_with_min_heap.h"
 #include "paimon/core/mergetree/drop_delete_reader.h"
 #include "paimon/core/mergetree/sorted_run.h"
 #include "paimon/core/operation/internal_read_context.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/options/sort_engine.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
@@ -476,8 +472,7 @@ MergeFileSplitRead::CreateMergeFunctionWrapper(const CoreOptions& core_options,
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<MergeFunction> merge_function,
                            PrimaryKeyTableUtils::CreateMergeFunction(
                                value_schema, table_schema->PrimaryKeys(), core_options, pool));
-    if (core_options.NeedLookup() && core_options.GetMergeEngine() != MergeEngine::FIRST_ROW) {
-        // don't wrap first row, it is already OK
+    if (core_options.GetLookupStrategy().UseLookupMerge()) {
         merge_function = std::make_unique<LookupMergeFunction>(std::move(merge_function));
     }
     return std::make_shared<ReducerMergeFunctionWrapper>(std::move(merge_function));
@@ -599,16 +594,8 @@ Status MergeFileSplitRead::GenerateKeyValueReadSchema(
                                      }),
                       need_fields.end());
     // 2. add user defined sequence field to need_fields
-    PAIMON_RETURN_NOT_OK(CompleteSequenceField(table_schema, options, &need_fields));
-    if (options.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE) {
-        // add sequence group fields for partial update
-        std::map<std::string, std::vector<std::string>> value_field_to_seq_group_field;
-        std::set<std::string> seq_group_key_set;
-        PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::ParseSequenceGroupFields(
-            options, &value_field_to_seq_group_field, &seq_group_key_set));
-        PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::CompleteSequenceGroupFields(
-            table_schema, value_field_to_seq_group_field, &need_fields));
-    }
+    PAIMON_RETURN_NOT_OK(
+        PrimaryKeyTableUtils::CompleteSequenceFields(table_schema, options, &need_fields));
     // 3. split need_fields to key and non-key fields
     std::vector<DataField> key_fields;
     std::vector<DataField> non_key_fields;
@@ -649,42 +636,9 @@ Status MergeFileSplitRead::SplitKeyAndNonKeyField(
     return Status::OK();
 }
 
-Status MergeFileSplitRead::CompleteSequenceField(const TableSchema& table_schema,
-                                                 const CoreOptions& options,
-                                                 std::vector<DataField>* non_key_fields) {
-    auto sequence_field_names = options.GetSequenceField();
-    if (sequence_field_names.empty()) {
-        return Status::OK();
-    }
-
-    std::set<std::string> non_key_field_names;
-    for (const auto& field : *non_key_fields) {
-        non_key_field_names.insert(field.Name());
-    }
-
-    for (const auto& seq_field_name : sequence_field_names) {
-        auto iter = non_key_field_names.find(seq_field_name);
-        if (iter == non_key_field_names.end()) {
-            // force add sequence fields
-            PAIMON_ASSIGN_OR_RAISE(DataField seq_field, table_schema.GetField(seq_field_name));
-            non_key_fields->push_back(seq_field);
-        }
-    }
-    return Status::OK();
-}
-
 Result<std::shared_ptr<Predicate>> MergeFileSplitRead::GenerateKeyPredicates(
     const std::shared_ptr<Predicate>& predicate, const TableSchema& table_schema) {
-    // extract predicates only contain trimmed key fields
-    if (!predicate) {
-        return std::shared_ptr<Predicate>();
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_key_fields,
-                           table_schema.TrimmedPrimaryKeys());
-    // Only key predicates are safe before merging. Virtual fields such as _SEQUENCE_NUMBER
-    // are absent from the table schema and must also be excluded from pre-merge filtering.
-    return PredicateUtils::CreatePickedFieldFilter(
-        predicate, ObjectUtils::CreateIdentifierToIndexMap(trimmed_key_fields));
+    return PrimaryKeyTableUtils::ExtractKeyPredicate(table_schema, predicate);
 }
 
 Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateReaderForSection(

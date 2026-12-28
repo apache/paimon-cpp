@@ -19,12 +19,9 @@
 
 #pragma once
 
+#include "paimon/visibility.h"
+
 namespace paimon {
-/// Specifies the sort order for field sequence id.
-enum class SortOrder {
-    // specifies sequence.field sort order is ascending.
-    ASCENDING = 1,
-    // specifies sequence.field sort order is descending.
-    DESCENDING = 2
-};
+/// Sort order for user-defined sequence fields.
+enum class PAIMON_EXPORT SortOrder { ASCENDING = 1, DESCENDING = 2 };
 }  // namespace paimon
