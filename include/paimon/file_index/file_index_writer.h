@@ -38,8 +38,12 @@ class PAIMON_EXPORT FileIndexWriter {
 
     /// Adds a batch of data to the index writer.
     ///
-    /// @param batch Pointer to a C ArrowArray derived from arrow struct array contain specified
-    ///              indexed field.
+    /// @note Although the writer receives only the indexed column, Arrow buffers imported
+    /// from the original batch can keep all of its columns alive. If a plugin needs to retain
+    /// the column's values after `AddBatch()` returns, consider copying them so the other
+    /// columns' buffers can be released earlier.
+    ///
+    /// @param batch A C ArrowArray representing a struct containing the indexed field.
     /// @return `Status::OK()` on success; otherwise, an error indicating failure (e.g., schema
     ///         mismatch).
     virtual Status AddBatch(::ArrowArray* batch) = 0;
