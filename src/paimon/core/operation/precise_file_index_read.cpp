@@ -462,9 +462,10 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
         auto evaluator = CreateEvaluator(/*scalar_readers=*/nullptr);
         PAIMON_ASSIGN_OR_RAISE(evaluated, evaluator.Evaluate(predicate_, candidates));
         if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ScoredFileIndexResult> scored,
-                                   IndexReaderUtils::Search(root_search_reader_, vector_search_,
-                                                            full_text_search_, evaluated.rows));
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<ScoredFileIndexResult> scored,
+                IndexReaderUtils::Search(root_search_reader_, vector_search_, full_text_search_,
+                                         evaluated.rows, file_->row_count));
             PAIMON_RETURN_NOT_OK(IndexResultUtils::ApplySearchResult(
                 *root_search_field_name_, std::move(scored), &evaluated.rows, &evaluated.scores));
         }
