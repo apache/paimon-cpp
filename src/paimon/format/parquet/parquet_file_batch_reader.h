@@ -51,6 +51,7 @@
 #include "paimon/status.h"
 #include "paimon/utils/range.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/arrow/schema.h"
 #include "parquet/properties.h"
 
 namespace arrow {
@@ -62,6 +63,7 @@ class RandomAccessFile;
 }  // namespace arrow
 namespace parquet {
 class FileMetaData;
+class SchemaDescriptor;
 }  // namespace parquet
 namespace paimon {
 class Metrics;
@@ -168,7 +170,7 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
                            const std::map<std::string, std::string>& options,
                            const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
                            std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes,
-                           std::set<std::string> dictionary_fields);
+                           std::set<std::string> dictionary_fields, bool enable_page_index_filter);
 
     static Result<::parquet::ArrowReaderProperties> CreateArrowReaderProperties(
         const std::shared_ptr<arrow::MemoryPool>& pool,
@@ -187,10 +189,18 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     /// logical schema and only `read_data_type_` carries the dictionaries.
     Result<std::shared_ptr<arrow::Schema>> GetLogicalFileSchema() const;
 
-    /// Builds the read type from `read_schema`, re-applying the dictionary encoding of every
+    /// Builds the read type from `read_fields`, re-applying the dictionary encoding of every
     /// passthrough column so the read type keeps describing what `NextBatch()` produces.
     std::shared_ptr<arrow::DataType> ApplyDictionaryReadTypes(
-        const std::shared_ptr<arrow::Schema>& read_schema) const;
+        const arrow::FieldVector& read_fields) const;
+
+    std::shared_ptr<arrow::DataType> ApplyDictionaryReadTypes(
+        const std::shared_ptr<arrow::Schema>& read_schema) const {
+        return ApplyDictionaryReadTypes(read_schema->fields());
+    }
+
+    std::shared_ptr<arrow::Field> StripTopLevelDictionary(
+        const std::shared_ptr<arrow::Field>& field) const;
 
     static void FlattenSchema(const std::shared_ptr<arrow::DataType>& type, int32_t* index,
                               std::vector<int32_t>* index_vector) {
@@ -215,13 +225,13 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     static void SkipLeafIndices(const std::shared_ptr<arrow::DataType>& file_type,
                                 int32_t* leaf_index);
 
-    /// Compute leaf column indices by recursively matching read_schema against
-    /// file_schema using field names. STRUCT supports sub-field projection
-    /// (unmatched sub-fields are skipped). LIST, MAP, and FIXED_SIZE_LIST require
-    /// matching nested shapes.
-    static Result<std::vector<int32_t>> ComputeNestedColumnIndices(
+    /// Compute leaf column indices by matching read_schema against manifest using
+    /// GroupNode's O(1) name index. STRUCT supports sub-field projection (unmatched
+    /// sub-fields are skipped). LIST, MAP, and FIXED_SIZE_LIST require matching nested shapes.
+    Result<std::vector<int32_t>> ComputeNestedColumnIndices(
         const std::shared_ptr<arrow::Schema>& read_schema,
-        const std::shared_ptr<arrow::Schema>& file_schema);
+        const ::parquet::arrow::SchemaManifest& manifest,
+        const ::parquet::SchemaDescriptor* parquet_schema) const;
 
     Status UpdateAllTargetRowRanges(const std::vector<TargetRowGroup>& target_row_groups);
 
@@ -287,6 +297,7 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     // Top-level file fields emitted as Arrow DictionaryArray. Empty unless
     // PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH is on.
     std::set<std::string> dictionary_fields_;
+    bool enable_page_index_filter_ = DEFAULT_PARQUET_READ_ENABLE_PAGE_INDEX_FILTER;
 
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges_;
 
