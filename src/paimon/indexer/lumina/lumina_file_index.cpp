@@ -105,6 +105,10 @@ Status LuminaFileIndexWriter::AddBatch(::ArrowArray* batch) {
     if (!vectors) {
         return Status::Invalid("Lumina File Index field must be a list array");
     }
+    if (vectors->null_count() == vectors->length()) {
+        row_count_ += array->length();
+        return Status::OK();
+    }
 
     // An imported vector slice can keep the entire input batch alive. Copy only the
     // vector column so the other columns' buffers can be released after AddBatch().
