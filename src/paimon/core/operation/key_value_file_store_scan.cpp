@@ -19,6 +19,7 @@
 #include "paimon/core/operation/key_value_file_store_scan.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <map>
@@ -94,7 +95,7 @@ bool WriteKeyLiteralToRow(int32_t pos, const Literal& raw_literal, FieldType fie
             writer->WriteLong(pos, raw_literal.GetValue<int64_t>());
             return true;
         case FieldType::FLOAT: {
-            float value = raw_literal.GetValue<float>();
+            auto value = raw_literal.GetValue<float>();
             // FieldsComparator orders -0.0 < +0.0 and NaN == NaN, which diverges from SQL
             // equality; skip tuple pruning for NaN and signed zero.
             if (std::isnan(value) || value == 0.0f) {
@@ -104,7 +105,7 @@ bool WriteKeyLiteralToRow(int32_t pos, const Literal& raw_literal, FieldType fie
             return true;
         }
         case FieldType::DOUBLE: {
-            double value = raw_literal.GetValue<double>();
+            auto value = raw_literal.GetValue<double>();
             if (std::isnan(value) || value == 0.0) {
                 return false;
             }
@@ -113,15 +114,15 @@ bool WriteKeyLiteralToRow(int32_t pos, const Literal& raw_literal, FieldType fie
         }
         case FieldType::STRING:
         case FieldType::BINARY: {
-            std::string value = raw_literal.GetValue<std::string>();
+            auto value = raw_literal.GetValue<std::string>();
             writer->WriteStringView(pos, std::string_view{value});
             return true;
         }
         case FieldType::TIMESTAMP: {
-            Timestamp ts = raw_literal.GetValue<Timestamp>();
+            auto ts = raw_literal.GetValue<Timestamp>();
             auto timestamp_type = checked_pointer_cast<arrow::TimestampType>(arrow_type);
             int32_t precision = DateTimeUtils::GetPrecisionFromType(timestamp_type);
-            if (precision <= 3 && ts.GetNanoOfMillisecond() != 0) {
+            if (Timestamp::IsCompact(precision) && ts.GetNanoOfMillisecond() != 0) {
                 return false;
             }
             writer->WriteTimestamp(pos, ts, precision);
@@ -314,9 +315,7 @@ Status KeyValueFileStoreScan::InitKeyTupleFilter(const std::shared_ptr<Predicate
         if (literals.size() != 1 || literals[0].IsNull()) {
             continue;
         }
-        if (equal_literals.find(field_name) == equal_literals.end()) {
-            equal_literals.emplace(field_name, literals[0]);
-        }
+        equal_literals.emplace(field_name, literals[0]);
     }
 
     size_t prefix_len = 0;

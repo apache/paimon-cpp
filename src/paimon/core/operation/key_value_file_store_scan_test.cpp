@@ -678,10 +678,9 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
          DataField(2, arrow::field("v", arrow::int64()))});
     std::map<std::string, std::string> options = {{"bucket", "4"}};
     ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap(options));
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<TableSchema> table_schema,
-        TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
-                            /*primary_keys=*/{"pk_prefix", "pk_id"}, options));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema,
+                         TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                             /*primary_keys=*/{"pk_prefix", "pk_id"}, options));
     std::shared_ptr<Executor> executor = CreateDefaultExecutor();
 
     auto make_entry = [&](const std::string& file_name, const BinaryRow& min_key,
@@ -954,10 +953,9 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
             std::shared_ptr<TableSchema> time_table_schema,
             TableSchema::Create(/*schema_id=*/0, time_schema, /*partition_keys=*/{},
                                 /*primary_keys=*/{"k0", "t0"}, options));
-        SimpleStats time_key_stats =
-            BinaryRowGenerator::GenerateStats({static_cast<int32_t>(1), static_cast<int32_t>(100)},
-                                              {static_cast<int32_t>(2), static_cast<int32_t>(900)},
-                                              {0, 0}, pool_.get());
+        SimpleStats time_key_stats = BinaryRowGenerator::GenerateStats(
+            {static_cast<int32_t>(1), static_cast<int32_t>(100)},
+            {static_cast<int32_t>(2), static_cast<int32_t>(900)}, {0, 0}, pool_.get());
         ManifestEntry time_boundary(
             /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
             /*total_buckets=*/4,
@@ -1098,6 +1096,41 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_OK_AND_ASSIGN(bool keep_nan_max, float_scan->FilterByStats(nan_max_entry));
         ASSERT_TRUE(keep_nan_max);
 
+        SimpleStats unknown_float_key_stats = BinaryRowGenerator::GenerateStats(
+            {NullType(), NullType()}, {NullType(), NullType()}, {0, 0}, pool_.get());
+        ManifestEntry nan_query_entry(
+            /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
+            /*total_buckets=*/4,
+            std::make_shared<DataFileMeta>(
+                "data-nan-query.parquet", /*file_size=*/1024, /*row_count=*/2,
+                BinaryRowGenerator::GenerateRow({static_cast<double>(1.0), static_cast<int32_t>(0)},
+                                                pool_.get()),
+                BinaryRowGenerator::GenerateRow({static_cast<double>(2.0), static_cast<int32_t>(0)},
+                                                pool_.get()),
+                unknown_float_key_stats, /*value_stats=*/SimpleStats::EmptyStats(),
+                /*min_sequence_number=*/0, /*max_sequence_number=*/1, /*schema_id=*/0, /*level=*/5,
+                /*extra_files=*/std::vector<std::optional<std::string>>(),
+                /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
+                /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
+                /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
+                /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
+                /*column_max_sequence_numbers=*/std::nullopt));
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Predicate> nan_query_pred,
+            PredicateBuilder::And(
+                {PredicateBuilder::Equal(0, "fk", FieldType::DOUBLE, Literal(kNan)),
+                 PredicateBuilder::Equal(1, "ik", FieldType::INT, Literal(0))}));
+        auto nan_query_filter = std::make_shared<ScanFilter>(
+            nan_query_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> nan_query_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, float_table_schema,
+                float_schema, nan_query_filter, core_options, executor, pool_));
+        ASSERT_OK_AND_ASSIGN(bool keep_nan_query, nan_query_scan->FilterByStats(nan_query_entry));
+        ASSERT_TRUE(keep_nan_query);
+
         SimpleStats zero_key_stats = BinaryRowGenerator::GenerateStats(
             {static_cast<double>(-1.0), static_cast<int32_t>(0)},
             {static_cast<double>(1.0), static_cast<int32_t>(10)}, {0, 0}, pool_.get());
@@ -1173,11 +1206,10 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         // Exact lossless decimal rescale (scale 1 -> scale 2: 2.0 -> 2.00) prunes boundary file.
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> exact_pred,
-            PredicateBuilder::And(
-                {PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
-                                         Literal(Timestamp(1000, 0))),
-                 PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
-                                         Literal(Decimal(10, 1, 20)))}));
+            PredicateBuilder::And({PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
+                                                           Literal(Timestamp(1000, 0))),
+                                   PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
+                                                           Literal(Decimal(10, 1, 20)))}));
         auto exact_filter = std::make_shared<ScanFilter>(
             exact_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
         ASSERT_OK_AND_ASSIGN(
@@ -1192,11 +1224,10 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         // Non-zero nanoOfMillisecond on precision<=3 timestamp skips tuple pruning safely.
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> nano_pred,
-            PredicateBuilder::And(
-                {PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
-                                         Literal(Timestamp(1000, 500))),
-                 PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
-                                         Literal(Decimal(10, 2, 200)))}));
+            PredicateBuilder::And({PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
+                                                           Literal(Timestamp(1000, 500))),
+                                   PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
+                                                           Literal(Decimal(10, 2, 200)))}));
         auto nano_filter = std::make_shared<ScanFilter>(
             nano_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
         ASSERT_OK_AND_ASSIGN(
@@ -1211,11 +1242,10 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         // Lossy decimal literal (scale 3 -> scale 2: 2.005) skips tuple pruning safely.
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> lossy_pred,
-            PredicateBuilder::And(
-                {PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
-                                         Literal(Timestamp(1000, 0))),
-                 PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
-                                         Literal(Decimal(10, 3, 2005)))}));
+            PredicateBuilder::And({PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
+                                                           Literal(Timestamp(1000, 0))),
+                                   PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
+                                                           Literal(Decimal(10, 3, 2005)))}));
         auto lossy_filter = std::make_shared<ScanFilter>(
             lossy_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
         ASSERT_OK_AND_ASSIGN(
