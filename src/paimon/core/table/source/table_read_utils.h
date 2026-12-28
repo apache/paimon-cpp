@@ -52,5 +52,9 @@ class TableReadUtils {
     static Result<std::unique_ptr<BatchReader>> CreateLazyReader(
         const std::vector<std::shared_ptr<Split>>& splits, const DiskReaderFactory& open_disk,
         const RealtimeReaderFactory& open_realtime, const InternalReadContext& context);
+
+    /// Applies the standard TableRead output tail: TopK -> Projection -> SchemaNormalize.
+    static std::unique_ptr<BatchReader> ApplyOutputReaders(std::unique_ptr<BatchReader> reader,
+                                                           const InternalReadContext& context);
 };
 }  // namespace paimon

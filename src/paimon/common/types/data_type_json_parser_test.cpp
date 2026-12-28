@@ -127,6 +127,31 @@ TEST(DataTypeJsonParserTest, ParseTypeMapTypeSuccess) {
     ASSERT_FALSE(map_type->key_field()->nullable());
 }
 
+TEST(DataTypeJsonParserTest, ParseTypeComplexNullability) {
+    const std::vector<std::pair<const char*, bool>> cases = {
+        {R"({"type":"MAP<TINYINT NOT NULL, SMALLINT>","key":"TINYINT NOT NULL","value":"SMALLINT","nullable":true})",
+         true},
+        {R"({"type":"MAP<STRING NOT NULL, INT>","key":"STRING NOT NULL","value":"INT"})", true},
+        {R"({"type":"MAP<STRING NOT NULL, INT> NOT NULL","key":"STRING NOT NULL","value":"INT"})",
+         false},
+        {R"({"type":"MAP<STRING NOT NULL, ARRAY<INT NOT NULL>>","key":"STRING NOT NULL","value":{"type":"ARRAY","element":"INT NOT NULL"}})",
+         true},
+        {R"({"type":"MAP<STRING NOT NULL, INT>","key":"STRING NOT NULL","value":"INT","nullable":false})",
+         false},
+        {R"({"type":"ARRAY<INT> NOT NULL","element":"INT"})", false},
+        {R"({"type":"MAP<STRING, INT> NOT NULL","key":"STRING","value":"INT","nullable":true})",
+         true},
+    };
+    for (const auto& [json, expected_nullable] : cases) {
+        SCOPED_TRACE(json);
+        rapidjson::Document doc;
+        doc.Parse(json);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Field> field,
+                             DataTypeJsonParser::ParseType("f", doc));
+        EXPECT_EQ(field->nullable(), expected_nullable);
+    }
+}
+
 TEST(DataTypeJsonParserTest, ParseTypeRowTypeSuccess) {
     const std::string name = "row_field";
     const char* json = R"({

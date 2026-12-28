@@ -46,10 +46,8 @@
 #include "paimon/core/realtime/realtime_store_read_pipeline.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/table/source/pk_count_reader.h"
-#include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/table/source/realtime_split.h"
 #include "paimon/core/table/source/table_read_utils.h"
-#include "paimon/core/table/source/topk_batch_reader.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/core/utils/primary_key_table_utils.h"
 #include "paimon/predicate/predicate_utils.h"
@@ -282,8 +280,7 @@ Result<std::unique_ptr<BatchReader>> KeyValueTableRead::CreateReader(
                                    return owned_read->CreateRealtimeReader(split, view);
                                },
                                *context_));
-    reader = TopKBatchReader::ApplyTopkReaderIfNeeded(std::move(reader), *context_);
-    return ProjectionBatchReader::ApplyOutputProjectionIfNeeded(std::move(reader), *context_);
+    return TableReadUtils::ApplyOutputReaders(std::move(reader), *context_);
 }
 
 Result<std::unique_ptr<BatchReader>> KeyValueTableRead::CreateRealtimeReader(
