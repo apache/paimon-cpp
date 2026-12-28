@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <initializer_list>
 #include <limits>
@@ -323,6 +324,8 @@ class VortexFileFormatTest : public ::testing::Test {
     }
 
  protected:
+    void CheckUnfinishedWriterReleasesBatchesAndOutput();
+
     std::shared_ptr<FileFormat> format_;
     std::shared_ptr<LocalFileSystem> file_system_;
     std::unique_ptr<paimon::test::UniqueTestDirectory> directory_;
@@ -463,6 +466,19 @@ TEST_F(VortexFileFormatTest, AbortWaitsForTheInFlightWriteCallback) {
 }
 
 TEST_F(VortexFileFormatTest, UnfinishedWriterReleasesBatchesAndOutputBeforeReturning) {
+    // Re-exec so the zero-worker case cannot reuse threads started by another test.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            CheckUnfinishedWriterReleasesBatchesAndOutput();
+            directory_.reset();
+            std::exit(HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+void VortexFileFormatTest::CheckUnfinishedWriterReleasesBatchesAndOutput() {
+    ASSERT_EQ(0u, vx_runtime_worker_count());
     constexpr int32_t kBatches = 8;
     constexpr int32_t kRowsPerBatch = 4096;
     const auto schema = arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false)});
@@ -479,6 +495,7 @@ TEST_F(VortexFileFormatTest, UnfinishedWriterReleasesBatchesAndOutputBeforeRetur
         options.worker_threads = workers;
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<VortexFormatWriter> writer,
                              VortexFormatWriter::Create(output, schema, options, arrow_pool_));
+        ASSERT_EQ(workers, vx_runtime_worker_count());
         for (int32_t batch = 0; batch < kBatches; ++batch) {
             arrow::Int64Builder builder;
             ASSERT_TRUE(builder.Reserve(kRowsPerBatch).ok());
@@ -714,6 +731,8 @@ TEST_F(VortexFileFormatTest, WriteThenRead) {
 }
 
 TEST_F(VortexFileFormatTest, WritersAndReadersShareRuntimeWorkersInSameProcess) {
+    vx_runtime_set_worker_threads(0);
+    ASSERT_EQ(0u, vx_runtime_worker_count());
     const auto schema = ReaderTestSchema();
     const std::shared_ptr<arrow::Array> data =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
@@ -2219,7 +2238,10 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
 
 TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
-    size_t expected_workers = vx_runtime_worker_count();
+    constexpr size_t kInitialWorkers = 4;
+    vx_runtime_set_worker_threads(kInitialWorkers);
+    ASSERT_EQ(kInitialWorkers, vx_runtime_worker_count());
+    size_t expected_workers = kInitialWorkers;
     for (uint32_t workers : {0u, 6u, 2u}) {
         SCOPED_TRACE(workers);
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,

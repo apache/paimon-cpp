@@ -46,10 +46,7 @@ namespace {
 
 constexpr double COMPRESSION_RATIO = 0.25;
 
-struct BatchLifetime {
-    VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free> sink_lifetime;
-    std::shared_ptr<arrow::MemoryPool> pool;
-};
+using BatchLifetime = VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free>;
 
 // Match Java's UTC LTZ storage without changing the epoch values or timestamp units.
 std::shared_ptr<arrow::DataType> NormalizeTimestampTimezones(
@@ -196,9 +193,7 @@ Result<std::unique_ptr<VortexFormatWriter>> VortexFormatWriter::Create(
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback sink", error,
                                              writer->output_context_->GetCallbackStatus()));
     writer->batch_lifetime_ = std::make_shared<BatchLifetime>(
-        BatchLifetime{VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free>(
-                          vx_callback_sink_retain(writer->sink_.get())),
-                      arrow_pool});
+        BatchLifetime(vx_callback_sink_retain(writer->sink_.get())));
     return writer;
 }
 
