@@ -77,6 +77,8 @@ class LuminaFileIndexWriter final : public FileIndexWriter {
     ::lumina::api::BuilderOptions builder_options_;
     std::vector<LuminaTagField> tag_fields_;
     std::shared_ptr<LuminaMemoryPool> pool_;
+    // Must outlive the copied vector buffers held by accumulator_.
+    std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     int64_t row_count_ = 0;
     mutable LuminaIndexAccumulator accumulator_;
     mutable bool serialized_ = false;
