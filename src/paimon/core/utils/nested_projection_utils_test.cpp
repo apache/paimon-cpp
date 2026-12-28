@@ -33,6 +33,7 @@
 #include "paimon/common/data/variant/variant_access_utils.h"
 #include "paimon/common/data/variant/variant_type_utils.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -885,6 +886,19 @@ TEST(NestedProjectionUtilsTest, BuildMapSharedShreddingAccessDataTypeInvalidInpu
     ASSERT_NOK_WITH_MSG(NestedProjectionUtils::BuildMapSharedShreddingAccessDataType(
                             access_field, arrow::map(arrow::utf8(), arrow::int64())),
                         "metadata size 2 does not match STRUCT field count 1");
+
+    ASSERT_OK_AND_ASSIGN(auto geom4326, GeospatialType::GeometryField("a", "EPSG:4326"));
+    ASSERT_OK_AND_ASSIGN(auto geom3857, GeospatialType::GeometryField("b", "EPSG:3857"));
+    auto mismatched_values =
+        arrow::field("tags", arrow::struct_({geom4326, geom3857}), true, access_metadata);
+    ASSERT_NOK_WITH_MSG(NestedProjectionUtils::BuildMapSharedShreddingAccessDataType(
+                            mismatched_values, arrow::map(arrow::utf8(), geom4326)),
+                        "same value type");
+    auto single_key_meta = arrow::KeyValueMetadata::Make({DataField::MAP_SELECTED_KEYS}, {"a"});
+    auto single_key_field = arrow::field("tags", arrow::struct_({geom4326}), true, single_key_meta);
+    ASSERT_NOK_WITH_MSG(NestedProjectionUtils::BuildMapSharedShreddingAccessDataType(
+                            single_key_field, arrow::map(arrow::utf8(), geom3857)),
+                        "Incompatible geospatial type change");
 }
 
 // ============== FilterMapArrayBySelectedKeys ==============

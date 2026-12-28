@@ -49,8 +49,11 @@ static auto CatchPreparationErrors(Func&& func) -> decltype(func()) {
 }
 
 ConcatBatchReader::ConcatBatchReader(std::vector<std::unique_ptr<BatchReader>>&& readers,
-                                     const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
-    : arrow_pool_(arrow_pool), finished_reader_metrics_(std::make_shared<MetricsImpl>()) {
+                                     const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
+                                     std::shared_ptr<Metrics> finished_reader_metrics)
+    : arrow_pool_(arrow_pool),
+      finished_reader_metrics_(finished_reader_metrics ? std::move(finished_reader_metrics)
+                                                       : std::make_shared<MetricsImpl>()) {
     for (auto& reader : readers) {
         readers_.emplace_back();
         readers_.back().file_reader = dynamic_cast<FileBatchReader*>(reader.get());

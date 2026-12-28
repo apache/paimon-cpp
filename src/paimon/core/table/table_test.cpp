@@ -2480,6 +2480,66 @@ TEST(TableTest, TestResolvedStoreUsesOptionsBranch) {
     ASSERT_EQ("dev", loaded->GetSnapshotManager()->Branch());
 }
 
+TEST(TableTest, TestCreateInternalReadContext) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto fs = dir->GetFileSystem();
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("value", arrow::utf8())});
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema,
+        TableSchema::Create(3, schema, {}, {}, {{Options::READ_BATCH_SIZE, "512"}}));
+    const std::map<std::string, std::string> table_map = {{"base", "local"}, {"shared", "mock_fs"}};
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileStoreTable> table,
+                         FileStoreTable::Create(fs, dir->Str(), table_schema,
+                                                Identifier("db", "tbl"), "", "main", table_map));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<ReadContext> context,
+        ReadContextBuilder("unused_path")
+            .AddOption(Options::READ_BATCH_SIZE, "128")
+            .SetReadFieldNames({"value"})
+            .WithFileSystemSchemeToIdentifierMap({{"SHARED", "local"}, {"custom", "local"}})
+            .Finish());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<InternalReadContext> internal,
+                         table->CreateInternalReadContext(context));
+    ASSERT_EQ(dir->Str(), internal->GetPath());
+    ASSERT_EQ(3, internal->GetTableSchema()->Id());
+    ASSERT_EQ(std::vector<std::string>({"value"}), internal->GetReadSchema()->field_names());
+    ASSERT_EQ(128, internal->GetCoreOptions().GetReadBatchSize());
+    ASSERT_EQ(fs, internal->GetCoreOptions().GetFileSystem());
+    const std::map<std::string, std::string> expected_map = {
+        {"base", "local"}, {"shared", "local"}, {"custom", "local"}};
+    ASSERT_EQ(expected_map, internal->GetFileSystemSchemeToIdentifierMap());
+
+    // Per-read overrides must not change the next read of the same table.
+    ASSERT_OK_AND_ASSIGN(context, ReadContextBuilder(dir->Str()).Finish());
+    ASSERT_OK_AND_ASSIGN(internal, table->CreateInternalReadContext(context));
+    ASSERT_EQ(512, internal->GetCoreOptions().GetReadBatchSize());
+    ASSERT_EQ(table_map, internal->GetFileSystemSchemeToIdentifierMap());
+    ASSERT_EQ(schema->field_names(), internal->GetReadSchema()->field_names());
+}
+
+TEST(TableTest, TestCreateInternalReadContextRejectsConflicts) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Table> table,
+        CreateManagedTable(dir->GetFileSystem(), dir->Str(), Identifier("db", "tbl")));
+    auto file_store_table = std::dynamic_pointer_cast<FileStoreTable>(table);
+    ASSERT_TRUE(file_store_table);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context,
+                         ReadContextBuilder(dir->Str()).WithBranch("dev").Finish());
+    ASSERT_NOK_WITH_MSG(file_store_table->CreateInternalReadContext(context),
+                        "context branch contradicts the loaded table");
+    ASSERT_OK_AND_ASSIGN(context, ReadContextBuilder(dir->Str())
+                                      .WithFileSystemSchemeToIdentifierMap(
+                                          {{"oss", "mock_oss"}, {"OSS", "mock_hdfs"}})
+                                      .Finish());
+    ASSERT_NOK_WITH_MSG(file_store_table->CreateInternalReadContext(context),
+                        "conflicting file system identifiers");
+}
+
 TEST(TableTest, TestLoadedTableReadRetainsOperationSchemeMap) {
     auto dir = UniqueTestDirectory::Create();
     ASSERT_TRUE(dir);

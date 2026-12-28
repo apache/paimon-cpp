@@ -128,6 +128,12 @@ Result<VxScalarPtr> MakeLiteralScalar(const Literal& literal,
             scalar.reset(vx_scalar_new_utf8(vx_view{value.data(), value.size()}, false, &error));
             break;
         }
+        case FieldType::BINARY: {
+            const auto value = literal.GetValue<std::string>();
+            scalar.reset(vx_scalar_new_binary(reinterpret_cast<const uint8_t*>(value.data()),
+                                              value.size(), false, &error));
+            break;
+        }
         case FieldType::DECIMAL: {
             // PredicateValidator checks that the literal matches the table column's scale and
             // fits its precision. FieldMappingBuilder skips pushdown if the file's decimal type
@@ -206,6 +212,7 @@ Result<bool> CheckFieldTypePushdownEligibility(const std::shared_ptr<LeafPredica
         case FieldType::INT:
         case FieldType::BIGINT:
         case FieldType::STRING:
+        case FieldType::BINARY:
         case FieldType::DATE:
         case FieldType::DECIMAL:
         case FieldType::TIMESTAMP:
@@ -216,9 +223,20 @@ Result<bool> CheckFieldTypePushdownEligibility(const std::shared_ptr<LeafPredica
     }
 }
 
-Result<VxExpressionPtr> ConvertInList(const std::vector<Literal>& literals,
-                                      const std::shared_ptr<arrow::DataType>& arrow_type,
-                                      const vx_expression* column) {
+Result<VxExpressionPtr> ConvertMembership(const std::shared_ptr<LeafPredicate>& leaf,
+                                          const std::shared_ptr<arrow::DataType>& arrow_type,
+                                          const vx_expression* column,
+                                          const VortexPredicateOptions& options) {
+    const std::vector<Literal>& literals = leaf->Literals();
+    // Count duplicates and check the original list size before creating native scalars.
+    if (literals.empty() || literals.size() > options.max_in_values) {
+        return VxExpressionPtr();
+    }
+    PAIMON_ASSIGN_OR_RAISE(bool type_eligible, CheckFieldTypePushdownEligibility(leaf, arrow_type));
+    if (!type_eligible) {
+        return VxExpressionPtr();
+    }
+
     std::vector<VxScalarPtr> scalars;
     std::vector<const vx_scalar*> raw;
     VxDtypePtr temporal_dtype;
@@ -241,31 +259,13 @@ Result<VxExpressionPtr> ConvertInList(const std::vector<Literal>& literals,
     VxExpressionPtr literal_expr(vx_expression_literal(list.get(), &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("create Vortex literal expression", error));
     VxExpressionPtr expression(vx_expression_list_contains(literal_expr.get(), column));
-    return expression;
-}
-
-Result<VxExpressionPtr> ConvertMembership(const std::shared_ptr<LeafPredicate>& leaf,
-                                          const std::shared_ptr<arrow::DataType>& arrow_type,
-                                          const vx_expression* column, bool negate,
-                                          const VortexPredicateOptions& options) {
-    const std::vector<Literal>& literals = leaf->Literals();
-    // The query engine owns deduplication and integer-range rewrites. Apply value conversions
-    // and create native scalars only within the original-list limit.
-    if (literals.empty() || literals.size() > options.max_in_values) {
-        return VxExpressionPtr();
-    }
-    PAIMON_ASSIGN_OR_RAISE(bool type_eligible, CheckFieldTypePushdownEligibility(leaf, arrow_type));
-    if (!type_eligible) {
-        return VxExpressionPtr();
-    }
-    PAIMON_ASSIGN_OR_RAISE(VxExpressionPtr expression, ConvertInList(literals, arrow_type, column));
-    if (expression == nullptr || !negate) {
+    if (expression == nullptr || leaf->GetFunction().GetType() == Function::Type::IN) {
         return expression;
     }
+    // Keep IS NOT NULL explicit so statistics can prune all-null blocks for NOT IN.
     expression.reset(vx_expression_not(expression.get()));
     VxExpressionPtr is_null(vx_expression_is_null(column));
     VxExpressionPtr is_not_null(vx_expression_not(is_null.get()));
-    // Neither IN nor NOT IN may retain null rows. Validation also rejects null/empty lists.
     const vx_expression* children[] = {is_not_null.get(), expression.get()};
     VxExpressionPtr combined(vx_expression_and(children, 2));
     return combined;
@@ -323,11 +323,8 @@ Result<VxExpressionPtr> ConvertLeaf(const std::shared_ptr<LeafPredicate>& leaf,
         }
         return VxExpressionPtr(vx_expression_not(is_null.get()));
     }
-    if (type == Function::Type::IN) {
-        return ConvertMembership(leaf, arrow_type, column.get(), false, options);
-    }
-    if (type == Function::Type::NOT_IN) {
-        return ConvertMembership(leaf, arrow_type, column.get(), true, options);
+    if (type == Function::Type::IN || type == Function::Type::NOT_IN) {
+        return ConvertMembership(leaf, arrow_type, column.get(), options);
     }
     if (!is_comparison) {
         return VxExpressionPtr();

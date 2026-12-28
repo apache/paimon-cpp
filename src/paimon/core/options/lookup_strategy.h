@@ -36,6 +36,11 @@ struct LookupStrategy {
         return LookupStrategy(is_first_row, produce_changelog, deletion_vector, force_lookup);
     }
 
+    // First-row lookups already resolve the winning record without LookupMergeFunction.
+    bool UseLookupMerge() const {
+        return need_lookup && !is_first_row;
+    }
+
     const bool need_lookup;
     const bool is_first_row;
     const bool produce_changelog;

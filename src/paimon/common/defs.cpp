@@ -105,6 +105,7 @@ const char Options::FALLBACK_DEDUPLICATE_IGNORE_DELETE[] = "deduplicate.ignore-d
 const char Options::FALLBACK_PARTIAL_UPDATE_IGNORE_DELETE[] = "partial-update.ignore-delete";
 const char Options::FIELDS_DEFAULT_AGG_FUNC[] = "fields.default-aggregate-function";
 const char Options::DELETION_VECTORS_ENABLED[] = "deletion-vectors.enabled";
+const char Options::DELETION_VECTORS_MERGE_ON_READ[] = "deletion-vectors.merge-on-read";
 const char Options::PK_CLUSTERING_OVERRIDE[] = "pk-clustering-override";
 const char Options::DELETION_VECTOR_INDEX_FILE_TARGET_SIZE[] =
     "deletion-vector.index-file.target-size";
@@ -144,6 +145,8 @@ const char Options::DATA_EVOLUTION_ENABLED[] = "data-evolution.enabled";
 const char Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED[] = "data-evolution.nested-field.enabled";
 const char Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED[] =
     "data-evolution.write-cols-optimization.enabled";
+const char Options::DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED[] =
+    "data-evolution.merged-read.stats-pushdown.enabled";
 const char Options::PARTITION_GENERATE_LEGACY_NAME[] = "partition.legacy-name";
 const char Options::MAP_STORAGE_LAYOUT[] = "map.storage-layout";
 const char Options::MAP_SHARED_SHREDDING_MAX_COLUMNS[] = "map.shared-shredding.max-columns";

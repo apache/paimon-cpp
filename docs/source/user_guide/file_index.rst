@@ -100,6 +100,12 @@ argument, either ``FieldType::STRING`` or ``FieldType::BINARY``. Both types use
 the same JSON DSL query string as ``FullTextSearch``. The predicate holds a shared
 ``FullTextMatch`` request. Do not modify it after passing it to a predicate or read context.
 
+Pass the same complete predicate to ``ScanContextBuilder::SetPredicate`` and
+``ReadContextBuilder::SetPredicate``. Only the reader evaluates ``FullTextMatch``.
+For ``match AND price < 10``, the scan can use statistics and embedded file indexes
+on ``price`` to prune files. For ``match OR price < 10``, the scan leaves the whole
+expression to the reader.
+
 Compose full-text and scalar predicates with the existing
 ``PredicateBuilder::And`` and ``PredicateBuilder::Or`` factories. Referenced fields
 need not appear in the output projection. Table reads resolve predicate fields by
@@ -119,6 +125,8 @@ validated. For a table containing ``body`` and ``price``, the following construc
    PAIMON_ASSIGN_OR_RAISE(
        std::shared_ptr<paimon::Predicate> filter,
        paimon::PredicateBuilder::Or({text, price}));
+   paimon::ScanContextBuilder scan_builder(table_path);
+   scan_builder.SetPredicate(filter);
    paimon::ReadContextBuilder builder(table_path);
    builder.EnablePreciseFileIndexEvaluate(true)
        .SetReadFieldNames({"body", "price"})

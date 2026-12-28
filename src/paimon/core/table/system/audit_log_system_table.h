@@ -36,8 +36,9 @@ class ChangelogBatchConverter {
     virtual ~ChangelogBatchConverter() = default;
 
     virtual Result<std::shared_ptr<arrow::Array>> ConvertDataColumn(
-        const std::shared_ptr<arrow::Array>& array, const std::vector<int32_t>& row_group_lengths,
-        arrow::MemoryPool* pool) const = 0;
+        const std::shared_ptr<arrow::Array>& array,
+        const std::shared_ptr<arrow::Field>& output_field,
+        const std::vector<int32_t>& row_group_lengths, arrow::MemoryPool* pool) const = 0;
 
     virtual bool PackUpdateBeforeAfter() const {
         return false;

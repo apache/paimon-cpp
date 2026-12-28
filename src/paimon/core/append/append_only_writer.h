@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "paimon/common/data/blob_utils.h"
+#include "paimon/common/utils/linked_hash_map.h"
 #include "paimon/core/compact/compact_manager.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/data_file_meta.h"
@@ -159,6 +160,7 @@ class AppendOnlyWriter : public BatchWriter {
         const std::optional<std::vector<std::string>>& write_cols) const;
 
     Status TrySyncLatestCompaction(bool blocking);
+    Status UpdateCompactResult(const std::shared_ptr<CompactResult>& compact_result);
     Status UpdateCompactDeletionFile(const std::shared_ptr<CompactDeletionFile>& new_deletion_file);
 
     CoreOptions options_;
@@ -175,8 +177,8 @@ class AppendOnlyWriter : public BatchWriter {
 
     std::vector<std::shared_ptr<DataFileMeta>> new_files_;
     std::vector<std::shared_ptr<DataFileMeta>> deleted_files_;
-    std::vector<std::shared_ptr<DataFileMeta>> compact_before_;
-    std::vector<std::shared_ptr<DataFileMeta>> compact_after_;
+    LinkedHashMap<std::string, std::shared_ptr<DataFileMeta>> compact_before_;
+    LinkedHashMap<std::string, std::shared_ptr<DataFileMeta>> compact_after_;
 
     std::shared_ptr<CompactDeletionFile> compact_deletion_file_;
     std::unique_ptr<RollingFileWriter<::ArrowArray*, std::shared_ptr<DataFileMeta>>> writer_;

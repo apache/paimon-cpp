@@ -42,13 +42,12 @@ Result<std::unique_ptr<AggregateMergeFunction>> AggregateMergeFunction::Create(
     std::vector<std::unique_ptr<FieldAggregator>> aggregators;
     aggregators.reserve(value_schema->num_fields());
     for (int32_t i = 0; i < value_schema->num_fields(); i++) {
-        const auto& field_name = value_schema->field(i)->name();
-        const auto& field_type = value_schema->field(i)->type();
+        const auto& field = value_schema->field(i);
         PAIMON_ASSIGN_OR_RAISE(std::string str_agg,
-                               GetAggFuncName(field_name, primary_keys, options));
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldAggregator> agg,
-                               FieldAggregatorFactory::CreateFieldAggregator(
-                                   field_name, field_type, str_agg, options, pool));
+                               GetAggFuncName(field->name(), primary_keys, options));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<FieldAggregator> agg,
+            FieldAggregatorFactory::CreateFieldAggregator(field, str_agg, options, pool));
         aggregators.push_back(std::move(agg));
     }
 

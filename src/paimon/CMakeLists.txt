@@ -174,6 +174,7 @@ set(PAIMON_COMMON_SRCS
     common/types/data_field.cpp
     common/types/data_type.cpp
     common/types/data_type_json_parser.cpp
+    common/types/geospatial_type.cpp
     common/types/row_kind.cpp
     common/types/row_type.cpp
     common/utils/file_type.cpp
@@ -520,6 +521,8 @@ set(PAIMON_CORE_SRCS
     core/table/source/query_auth_table_scan.cpp
     core/table/source/realtime_table_scan.cpp
     core/table/source/snapshot/snapshot_reader.cpp
+    core/table/source/split_read_descriptor.cpp
+    core/table/source/split_read_descriptor_builder.cpp
     core/table/source/startup_mode.cpp
     core/table/source/table_read.cpp
     core/table/source/table_read_utils.cpp
@@ -584,6 +587,7 @@ add_paimon_lib(paimon
                ${PAIMON_CORE_SRCS}
                DEPENDENCIES
                arrow
+               re2::re2
                tbb
                glog
                fmt
@@ -596,6 +600,7 @@ add_paimon_lib(paimon
                DataSketches
                STATIC_LINK_LIBS
                arrow
+               re2::re2
                tbb
                glog
                fmt
@@ -608,6 +613,12 @@ add_paimon_lib(paimon
                ${PAIMON_REST_LINK_LIBS}
                SHARED_LINK_FLAGS
                ${PAIMON_VERSION_SCRIPT_FLAGS})
+# Directory-level system include paths (e.g. /opt/homebrew/include from glog/RapidJSON) precede
+# target INTERFACE_INCLUDE_DIRECTORIES and may contain an incompatible system re2/re2.h
+# (std::string_view ABI) when linking against a bundled/prefixed re2::re2 (StringPiece ABI).
+target_include_directories(paimon_objlib SYSTEM BEFORE
+                           PRIVATE $<TARGET_PROPERTY:re2::re2,INTERFACE_INCLUDE_DIRECTORIES>
+)
 
 add_subdirectory(common/file_index)
 add_subdirectory(common/global_index)
@@ -782,6 +793,7 @@ if(PAIMON_BUILD_TESTS)
                     common/types/data_type_json_parser_test.cpp
                     common/types/row_kind_test.cpp
                     common/types/data_type_test.cpp
+                    common/types/geospatial_type_test.cpp
                     common/utils/file_type_test.cpp
                     common/utils/hadoop_compression_test.cpp
                     common/utils/row_range_index_test.cpp
@@ -1120,6 +1132,7 @@ if(PAIMON_BUILD_TESTS)
                     core/table/source/data_split_test.cpp
                     core/table/source/deletion_file_test.cpp
                     core/table/source/split_generator_test.cpp
+                    core/table/source/split_read_descriptor_test.cpp
                     core/table/source/snapshot/snapshot_reader_test.cpp
                     core/table/source/startup_mode_test.cpp
                     core/table/source/table_scan_test.cpp

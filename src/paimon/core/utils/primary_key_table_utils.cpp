@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -35,8 +36,10 @@
 #include "paimon/core/mergetree/compact/first_row_merge_function.h"
 #include "paimon/core/mergetree/compact/merge_function.h"
 #include "paimon/core/mergetree/compact/partial_update_merge_function.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/schema/table_schema.h"
+#include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/options/merge_engine.h"
+#include "paimon/predicate/predicate_utils.h"
 #include "paimon/status.h"
 
 namespace arrow {
@@ -44,6 +47,66 @@ class Schema;
 }  // namespace arrow
 
 namespace paimon {
+
+bool PrimaryKeyTableUtils::CanReadRaw(const DataSplitImpl& split, bool is_indexed_split,
+                                      bool force_keep_delete) {
+    bool matched =
+        !force_keep_delete && !split.IsStreaming() && (is_indexed_split || split.RawConvertible());
+    if (matched) {
+        // for legacy version, we are not sure if there are delete rows, but in order to be
+        // compatible with the query acceleration of the OLAP engine, we have generated raw
+        // files.
+        // Here, for the sake of correctness, we still need to perform drop delete filtering.
+        for (const auto& file : split.DataFiles()) {
+            if (file == nullptr || file->delete_row_count == std::nullopt ||
+                file->delete_row_count.value() != 0) {
+                return false;
+            }
+        }
+    }
+    return matched;
+}
+
+Result<std::shared_ptr<Predicate>> PrimaryKeyTableUtils::ExtractKeyPredicate(
+    const TableSchema& table_schema, const std::shared_ptr<Predicate>& predicate) {
+    if (!predicate) {
+        return predicate;
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_primary_key_names,
+                           table_schema.TrimmedPrimaryKeys());
+    // Only key predicates are safe before merging. Virtual fields such as _SEQUENCE_NUMBER
+    // are absent from the table schema and must also be excluded from pre-merge filtering.
+    return PredicateUtils::CreatePickedFieldFilter(
+        predicate, ObjectUtils::CreateIdentifierToIndexMap(trimmed_primary_key_names));
+}
+
+Status PrimaryKeyTableUtils::CompleteSequenceFields(const TableSchema& table_schema,
+                                                    const CoreOptions& options,
+                                                    std::vector<DataField>* read_fields) {
+    const auto& sequence_field_names = options.GetSequenceField();
+    if (!sequence_field_names.empty()) {
+        std::set<std::string> read_field_names;
+        for (const auto& field : *read_fields) {
+            read_field_names.insert(field.Name());
+        }
+        for (const auto& sequence_field_name : sequence_field_names) {
+            if (read_field_names.insert(sequence_field_name).second) {
+                PAIMON_ASSIGN_OR_RAISE(DataField sequence_field,
+                                       table_schema.GetField(sequence_field_name));
+                read_fields->push_back(std::move(sequence_field));
+            }
+        }
+    }
+    if (options.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE) {
+        std::map<std::string, std::vector<std::string>> value_field_to_seq_group_field;
+        std::set<std::string> seq_group_key_set;
+        PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::ParseSequenceGroupFields(
+            options, &value_field_to_seq_group_field, &seq_group_key_set));
+        PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::CompleteSequenceGroupFields(
+            table_schema, value_field_to_seq_group_field, read_fields));
+    }
+    return Status::OK();
+}
 
 Result<std::unique_ptr<MergeFunction>> PrimaryKeyTableUtils::CreateMergeFunction(
     const std::shared_ptr<arrow::Schema>& value_schema,

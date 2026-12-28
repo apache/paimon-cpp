@@ -36,7 +36,6 @@
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/manifest/file_source.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/stats/simple_stats.h"
 #include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/table/source/append_only_split_generator.h"
@@ -44,6 +43,7 @@
 #include "paimon/core/table/source/merge_tree_split_generator.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/options/merge_engine.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
 #include "paimon/testing/utils/binary_row_generator.h"
@@ -398,6 +398,32 @@ TEST_F(SplitGeneratorTest, TestSplitRawConvertible) {
         std::vector<std::vector<std::string>> expected = {{"1", "2"}};
         std::vector<bool> expected_raw_convertible = {true};
         CheckResult(split_groups, expected, expected_raw_convertible);
+    }
+}
+
+TEST_F(SplitGeneratorTest, TestDeletionVectorLevel0RawConvertible) {
+    MergeTreeSplitGenerator generator(/*target_split_size=*/10, /*open_file_cost=*/2,
+                                      /*deletion_vectors_enabled=*/true, MergeEngine::DEDUPLICATE,
+                                      key_comparator_);
+    std::vector<std::shared_ptr<DataFileMeta>> files = {
+        CreateDataFileMeta("insert", 0, 1, 10, 10),
+        CreateDataFileMeta("delete", 0, 11, 20, 20, /*delete_row_count=*/1),
+        CreateDataFileMeta("older", 0, 21, 30, 30), CreateDataFileMeta("newer", 0, 25, 35, 40)};
+    ASSERT_OK_AND_ASSIGN(auto groups, generator.SplitForBatch(std::move(files)));
+    CheckResult(groups, {{"insert"}, {"delete"}, {"older", "newer"}}, {true, false, false});
+}
+
+TEST_F(SplitGeneratorTest, TestRawConvertiblePerPackWithLevel0) {
+    for (bool dv : {false, true}) {
+        SCOPED_TRACE(dv);
+        MergeTreeSplitGenerator generator(/*target_split_size=*/22, /*open_file_cost=*/2, dv,
+                                          MergeEngine::DEDUPLICATE, key_comparator_);
+        std::vector<std::shared_ptr<DataFileMeta>> files = {
+            CreateDataFileMeta("l0", 0, 1, 10, 40), CreateDataFileMeta("base", 1, 5, 15, 30),
+            CreateDataFileMeta("l1", 1, 20, 30, 20), CreateDataFileMeta("l2", 2, 25, 35, 10)};
+        ASSERT_OK_AND_ASSIGN(auto groups, generator.SplitForBatch(std::move(files)));
+        // Both packs have overlapping keys. DVs allow raw reads only for the pack without L0.
+        CheckResult(groups, {{"l0", "base"}, {"l1", "l2"}}, {false, dv});
     }
 }
 

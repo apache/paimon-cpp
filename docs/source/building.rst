@@ -201,8 +201,7 @@ minimum for each enabled component. To use another compatible version, set
   file format as Java Paimon. Requires Rust 1.90 or newer.
   The engine is built from the Apache Paimon Full Text source release, which can be provided
   through ``PAIMON_FULL_TEXT_URL``.
-* ``-DPAIMON_ENABLE_REST=ON``: Support for the REST catalog
-  (``metastore=rest``), requires the libcurl and OpenSSL development packages.
+* ``-DPAIMON_ENABLE_REST=ON``: Support for the REST catalog (``metastore=rest``)
 
 Lance forwards the standard ``s3.*`` and ``fs.oss.*`` table options to its object-store client.
 An option named ``lance.storage.<key>`` is passed through as ``<key>`` and overrides the
@@ -222,8 +221,7 @@ Third-party dependency source
 
 Paimon C++ can either build selected third-party dependencies from bundled
 sources or use libraries already installed on the system. The default mode is
-``AUTO``, which tries system packages first and falls back to bundled sources
-when they are not found.
+``AUTO``.
 
 .. code-block:: shell
 
@@ -231,20 +229,23 @@ when they are not found.
 
 The supported dependency source values are:
 
-* ``AUTO``: use a system package when available, otherwise build bundled sources.
-* ``BUNDLED``: always build bundled sources.
+* ``AUTO``: for most dependencies, try the system package first and fall back
+  to bundled sources if it is unavailable.
+* ``BUNDLED``: always build bundled sources. On Linux, Paimon shared libraries
+  hide symbols from statically linked dependencies to avoid conflicts with
+  libraries loaded by the host application.
 * ``SYSTEM``: require system packages and fail if they are not found.
 
 You can override individual dependencies with ``<Dependency>_SOURCE``. The
 supported dependency set includes Arrow/Parquet, ORC, Protobuf, Avro, RE2, fmt,
-RapidJSON, TBB, glog, GoogleTest, OpenSSL, libcurl (``CURL_SOURCE``), and
-compression libraries. Arrow and ORC require project-specific patches, so their
+RapidJSON, TBB, glog, GoogleTest, and compression libraries.
+Arrow and ORC require project-specific patches, so their
 supported source values are ``AUTO`` and ``BUNDLED``; ``AUTO`` resolves to
 bundled sources for them.
 
-For portable Linux shared builds that require symbol isolation from host
-OpenSSL and libcurl libraries, build both dependencies from bundled static
-PIC sources:
+libcurl and OpenSSL share the ``CURL_OPENSSL_SOURCE`` option, which accepts only
+``SYSTEM`` and ``BUNDLED``. Without an override, global ``AUTO`` selects ``SYSTEM``
+for both.
 
 .. code-block:: shell
 
@@ -252,8 +253,7 @@ PIC sources:
      -DPAIMON_ENABLE_REST=ON \
      -DPAIMON_ENABLE_S3=ON \
      -DPAIMON_ENABLE_OSS=ON \
-     -DOpenSSL_SOURCE=BUNDLED \
-     -DCURL_SOURCE=BUNDLED
+     -DCURL_OPENSSL_SOURCE=BUNDLED
 
 Bundled ``libcurl`` disables build-host CA path auto-detection
 (``CURL_CA_BUNDLE=none``, ``CURL_CA_PATH=none``) and enables
@@ -287,6 +287,12 @@ must override them to ``BUNDLED``:
 All other enabled dependencies must be available as system packages or under
 the specified prefix. When ORC support is disabled, the ``ORC_SOURCE`` override
 can be omitted.
+
+CMake caches the paths of system dependencies. When changing a dependency
+prefix (such as ``CURL_ROOT``, ``OpenSSL_ROOT``, or ``PAIMON_PACKAGE_PREFIX``) or
+switching between static and shared libraries, use a new build directory or
+run ``cmake --fresh -S . -B build`` with all your configuration options.
+Use a new build directory if a third-party subproject has its own cache.
 
 Some third-party dependencies require project-specific patches.
 Repeated builds reuse these dependencies when their versions, patches, and build
