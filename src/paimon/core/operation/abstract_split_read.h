@@ -160,6 +160,9 @@ class AbstractSplitRead : public SplitRead {
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::shared_ptr<Predicate>& predicate, std::optional<RoaringBitmap32> selection);
 
+    /// Returns true if `file_meta` carries an embedded file index or a `.index` sidecar file.
+    static bool HasFileIndex(const std::shared_ptr<DataFileMeta>& file_meta);
+
     // 1. project write cols to data schema
     // 2. add partition fields (if write cols not contain)
     // 3. add row tracking fields

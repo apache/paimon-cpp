@@ -29,9 +29,11 @@
 #include "arrow/type.h"
 #include "arrow/type_fwd.h"
 #include "arrow/util/key_value_metadata.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
+#include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_type.h"
 #include "paimon/common/types/geospatial_type.h"
 #include "paimon/core/casting/cast_executor.h"
@@ -845,6 +847,93 @@ TEST_F(FieldMappingTest, GeospatialCastAndPredicateMapping) {
         FieldMappingBuilder::ReconstructPredicateWithDataFields(
             full_text, {{"geo", DataField(7, geog)}}, {{7, {3, DataField(7, geog)}}}),
         "FullTextMatch field 'geo' must have STRING or BINARY type");
+}
+
+TEST_F(FieldMappingTest, TestWideSchemaFieldMapping) {
+    constexpr int32_t kNumCols = 1024;
+    constexpr int32_t kProjectedCols = 50;
+
+    std::vector<DataField> table_fields;
+    table_fields.reserve(kNumCols);
+    for (int32_t i = 0; i < kNumCols; ++i) {
+        table_fields.emplace_back(i, arrow::field(fmt::format("c{}", i), arrow::int64()));
+    }
+    std::vector<DataField> read_fields;
+    read_fields.reserve(kProjectedCols + 1);
+    read_fields.push_back(SpecialFields::SequenceNumber());
+    for (int32_t i = 0; i < kProjectedCols - 1; ++i) {
+        int32_t col_idx = (i * kNumCols) / (kProjectedCols - 1);
+        read_fields.push_back(table_fields[col_idx]);
+    }
+    // Include one non-existent field to verify non_exist_field_info as well.
+    read_fields.emplace_back(kNumCols + 100, arrow::field("missing_col", arrow::int64()));
+
+    auto read_schema = DataField::ConvertDataFieldsToArrowSchema(read_fields);
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> predicate,
+        PredicateBuilder::And(
+            {PredicateBuilder::Equal(1, "c0", FieldType::BIGINT, Literal(static_cast<int64_t>(42))),
+             PredicateBuilder::Equal(2, read_fields[2].Name(), FieldType::BIGINT,
+                                     Literal(static_cast<int64_t>(99)))}));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<FieldMappingBuilder> builder,
+        FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{}, predicate));
+
+    std::vector<DataField> prefix_fields = {SpecialFields::SequenceNumber(),
+                                            SpecialFields::ValueKind()};
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldMapping> mapping,
+                         builder->CreateFieldMappingWithPrefixFields(prefix_fields, table_fields));
+
+    ASSERT_FALSE(mapping->partition_info.has_value());
+    ASSERT_TRUE(mapping->non_exist_field_info.has_value());
+    ASSERT_EQ(1u, mapping->non_exist_field_info->non_exist_read_schema.size());
+    ASSERT_EQ("missing_col", mapping->non_exist_field_info->non_exist_read_schema[0].Name());
+    ASSERT_EQ(kProjectedCols, mapping->non_exist_field_info->idx_in_target_read_schema[0]);
+    ASSERT_EQ(static_cast<size_t>(kProjectedCols),
+              mapping->non_partition_info.non_partition_data_schema.size());
+    ASSERT_TRUE(mapping->non_partition_info.non_partition_filter);
+
+    // Also verify equivalence with CreateFieldMapping on concatenated fields.
+    std::vector<DataField> file_fields;
+    file_fields.reserve(kNumCols + 2);
+    file_fields.insert(file_fields.end(), prefix_fields.begin(), prefix_fields.end());
+    file_fields.insert(file_fields.end(), table_fields.begin(), table_fields.end());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldMapping> concat_mapping,
+                         builder->CreateFieldMapping(file_fields));
+    CheckNonPartitionInfo(mapping->non_partition_info, concat_mapping->non_partition_info);
+    CheckNonExistFieldInfo(mapping->non_exist_field_info.value(),
+                           concat_mapping->non_exist_field_info.value());
+
+    // Regression check for the public CreateDataFilters(data_fields) overload on wide schemas.
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> data_filters,
+                         builder->CreateDataFilters(file_fields));
+    ASSERT_TRUE(data_filters);
+    ASSERT_EQ(*data_filters, *mapping->non_partition_info.non_partition_filter);
+
+    // Verify public CreateDataFilters handles partition exclusion, column rename, and missing
+    // fields on a wide schema.
+    std::vector<DataField> evolved_data_fields = table_fields;
+    const int32_t second_col_id = read_fields[2].Id();
+    evolved_data_fields[second_col_id] =
+        DataField(second_col_id, arrow::field("renamed_col", arrow::int64()));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> evolved_predicate,
+        PredicateBuilder::And(
+            {PredicateBuilder::Equal(1, "c0", FieldType::BIGINT, Literal(static_cast<int64_t>(42))),
+             PredicateBuilder::Equal(2, read_fields[2].Name(), FieldType::BIGINT,
+                                     Literal(static_cast<int64_t>(99))),
+             PredicateBuilder::Equal(kProjectedCols, "missing_col", FieldType::BIGINT,
+                                     Literal(static_cast<int64_t>(7)))}));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<FieldMappingBuilder> evolved_builder,
+        FieldMappingBuilder::Create(read_schema, /*partition_keys=*/{"c0"}, evolved_predicate));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> evolved_filters,
+                         evolved_builder->CreateDataFilters(evolved_data_fields));
+    auto expected_evolved_filter = PredicateBuilder::Equal(
+        second_col_id, "renamed_col", FieldType::BIGINT, Literal(static_cast<int64_t>(99)));
+    ASSERT_TRUE(evolved_filters);
+    ASSERT_EQ(*evolved_filters, *expected_evolved_filter);
 }
 
 }  // namespace paimon::test
