@@ -24,7 +24,9 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "arrow/acero/options.h"
@@ -83,66 +85,55 @@ class Predicate;
 namespace paimon::parquet {
 namespace {
 
+std::shared_ptr<arrow::Field> DecodeDictionaryField(const std::shared_ptr<arrow::Field>& field) {
+    if (field->type()->id() == arrow::Type::DICTIONARY) {
+        const auto& dictionary = checked_cast<const arrow::DictionaryType&>(*field->type());
+        return field->WithType(dictionary.value_type());
+    }
+    return field;
+}
+
 std::shared_ptr<arrow::Schema> DecodeDictionaryFields(
     const std::shared_ptr<arrow::Schema>& schema) {
     auto fields = schema->fields();
     for (auto& field : fields) {
-        if (field->type()->id() == arrow::Type::DICTIONARY) {
-            const auto& dictionary = checked_cast<const arrow::DictionaryType&>(*field->type());
-            field = field->WithType(dictionary.value_type());
-        }
+        field = DecodeDictionaryField(field);
     }
     return arrow::schema(std::move(fields), schema->metadata());
 }
 
-Result<TargetRowGroups> FilterWithDecodedStatistics(const ::parquet::arrow::FileReader& file_reader,
-                                                    const arrow::Schema& file_schema,
-                                                    const arrow::compute::Expression& expr,
-                                                    const TargetRowGroups& src_row_groups) {
-    // The data reader emits dictionary indices, but min/max describe values. Arrow's fragment
-    // would use the data reader's dictionary type for both. Keep its physical column indices
-    // and evaluate the same footer statistics against the decoded fields instead.
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr, expr.Bind(file_schema));
-    const auto& manifest = file_reader.manifest();
-    std::map<int32_t, std::shared_ptr<arrow::Field>> predicate_columns;
-    for (const auto& ref : arrow::compute::FieldsInExpression(bind_expr)) {
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::FieldPath path, ref.FindOne(file_schema));
-        if (path.indices().size() == 1) {
-            const auto& column = manifest.schema_fields[path[0]];
-            const auto& field = file_schema.field(path[0]);
-            // Floating-point min/max can omit NaNs that satisfy the predicate.
-            if (column.is_leaf() && !arrow::is_floating(field->type()->id())) {
-                predicate_columns.emplace(column.column_index, field);
-            }
-        }
+const ::parquet::schema::GroupNode* GetParquetGroupNode(
+    const ::parquet::arrow::FileReader* file_reader) {
+    if (file_reader == nullptr || file_reader->parquet_reader() == nullptr) {
+        return nullptr;
     }
+    const std::shared_ptr<::parquet::FileMetaData> file_metadata =
+        file_reader->parquet_reader()->metadata();
+    return (file_metadata && file_metadata->schema()) ? file_metadata->schema()->group_node()
+                                                      : nullptr;
+}
 
-    const auto& metadata = file_reader.parquet_reader()->metadata();
-    TargetRowGroups target_row_groups;
-    target_row_groups.reserve(src_row_groups.size());
-    for (const auto& row_group : src_row_groups) {
-        const auto rg_metadata = metadata->RowGroup(row_group.GetRowGroupIndex());
-        std::vector<arrow::compute::Expression> bounds;
-        for (const auto& [column_index, field] : predicate_columns) {
-            const auto stats = rg_metadata->ColumnChunk(column_index)->statistics();
-            if (stats) {
-                auto bound = arrow::dataset::ParquetFileFragment::EvaluateStatisticsAsExpression(
-                    *field, *stats);
-                if (bound) {
-                    bounds.push_back(std::move(*bound));
-                }
-            }
-        }
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression guarantee,
-                                          arrow::compute::and_(bounds).Bind(file_schema));
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-            arrow::compute::Expression simplified,
-            arrow::compute::SimplifyWithGuarantee(bind_expr, guarantee));
-        if (simplified.IsSatisfiable()) {
-            target_row_groups.emplace_back(row_group);
+int32_t FindManifestFieldIndex(
+    const std::string& name, const ::parquet::arrow::SchemaManifest& manifest,
+    const ::parquet::schema::GroupNode* group_node,
+    std::optional<std::unordered_map<std::string_view, int32_t>>* fallback_map) {
+    if (group_node != nullptr) {
+        const int32_t idx = group_node->FieldIndex(name);
+        if (idx >= 0 && static_cast<size_t>(idx) < manifest.schema_fields.size() &&
+            manifest.schema_fields[idx].field->name() == name) {
+            return idx;
         }
     }
-    return target_row_groups;
+    if (!fallback_map->has_value()) {
+        std::unordered_map<std::string_view, int32_t> map;
+        map.reserve(manifest.schema_fields.size());
+        for (size_t i = 0; i < manifest.schema_fields.size(); ++i) {
+            map.emplace(manifest.schema_fields[i].field->name(), static_cast<int32_t>(i));
+        }
+        *fallback_map = std::move(map);
+    }
+    auto it = (*fallback_map)->find(name);
+    return it == (*fallback_map)->end() ? -1 : it->second;
 }
 
 // LIST, MAP, and FIXED_SIZE_LIST do not support partial projection of their nested values.
@@ -457,16 +448,6 @@ Status ParquetFileBatchReader::SetReadSchema(
         PAIMON_ASSIGN_OR_RAISE(std::vector<int32_t> column_indices,
                                ComputeNestedColumnIndices(read_schema, file_schema));
 
-        // Build column name to index map for page-level filtering.
-        // We still need the full per-top-level-field leaf indices for predicate pushdown.
-        std::unordered_map<std::string, std::vector<int32_t>> field_index_map;
-        int32_t flat_idx = 0;
-        for (const auto& field : file_schema->fields()) {
-            std::vector<int32_t> leaf_indices;
-            FlattenSchema(field->type(), &flat_idx, &leaf_indices);
-            field_index_map[field->name()] = leaf_indices;
-        }
-
         TargetRowGroups target_row_groups =
             TargetRowGroup::MakeForAllRowGroups(reader_->GetAllRowGroupRanges());
         PAIMON_ASSIGN_OR_RAISE(
@@ -481,9 +462,8 @@ Status ParquetFileBatchReader::SetReadSchema(
                 FilterRowGroupsByBitmap(selection_bitmap.value(), target_row_groups));
         }
         if (predicate && !target_row_groups.empty()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                target_row_groups,
-                FilterRowGroupsByPredicate(predicate, file_schema, target_row_groups));
+            PAIMON_ASSIGN_OR_RAISE(target_row_groups,
+                                   FilterRowGroupsByPredicate(predicate, target_row_groups));
         }
         if (selection_bitmap) {
             if (enable_page_index_filter) {
@@ -512,20 +492,32 @@ Status ParquetFileBatchReader::SetReadSchema(
         }
         // Apply page-level filtering after bitmap pruning so we don't read page index
         // pages for row groups that the bitmap already excluded.
-        // If no predicate is provided, skip page-level filtering
-        if (predicate && !target_row_groups.empty()) {
-            if (enable_page_index_filter) {
-                // Build column name to index map for page-level filtering.
-                // For leaf columns, indices[0] is the correct leaf column index in Parquet.
-                // For nested types (struct/list/map), FlattenSchema produces multiple leaf indices,
-                // but predicate pushdown only targets leaf columns with simple types, so indices[0]
-                // is always the correct single leaf index for predicate evaluation.
-                std::map<std::string, int32_t> column_name_to_index;
-                for (const auto& [name, indices] : field_index_map) {
-                    if (!indices.empty()) {
-                        column_name_to_index[name] = indices[0];
+        // If no predicate is provided, skip page-level filtering.
+        if (predicate && !target_row_groups.empty() && enable_page_index_filter) {
+            // Map only leaf predicate-referenced columns to their Parquet leaf index.
+            // Skip page-level filtering if any referenced column is non-leaf (e.g., STRUCT
+            // IS NOT NULL), because a non-null struct may contain an all-null child leaf page.
+            const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
+            const ::parquet::schema::GroupNode* group_node =
+                GetParquetGroupNode(reader_->GetFileReader());
+            std::set<std::string> pred_field_names;
+            PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &pred_field_names));
+            std::map<std::string, int32_t> column_name_to_index;
+            std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
+            bool all_leaf_predicate_fields = true;
+            for (const std::string& name : pred_field_names) {
+                const int32_t idx =
+                    FindManifestFieldIndex(name, manifest, group_node, &fallback_map);
+                if (idx >= 0) {
+                    const ::parquet::arrow::SchemaField& schema_field = manifest.schema_fields[idx];
+                    if (!schema_field.is_leaf()) {
+                        all_leaf_predicate_fields = false;
+                        break;
                     }
+                    column_name_to_index.emplace(name, schema_field.column_index);
                 }
+            }
+            if (all_leaf_predicate_fields) {
                 PAIMON_ASSIGN_OR_RAISE(
                     target_row_groups,
                     FilterRowGroupsByPageIndex(predicate, column_name_to_index, target_row_groups));
@@ -571,13 +563,24 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
             return std::optional<std::vector<Range>>();
         }
 
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, reader_->GetSchema());
+        const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
+        const ::parquet::schema::GroupNode* group_node =
+            GetParquetGroupNode(reader_->GetFileReader());
+
+        std::set<std::string> pred_field_names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &pred_field_names));
         std::map<std::string, int32_t> physical_fields;
-        for (int32_t i = 0; i < file_schema->num_fields(); ++i) {
-            const auto& field = file_schema->field(i);
+        std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
+        for (const std::string& name : pred_field_names) {
+            const int32_t idx = FindManifestFieldIndex(name, manifest, group_node, &fallback_map);
+            if (idx < 0) {
+                continue;
+            }
+            const std::shared_ptr<arrow::Field> logical_field =
+                DecodeDictionaryField(manifest.schema_fields[idx].field);
             // Parquet min/max can omit NaN, which can satisfy Paimon's floating-point predicates.
-            if (!arrow::is_floating(field->type()->id())) {
-                physical_fields.emplace(field->name(), i);
+            if (!arrow::is_floating(logical_field->type()->id())) {
+                physical_fields.emplace(name, idx);
             }
         }
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> physical_predicate,
@@ -589,9 +592,8 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
         // TODO(linchen1101): Add page-index pruning for merged reads (apache/paimon#10394).
         const auto& row_group_ranges = reader_->GetAllRowGroupRanges();
         const auto all_row_groups = TargetRowGroup::MakeForAllRowGroups(row_group_ranges);
-        PAIMON_ASSIGN_OR_RAISE(
-            TargetRowGroups selected_row_groups,
-            FilterRowGroupsByPredicate(physical_predicate, file_schema, all_row_groups));
+        PAIMON_ASSIGN_OR_RAISE(TargetRowGroups selected_row_groups,
+                               FilterRowGroupsByPredicate(physical_predicate, all_row_groups));
         if (selected_row_groups.size() == all_row_groups.size()) {
             return std::optional<std::vector<Range>>();
         }
@@ -624,70 +626,215 @@ std::shared_ptr<Metrics> ParquetFileBatchReader::GetSkippedReaderMetrics(
 }
 
 Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
-    const std::shared_ptr<Predicate>& predicate, const std::shared_ptr<arrow::Schema>& file_schema,
-    const TargetRowGroups& src_row_groups) const {
+    const std::shared_ptr<Predicate>& predicate, const TargetRowGroups& src_row_groups) const {
     if (!predicate) {
         return Status::Invalid("cannot pushdown an empty predicate");
     }
-    // convert paimon predicate to arrow expression
     PAIMON_ASSIGN_OR_RAISE(
         uint32_t predicate_node_count_limit,
         OptionsUtils::GetValueFromMap<uint32_t>(options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
                                                 DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
+
+    const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
+    const auto* parquet_reader = reader_->GetFileReader()->parquet_reader();
+    const std::shared_ptr<::parquet::FileMetaData> file_metadata =
+        parquet_reader ? parquet_reader->metadata() : nullptr;
+    const ::parquet::schema::GroupNode* group_node = (file_metadata && file_metadata->schema())
+                                                         ? file_metadata->schema()->group_node()
+                                                         : nullptr;
+
+    // Build a narrow schema with only predicate-referenced columns so we avoid materializing
+    // the full Arrow schema or full-width ParquetFileFragment metadata.
+    std::set<std::string> pred_field_names;
+    PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &pred_field_names));
+
+    arrow::FieldVector pred_arrow_fields;
+    pred_arrow_fields.reserve(pred_field_names.size());
+    std::unordered_map<std::string_view, const ::parquet::arrow::SchemaField*> pred_manifest_fields;
+    pred_manifest_fields.reserve(pred_field_names.size());
+    std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
+    for (const std::string& name : pred_field_names) {
+        const int32_t idx = FindManifestFieldIndex(name, manifest, group_node, &fallback_map);
+        if (idx < 0) {
+            continue;
+        }
+        const ::parquet::arrow::SchemaField& schema_field = manifest.schema_fields[idx];
+        pred_arrow_fields.push_back(DecodeDictionaryField(schema_field.field));
+        pred_manifest_fields.emplace(schema_field.field->name(), &schema_field);
+    }
+    // Preserve Arrow's duplicate-column ambiguity error for predicate binding in a single pass.
+    if (pred_manifest_fields.size() == 1) {
+        const auto& [target_name, target_field] = *pred_manifest_fields.begin();
+        for (const auto& candidate : manifest.schema_fields) {
+            if (&candidate != target_field && candidate.field->name() == target_name) {
+                pred_arrow_fields.push_back(DecodeDictionaryField(candidate.field));
+                break;
+            }
+        }
+    } else if (pred_manifest_fields.size() > 1) {
+        std::unordered_set<std::string_view> added_duplicates;
+        added_duplicates.reserve(pred_manifest_fields.size());
+        for (const auto& candidate : manifest.schema_fields) {
+            const std::string_view candidate_name = candidate.field->name();
+            auto it = pred_manifest_fields.find(candidate_name);
+            if (it != pred_manifest_fields.end() && &candidate != it->second &&
+                added_duplicates.insert(candidate_name).second) {
+                pred_arrow_fields.push_back(DecodeDictionaryField(candidate.field));
+                if (added_duplicates.size() == pred_manifest_fields.size()) {
+                    break;
+                }
+            }
+        }
+    }
+    std::shared_ptr<arrow::Schema> pred_schema = arrow::schema(std::move(pred_arrow_fields));
+
+    // Convert Paimon predicate to Arrow expression using the narrow schema (for decimal IN
+    // value sets that depend on the column's declared precision and scale).
     PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression expr,
                            PredicateConverter::Convert(predicate, predicate_node_count_limit,
-                                                       file_schema.get(), arrow_pool_.get()));
-    // The manifest reflects dictionary output from both passthrough and a stored Arrow schema,
-    // even when the logical schema used for projection already exposes the underlying value type.
-    const auto& file_reader = *reader_->GetFileReader();
-    for (const auto& ref : arrow::compute::FieldsInExpression(expr)) {
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::FieldPath path, ref.FindOne(*file_schema));
-        if (path.indices().size() == 1 &&
-            file_reader.manifest().schema_fields[path[0]].field->type()->id() ==
-                arrow::Type::DICTIONARY) {
-            const auto stats_schema =
-                file_schema->field(path[0])->type()->id() == arrow::Type::DICTIONARY
-                    ? DecodeDictionaryFields(file_schema)
-                    : file_schema;
-            return FilterWithDecodedStatistics(file_reader, *stats_schema, expr, src_row_groups);
-        }
+                                                       pred_schema.get(), arrow_pool_.get()));
+    if (expr == PredicateConverter::AlwaysTrue()) {
+        return src_row_groups;
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr, expr.Bind(*file_schema));
-    // prepare file source
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t file_length, input_stream_->GetSize());
-    auto file_source = arrow::dataset::FileSource(input_stream_, /*size=*/file_length);
 
-    // filter row group by arrow expression and row group meta
-    auto parquet_file_format = std::make_shared<arrow::dataset::ParquetFileFormat>();
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-        std::shared_ptr<arrow::dataset::ParquetFileFragment> file_fragment,
-        parquet_file_format->MakeFragment(
-            file_source, /*partition_expression=*/PredicateConverter::AlwaysTrue(),
-            /*physical_schema=*/nullptr,
-            /*row_groups=*/TargetRowGroup::GetRowGroupIndices(src_row_groups)));
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(
-        file_fragment->EnsureCompleteMetadata(reader_->GetFileReader()));
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::dataset::FragmentVector target_fragments,
-                                      file_fragment->SplitByRowGroup(bind_expr));
-
-    std::vector<bool> selected(reader_->GetNumberOfRowGroups(), false);
-    for (const auto& fragment : target_fragments) {
-        const auto* parquet_fragment =
-            dynamic_cast<const arrow::dataset::ParquetFileFragment*>(fragment.get());
-        if (!parquet_fragment) {
-            return Status::Invalid("cannot cast to ParquetFileFragment in ParquetFileBatchReader");
+    struct PredicateColumn {
+        arrow::FieldRef field_ref;
+        const ::parquet::arrow::SchemaField* schema_field;
+        std::shared_ptr<arrow::Field> logical_field;
+    };
+    const std::vector<arrow::FieldRef> field_refs = arrow::compute::FieldsInExpression(expr);
+    std::vector<PredicateColumn> pred_cols;
+    pred_cols.reserve(field_refs.size());
+    std::unordered_set<std::string_view> seen_names;
+    seen_names.reserve(field_refs.size());
+    bool all_simple_names = true;
+    bool has_dictionary_predicate_col = false;
+    for (const arrow::FieldRef& ref : field_refs) {
+        const std::string* name = ref.name();
+        if (!name) {
+            all_simple_names = false;
+            break;
         }
-        for (auto rg_index : parquet_fragment->row_groups()) {
-            if (static_cast<size_t>(rg_index) >= selected.size()) {
-                return Status::Invalid("selected row group is outside the Parquet file");
+        if (!seen_names.insert(*name).second) {
+            continue;
+        }
+        auto it = pred_manifest_fields.find(*name);
+        if (it != pred_manifest_fields.end()) {
+            const ::parquet::arrow::SchemaField* schema_field = it->second;
+            if (schema_field->field->type()->id() == arrow::Type::DICTIONARY) {
+                has_dictionary_predicate_col = true;
             }
-            selected[rg_index] = true;
+            pred_cols.push_back(
+                PredicateColumn{.field_ref = ref,
+                                .schema_field = schema_field,
+                                .logical_field = DecodeDictionaryField(schema_field->field)});
         }
     }
+
+    if (!all_simple_names) {
+        // Fallback for non-simple nested FieldRefs (not currently produced by PredicateConverter).
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, GetLogicalFileSchema());
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr,
+                                          expr.Bind(*file_schema));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t file_length, input_stream_->GetSize());
+        auto file_source = arrow::dataset::FileSource(input_stream_, /*size=*/file_length);
+        auto parquet_file_format = std::make_shared<arrow::dataset::ParquetFileFormat>();
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            std::shared_ptr<arrow::dataset::ParquetFileFragment> file_fragment,
+            parquet_file_format->MakeFragment(
+                file_source, /*partition_expression=*/PredicateConverter::AlwaysTrue(),
+                /*physical_schema=*/nullptr,
+                /*row_groups=*/TargetRowGroup::GetRowGroupIndices(src_row_groups)));
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(
+            file_fragment->EnsureCompleteMetadata(reader_->GetFileReader()));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::dataset::FragmentVector target_fragments,
+                                          file_fragment->SplitByRowGroup(bind_expr));
+
+        std::vector<bool> selected(reader_->GetNumberOfRowGroups(), false);
+        for (const auto& fragment : target_fragments) {
+            const auto* parquet_fragment =
+                dynamic_cast<const arrow::dataset::ParquetFileFragment*>(fragment.get());
+            if (!parquet_fragment) {
+                return Status::Invalid(
+                    "cannot cast to ParquetFileFragment in ParquetFileBatchReader");
+            }
+            for (auto rg_index : parquet_fragment->row_groups()) {
+                if (static_cast<size_t>(rg_index) >= selected.size()) {
+                    return Status::Invalid("selected row group is outside the Parquet file");
+                }
+                selected[rg_index] = true;
+            }
+        }
+        TargetRowGroups target_row_groups;
+        target_row_groups.reserve(src_row_groups.size());
+        for (const auto& row_group : src_row_groups) {
+            if (selected[row_group.GetRowGroupIndex()]) {
+                target_row_groups.emplace_back(row_group);
+            }
+        }
+        return target_row_groups;
+    }
+
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr,
+                                      expr.Bind(*pred_schema));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression simplified_expr,
+                                      arrow::compute::SimplifyWithGuarantee(
+                                          std::move(bind_expr), PredicateConverter::AlwaysTrue()));
+    if (!simplified_expr.IsSatisfiable()) {
+        return TargetRowGroups();
+    }
+    if (!file_metadata || simplified_expr == PredicateConverter::AlwaysTrue() ||
+        pred_cols.empty()) {
+        return src_row_groups;
+    }
+
     TargetRowGroups target_row_groups;
     target_row_groups.reserve(src_row_groups.size());
     for (const auto& row_group : src_row_groups) {
-        if (selected[row_group.GetRowGroupIndex()]) {
+        const std::unique_ptr<::parquet::RowGroupMetaData> rg_meta =
+            file_metadata->RowGroup(row_group.GetRowGroupIndex());
+        arrow::compute::Expression rg_stats;
+        bool has_stats = false;
+        for (const PredicateColumn& pred_col : pred_cols) {
+            if (!pred_col.schema_field->is_leaf()) {
+                continue;
+            }
+            // Preserve decoded-statistics NaN safety when evaluating predicates alongside
+            // dictionary columns: Parquet floating-point min/max can omit NaNs that satisfy
+            // Paimon's ordering.
+            if (has_dictionary_predicate_col &&
+                arrow::is_floating(pred_col.logical_field->type()->id())) {
+                continue;
+            }
+            std::shared_ptr<::parquet::Statistics> statistics =
+                rg_meta->ColumnChunk(pred_col.schema_field->column_index)->statistics();
+            if (statistics == nullptr ||
+                (pred_col.logical_field->nullable() && !statistics->HasNullCount())) {
+                continue;
+            }
+            std::optional<arrow::compute::Expression> minmax =
+                arrow::dataset::ParquetFileFragment::EvaluateStatisticsAsExpression(
+                    *pred_col.logical_field, pred_col.field_ref, *statistics);
+            if (!minmax.has_value()) {
+                continue;
+            }
+            if (!has_stats) {
+                rg_stats = std::move(*minmax);
+                has_stats = true;
+            } else {
+                rg_stats = arrow::compute::and_(std::move(rg_stats), std::move(*minmax));
+            }
+        }
+        if (!has_stats) {
+            target_row_groups.emplace_back(row_group);
+            continue;
+        }
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bound_stats,
+                                          rg_stats.Bind(*pred_schema));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
+            arrow::compute::Expression simplified,
+            arrow::compute::SimplifyWithGuarantee(simplified_expr, bound_stats));
+        if (simplified.IsSatisfiable()) {
             target_row_groups.emplace_back(row_group);
         }
     }

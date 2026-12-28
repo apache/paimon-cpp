@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -60,6 +61,7 @@
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/read_ahead_cache.h"
+#include "paimon/data/decimal.h"
 #include "paimon/defs.h"
 #include "paimon/format/parquet/parquet_field_id_converter.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
@@ -2919,6 +2921,525 @@ TEST_F(ParquetFileBatchReaderTest, TestBlockCacheSharesTailReadsAcrossReaders) {
     ASSERT_OK_AND_ASSIGN(uint64_t block_hits,
                          metrics->GetCounter(ReadAheadCacheMetrics::BLOCK_HITS));
     ASSERT_GT(block_hits, 1u);
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestFilterRowGroupsByPredicateDirectStatsEdgeCases) {
+    auto write_schema = arrow::schema({
+        arrow::field("id", arrow::int32()),
+        arrow::field("score", arrow::float32()),
+        arrow::field("opt", arrow::int32()),
+        arrow::field("amount", arrow::decimal128(10, 2)),
+    });
+    auto write_rgs = [&](const std::string& path, bool enable_stats) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> out,
+                             fs_->Create(path, /*overwrite=*/true));
+        ::parquet::WriterProperties::Builder props;
+        props.write_batch_size(2);
+        props.max_row_group_length(2);
+        props.disable_dictionary();
+        props.disable_write_page_index();
+        if (!enable_stats) {
+            props.disable_statistics();
+        }
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<ParquetFormatWriter> writer,
+            ParquetFormatWriter::Create(out, write_schema, props.build(),
+                                        DEFAULT_PARQUET_WRITER_MAX_MEMORY_USE, pool_));
+        constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+        auto append_rg = [&](std::optional<int32_t> id0, std::optional<int32_t> id1,
+                             std::optional<float> sc0, std::optional<float> sc1,
+                             std::optional<int32_t> opt0, std::optional<int32_t> opt1,
+                             const std::string& amount_json) {
+            arrow::Int32Builder id_b;
+            arrow::Int32Builder opt_b;
+            arrow::FloatBuilder sc_b;
+            auto append_i32 = [](arrow::Int32Builder* b, std::optional<int32_t> v) {
+                ASSERT_TRUE((v ? b->Append(*v) : b->AppendNull()).ok());
+            };
+            auto append_f32 = [](arrow::FloatBuilder* b, std::optional<float> v) {
+                ASSERT_TRUE((v ? b->Append(*v) : b->AppendNull()).ok());
+            };
+            ASSERT_NO_FATAL_FAILURE(append_i32(&id_b, id0));
+            ASSERT_NO_FATAL_FAILURE(append_i32(&id_b, id1));
+            ASSERT_NO_FATAL_FAILURE(append_f32(&sc_b, sc0));
+            ASSERT_NO_FATAL_FAILURE(append_f32(&sc_b, sc1));
+            ASSERT_NO_FATAL_FAILURE(append_i32(&opt_b, opt0));
+            ASSERT_NO_FATAL_FAILURE(append_i32(&opt_b, opt1));
+            std::shared_ptr<arrow::Array> id_a;
+            std::shared_ptr<arrow::Array> sc_a;
+            std::shared_ptr<arrow::Array> opt_a;
+            ASSERT_TRUE(id_b.Finish(&id_a).ok());
+            ASSERT_TRUE(sc_b.Finish(&sc_a).ok());
+            ASSERT_TRUE(opt_b.Finish(&opt_a).ok());
+            std::shared_ptr<arrow::Array> amount_a =
+                arrow::ipc::internal::json::ArrayFromJSON(arrow::decimal128(10, 2), amount_json)
+                    .ValueOrDie();
+            auto rg_arr =
+                arrow::StructArray::Make({id_a, sc_a, opt_a, amount_a}, write_schema->fields())
+                    .ValueOrDie();
+            auto c_arr = std::make_unique<ArrowArray>();
+            ASSERT_TRUE(arrow::ExportArray(*rg_arr, c_arr.get()).ok());
+            ASSERT_OK(writer->AddBatch(c_arr.get()));
+            ASSERT_OK(writer->Flush());
+        };
+        // RG 0: normal values, no nulls.
+        ASSERT_NO_FATAL_FAILURE(append_rg(1, 2, 1.0f, 2.0f, 10, 20, R"(["1.00", "2.00"])"));
+        // RG 1: all-null row group.
+        ASSERT_NO_FATAL_FAILURE(append_rg(std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                          std::nullopt, std::nullopt, R"([null, null])"));
+        // RG 2: NaN floats + mixed null/non-null opt.
+        ASSERT_NO_FATAL_FAILURE(
+            append_rg(10, 20, kNan, kNan, std::nullopt, 30, R"(["10.00", "20.00"])"));
+        // RG 3: high values + all-null opt.
+        ASSERT_NO_FATAL_FAILURE(append_rg(100, 200, 10.0f, 20.0f, std::nullopt, std::nullopt,
+                                          R"(["100.00", "200.00"])"));
+        ASSERT_OK(writer->Finish());
+        ASSERT_OK(out->Flush());
+        ASSERT_OK(out->Close());
+    };
+
+    auto eval_rg_after = [&](const std::string& path,
+                             const std::shared_ptr<Predicate>& predicate) -> Result<uint64_t> {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, fs_->Open(path));
+        ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
+                                     /*batch_size=*/8);
+        builder.WithMemoryPool(GetDefaultPool());
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
+        ArrowSchema c_schema;
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportSchema(*write_schema, &c_schema));
+        PAIMON_RETURN_NOT_OK(reader->SetReadSchema(&c_schema, predicate, std::nullopt));
+        PAIMON_ASSIGN_OR_RAISE(
+            uint64_t rg_after,
+            reader->GetReaderMetrics()->GetCounter(ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        reader->Close();
+        return rg_after;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(write_rgs(file_path_, /*enable_stats=*/true));
+    // Equal(id=1): keeps only RG 0 (prunes all-null RG 1, RG 2, RG 3).
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t eq_rgs,
+        eval_rg_after(file_path_, PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(1))));
+    ASSERT_EQ(1u, eq_rgs);
+
+    // IsNull(opt): prunes RG 0 (0 nulls), keeps RG 1, RG 2, RG 3.
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t is_null_rgs,
+        eval_rg_after(file_path_, PredicateBuilder::IsNull(2, "opt", FieldType::INT)));
+    ASSERT_EQ(3u, is_null_rgs);
+
+    // IsNotNull(id): prunes all-null RG 1, keeps RG 0, RG 2, RG 3.
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t is_not_null_rgs,
+        eval_rg_after(file_path_, PredicateBuilder::IsNotNull(0, "id", FieldType::INT)));
+    ASSERT_EQ(3u, is_not_null_rgs);
+
+    // Or(id=1, id=100): keeps RG 0 and RG 3.
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> or_pred,
+        PredicateBuilder::Or({PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(1)),
+                              PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(100))}));
+    ASSERT_OK_AND_ASSIGN(uint64_t or_rgs, eval_rg_after(file_path_, or_pred));
+    ASSERT_EQ(2u, or_rgs);
+
+    // Not(GreaterOrEqual(id, 10)): prunes RG 2 ([10,20]) and RG 3 ([100,200]), keeps RG 0 (and
+    // safely handles all-null RG 1 per SQL 3-valued logic / Arrow simplification).
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> not_pred,
+                         PredicateBuilder::Not(PredicateBuilder::GreaterOrEqual(
+                             0, "id", FieldType::INT, Literal(10))));
+    ASSERT_OK_AND_ASSIGN(uint64_t not_rgs, eval_rg_after(file_path_, not_pred));
+    ASSERT_GE(not_rgs, 1u);
+    ASSERT_LE(not_rgs, 2u);
+
+    // NaN float stats: GreaterThan(score, 5.0f) prunes RG 0 ([1,2]) and all-null RG 1, keeps RG 3
+    // (and handles RG 2 NaN safely without error).
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t nan_rgs,
+        eval_rg_after(file_path_,
+                      PredicateBuilder::GreaterThan(1, "score", FieldType::FLOAT, Literal(5.0f))));
+    ASSERT_GE(nan_rgs, 1u);
+    ASSERT_LE(nan_rgs, 2u);
+
+    // DECIMAL IN pushdown with narrow predicate schema (including a different declared literal
+    // precision) must still resolve column precision and prune non-matching row groups.
+    std::shared_ptr<Predicate> dec_in_rg0 =
+        PredicateBuilder::In(3, "amount", FieldType::DECIMAL,
+                             {Literal(Decimal(10, 2, 100)), Literal(Decimal(10, 2, 150))});
+    ASSERT_OK_AND_ASSIGN(uint64_t dec_in_rg0_count, eval_rg_after(file_path_, dec_in_rg0));
+    ASSERT_EQ(1u, dec_in_rg0_count);
+
+    std::shared_ptr<Predicate> dec_in_rg2_wide_prec =
+        PredicateBuilder::In(3, "amount", FieldType::DECIMAL,
+                             {Literal(Decimal(18, 2, 1000)), Literal(Decimal(18, 2, 1500))});
+    ASSERT_OK_AND_ASSIGN(uint64_t dec_in_rg2_count,
+                         eval_rg_after(file_path_, dec_in_rg2_wide_prec));
+    ASSERT_EQ(1u, dec_in_rg2_count);
+
+    std::shared_ptr<Predicate> dec_in_empty =
+        PredicateBuilder::In(3, "amount", FieldType::DECIMAL, {Literal(Decimal(10, 2, 5000))});
+    ASSERT_OK_AND_ASSIGN(uint64_t dec_in_empty_count, eval_rg_after(file_path_, dec_in_empty));
+    ASSERT_EQ(0u, dec_in_empty_count);
+
+    // Verify GetRowGroupCandidateRanges also prunes via manifest without full schema build.
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
+        auto stream = std::make_shared<ArrowInputStreamAdapter>(std::move(input), length, pool_);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<ParquetFileBatchReader> reader,
+            ParquetFileBatchReader::Create(std::move(stream),
+                                           {{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
+                                           /*batch_size=*/8, /*file_metadata=*/nullptr,
+                                           /*storage_read_bytes=*/nullptr, pool_, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(
+            std::optional<std::vector<Range>> ranges,
+            reader->GetRowGroupCandidateRanges(/*expected_row_count=*/8, dec_in_rg2_wide_prec));
+        ASSERT_TRUE(ranges.has_value());
+        ASSERT_EQ((std::vector<Range>{Range(4, 5)}), *ranges);
+        reader->Close();
+    }
+
+    // Missing predicate column must return an error Status.
+    ASSERT_NOK(eval_rg_after(
+        file_path_, PredicateBuilder::Equal(0, "missing_col", FieldType::INT, Literal(42))));
+
+    // Disabled statistics (has_min_max == false / null stats): must keep all 4 row groups.
+    std::string no_stats_path = PathUtil::JoinPath(dir_->Str(), "no_stats.parquet");
+    ASSERT_NO_FATAL_FAILURE(write_rgs(no_stats_path, /*enable_stats=*/false));
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t no_stats_rgs,
+        eval_rg_after(no_stats_path, PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(1))));
+    ASSERT_EQ(4u, no_stats_rgs);
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestDictionaryPredicateWithFloatNaNColumn) {
+    // Cover DecodeDictionaryField together with the floating-point NaN guard when a predicate
+    // combines a dictionary-encoded column and a floating-point column containing NaN.
+    std::string dict_nan_path = PathUtil::JoinPath(dir_->Str(), "dict_float_nan.parquet");
+    auto write_schema = arrow::schema({
+        arrow::field("dict_col", arrow::utf8()),
+        arrow::field("score", arrow::float32()),
+    });
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> out,
+                         fs_->Create(dict_nan_path, /*overwrite=*/true));
+    ::parquet::WriterProperties::Builder props;
+    props.write_batch_size(2);
+    props.max_row_group_length(2);
+    props.enable_dictionary();
+    props.disable_write_page_index();
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ParquetFormatWriter> writer,
+                         ParquetFormatWriter::Create(out, write_schema, props.build(),
+                                                     DEFAULT_PARQUET_WRITER_MAX_MEMORY_USE, pool_));
+    constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+    auto append_rg = [&](const std::string& dict_val, float s0, float s1) {
+        arrow::StringBuilder dict_b;
+        arrow::FloatBuilder score_b;
+        ASSERT_TRUE(dict_b.Append(dict_val).ok());
+        ASSERT_TRUE(dict_b.Append(dict_val).ok());
+        ASSERT_TRUE(score_b.Append(s0).ok());
+        ASSERT_TRUE(score_b.Append(s1).ok());
+        std::shared_ptr<arrow::Array> dict_a;
+        std::shared_ptr<arrow::Array> score_a;
+        ASSERT_TRUE(dict_b.Finish(&dict_a).ok());
+        ASSERT_TRUE(score_b.Finish(&score_a).ok());
+        auto rg_arr =
+            arrow::StructArray::Make({dict_a, score_a}, write_schema->fields()).ValueOrDie();
+        auto c_arr = std::make_unique<ArrowArray>();
+        ASSERT_TRUE(arrow::ExportArray(*rg_arr, c_arr.get()).ok());
+        ASSERT_OK(writer->AddBatch(c_arr.get()));
+        ASSERT_OK(writer->Flush());
+    };
+    // RG 0: [0.0f, NaN] records min = max = 0.0f in Parquet footer statistics.
+    ASSERT_NO_FATAL_FAILURE(append_rg("alpha", 0.0f, kNan));
+    // RG 1: distinct dictionary value with finite floats.
+    ASSERT_NO_FATAL_FAILURE(append_rg("beta", 1.0f, 2.0f));
+    ASSERT_OK(writer->Finish());
+    ASSERT_OK(out->Flush());
+    ASSERT_OK(out->Close());
+
+    auto run_query = [&](const std::shared_ptr<Predicate>& predicate, uint64_t expected_rgs,
+                         std::shared_ptr<arrow::ChunkedArray>* out_result) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(dict_nan_path));
+        ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, "true"},
+                                      {PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
+                                     /*batch_size=*/4);
+        builder.WithMemoryPool(GetDefaultPool());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
+        ArrowSchema c_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*write_schema, &c_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_schema, predicate, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_after, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        ASSERT_EQ(expected_rgs, rg_after);
+        if (out_result != nullptr) {
+            ASSERT_OK_AND_ASSIGN(*out_result, paimon::test::ReadResultCollector::CollectResult(
+                                                  std::move(reader),
+                                                  /*preserve_schema=*/true));
+        } else {
+            reader->Close();
+        }
+    };
+
+    // dict_col = 'missing' OR score > 5.0f must retain RG 0 containing [0.0f, NaN].
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> or_pred,
+        PredicateBuilder::Or(
+            {PredicateBuilder::Equal(0, "dict_col", FieldType::STRING,
+                                     Literal(FieldType::STRING, "missing", 7)),
+             PredicateBuilder::GreaterThan(1, "score", FieldType::FLOAT, Literal(5.0f))}));
+    std::shared_ptr<arrow::ChunkedArray> or_result;
+    ASSERT_NO_FATAL_FAILURE(run_query(or_pred, /*expected_rgs=*/2u, &or_result));
+    ASSERT_TRUE(or_result);
+    ASSERT_EQ(4, or_result->length());
+
+    // dict_col = 'alpha' AND score > 5.0f prunes RG 1 via decoded dictionary stats while keeping
+    // RG 0 with the NaN row.
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> and_pred,
+        PredicateBuilder::And(
+            {PredicateBuilder::Equal(0, "dict_col", FieldType::STRING,
+                                     Literal(FieldType::STRING, "alpha", 5)),
+             PredicateBuilder::GreaterThan(1, "score", FieldType::FLOAT, Literal(5.0f))}));
+    std::shared_ptr<arrow::ChunkedArray> and_result;
+    ASSERT_NO_FATAL_FAILURE(run_query(and_pred, /*expected_rgs=*/1u, &and_result));
+    ASSERT_TRUE(and_result);
+    ASSERT_EQ(2, and_result->length());
+    auto rg0_struct = std::dynamic_pointer_cast<arrow::StructArray>(and_result->chunk(0));
+    ASSERT_TRUE(rg0_struct);
+    ASSERT_EQ(arrow::Type::DICTIONARY, rg0_struct->field(0)->type_id());
+    auto score_col = std::dynamic_pointer_cast<arrow::FloatArray>(rg0_struct->field(1));
+    ASSERT_TRUE(score_col);
+    ASSERT_FLOAT_EQ(0.0f, score_col->Value(0));
+    ASSERT_TRUE(std::isnan(score_col->Value(1)));
+
+    // dict_col = 'missing' alone prunes both row groups via DecodeDictionaryField.
+    std::shared_ptr<Predicate> missing_dict = PredicateBuilder::Equal(
+        0, "dict_col", FieldType::STRING, Literal(FieldType::STRING, "missing", 7));
+    ASSERT_NO_FATAL_FAILURE(run_query(missing_dict, /*expected_rgs=*/0u, nullptr));
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestPageIndexSkipsNonLeafPredicate) {
+    // Non-null STRUCT whose child leaf is all-null must NOT be pruned by page-index
+    // filtering when predicate is IS NOT NULL(struct_col).
+    std::string struct_null_child_path =
+        PathUtil::JoinPath(dir_->Str(), "struct_null_child.parquet");
+    auto child_field = arrow::field("x", arrow::int32());
+    auto struct_field = arrow::field("s", arrow::struct_({child_field}));
+    auto s_schema = arrow::schema({struct_field});
+    std::shared_ptr<arrow::Array> null_child =
+        arrow::MakeArrayOfNull(arrow::int32(), 4, pool_.get()).ValueOrDie();
+    auto s_arr = arrow::StructArray::Make({null_child}, {child_field}).ValueOrDie();
+    auto top_arr = arrow::StructArray::Make({s_arr}, {struct_field}).ValueOrDie();
+    WriteArray(struct_null_child_path, top_arr, s_schema, /*write_batch_size=*/2,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/4, /*max_page_size=*/1,
+               /*enable_page_index=*/true);
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(struct_null_child_path));
+    ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}},
+                                 /*batch_size=*/4);
+    builder.WithMemoryPool(GetDefaultPool());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> s_reader, builder.Build(input));
+    ArrowSchema c_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*s_schema, &c_schema).ok());
+    std::shared_ptr<Predicate> is_not_null_s =
+        PredicateBuilder::IsNotNull(0, "s", FieldType::STRUCT);
+    ASSERT_OK(s_reader->SetReadSchema(&c_schema, is_not_null_s, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> s_result,
+                         paimon::test::ReadResultCollector::CollectResult(s_reader.get()));
+    ASSERT_TRUE(s_result);
+    ASSERT_EQ(4, s_result->length());
+    s_reader->Close();
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestDuplicateColumnNamePredicateFails) {
+    // Ambiguous duplicate top-level column names must fail predicate binding rather than
+    // silently binding to one column.
+    std::string dup_path = PathUtil::JoinPath(dir_->Str(), "dup_col.parquet");
+    auto dup_schema =
+        arrow::schema({arrow::field("x", arrow::int32()), arrow::field("x", arrow::int32())});
+    arrow::Int32Builder b1;
+    arrow::Int32Builder b2;
+    ASSERT_TRUE(b1.AppendValues({1, 2}).ok());
+    ASSERT_TRUE(b2.AppendValues({10, 20}).ok());
+    std::shared_ptr<arrow::Array> a1;
+    std::shared_ptr<arrow::Array> a2;
+    ASSERT_TRUE(b1.Finish(&a1).ok());
+    ASSERT_TRUE(b2.Finish(&a2).ok());
+    auto dup_arr = arrow::StructArray::Make({a1, a2}, dup_schema->fields()).ValueOrDie();
+    WriteArray(dup_path, dup_arr, dup_schema, /*write_batch_size=*/2,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/2,
+               /*max_page_size=*/1024 * 1024, /*enable_page_index=*/false);
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(dup_path));
+    ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
+    auto stream = std::make_shared<ArrowInputStreamAdapter>(std::move(input), length, pool_);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ParquetFileBatchReader> dup_reader,
+                         ParquetFileBatchReader::Create(
+                             std::move(stream), {{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
+                             /*batch_size=*/4, /*file_metadata=*/nullptr,
+                             /*storage_read_bytes=*/nullptr, pool_, std::nullopt));
+    std::shared_ptr<Predicate> eq_x = PredicateBuilder::Equal(0, "x", FieldType::INT, Literal(1));
+    ASSERT_NOK_WITH_MSG(dup_reader->GetRowGroupCandidateRanges(/*expected_row_count=*/2, eq_x),
+                        "Multiple matches");
+    ArrowSchema c_schema;
+    ASSERT_TRUE(
+        arrow::ExportSchema(*arrow::schema({arrow::field("x", arrow::int32())}), &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(dup_reader->SetReadSchema(&c_schema, eq_x, std::nullopt),
+                        "Multiple matches");
+    dup_reader->Close();
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestWideSchemaPredicateStatsPruning) {
+    constexpr int32_t kNumCols = 256;
+    constexpr int32_t kNumRowGroups = 4;
+    constexpr int32_t kRowsPerGroup = 16;
+    constexpr int32_t kProjectedCols = 32;
+    constexpr int32_t kWarmReads = 1;
+
+    std::vector<DataField> data_fields;
+    data_fields.reserve(kNumCols);
+    data_fields.emplace_back(0, arrow::field("k0", arrow::int64()));
+    data_fields.emplace_back(1, arrow::field("k1", arrow::int64()));
+    for (int32_t c = 2; c < kNumCols; ++c) {
+        data_fields.emplace_back(c, arrow::field(fmt::format("c{}", c), arrow::int64()));
+    }
+    auto logical_schema = DataField::ConvertDataFieldsToArrowSchema(data_fields);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Schema> write_schema,
+                         ParquetFieldIdConverter::AddParquetIdsFromPaimonIds(logical_schema));
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> out,
+                         fs_->Create(file_path_, /*overwrite=*/true));
+    ::parquet::WriterProperties::Builder writer_props_builder;
+    writer_props_builder.write_batch_size(kRowsPerGroup);
+    writer_props_builder.max_row_group_length(kRowsPerGroup);
+    writer_props_builder.disable_dictionary();
+    writer_props_builder.enable_write_page_index();
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ParquetFormatWriter> format_writer,
+        ParquetFormatWriter::Create(out, write_schema, writer_props_builder.build(),
+                                    DEFAULT_PARQUET_WRITER_MAX_MEMORY_USE, pool_));
+    for (int32_t rg = 0; rg < kNumRowGroups; ++rg) {
+        arrow::Int64Builder k0_builder;
+        arrow::Int64Builder k1_builder;
+        ASSERT_TRUE(k0_builder.Reserve(kRowsPerGroup).ok());
+        ASSERT_TRUE(k1_builder.Reserve(kRowsPerGroup).ok());
+        for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
+            int32_t r = rg * kRowsPerGroup + local_r;
+            k0_builder.UnsafeAppend(static_cast<int64_t>(rg) * 1000 + local_r);
+            k1_builder.UnsafeAppend(static_cast<int64_t>(r) * 7);
+        }
+        std::shared_ptr<arrow::Array> k0_array;
+        std::shared_ptr<arrow::Array> k1_array;
+        ASSERT_TRUE(k0_builder.Finish(&k0_array).ok());
+        ASSERT_TRUE(k1_builder.Finish(&k1_array).ok());
+
+        std::vector<std::shared_ptr<arrow::Array>> payload_templates;
+        payload_templates.reserve(16);
+        for (int32_t t = 0; t < 16; ++t) {
+            arrow::Int64Builder b;
+            ASSERT_TRUE(b.Reserve(kRowsPerGroup).ok());
+            for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
+                int32_t r = rg * kRowsPerGroup + local_r;
+                b.UnsafeAppend(static_cast<int64_t>(r) * 100 + t);
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(b.Finish(&arr).ok());
+            payload_templates.push_back(std::move(arr));
+        }
+
+        arrow::ArrayVector col_arrays;
+        col_arrays.reserve(kNumCols);
+        col_arrays.push_back(k0_array);
+        col_arrays.push_back(k1_array);
+        for (int32_t c = 2; c < kNumCols; ++c) {
+            col_arrays.push_back(payload_templates[c % payload_templates.size()]);
+        }
+        auto rg_struct = arrow::StructArray::Make(col_arrays, write_schema->fields()).ValueOrDie();
+        auto c_array = std::make_unique<ArrowArray>();
+        ASSERT_TRUE(arrow::ExportArray(*rg_struct, c_array.get()).ok());
+        ASSERT_OK(format_writer->AddBatch(c_array.get()));
+        ASSERT_OK(format_writer->Flush());
+    }
+    ASSERT_OK(format_writer->Finish());
+    ASSERT_OK(out->Flush());
+    ASSERT_OK(out->Close());
+
+    arrow::FieldVector projected_fields;
+    projected_fields.reserve(kProjectedCols);
+    projected_fields.push_back(logical_schema->field(0));
+    projected_fields.push_back(logical_schema->field(1));
+    for (int32_t i = 2; i < kProjectedCols; ++i) {
+        int32_t col_idx = 2 + ((i - 2) * (kNumCols - 2)) / (kProjectedCols - 2);
+        projected_fields.push_back(logical_schema->field(col_idx));
+    }
+    auto read_schema = arrow::schema(projected_fields);
+
+    auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
+                                                                      256 * 1024 * 1024);
+    std::map<std::string, std::string> options = {
+        {PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"},
+        {PARQUET_READ_EXECUTOR_THREAD_COUNT, "0"},
+    };
+
+    // Target row in row group 2 (row 37).
+    constexpr int32_t kTargetRow = 2 * kRowsPerGroup + 5;
+    const int64_t target_k0 = static_cast<int64_t>(2) * 1000 + 5;
+    const int64_t target_k1 = static_cast<int64_t>(kTargetRow) * 7;
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> predicate,
+        PredicateBuilder::And(
+            {PredicateBuilder::Equal(0, "k0", FieldType::BIGINT, Literal(target_k0)),
+             PredicateBuilder::Equal(1, "k1", FieldType::BIGINT, Literal(target_k1))}));
+
+    auto run_once = [&]() {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ParquetReaderBuilder builder(options, /*batch_size=*/64);
+        builder.WithMemoryPool(GetDefaultPool())->WithCache(cache);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
+
+        ArrowSchema c_read_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*read_schema, &c_read_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_read_schema, predicate, std::nullopt));
+
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                             paimon::test::ReadResultCollector::CollectResult(reader.get()));
+        ASSERT_TRUE(result);
+        ASSERT_EQ(kRowsPerGroup, result->length());
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_total, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_TOTAL));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_after, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        ASSERT_EQ(static_cast<uint64_t>(kNumRowGroups), rg_total);
+        ASSERT_EQ(1u, rg_after);
+
+        ASSERT_EQ(1, result->num_chunks());
+        auto rows = std::dynamic_pointer_cast<arrow::StructArray>(result->chunk(0));
+        ASSERT_TRUE(rows);
+        ASSERT_EQ(kProjectedCols, rows->num_fields());
+        auto k0_col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(0));
+        auto k1_col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(1));
+        ASSERT_TRUE(k0_col);
+        ASSERT_TRUE(k1_col);
+        ASSERT_EQ(target_k0, k0_col->Value(5));
+        ASSERT_EQ(target_k1, k1_col->Value(5));
+        for (int32_t i = 2; i < kProjectedCols; ++i) {
+            int32_t col_idx = 2 + ((i - 2) * (kNumCols - 2)) / (kProjectedCols - 2);
+            auto col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(i));
+            ASSERT_TRUE(col);
+            ASSERT_EQ(static_cast<int64_t>(kTargetRow) * 100 + (col_idx % 16), col->Value(5));
+        }
+        reader->Close();
+    };
+
+    // Cold read warms footer cache.
+    ASSERT_NO_FATAL_FAILURE(run_once());
+    const int64_t cold_supplier_calls = cache->SupplierCallCount();
+    ASSERT_GE(cold_supplier_calls, 1);
+
+    for (int32_t i = 0; i < kWarmReads; ++i) {
+        ASSERT_NO_FATAL_FAILURE(run_once());
+    }
+    ASSERT_EQ(cold_supplier_calls, cache->SupplierCallCount());
 }
 
 }  // namespace paimon::parquet::test

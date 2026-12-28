@@ -192,20 +192,6 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     std::shared_ptr<arrow::DataType> ApplyDictionaryReadTypes(
         const std::shared_ptr<arrow::Schema>& read_schema) const;
 
-    static void FlattenSchema(const std::shared_ptr<arrow::DataType>& type, int32_t* index,
-                              std::vector<int32_t>* index_vector) {
-        if (type->id() == arrow::Type::STRUCT || type->id() == arrow::Type::LIST ||
-            type->id() == arrow::Type::MAP) {
-            for (int32_t i = 0; i < type->num_fields(); i++) {
-                auto field = type->field(i);
-                auto inner_type = field->type();
-                FlattenSchema(inner_type, index, index_vector);
-            }
-        } else {
-            index_vector->push_back((*index)++);
-        }
-    }
-
     /// Advance the file's leaf index past this field and collect the projected leaves.
     static Status CollectLeafIndices(const std::shared_ptr<arrow::Field>& read_field,
                                      const std::shared_ptr<arrow::Field>& file_field,
@@ -226,10 +212,8 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     Status UpdateAllTargetRowRanges(const std::vector<TargetRowGroup>& target_row_groups);
 
     // precondition: predicate supposed not be empty
-    Result<TargetRowGroups> FilterRowGroupsByPredicate(
-        const std::shared_ptr<Predicate>& predicate,
-        const std::shared_ptr<arrow::Schema>& file_schema,
-        const TargetRowGroups& src_row_groups) const;
+    Result<TargetRowGroups> FilterRowGroupsByPredicate(const std::shared_ptr<Predicate>& predicate,
+                                                       const TargetRowGroups& src_row_groups) const;
 
     Result<TargetRowGroups> FilterRowGroupsByBitmap(const RoaringBitmap32& bitmap,
                                                     const TargetRowGroups& src_row_groups) const;
