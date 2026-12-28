@@ -60,6 +60,8 @@ race:concurrent_queue*ConcurrentQueue*Runnable
 race:RawVecInner*finish_grow*async_executor
 race:RawVecInner*finish_grow*crossbeam_utils
 race:RawVecInner*finish_grow*smol
+# Vortex's uninstrumented Crossbeam epoch queue hides the handoff from flush to collect.
+race:crossbeam_epoch*internal*Global*collect$
 
 # Compression workers read Arrow buffers and release compression and predicate state
 # handed to them through the Rust executor.

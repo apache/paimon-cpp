@@ -15,6 +15,34 @@
 # specific language governing permissions and limitations
 # under the License.
 
+diff --git a/vortex-io/src/runtime/blocking_pool.rs b/vortex-io/src/runtime/blocking_pool.rs
+--- a/vortex-io/src/runtime/blocking_pool.rs
++++ b/vortex-io/src/runtime/blocking_pool.rs
+@@ -54,20 +54,21 @@ impl BlockingPool {
+     pub(crate) fn spawn(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+         let cancelled = Arc::new(AtomicBool::new(false));
+         let mut state = self.state.lock();
++        // Do not leave a queued task behind if worker creation panics.
++        if state.queued_job_count >= state.idle_thread_count {
++            self.grow(&mut state);
++        }
+         if self
+             .sender
+             .send(Job {
+                 cancelled: Arc::clone(&cancelled),
+                 task,
+             })
+             .is_err()
+         {
+             vortex_panic!("cannot spawn blocking work on a shut down runtime");
+         }
+         state.queued_job_count += 1;
+-        if state.queued_job_count > state.idle_thread_count {
+-            self.grow(&mut state);
+-        }
+         Box::new(BlockingAbortHandle { cancelled })
+     }
+
 diff --git a/vortex-ffi/src/lib.rs b/vortex-ffi/src/lib.rs
 --- a/vortex-ffi/src/lib.rs
 +++ b/vortex-ffi/src/lib.rs

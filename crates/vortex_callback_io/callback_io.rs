@@ -48,6 +48,7 @@ use futures::SinkExt;
 use futures::TryStreamExt;
 use futures::channel::mpsc;
 use futures::channel::mpsc::Sender;
+use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use vortex::array::Array;
 use vortex::array::ArrayParts;
@@ -109,7 +110,7 @@ use crate::vx_session_ref;
 pub type vx_read_at_fn =
     unsafe extern "C" fn(ctx: *mut c_void, offset: u64, dst: *mut u8, length: usize) -> i32;
 
-/// Release the host context. Called exactly once, when the owning handle is freed.
+/// Release the host context exactly once, after the last callback reference is dropped.
 pub type vx_release_fn = unsafe extern "C" fn(ctx: *mut c_void);
 
 /// Append `length` bytes from `src` to the host sink.
@@ -154,6 +155,7 @@ pub struct vx_output_callbacks {
 struct CallbackTarget {
     ctx: *mut c_void,
     release_fn: Option<vx_release_fn>,
+    release_done: Option<oneshot::Sender<()>>,
 }
 
 // SAFETY: the host contract for `vx_input_callbacks` requires `read_at_fn` to be thread-safe for
@@ -167,8 +169,11 @@ impl Drop for CallbackTarget {
     fn drop(&mut self) {
         if let Some(release) = self.release_fn {
             // SAFETY: `ctx` was supplied by the host together with `release_fn`, and an `Arc`
-            // guarantees this runs once, after every in-flight read has finished.
+            // guarantees this runs once, after every in-flight callback has finished.
             unsafe { release(self.ctx) };
+        }
+        if let Some(done) = self.release_done.take() {
+            let _ = done.send(());
         }
     }
 }
@@ -254,16 +259,11 @@ impl VortexReadAt for CallbackReadAt {
 
 unsafe fn data_source_new_callback(
     session: *const vx_session,
-    callbacks: vx_input_callbacks,
+    target: Arc<CallbackTarget>,
+    read_at_fn: Option<vx_read_at_fn>,
     size: u64,
     coalesce_config: CoalesceConfig,
 ) -> VortexResult<*const vx_data_source> {
-    // Take ownership before validation so errors also release the context.
-    let target = Arc::new(CallbackTarget {
-        ctx: callbacks.ctx,
-        release_fn: callbacks.release_fn,
-    });
-
     let session = unsafe { vx_session_ref(session) }?;
     vortex_ensure!(
         coalesce_config.max_size > 0,
@@ -278,9 +278,8 @@ unsafe fn data_source_new_callback(
         coalesce_config.distance <= coalesce_config.max_size,
         "coalesced max_gap must not exceed max_size"
     );
-    let read_at_fn = callbacks
-        .read_at_fn
-        .ok_or_else(|| vortex_err!("vx_input_callbacks.read_at_fn is required"))?;
+    let read_at_fn =
+        read_at_fn.ok_or_else(|| vortex_err!("vx_input_callbacks.read_at_fn is required"))?;
 
     let reader: Arc<dyn VortexReadAt> = Arc::new(CallbackReadAt {
         target,
@@ -305,15 +304,15 @@ unsafe fn data_source_new_callback(
 /// `size` is the total file length in bytes. `max_size` must be in `1..=i64::MAX`, and `max_gap`
 /// must not exceed it. A smaller gap avoids reading unrelated bytes between sparse requests.
 ///
-/// The callbacks and their context are owned by the returned data source and released when
-/// it is freed. They are consumed and released even when this call fails, including invalid
-/// coalescing options. On error, returns NULL and sets `err`.
+/// On success, writes a completion handle to `release` to consume after freeing the source.
+/// On error, waits for callback release, writes NULL to `release`, and sets `err`.
 ///
 /// # Safety
 ///
-/// `session` must be a valid `vx_session`. `callbacks.read_at_fn` must be non-null, thread-safe,
-/// and valid for as long as the data source lives. `callbacks.ctx` must be valid for the supplied
-/// callbacks until `release_fn` is called. `err` must be null or point to a null `*mut vx_error`.
+/// `release` must point to writable storage.
+/// `session` must be a valid `vx_session`. `callbacks.read_at_fn` must be non-null and thread-safe.
+/// `callbacks.ctx` must remain valid until `release_fn` runs. `err` must be null or point to a null
+/// `*mut vx_error`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
     session: *const vx_session,
@@ -321,16 +320,49 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
     size: u64,
     max_gap: u64,
     max_size: u64,
+    release: *mut *mut vx_callback_release,
     err: *mut *mut vx_error,
 ) -> *const vx_data_source {
-    try_or(err, std::ptr::null(), || unsafe {
+    let (done, receiver) = oneshot::channel();
+    let target = Arc::new(CallbackTarget {
+        ctx: callbacks.ctx,
+        release_fn: callbacks.release_fn,
+        release_done: Some(done),
+    });
+    let source = try_or(err, std::ptr::null(), || unsafe {
         data_source_new_callback(
             session,
-            callbacks,
+            target,
+            callbacks.read_at_fn,
             size,
             CoalesceConfig::new(max_gap, max_size),
         )
-    })
+    });
+    let completion = if source.is_null() {
+        wait_for_release(receiver);
+        std::ptr::null_mut()
+    } else {
+        Box::into_raw(Box::new(vx_callback_release(receiver)))
+    };
+    unsafe { release.write(completion) };
+    source
+}
+
+pub struct vx_callback_release(oneshot::Receiver<()>);
+
+fn wait_for_release(receiver: oneshot::Receiver<()>) {
+    // The driver may have to run on this thread when there are no background workers.
+    let _ = ffi_runtime().block_on(receiver);
+}
+
+/// Consume the completion handle after all handles retaining the data source are freed.
+///
+/// # Safety
+/// `release` must be an unconsumed handle returned by `vx_data_source_new_callback_with_coalesce`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_callback_release_wait(release: *mut vx_callback_release) {
+    let vx_callback_release(receiver) = *unsafe { Box::from_raw(release) };
+    wait_for_release(receiver);
 }
 
 /// A [`VortexWrite`] that calls host callbacks inline on the writer's runtime thread.
@@ -392,6 +424,12 @@ pub struct vx_callback_sink {
     sink: Sender<VortexResult<ArrayRef>>,
     writer: Task<VortexResult<WriteSummary>>,
     dtype: DType,
+    target: Arc<CallbackTarget>,
+    release: oneshot::Receiver<()>,
+}
+
+pub struct vx_callback_sink_lifetime {
+    _target: Arc<CallbackTarget>,
 }
 
 #[repr(u8)]
@@ -518,9 +556,11 @@ unsafe fn callback_sink_open(
     column_count: usize,
 ) -> VortexResult<*mut vx_callback_sink> {
     // Take ownership before validation so errors also release the context.
+    let (done, release) = oneshot::channel();
     let target = Arc::new(CallbackTarget {
         ctx: callbacks.ctx,
         release_fn: callbacks.release_fn,
+        release_done: Some(done),
     });
 
     let session = unsafe { vx_session_ref(session) }?;
@@ -531,7 +571,7 @@ unsafe fn callback_sink_open(
 
     let dtype = vx_dtype::as_ref(dtype).clone();
     let write = CallbackWrite {
-        target,
+        target: Arc::clone(&target),
         write_fn,
         flush_fn: callbacks.flush_fn,
     };
@@ -557,6 +597,8 @@ unsafe fn callback_sink_open(
         sink,
         writer,
         dtype,
+        target,
+        release,
     })))
 }
 
@@ -627,7 +669,29 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_push(
     })
 }
 
-/// Close a callback sink, flushing everything pushed so far and writing the file footer.
+/// Keep the sink's release barrier pending until the exported arrays are released.
+///
+/// # Safety
+/// `sink` must be live. The host must drop its own lifetime reference before shutting down.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_callback_sink_retain(
+    sink: *const vx_callback_sink,
+) -> *const vx_callback_sink_lifetime {
+    Box::into_raw(Box::new(vx_callback_sink_lifetime {
+        _target: Arc::clone(&unsafe { &*sink }.target),
+    }))
+}
+
+/// # Safety
+/// `lifetime` must be an unconsumed handle from `vx_callback_sink_retain`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_callback_sink_lifetime_free(
+    lifetime: *const vx_callback_sink_lifetime,
+) {
+    drop(unsafe { Box::from_raw(lifetime.cast_mut()) });
+}
+
+/// Close a callback sink, writing the footer and waiting for retained arrays and callbacks.
 ///
 /// Consumes `sink` even when it reports an error; do not use it afterwards.
 ///
@@ -639,27 +703,28 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_close(
     sink: *mut vx_callback_sink,
     error_out: *mut *mut vx_error,
 ) {
+    let mut release_done = None;
     try_or_default(error_out, || {
         vortex_ensure!(!sink.is_null());
         let vx_callback_sink {
             sink,
             writer,
-            dtype: _,
+            target,
+            release,
+            ..
         } = *unsafe { Box::from_raw(sink) };
-        // Dropping the sender signals end of input to the write task.
+        release_done = Some(release);
+        drop(target);
         drop(sink);
-
-        ffi_runtime().block_on(async {
-            let _summary = writer.await?;
-            VortexResult::Ok(())
-        })?;
-
-        Ok(())
-    })
+        ffi_runtime().block_on(async { writer.await.map(|_| ()) })
+    });
+    // The join may report an error or panic before descendant tasks release their arrays.
+    if let Some(release) = release_done {
+        wait_for_release(release);
+    }
 }
 
-/// Abort a callback sink. No footer is written, so whatever the host received is not a valid Vortex
-/// file. Do not use `sink` afterwards.
+/// Abort without finalizing the file and wait for retained arrays and callbacks to be released.
 ///
 /// # Safety
 ///
@@ -669,7 +734,18 @@ pub unsafe extern "C-unwind" fn vx_callback_sink_abort(sink: *mut vx_callback_si
     if sink.is_null() {
         return;
     }
-    drop(unsafe { Box::from_raw(sink) });
+    let vx_callback_sink {
+        sink,
+        writer,
+        target,
+        release,
+        ..
+    } = *unsafe { Box::from_raw(sink) };
+    // Keep the sender open during cancellation so a still-running poll never sees EOF.
+    drop(writer);
+    drop(target);
+    wait_for_release(release);
+    drop(sink);
 }
 
 /// Releasing the Arrow stream waits for an active conversion and discards the ready batch.
@@ -1671,16 +1747,19 @@ mod tests {
             };
 
             let config = CoalesceConfig::object_storage();
+            let mut release = ptr::null_mut();
             let data_source = vx_data_source_new_callback_with_coalesce(
                 session,
                 callbacks,
                 size,
                 config.distance,
                 config.max_size,
+                &raw mut release,
                 &raw mut error,
             );
             assert!(error.is_null());
             assert!(!data_source.is_null());
+            assert!(!release.is_null());
 
             let mut row_count = vx_estimate::default();
             vx_data_source_get_row_count(data_source, &raw mut row_count);
@@ -1688,8 +1767,39 @@ mod tests {
             assert_eq!(row_count.estimate, 3);
 
             vx_data_source_free(data_source);
+            vx_callback_release_wait(release);
             vx_session_free(session);
         }
+    }
+
+    #[test]
+    fn test_release_completion_follows_host_callback() {
+        struct Gate {
+            entered: std::sync::mpsc::Sender<()>,
+            proceed: std::sync::mpsc::Receiver<()>,
+        }
+
+        unsafe extern "C" fn release(ctx: *mut c_void) {
+            let gate = unsafe { Box::from_raw(ctx.cast::<Gate>()) };
+            let _ = gate.entered.send(());
+            let _ = gate.proceed.recv();
+        }
+
+        let (entered, host_entered) = std::sync::mpsc::channel();
+        let (host_proceed, proceed) = std::sync::mpsc::channel();
+        let (done, mut receiver) = oneshot::channel();
+        let target = Arc::new(CallbackTarget {
+            ctx: Box::into_raw(Box::new(Gate { entered, proceed })).cast(),
+            release_fn: Some(release),
+            release_done: Some(done),
+        });
+        let worker = std::thread::spawn(move || drop(target));
+        host_entered.recv().unwrap();
+        let pending = receiver.try_recv();
+        host_proceed.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(pending, Ok(None));
+        assert_eq!(receiver.try_recv(), Ok(Some(())));
     }
 
     #[test]
@@ -1704,6 +1814,7 @@ mod tests {
         unsafe {
             let session = vx_session_new();
             let mut error = ptr::null_mut();
+            let mut release = ptr::null_mut();
             let config = CoalesceConfig::object_storage();
             for input_session in [session.cast_const(), ptr::null()] {
                 RELEASED.store(false, Ordering::SeqCst);
@@ -1717,9 +1828,11 @@ mod tests {
                     0,
                     config.distance,
                     config.max_size,
+                    &raw mut release,
                     &raw mut error,
                 );
                 assert!(data_source.is_null());
+                assert!(release.is_null());
                 assert!(!error.is_null());
                 if input_session.is_null() {
                     assert!(
@@ -1863,6 +1976,7 @@ mod tests {
 
             let in_ctx = Box::into_raw(Box::new(Arc::clone(&shared)));
             let config = CoalesceConfig::object_storage();
+            let mut release = ptr::null_mut();
             let data_source = vx_data_source_new_callback_with_coalesce(
                 session,
                 vx_input_callbacks {
@@ -1873,10 +1987,12 @@ mod tests {
                 size,
                 config.distance,
                 config.max_size,
+                &raw mut release,
                 &raw mut error,
             );
             assert!(error.is_null());
             assert!(!data_source.is_null());
+            assert!(!release.is_null());
 
             let mut row_count = vx_estimate::default();
             vx_data_source_get_row_count(data_source, &raw mut row_count);
@@ -1884,6 +2000,7 @@ mod tests {
             assert_eq!(row_count.estimate, 4);
 
             vx_data_source_free(data_source);
+            vx_callback_release_wait(release);
             vx_dtype_free(vx_dtype_ptr);
             vx_session_free(session);
         }
