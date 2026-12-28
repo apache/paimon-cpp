@@ -21,12 +21,16 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "paimon/common/data/binary_row.h"
 #include "paimon/core/manifest/manifest_entry.h"
 #include "paimon/core/operation/file_store_scan.h"
 #include "paimon/core/table/source/scan_mode.h"
+#include "paimon/defs.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
 
@@ -37,9 +41,11 @@ class Schema;
 namespace paimon {
 class CoreOptions;
 class Executor;
+class FieldsComparator;
 class ManifestFile;
 class ManifestList;
 class MemoryPool;
+class Predicate;
 class PredicateFilter;
 class ScanFilter;
 class SchemaManager;
@@ -59,6 +65,8 @@ class KeyValueFileStoreScan : public FileStoreScan {
         const std::shared_ptr<arrow::Schema>& arrow_schema,
         const std::shared_ptr<ScanFilter>& scan_filters, const CoreOptions& core_options,
         const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool);
+
+    ~KeyValueFileStoreScan() override;
 
     FileStoreScan* EnableValueFilter() override {
         value_filter_force_enabled_ = true;
@@ -97,6 +105,9 @@ class KeyValueFileStoreScan : public FileStoreScan {
 
     Status SplitAndSetKeyValueFilter(const std::vector<std::string>& trimmed_pk);
 
+    Status InitKeyTupleFilter(const std::shared_ptr<Predicate>& key_predicate,
+                              const std::vector<std::string>& trimmed_pk);
+
     Result<bool> IsValueFilterEnabled(int32_t level) const;
 
     Result<bool> FilterByValueFilter(const ManifestEntry& entry) const;
@@ -125,5 +136,9 @@ class KeyValueFileStoreScan : public FileStoreScan {
     std::shared_ptr<PredicateFilter> key_filter_;
     std::shared_ptr<PredicateFilter> value_filter_;
     std::shared_ptr<SimpleStatsEvolutions> evolutions_;
+    int32_t trimmed_pk_count_ = 0;
+    std::unique_ptr<FieldsComparator> key_tuple_comparator_;
+    std::optional<BinaryRow> target_key_tuple_;
+    std::vector<std::pair<int32_t, FieldType>> float_prefix_fields_;
 };
 }  // namespace paimon
