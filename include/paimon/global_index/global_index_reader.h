@@ -39,6 +39,22 @@ namespace paimon {
 /// of the indexed data; otherwise, index filtering results may be incorrect.
 class PAIMON_EXPORT GlobalIndexReader : public FunctionVisitor<std::shared_ptr<GlobalIndexResult>> {
  public:
+    /// Array predicates return a null result by default so the scan evaluates them.
+    /// Readers that index array elements can override the supported visits.
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContains(const Literal&) override {
+        return std::shared_ptr<GlobalIndexResult>();
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>&) override {
+        return std::shared_ptr<GlobalIndexResult>();
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>&) override {
+        return std::shared_ptr<GlobalIndexResult>();
+    }
+
     /// VisitVectorSearch performs approximate vector similarity search.
     /// @warning `VisitVectorSearch` may return error status when it is incorrectly invoked (e.g.,
     /// BitmapIndexReader call `VisitVectorSearch`).

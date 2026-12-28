@@ -121,6 +121,9 @@ class PredicateNormalizer {
             case Function::Type::ENDS_WITH:
             case Function::Type::CONTAINS:
             case Function::Type::LIKE:
+            case Function::Type::ARRAY_CONTAINS:
+            case Function::Type::ARRAYS_OVERLAP:
+            case Function::Type::ARRAY_CONTAINS_ALL:
                 return true;
             default:
                 return false;

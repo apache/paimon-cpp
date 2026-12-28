@@ -126,6 +126,26 @@ class FileIndexReaderWrapper : public GlobalIndexReader {
         return transform_(file_index_result);
     }
 
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContains(const Literal& literal) override {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> file_index_result,
+                               reader_->VisitArrayContains(literal));
+        return transform_(file_index_result);
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& literals) override {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> file_index_result,
+                               reader_->VisitArraysOverlap(literals));
+        return transform_(file_index_result);
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& literals) override {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> file_index_result,
+                               reader_->VisitArrayContainsAll(literals));
+        return transform_(file_index_result);
+    }
+
     Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitVectorSearch(
         const std::shared_ptr<VectorSearch>& vector_search) override {
         return Status::Invalid(

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "arrow/api.h"
+#include "paimon/common/predicate/array_membership.h"
 #include "paimon/common/predicate/compound_function.h"
 #include "paimon/common/predicate/leaf_function.h"
 #include "paimon/common/predicate/literal_converter.h"
@@ -59,6 +60,18 @@ class LeafPredicateImpl : public LeafPredicate, public PredicateFilter {
             return Status::Invalid(fmt::format("field index {} exceed field count {} in row",
                                                field_index_, row.GetFieldCount()));
         }
+        if (leaf_function_.IsArrayMembership()) {
+            if (row.IsNullAt(field_index_)) {
+                return false;
+            }
+            const auto& type = schema->field(field_index_)->type();
+            if (type->id() != arrow::Type::LIST) {
+                return Status::Invalid("Array membership requires an ARRAY field: ", field_name_);
+            }
+            const auto& list = checked_cast<const arrow::ListType&>(*type);
+            return checked_cast<const ArrayMembership&>(leaf_function_)
+                .Test(list.value_type(), *row.GetArray(field_index_), literals_);
+        }
         PAIMON_ASSIGN_OR_RAISE(Literal value, LiteralConverter::ConvertLiteralsFromRow(
                                                   schema, row, field_index_, field_type_));
         return leaf_function_.Test(value, literals_);
@@ -67,23 +80,25 @@ class LeafPredicateImpl : public LeafPredicate, public PredicateFilter {
     Result<bool> Test(const std::shared_ptr<arrow::Schema>& schema, int64_t row_count,
                       const InternalRow& min_values, const InternalRow& max_values,
                       const InternalArray& null_counts) const override {
+        std::optional<int64_t> null_count =
+            null_counts.Size() == 0 || null_counts.IsNullAt(field_index_)
+                ? std::optional<int64_t>()
+                : null_counts.GetLong(field_index_);
+        if (null_count == std::nullopt || row_count != null_count.value()) {
+            // missing null counts
+            // not all null
+            // min or max is null
+            // unknown stats
+            if (min_values.IsNullAt(field_index_) || max_values.IsNullAt(field_index_)) {
+                return true;
+            }
+        }
         PAIMON_ASSIGN_OR_RAISE(Literal min_value,
                                LiteralConverter::ConvertLiteralsFromRow(schema, min_values,
                                                                         field_index_, field_type_));
         PAIMON_ASSIGN_OR_RAISE(Literal max_value,
                                LiteralConverter::ConvertLiteralsFromRow(schema, max_values,
                                                                         field_index_, field_type_));
-        std::optional<int64_t> null_count = null_counts.IsNullAt(field_index_)
-                                                ? std::optional<int64_t>()
-                                                : null_counts.GetLong(field_index_);
-        if (null_count == std::nullopt || row_count != null_count.value()) {
-            // not all null
-            // min or max is null
-            // unknown stats
-            if (min_value.IsNull() || max_value.IsNull()) {
-                return true;
-            }
-        }
         return leaf_function_.Test(row_count, min_value, max_value, null_count, literals_);
     }
 

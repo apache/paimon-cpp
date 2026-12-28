@@ -280,6 +280,28 @@ class FileLocalGroupReader : public GlobalIndexReader {
                      [&literal](GlobalIndexReader* reader) { return reader->VisitLike(literal); });
     }
 
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContains(const Literal& literal) override {
+        return Query(
+            {Function::Type::ARRAY_CONTAINS, {literal}},
+            [&literal](GlobalIndexReader* reader) { return reader->VisitArrayContains(literal); });
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& literals) override {
+        return Query({Function::Type::ARRAYS_OVERLAP, literals},
+                     [&literals](GlobalIndexReader* reader) {
+                         return reader->VisitArraysOverlap(literals);
+                     });
+    }
+
+    Result<std::shared_ptr<GlobalIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& literals) override {
+        return Query({Function::Type::ARRAY_CONTAINS_ALL, literals},
+                     [&literals](GlobalIndexReader* reader) {
+                         return reader->VisitArrayContainsAll(literals);
+                     });
+    }
+
     Result<std::shared_ptr<ScoredGlobalIndexResult>> VisitVectorSearch(
         const std::shared_ptr<VectorSearch>& vector_search) override {
         return Status::Invalid("Primary-key sorted index does not support vector search.");
