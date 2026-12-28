@@ -21,25 +21,32 @@ Parquet Metadata Cache
 Overview
 --------
 
-Paimon C++ can cache serialized Parquet metadata footer bytes for Parquet data files.
+Paimon C++ can cache parsed Parquet file footers for Parquet data files.
 The cache is used by ``ParquetReaderBuilder`` before opening the Arrow Parquet
-reader. On a cache miss, Paimon C++ loads the Parquet file metadata, serializes
-it as a complete metadata footer, and stores those bytes in the public
-``Cache`` abstraction. On a cache hit, Paimon C++ parses the cached footer bytes into
-``parquet::FileMetaData`` and passes the metadata to the Parquet reader.
+reader. On a cache miss, Paimon C++ parses the Parquet footer into an immutable
+``parquet::FileMetaData`` together with precomputed page-index byte ranges and
+stores the object in the public ``Cache`` abstraction via
+``ObjectCacheValue<CachedParquetFooter>``. On a cache hit, Paimon C++ reuses the
+parsed ``parquet::FileMetaData`` and precomputed page-index ranges directly
+without re-reading or re-deserializing the footer. Existing
+``MemorySegmentCacheValue`` entries stored under the same key remain supported
+via a parsing fallback path.
 
-The cache stores serialized metadata footer bytes instead of caching a
-``parquet::FileMetaData`` instance. This keeps the cache value compact and
-similar to manifest cache values: the cache weight follows the actual cached
-bytes, while the Parquet library still owns metadata parsing and validation.
+Because the cache retains parsed ``parquet::FileMetaData`` objects rather than
+raw serialized footer bytes, each footer entry is charged at approximately
+``2x`` its serialized footer size plus page-index range map overhead (allocated
+via ``GetDefaultPool()`` so caller-scoped pools are not pinned). Encrypted
+Parquet files (configured with ``file_decryption_properties`` or carrying
+encryption metadata) bypass footer caching and fall back to opening the file
+directly because their metadata holds mutable decryptor state.
 
 This optimization is useful when the same Parquet files are opened repeatedly
 in the same process, for example repeated ``get`` or ``scan`` requests over the
-same snapshot. On a cache hit, the read path avoids reading the Parquet footer
-bytes from the filesystem again. Paimon C++ still parses the cached footer bytes
-into ``parquet::FileMetaData`` for each reader open. ColumnIndex and OffsetIndex
-bytes also use ``CacheKind::DATA_FILE_FOOTER`` with their actual positions and
-lengths. Data pages and column chunks are not stored in this metadata cache.
+same snapshot. On a cache hit, the read path avoids both reading the Parquet
+footer bytes from the filesystem and re-parsing the Thrift footer on each reader
+open. ColumnIndex and OffsetIndex bytes also use ``CacheKind::DATA_FILE_FOOTER``
+with their actual positions and lengths. Data pages and column chunks are not
+stored in this metadata cache.
 
 Configuration
 -------------
@@ -139,5 +146,5 @@ Future Optimizations
 - Add hit, miss, bypass, and eviction metrics for Parquet metadata cache.
 - Add single-flight loading for high-concurrency misses on the same Parquet
   file.
-- Evaluate sharing cached metadata footer bytes with page-index prefetch logic when
+- Evaluate sharing cached Parquet metadata with page-index prefetch logic when
   those read paths can use the same cache abstraction.
