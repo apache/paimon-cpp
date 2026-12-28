@@ -731,6 +731,7 @@ TEST_F(VortexFileFormatTest, WriteThenRead) {
 }
 
 TEST_F(VortexFileFormatTest, WritersAndReadersShareRuntimeWorkersInSameProcess) {
+    // Clear the shared worker count so earlier tests cannot mask the writer growing the pool.
     vx_runtime_set_worker_threads(0);
     ASSERT_EQ(0u, vx_runtime_worker_count());
     const auto schema = ReaderTestSchema();
@@ -2238,10 +2239,10 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
 
 TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
-    constexpr size_t kInitialWorkers = 4;
-    vx_runtime_set_worker_threads(kInitialWorkers);
-    ASSERT_EQ(kInitialWorkers, vx_runtime_worker_count());
-    size_t expected_workers = kInitialWorkers;
+    // The fixture writer can start workers, so reset the shared count before opening readers.
+    vx_runtime_set_worker_threads(0);
+    ASSERT_EQ(0u, vx_runtime_worker_count());
+    size_t expected_workers = 0;
     for (uint32_t workers : {0u, 6u, 2u}) {
         SCOPED_TRACE(workers);
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,

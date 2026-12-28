@@ -52,6 +52,7 @@ using VxDtypePtr = VxUniquePtr<const vx_dtype, vx_dtype_free>;
 using VxArrayPtr = VxUniquePtr<const vx_array, vx_array_free>;
 using VxExpressionPtr = VxUniquePtr<vx_expression, vx_expression_free>;
 using VxScalarPtr = VxUniquePtr<vx_scalar, vx_scalar_free>;
+using BatchLifetime = VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free>;
 
 struct VxCallbackDataSourceDeleter {
     void operator()(const vx_data_source* source) const noexcept {

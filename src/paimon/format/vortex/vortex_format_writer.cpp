@@ -46,8 +46,6 @@ namespace {
 
 constexpr double COMPRESSION_RATIO = 0.25;
 
-using BatchLifetime = VxUniquePtr<const vx_callback_sink_lifetime, vx_callback_sink_lifetime_free>;
-
 // Match Java's UTC LTZ storage without changing the epoch values or timestamp units.
 std::shared_ptr<arrow::DataType> NormalizeTimestampTimezones(
     const std::shared_ptr<arrow::DataType>& type) {
