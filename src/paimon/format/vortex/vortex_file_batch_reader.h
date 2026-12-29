@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "arrow/type_fwd.h"
@@ -60,7 +61,7 @@ struct VortexFileMeta {
     std::shared_ptr<arrow::Schema> file_schema;
     uint64_t total_rows;
     uint64_t file_size;
-    int64_t weight;
+    int64_t estimated_size_bytes;
 };
 
 /// Reads a Vortex file via the vortex-ffi scan API.
@@ -91,6 +92,21 @@ class VortexFileBatchReader : public FileBatchReader {
     }
 
  private:
+    class BitmapSelection {
+     public:
+        BitmapSelection(const RoaringBitmap32& bitmap, MemoryPool* pool);
+
+        bool IsEmpty() const {
+            return !bytes_;
+        }
+        void ApplyTo(vx_scan_options* options) const;
+
+     private:
+        PAIMON_UNIQUE_PTR<Bytes> bytes_;
+        uint64_t begin_ = 0;
+        uint64_t end_ = 0;
+    };
+
     // Filters and bitmap selections both require the original physical row indices.
     class RowPositionState {
      public:
@@ -157,10 +173,8 @@ class VortexFileBatchReader : public FileBatchReader {
     int64_t current_batch_offset_ = 0;
 
     std::shared_ptr<MemoryPool> pool_;
-    PAIMON_UNIQUE_PTR<Bytes> selection_bytes_;
-    uint64_t selection_begin_ = 0;
-    uint64_t selection_end_ = 0;
-    bool empty_selection_ = false;
+    // An empty bitmap means EOF. A nonempty bitmap is consumed when scan creation succeeds.
+    std::optional<BitmapSelection> pending_selection_;
     RowPositionState row_position_;
 
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;

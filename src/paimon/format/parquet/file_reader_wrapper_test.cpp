@@ -788,14 +788,14 @@ TEST_F(FileReaderWrapperTest, ReusesParsedOffsetIndexesWithinFileReader) {
     std::string file_path = PathUtil::JoinPath(dir_->Str(), "parsed-index.parquet");
     PrepareParquetFile(file_path, /*row_count=*/2000, /*enable_page_index=*/true);
     ASSERT_OK_AND_ASSIGN(auto uncached_reader, PrepareReaderWrapper(file_path));
-    auto uncached = uncached_reader->GetRowGroupPageIndexReader(0);
+    auto uncached = uncached_reader->GetRowGroupPageIndexReader(0, {0});
     auto first_uncached = uncached->GetOffsetIndex(0);
     ASSERT_NE(first_uncached, uncached->GetOffsetIndex(0));
     ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapper(file_path, 0, true));
     std::weak_ptr<::parquet::OffsetIndex> released_index;
     {
-        auto first = reader->GetRowGroupPageIndexReader(0);
-        auto second = reader->GetRowGroupPageIndexReader(1);
+        auto first = reader->GetRowGroupPageIndexReader(0, {0, 1, 2});
+        auto second = reader->GetRowGroupPageIndexReader(1, {0, 1, 2});
         ASSERT_TRUE(first);
         ASSERT_TRUE(second);
         ASSERT_NE(first, second);

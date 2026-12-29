@@ -844,7 +844,7 @@ TargetRowGroup ParquetFileBatchReader::TrimRowGroupPageRanges(
     if (bitmap.ContainsRange(rg_start_row, rg_end_row)) {
         return row_group;
     }
-    auto rg_page_index_reader = reader_->GetRowGroupPageIndexReader(row_group_idx);
+    auto rg_page_index_reader = reader_->GetRowGroupPageIndexReader(row_group_idx, column_indices);
     if (!rg_page_index_reader) {
         return row_group;
     }

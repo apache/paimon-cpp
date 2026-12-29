@@ -49,6 +49,7 @@
 #include "paimon/common/data/columnar/columnar_array.h"
 #include "paimon/common/data/columnar/columnar_row.h"
 #include "paimon/common/data/columnar/columnar_row_ref.h"
+#include "paimon/common/io/cache/cache_key.h"
 #include "paimon/common/io/cache_input_stream.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/predicate/equal.h"
@@ -93,7 +94,17 @@ namespace paimon::parquet::test {
 TEST(ParquetReaderBuilderTest, RejectsNullMemoryPool) {
     ParquetReaderBuilder builder(/*options=*/{}, /*batch_size=*/10);
     builder.WithMemoryPool(nullptr);
-    ASSERT_NOK_WITH_MSG(builder.Build(nullptr), "Parquet reader memory pool is nullptr");
+    auto input = std::make_shared<ByteArrayInputStream>("", 0);
+    ASSERT_NOK_WITH_MSG(builder.Build(input), "Parquet reader memory pool is nullptr");
+
+    builder.WithCache(
+        std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER, 1024));
+    auto supplier = [](const std::string&) -> Result<std::shared_ptr<InputStream>> {
+        ADD_FAILURE() << "PreloadCache should validate the pool before opening the file";
+        return Status::Invalid("Unexpected input supplier call");
+    };
+    ASSERT_NOK_WITH_MSG(builder.PreloadCache("test.parquet", supplier),
+                        "Parquet reader memory pool is nullptr");
 }
 
 std::string SerializeSchemaToString(const std::shared_ptr<arrow::Schema>& schema) {
@@ -439,6 +450,8 @@ TEST_F(ParquetFileBatchReaderTest, PreloadCacheSharesAllPhysicalIndexesAcrossRea
     ASSERT_OK_AND_ASSIGN(auto value, cache->Get(key(-1, -1), miss));
     auto footer = CacheValue::Get<::parquet::FileMetaData>(value);
     ASSERT_TRUE(footer);
+    const int64_t key_bytes = sizeof(PositionCacheKey) + file_path_.size();
+    ASSERT_GE(value->GetMemoryUsage(), key_bytes + footer->size());
     ASSERT_GT(footer->num_columns(), schema_->num_fields());
     size_t entries = 1;
     std::shared_ptr<CacheKey> offset_key;
@@ -450,12 +463,21 @@ TEST_F(ParquetFileBatchReaderTest, PreloadCacheSharesAllPhysicalIndexesAcrossRea
                 ASSERT_OK_AND_ASSIGN(auto column,
                                      cache->Get(key(location->offset, location->length), miss));
                 ASSERT_TRUE(CacheValue::Get<::parquet::ColumnIndex>(column));
+                ASSERT_GE(column->GetMemoryUsage(), key_bytes);
                 ++entries;
             }
             if (auto location = chunk->GetOffsetIndexLocation()) {
                 offset_key = key(location->offset, location->length);
                 ASSERT_OK_AND_ASSIGN(auto offset, cache->Get(offset_key, miss));
-                ASSERT_TRUE(CacheValue::Get<::parquet::OffsetIndex>(offset));
+                auto index = CacheValue::Get<::parquet::OffsetIndex>(offset);
+                ASSERT_TRUE(index);
+                const int64_t index_bytes =
+                    sizeof(::parquet::OffsetIndex) + sizeof(index->page_locations()) +
+                    sizeof(index->unencoded_byte_array_data_bytes()) +
+                    index->page_locations().size() * sizeof(::parquet::PageLocation) +
+                    index->unencoded_byte_array_data_bytes().size() * sizeof(int64_t);
+                const int64_t wrapper_bytes = sizeof(ObjectCacheValue<::parquet::OffsetIndex>);
+                ASSERT_GE(offset->GetMemoryUsage(), key_bytes + wrapper_bytes + index_bytes);
                 ++entries;
             }
         }
@@ -528,6 +550,47 @@ TEST_F(ParquetFileBatchReaderTest, TestOffsetIndexCacheOption) {
         ASSERT_TRUE(values);
         ASSERT_EQ(300002, values->Value(0));
     }
+}
+
+TEST_F(ParquetFileBatchReaderTest, BitmapReadsLimitOffsetIndexesToProjectedColumns) {
+    WriteArray(file_path_, struct_array_, schema_, 1, false, 3, 1);
+    auto footer = ::parquet::ParquetFileReader::OpenFile(file_path_)->metadata();
+    auto group = footer->RowGroup(0);
+    auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
+                                                                      128 * 1024 * 1024);
+    ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"},
+                                  {PARQUET_READ_BITMAP_ROW_RANGE_REFINING_STRATEGY, "trim"}},
+                                 batch_size_);
+    builder.WithCache(cache);
+    auto check_projection = [&](FileBatchReader* reader, int32_t col, bool cached) {
+        auto location = group->ColumnChunk(col)->GetOffsetIndexLocation();
+        ASSERT_TRUE(location);
+        auto projection = arrow::schema({schema_->field(col)});
+        ArrowSchema c_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*projection, &c_schema).ok());
+        ASSERT_OK_AND_ASSIGN(uint64_t before, reader->GetReaderMetrics()->GetCounter(
+                                                  ParquetMetrics::READ_STORAGE_BYTES));
+        ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, RoaringBitmap32::From({1})));
+        ASSERT_OK_AND_ASSIGN(uint64_t after, reader->GetReaderMetrics()->GetCounter(
+                                                 ParquetMetrics::READ_STORAGE_BYTES));
+        const uint64_t expected = cached ? 0 : location->length;
+        ASSERT_EQ(expected, after - before);
+        ASSERT_OK_AND_ASSIGN(auto result, paimon::test::ReadResultCollector::CollectResult(reader));
+        ASSERT_TRUE(result);
+        ASSERT_EQ(1, result->length());
+        auto row = std::static_pointer_cast<arrow::StructArray>(result->chunk(0));
+        ASSERT_TRUE(row->field(0)->Equals(struct_array_->field(col)->Slice(1, 1)));
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto first_input, fs_->Open(file_path_));
+    ASSERT_OK_AND_ASSIGN(auto first, builder.Build(first_input));
+    ASSERT_NO_FATAL_FAILURE(check_projection(first.get(), 3, false));
+    ASSERT_OK_AND_ASSIGN(auto second_input, fs_->Open(file_path_));
+    ASSERT_OK_AND_ASSIGN(auto second, builder.Build(second_input));
+    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 7, false));
+    // A changed projection must discard the previous row-group reader's restricted range.
+    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 4, false));
+    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 3, true));
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestPointReadReusesFooterAndPageIndexes) {
@@ -1411,6 +1474,15 @@ TEST_F(ParquetFileBatchReaderTest, TestGetFileSchemaWithFieldId) {
         DataField(14, arrow::field("f13", arrow::decimal128(2, 2))),
     };
     ASSERT_EQ(data_fields, expected_data_fields);
+}
+
+TEST_F(ParquetFileBatchReaderTest, CreateRejectsNullMemoryPool) {
+    ASSERT_NOK_WITH_MSG(
+        ParquetFileBatchReader::Create(arrow::io::BufferReader::FromString(""), /*options=*/{},
+                                       batch_size_, /*metadata_cache=*/nullptr,
+                                       /*storage_read_bytes=*/nullptr, /*hints=*/std::nullopt,
+                                       /*pool=*/nullptr),
+        "Parquet reader memory pool is nullptr");
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestCreateReaderProperties) {

@@ -975,8 +975,8 @@ TEST_F(VortexFileFormatTest, BuildCachesMetadataOnlyForIdentifiableFiles) {
     auto key = CacheKey::ForKind(uri, -1, -1, CacheKind::DATA_FILE_FOOTER);
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> first, builder->Build(input));
     ASSERT_EQ(cache->Size(), 1u);
-    const int64_t weight = cache->GetCurrentWeight();
-    ASSERT_GT(weight, 1);
+    const int64_t estimated_size_bytes = cache->GetCurrentWeight();
+    ASSERT_GT(estimated_size_bytes, 1);
     ASSERT_OK_AND_ASSIGN(input, file_system_->Open(path));
     auto tracked = std::make_shared<ReadAtTrackingInputStream>(std::move(input));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> second, builder->Build(tracked));
@@ -990,7 +990,7 @@ TEST_F(VortexFileFormatTest, BuildCachesMetadataOnlyForIdentifiableFiles) {
     ASSERT_OK_AND_ASSIGN(ids, CollectNativeRowIds(std::move(second)));
     ASSERT_EQ(ids, (std::vector<uint64_t>{1, 4}));
     ASSERT_EQ(cache->Size(), 1u);
-    ASSERT_EQ(cache->GetCurrentWeight(), weight);
+    ASSERT_EQ(cache->GetCurrentWeight(), estimated_size_bytes);
 
     ASSERT_OK(cache->Put(key, std::make_shared<ObjectCacheValue<int32_t>>(
                                   std::make_shared<int32_t>(1), CacheCallback(), 1)));
@@ -2625,6 +2625,9 @@ TEST_F(VortexFileFormatTest, ResetReadSchemaRestartsAndClearsSelectionAndFilter)
     ASSERT_EQ(first->length(), 2);
     ASSERT_OK_AND_ASSIGN(uint64_t first_row, reader->GetPreviousBatchFileRowId(0));
     ASSERT_EQ(first_row, uint64_t{3});
+    // Clear a pending bitmap before the next scan is created.
+    ASSERT_OK(
+        ConfigureReader(reader.get(), ReaderTestSchema(), predicate, RoaringBitmap32::From({5})));
     ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema()));
     ASSERT_NOK_WITH_MSG(reader->GetPreviousBatchFileRowId(0), "no Vortex batch has been read yet");
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> restarted, ReadNextBatch(reader.get()));

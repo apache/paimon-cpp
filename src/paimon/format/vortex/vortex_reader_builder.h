@@ -134,8 +134,8 @@ class VortexReaderBuilder : public CachedReaderBuilder {
         auto supplier =
             [&](const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<const VortexFileMeta> meta, load());
-            return std::make_shared<ObjectCacheValue<const VortexFileMeta>>(meta, CacheCallback(),
-                                                                            meta->weight);
+            return std::make_shared<ObjectCacheValue<const VortexFileMeta>>(
+                meta, CacheCallback(), meta->estimated_size_bytes);
         };
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> value, cache_->Get(key, supplier));
         auto meta = CacheValue::Get<const VortexFileMeta>(value);

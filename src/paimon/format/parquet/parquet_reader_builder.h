@@ -66,9 +66,6 @@ class ParquetReaderBuilder : public CachedReaderBuilder, public RowGroupFilterRe
     Status PreloadCache(const std::string& uri,
                         const InputStreamSupplier& input_supplier) const override {
         PAIMON_RETURN_NOT_OK(ValidatePreload(uri, input_supplier));
-        if (!arrow_pool_) {
-            return Status::Invalid("Parquet reader memory pool is nullptr");
-        }
         try {
             PAIMON_ASSIGN_OR_RAISE(
                 ::parquet::ReaderProperties properties,
@@ -81,9 +78,6 @@ class ParquetReaderBuilder : public CachedReaderBuilder, public RowGroupFilterRe
 
     Result<std::unique_ptr<FileBatchReader>> Build(
         const std::shared_ptr<InputStream>& input) const override {
-        if (!arrow_pool_) {
-            return Status::Invalid("Parquet reader memory pool is nullptr");
-        }
         try {
             if (!input) {
                 return Status::Invalid("Parquet input stream is nullptr");

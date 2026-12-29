@@ -29,8 +29,10 @@ as needed for page filtering, bitmap trimming and projected reads.
 
 Each index belongs to one physical leaf column in one row group. Predicate
 filters and projected reads share the same entries even when Arrow groups
-their storage reads differently. Each reader owns its stream, read settings
-and page index readers. Data pages and dictionary values stay out of this cache.
+their storage reads differently. For projected reads with a shared cache, Arrow
+limits the offset index range to the span of the projected physical columns.
+Each reader owns its stream, read settings and page index readers. Data pages
+and dictionary values stay out of this cache.
 
 Configuration
 -------------
@@ -43,12 +45,13 @@ receive the cache from the read context and create cache keys with
 
 The footer key uses the file URI with position and length both set to ``-1``.
 Each index key uses its own offset and length from the footer. Custom caches
-must preserve the type and lifetime of the parsed objects. The footer weight
-uses the encoded footer size plus object overhead. Index weights estimate the
-memory held by the parsed arrays and encoded bounds. Readers can keep objects
-alive after eviction. The footer retains the memory pool of the reader or
-preload operation that parsed it until the last reference to the footer is
-released.
+must preserve the type and lifetime of the parsed objects. The cache estimates
+each entry's size in bytes. For the footer, it counts the encoded size and
+object overhead. For indexes, it counts the parsed arrays, vector headers and
+encoded bounds. Each estimate includes the key, URI copy and cache value wrapper.
+Readers can keep objects alive after eviction. The footer retains the memory
+pool of the reader or preload operation that parsed it until the last reference
+to the footer is released.
 
 For direct file access, call ``CachedReaderBuilder::WithCache()`` and then
 ``PreloadCache(uri, input_supplier)`` to populate the footer and every available

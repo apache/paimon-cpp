@@ -96,9 +96,9 @@ eviction determine how long each entry stays available.
   includes both indexes wherever present for all row groups and physical columns.
 * Vortex stores one in-process metadata object at position -1. It contains the
   schema, row count, parsed footer, file statistics, segment locations, layout
-  tree, chunk offsets and available zone statistics. Its fixed weight estimates
-  the serialized footer region and distinct zone statistics segments. Resident
-  memory can differ from this estimate.
+  tree, chunk offsets and available zone statistics. The cache estimates its
+  size in bytes from the serialized footer region and distinct zone statistics
+  segments. Resident memory can differ from this estimate.
 
 Each Vortex reader owns its input, layout readers and scan state. Dictionary
 values and codes stay out of the shared metadata cache. Evicting an entry

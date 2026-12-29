@@ -20,7 +20,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
+#include "paimon/common/io/cache/cache_key.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
 #include "parquet/file_reader.h"
 
@@ -28,15 +30,20 @@ namespace paimon::parquet {
 
 namespace {
 
-int64_t EstimateWeight(const ::parquet::FileMetaData& footer) {
+int64_t EstimateSizeBytes(const ::parquet::FileMetaData& footer) {
     return sizeof(::parquet::FileMetaData) + footer.size();
 }
 
-int64_t EstimateWeight(const ::parquet::ColumnIndex& index) {
-    // Include both encoded strings and an allowance for the decoded min/max arrays.
-    int64_t bytes = sizeof(::parquet::ColumnIndex);
+int64_t EstimateSizeBytes(const ::parquet::ColumnIndex& index) {
+    // The concrete index owns the encoded bounds, decoded min/max and per-page vectors.
+    int64_t bytes = sizeof(::parquet::ColumnIndex) + sizeof(index.null_pages()) +
+                    sizeof(index.non_null_page_indices()) + sizeof(index.null_counts()) +
+                    sizeof(index.definition_level_histograms()) +
+                    sizeof(index.repetition_level_histograms()) +
+                    2 * sizeof(std::vector<::parquet::ByteArray>);
+    bytes += (index.null_pages().capacity() + 7) / 8;
     for (const auto* values : {&index.encoded_min_values(), &index.encoded_max_values()}) {
-        bytes += values->capacity() * sizeof(std::string);
+        bytes += sizeof(*values) + values->capacity() * sizeof(std::string);
         for (const auto& value : *values) {
             bytes += value.size();
         }
@@ -55,8 +62,9 @@ int64_t EstimateWeight(const ::parquet::ColumnIndex& index) {
     return bytes;
 }
 
-int64_t EstimateWeight(const ::parquet::OffsetIndex& index) {
-    return sizeof(::parquet::OffsetIndex) +
+int64_t EstimateSizeBytes(const ::parquet::OffsetIndex& index) {
+    return sizeof(::parquet::OffsetIndex) + sizeof(index.page_locations()) +
+           sizeof(index.unencoded_byte_array_data_bytes()) +
            index.page_locations().capacity() * sizeof(::parquet::PageLocation) +
            index.unencoded_byte_array_data_bytes().capacity() * sizeof(int64_t);
 }
@@ -71,8 +79,11 @@ Result<std::shared_ptr<T>> GetOrLoad(Cache* cache, const std::string& uri,
         if (!object) {
             return Status::Invalid("Missing Parquet metadata at a declared location");
         }
+        // The LRU charges only the value, but every position key owns a copy of the URI.
+        const int64_t overhead_bytes =
+            sizeof(PositionCacheKey) + uri.size() + 1 + sizeof(ObjectCacheValue<T>);
         return std::make_shared<ObjectCacheValue<T>>(object, CacheCallback(),
-                                                     EstimateWeight(*object));
+                                                     overhead_bytes + EstimateSizeBytes(*object));
     };
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> value, cache->Get(key, supplier));
     auto object = CacheValue::Get<T>(value);

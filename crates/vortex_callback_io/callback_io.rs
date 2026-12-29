@@ -61,6 +61,7 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::buffer::Alignment;
+use vortex::buffer::ByteBuffer;
 use vortex::buffer::ByteBufferMut;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
@@ -85,6 +86,9 @@ use vortex::io::VortexWrite;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Handle;
 use vortex::io::runtime::Task;
+use vortex::io::segments::SegmentFuture;
+use vortex::io::segments::SegmentId;
+use vortex::io::segments::SegmentSource;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::layouts::zoned::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
@@ -313,6 +317,24 @@ unsafe fn open_callback_file(
     ffi_runtime().block_on(async { options.open(reader).await })
 }
 
+/// Uncompressed zone arrays can reference their input directly. Detach each statistics
+/// segment so a cached array cannot pin unrelated data from a coalesced read.
+struct ZoneSegmentSource(Arc<dyn SegmentSource>);
+
+impl SegmentSource for ZoneSegmentSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        let request = self.0.request(id);
+        async move {
+            let bytes = request.await?.try_into_host()?.await?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                bytes.as_slice(),
+                bytes.alignment(),
+            )))
+        }
+        .boxed()
+    }
+}
+
 /// Load the fixed layout tree and statistics tables. A dictionary's values and codes
 /// have layouts too, but only the zone statistics subtrees need segment reads.
 async fn preload_metadata(file: &VortexFile, size: u64) -> VortexResult<(Footer, i64)> {
@@ -359,16 +381,18 @@ async fn preload_metadata(file: &VortexFile, size: u64) -> VortexResult<(Footer,
             .ok_or_else(|| vortex_err!("Vortex metadata size overflow"))?;
     }
 
+    let source: Arc<dyn SegmentSource> = Arc::new(ZoneSegmentSource(file.segment_source()));
     futures::stream::iter(zoned.into_iter().map(Ok))
-        .try_for_each_concurrent(DEFAULT_CONCURRENCY, |node| async move {
-            if let Some(layout) = node.as_opt::<Zoned>() {
-                layout
-                    .preload_zones(file.segment_source(), file.session())
-                    .await
-            } else {
-                node.as_::<LegacyStats>()
-                    .preload_zones(file.segment_source(), file.session())
-                    .await
+        .try_for_each_concurrent(DEFAULT_CONCURRENCY, |node| {
+            let source = Arc::clone(&source);
+            async move {
+                if let Some(layout) = node.as_opt::<Zoned>() {
+                    layout.preload_zones(source, file.session()).await
+                } else {
+                    node.as_::<LegacyStats>()
+                        .preload_zones(source, file.session())
+                        .await
+                }
             }
         })
         .await?;
@@ -391,7 +415,7 @@ pub unsafe extern "C-unwind" fn vx_file_meta_new_callback(
     max_gap: u64,
     max_size: u64,
     rows: *mut u64,
-    weight: *mut i64,
+    estimated_size_bytes: *mut i64,
     err: *mut *mut vx_error,
 ) -> *const vx_file_meta {
     let (target, receiver) = input_target(&callbacks);
@@ -406,7 +430,7 @@ pub unsafe extern "C-unwind" fn vx_file_meta_new_callback(
         )?;
         let (footer, bytes) = ffi_runtime().block_on(preload_metadata(&file, size))?;
         write(rows, footer.row_count());
-        write(weight, bytes);
+        write(estimated_size_bytes, bytes);
         Ok(vx_file_meta::new(footer))
     });
     // The footer owns no source. Drain the temporary file's I/O driver before returning.

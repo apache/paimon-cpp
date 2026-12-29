@@ -105,12 +105,30 @@ Result<std::shared_ptr<const VortexFileMeta>> VortexFileMeta::Load(
     meta->handle.reset(
         vx_file_meta_new_callback(session.get(), VortexInputContext::MakeCallbacks(input_context),
                                   file_size, coalesce_options.max_gap, coalesce_options.max_size,
-                                  &meta->total_rows, &meta->weight, &error));
+                                  &meta->total_rows, &meta->estimated_size_bytes, &error));
     PAIMON_RETURN_NOT_OK(
         VortexCallbackError("preload Vortex metadata", error, input_context->GetCallbackStatus()));
     VxDtypePtr dtype(vx_file_meta_dtype(meta->handle.get()));
     PAIMON_ASSIGN_OR_RAISE(meta->file_schema, ImportFileSchema(session.get(), dtype.get()));
     return meta;
+}
+
+VortexFileBatchReader::BitmapSelection::BitmapSelection(const RoaringBitmap32& bitmap,
+                                                        MemoryPool* pool) {
+    if (bitmap.IsEmpty()) {
+        return;
+    }
+    begin_ = static_cast<uint32_t>(*bitmap.Min());
+    end_ = static_cast<uint32_t>(*bitmap.Max()) + uint64_t{1};
+    bytes_ = RoaringBitmap64(bitmap).Serialize(pool);
+}
+
+void VortexFileBatchReader::BitmapSelection::ApplyTo(vx_scan_options* options) const {
+    // Vortex prunes partitions by the half-open range before applying the exact bitmap.
+    options->row_range_begin = begin_;
+    options->row_range_end = end_;
+    options->selection.include = VX_SELECTION_INCLUDE_ROARING;
+    options->selection.roaring_bitmap = vx_view{bytes_->data(), bytes_->size()};
 }
 
 VxExpressionPtr VortexFileBatchReader::RowPositionState::AppendRowIndex(
@@ -253,33 +271,28 @@ Status VortexFileBatchReader::CreateScan() {
         projection =
             VxExpressionPtr(vx_expression_select(name_views.data(), name_views.size(), root.get()));
     }
-    if (selection_bytes_) {
-        // Vortex prunes partitions before applying the exact bitmap selection.
-        options.row_range_begin = selection_begin_;
-        options.row_range_end = selection_end_;
-        options.selection.include = VX_SELECTION_INCLUDE_ROARING;
-        options.selection.roaring_bitmap =
-            vx_view{selection_bytes_->data(), selection_bytes_->size()};
+    if (pending_selection_) {
+        pending_selection_->ApplyTo(&options);
     }
     PAIMON_ASSIGN_OR_RAISE(
         VxExpressionPtr filter,
         VortexPredicateConverter::Convert(predicate_filter_, file_schema_, predicate_options_));
     options.filter = filter.get();
     options.pruning_only = filter && !predicate_options_.row_filter_enabled;
-    if (filter || selection_bytes_) {
+    if (filter || pending_selection_) {
         projection = row_position_.AppendRowIndex(*file_schema_, projection.get());
     }
     options.projection = projection.get();
     VxScanPtr scan(vx_data_source_scan(data_source_.get(), &options, /*estimate=*/nullptr, &error));
     PAIMON_RETURN_NOT_OK(VortexFfiError("create Vortex scan", error));
     // Vortex owns the deserialized bitmap once the scan has been created.
-    selection_bytes_.reset();
+    pending_selection_.reset();
     scan_ = std::move(scan);
     return Status::OK();
 }
 
 Result<bool> VortexFileBatchReader::OpenNextPartitionStream() {
-    if (empty_selection_) {
+    if (pending_selection_ && pending_selection_->IsEmpty()) {
         return false;
     }
     if (scan_ == nullptr) {
@@ -408,13 +421,10 @@ Status VortexFileBatchReader::SetReadSchema(
     // Recreate the single-use scan on the next read with the new projection and predicates.
     read_schema_ = std::move(imported_read_schema);
     predicate_filter_ = std::dynamic_pointer_cast<PredicateFilter>(predicate);
-    empty_selection_ = selection_bitmap && selection_bitmap->IsEmpty();
-    selection_bytes_.reset();
-    if (selection_bitmap && !empty_selection_) {
-        selection_begin_ = static_cast<uint32_t>(*selection_bitmap->Min());
-        selection_end_ = static_cast<uint32_t>(*selection_bitmap->Max()) + uint64_t{1};
-        // Vortex expects a serialized Roaring64 bitmap.
-        selection_bytes_ = RoaringBitmap64(*selection_bitmap).Serialize(pool_.get());
+    if (selection_bitmap) {
+        pending_selection_.emplace(*selection_bitmap, pool_.get());
+    } else {
+        pending_selection_.reset();
     }
     current_reader_.reset();
     current_batch_.reset();
@@ -450,7 +460,7 @@ void VortexFileBatchReader::CloseInternal() {
     current_reader_.reset();
     current_batch_.reset();
     scan_.reset();
-    selection_bytes_.reset();
+    pending_selection_.reset();
     row_position_.Reset();
     data_source_.reset();
     session_.reset();
