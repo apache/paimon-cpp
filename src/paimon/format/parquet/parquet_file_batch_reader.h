@@ -209,11 +209,23 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::shared_ptr<arrow::Schema>& file_schema);
 
+    struct ResolvedPredicateFields {
+        uint32_t node_count_limit = 0;
+        bool within_limit = false;
+        // Maps each predicate-referenced field name to its unique top-level index in
+        // manifest.schema_fields, or -1 if absent from the file.
+        std::map<std::string, int32_t> manifest_indices;
+    };
+
+    Result<ResolvedPredicateFields> ResolvePredicateFields(
+        const std::shared_ptr<Predicate>& predicate) const;
+
     Status UpdateAllTargetRowRanges(const std::vector<TargetRowGroup>& target_row_groups);
 
     // precondition: predicate supposed not be empty
-    Result<TargetRowGroups> FilterRowGroupsByPredicate(const std::shared_ptr<Predicate>& predicate,
-                                                       const TargetRowGroups& src_row_groups) const;
+    Result<TargetRowGroups> FilterRowGroupsByPredicate(
+        const std::shared_ptr<Predicate>& predicate, const ResolvedPredicateFields& resolved_fields,
+        const TargetRowGroups& src_row_groups) const;
 
     Result<TargetRowGroups> FilterRowGroupsByBitmap(const RoaringBitmap32& bitmap,
                                                     const TargetRowGroups& src_row_groups) const;

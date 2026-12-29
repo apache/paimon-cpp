@@ -35,10 +35,7 @@
 #include "arrow/c/bridge.h"
 #include "arrow/c/helpers.h"
 #include "arrow/compute/api.h"
-#include "arrow/dataset/dataset.h"
-#include "arrow/dataset/file_base.h"
 #include "arrow/dataset/file_parquet.h"
-#include "arrow/dataset/type_fwd.h"
 #include "arrow/io/caching.h"
 #include "arrow/io/interfaces.h"
 #include "arrow/record_batch.h"
@@ -494,9 +491,12 @@ Status ParquetFileBatchReader::SetReadSchema(
                 target_row_groups,
                 FilterRowGroupsByBitmap(selection_bitmap.value(), target_row_groups));
         }
+        std::optional<ResolvedPredicateFields> resolved_predicate_fields;
         if (predicate && !target_row_groups.empty()) {
+            PAIMON_ASSIGN_OR_RAISE(resolved_predicate_fields, ResolvePredicateFields(predicate));
             PAIMON_ASSIGN_OR_RAISE(target_row_groups,
-                                   FilterRowGroupsByPredicate(predicate, target_row_groups));
+                                   FilterRowGroupsByPredicate(predicate, *resolved_predicate_fields,
+                                                              target_row_groups));
         }
         if (selection_bitmap) {
             if (enable_page_index_filter) {
@@ -530,22 +530,12 @@ Status ParquetFileBatchReader::SetReadSchema(
             // Map only leaf predicate-referenced columns to their Parquet leaf index.
             // Skip page-level filtering if any referenced column is non-leaf (e.g., STRUCT
             // IS NOT NULL), because a non-null struct may contain an all-null child leaf page.
-            PAIMON_ASSIGN_OR_RAISE(uint32_t predicate_node_count_limit,
-                                   OptionsUtils::GetValueFromMap<uint32_t>(
-                                       options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
-                                       DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
-            const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
-            std::set<std::string> pred_field_names;
-            PAIMON_ASSIGN_OR_RAISE(bool within_limit,
-                                   CollectPredicateFieldNames(predicate, predicate_node_count_limit,
-                                                              &pred_field_names));
-            if (within_limit) {
-                PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_fields,
-                                       ResolveUniqueManifestFields(manifest, pred_field_names));
+            if (resolved_predicate_fields && resolved_predicate_fields->within_limit) {
+                const ::parquet::arrow::SchemaManifest& manifest =
+                    reader_->GetFileReader()->manifest();
                 std::map<std::string, int32_t> column_name_to_index;
                 bool all_leaf_predicate_fields = true;
-                for (const std::string& name : pred_field_names) {
-                    const int32_t idx = resolved_fields.at(name);
+                for (const auto& [name, idx] : resolved_predicate_fields->manifest_indices) {
                     if (idx >= 0) {
                         const ::parquet::arrow::SchemaField& schema_field =
                             manifest.schema_fields[idx];
@@ -603,25 +593,14 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
             return std::optional<std::vector<Range>>();
         }
 
-        PAIMON_ASSIGN_OR_RAISE(uint32_t predicate_node_count_limit,
-                               OptionsUtils::GetValueFromMap<uint32_t>(
-                                   options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
-                                   DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
-
-        const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
-
-        std::set<std::string> pred_field_names;
-        PAIMON_ASSIGN_OR_RAISE(
-            bool within_limit,
-            CollectPredicateFieldNames(predicate, predicate_node_count_limit, &pred_field_names));
-        if (!within_limit) {
+        PAIMON_ASSIGN_OR_RAISE(ResolvedPredicateFields resolved_fields,
+                               ResolvePredicateFields(predicate));
+        if (!resolved_fields.within_limit) {
             return std::optional<std::vector<Range>>();
         }
-        PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_fields,
-                               ResolveUniqueManifestFields(manifest, pred_field_names));
+        const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
         std::map<std::string, int32_t> physical_fields;
-        for (const std::string& name : pred_field_names) {
-            const int32_t idx = resolved_fields.at(name);
+        for (const auto& [name, idx] : resolved_fields.manifest_indices) {
             if (idx < 0) {
                 continue;
             }
@@ -641,8 +620,9 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
         // TODO(linchen1101): Add page-index pruning for merged reads (apache/paimon#10394).
         const auto& row_group_ranges = reader_->GetAllRowGroupRanges();
         const auto all_row_groups = TargetRowGroup::MakeForAllRowGroups(row_group_ranges);
-        PAIMON_ASSIGN_OR_RAISE(TargetRowGroups selected_row_groups,
-                               FilterRowGroupsByPredicate(physical_predicate, all_row_groups));
+        PAIMON_ASSIGN_OR_RAISE(
+            TargetRowGroups selected_row_groups,
+            FilterRowGroupsByPredicate(physical_predicate, resolved_fields, all_row_groups));
         if (selected_row_groups.size() == all_row_groups.size()) {
             return std::optional<std::vector<Range>>();
         }
@@ -674,15 +654,45 @@ std::shared_ptr<Metrics> ParquetFileBatchReader::GetSkippedReaderMetrics(
     return result;
 }
 
-Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
-    const std::shared_ptr<Predicate>& predicate, const TargetRowGroups& src_row_groups) const {
+Result<ParquetFileBatchReader::ResolvedPredicateFields>
+ParquetFileBatchReader::ResolvePredicateFields(const std::shared_ptr<Predicate>& predicate) const {
     if (!predicate) {
         return Status::Invalid("cannot pushdown an empty predicate");
     }
+    ResolvedPredicateFields result;
     PAIMON_ASSIGN_OR_RAISE(
-        uint32_t predicate_node_count_limit,
+        result.node_count_limit,
         OptionsUtils::GetValueFromMap<uint32_t>(options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
                                                 DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
+
+    std::set<std::string> pred_field_names;
+    PAIMON_ASSIGN_OR_RAISE(
+        result.within_limit,
+        CollectPredicateFieldNames(predicate, result.node_count_limit, &pred_field_names));
+    if (!result.within_limit) {
+        return result;
+    }
+
+    const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
+    // Reject duplicate top-level column names explicitly before PredicateConverter::Convert so
+    // ambiguous schemas never silently collapse (e.g., DECIMAL IN returning AlwaysTrue).
+    PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_indices,
+                           ResolveUniqueManifestFields(manifest, pred_field_names));
+    for (const std::string& name : pred_field_names) {
+        result.manifest_indices.emplace(name, resolved_indices.at(name));
+    }
+    return result;
+}
+
+Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
+    const std::shared_ptr<Predicate>& predicate, const ResolvedPredicateFields& resolved_fields,
+    const TargetRowGroups& src_row_groups) const {
+    if (!predicate) {
+        return Status::Invalid("cannot pushdown an empty predicate");
+    }
+    if (!resolved_fields.within_limit) {
+        return src_row_groups;
+    }
 
     const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
     const auto* parquet_reader = reader_->GetFileReader()->parquet_reader();
@@ -691,25 +701,11 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
 
     // Build a narrow schema with only predicate-referenced columns so we avoid materializing
     // the full Arrow schema or full-width ParquetFileFragment metadata.
-    std::set<std::string> pred_field_names;
-    PAIMON_ASSIGN_OR_RAISE(
-        bool within_limit,
-        CollectPredicateFieldNames(predicate, predicate_node_count_limit, &pred_field_names));
-    if (!within_limit) {
-        return src_row_groups;
-    }
-
-    // Reject duplicate top-level column names explicitly before PredicateConverter::Convert so
-    // ambiguous schemas never silently collapse (e.g., DECIMAL IN returning AlwaysTrue).
-    PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_fields,
-                           ResolveUniqueManifestFields(manifest, pred_field_names));
-
     arrow::FieldVector pred_arrow_fields;
-    pred_arrow_fields.reserve(pred_field_names.size());
+    pred_arrow_fields.reserve(resolved_fields.manifest_indices.size());
     std::unordered_map<std::string_view, const ::parquet::arrow::SchemaField*> pred_manifest_fields;
-    pred_manifest_fields.reserve(pred_field_names.size());
-    for (const std::string& name : pred_field_names) {
-        const int32_t idx = resolved_fields.at(name);
+    pred_manifest_fields.reserve(resolved_fields.manifest_indices.size());
+    for (const auto& [name, idx] : resolved_fields.manifest_indices) {
         if (idx < 0) {
             continue;
         }
@@ -722,7 +718,7 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     // Convert Paimon predicate to Arrow expression using the narrow schema (for decimal IN
     // value sets that depend on the column's declared precision and scale).
     PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression expr,
-                           PredicateConverter::Convert(predicate, predicate_node_count_limit,
+                           PredicateConverter::Convert(predicate, resolved_fields.node_count_limit,
                                                        pred_schema.get(), arrow_pool_.get()));
     if (expr == PredicateConverter::AlwaysTrue()) {
         return src_row_groups;
@@ -763,47 +759,9 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     }
 
     if (!all_simple_names) {
-        // Fallback for non-simple nested FieldRefs (not currently produced by PredicateConverter).
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, GetLogicalFileSchema());
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr,
-                                          expr.Bind(*file_schema));
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t file_length, input_stream_->GetSize());
-        auto file_source = arrow::dataset::FileSource(input_stream_, /*size=*/file_length);
-        auto parquet_file_format = std::make_shared<arrow::dataset::ParquetFileFormat>();
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-            std::shared_ptr<arrow::dataset::ParquetFileFragment> file_fragment,
-            parquet_file_format->MakeFragment(
-                file_source, /*partition_expression=*/PredicateConverter::AlwaysTrue(),
-                /*physical_schema=*/nullptr,
-                /*row_groups=*/TargetRowGroup::GetRowGroupIndices(src_row_groups)));
-        PAIMON_RETURN_NOT_OK_FROM_ARROW(
-            file_fragment->EnsureCompleteMetadata(reader_->GetFileReader()));
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::dataset::FragmentVector target_fragments,
-                                          file_fragment->SplitByRowGroup(bind_expr));
-
-        std::vector<bool> selected(reader_->GetNumberOfRowGroups(), false);
-        for (const auto& fragment : target_fragments) {
-            const auto* parquet_fragment =
-                dynamic_cast<const arrow::dataset::ParquetFileFragment*>(fragment.get());
-            if (!parquet_fragment) {
-                return Status::Invalid(
-                    "cannot cast to ParquetFileFragment in ParquetFileBatchReader");
-            }
-            for (auto rg_index : parquet_fragment->row_groups()) {
-                if (static_cast<size_t>(rg_index) >= selected.size()) {
-                    return Status::Invalid("selected row group is outside the Parquet file");
-                }
-                selected[rg_index] = true;
-            }
-        }
-        TargetRowGroups target_row_groups;
-        target_row_groups.reserve(src_row_groups.size());
-        for (const auto& row_group : src_row_groups) {
-            if (selected[row_group.GetRowGroupIndex()]) {
-                target_row_groups.emplace_back(row_group);
-            }
-        }
-        return target_row_groups;
+        // PredicateConverter only produces simple top-level FieldRefs; conservatively retain
+        // all candidate row groups if a non-simple FieldRef ever appears.
+        return src_row_groups;
     }
 
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr,
