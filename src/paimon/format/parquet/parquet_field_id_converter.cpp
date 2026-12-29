@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,36 @@ namespace paimon::parquet {
 
 using arrow::Field;
 using arrow::KeyValueMetadata;
+
+namespace {
+
+bool HasDuplicateKeys(const KeyValueMetadata& metadata) {
+    const int64_t size = metadata.size();
+    if (size <= 1) {
+        return false;
+    }
+    if (size <= 8) {
+        for (int64_t i = 0; i < size; ++i) {
+            const std::string& key = metadata.key(i);
+            for (int64_t j = i + 1; j < size; ++j) {
+                if (key == metadata.key(j)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(static_cast<size_t>(size));
+    for (int64_t i = 0; i < size; ++i) {
+        if (!seen.emplace(metadata.key(i)).second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 const char ParquetFieldIdConverter::PARQUET_FIELD_ID[] = "PARQUET:field_id";
 
@@ -91,16 +123,19 @@ arrow::Result<std::shared_ptr<const KeyValueMetadata>> ParquetFieldIdConverter::
         }
         const std::string& paimon_id = metadata->value(from_idx);
         const int32_t to_idx = metadata->FindKey(to);
-        if (to_idx >= 0) {
-            if (metadata->value(to_idx) == paimon_id) {
-                return metadata;
+        if (!HasDuplicateKeys(*metadata)) {
+            if (to_idx >= 0) {
+                if (metadata->value(to_idx) == paimon_id) {
+                    return metadata;
+                }
+            } else {
+                std::shared_ptr<KeyValueMetadata> copied = metadata->Copy();
+                copied->Append(to, paimon_id);
+                return copied;
             }
-            auto new_meta = KeyValueMetadata::Make({to}, {paimon_id});
-            return metadata->Merge(*new_meta);
         }
-        std::shared_ptr<KeyValueMetadata> copied = metadata->Copy();
-        copied->Append(to, paimon_id);
-        return copied;
+        auto new_meta = KeyValueMetadata::Make({to}, {paimon_id});
+        return metadata->Merge(*new_meta);
     };
 
     if (convert_type == ParquetFieldIdConverter::IdConvertType::PAIMON_TO_PARQUET_ID) {

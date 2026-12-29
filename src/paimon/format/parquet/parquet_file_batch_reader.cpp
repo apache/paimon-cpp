@@ -254,29 +254,6 @@ Result<bool> ResolvePreBufferEnabled(const std::map<std::string, std::string>& o
     return OptionsUtils::GetValueFromMap<bool>(options, PARQUET_READ_ENABLE_PRE_BUFFER, true);
 }
 
-int32_t FindManifestFieldIndex(
-    const std::string& name, const ::parquet::arrow::SchemaManifest& manifest,
-    const ::parquet::schema::GroupNode* group_node,
-    std::optional<std::unordered_map<std::string_view, int32_t>>* fallback_map) {
-    if (group_node != nullptr) {
-        const int32_t idx = group_node->FieldIndex(name);
-        if (idx >= 0 && static_cast<size_t>(idx) < manifest.schema_fields.size() &&
-            manifest.schema_fields[idx].field->name() == name) {
-            return idx;
-        }
-    }
-    if (!fallback_map->has_value()) {
-        std::unordered_map<std::string_view, int32_t> map;
-        map.reserve(manifest.schema_fields.size());
-        for (size_t i = 0; i < manifest.schema_fields.size(); ++i) {
-            map.emplace(manifest.schema_fields[i].field->name(), static_cast<int32_t>(i));
-        }
-        *fallback_map = std::move(map);
-    }
-    auto it = (*fallback_map)->find(name);
-    return it == (*fallback_map)->end() ? -1 : it->second;
-}
-
 int32_t GetFirstLeafColumnIndex(const ::parquet::arrow::SchemaField& schema_field) {
     if (schema_field.is_leaf()) {
         return schema_field.column_index;
@@ -609,10 +586,6 @@ Status ParquetFileBatchReader::SetReadSchema(
                 PAIMON_ASSIGN_OR_RAISE(file_schema, GetLogicalFileSchema());
             }
             // Build column name to index map for page-level filtering.
-            // For leaf columns, indices[0] is the correct leaf column index in Parquet.
-            // For nested types (struct/list/map), FlattenSchema produces multiple leaf indices,
-            // but predicate pushdown only targets leaf columns with simple types, so indices[0]
-            // is always the correct single leaf index for predicate evaluation.
             std::map<std::string, int32_t> column_name_to_index;
             int32_t flat_idx = 0;
             for (const auto& field : file_schema->fields()) {
@@ -1250,9 +1223,21 @@ Result<std::vector<int32_t>> ParquetFileBatchReader::ComputeNestedColumnIndices(
     const ::parquet::SchemaDescriptor* parquet_schema) const {
     std::vector<int32_t> indices;
     indices.reserve(read_schema->num_fields());
-    const ::parquet::schema::GroupNode* group_node =
-        parquet_schema != nullptr ? parquet_schema->group_node() : nullptr;
-    std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
+    // Resolve only the requested top-level read fields in a single forward scan over manifest
+    // so duplicate top-level column names deterministically match the first occurrence in O(N + M).
+    std::unordered_map<std::string_view, int32_t> requested_indices;
+    requested_indices.reserve(read_schema->num_fields());
+    for (const auto& read_field : read_schema->fields()) {
+        requested_indices.emplace(read_field->name(), -1);
+    }
+    size_t remaining = requested_indices.size();
+    for (size_t i = 0; i < manifest.schema_fields.size() && remaining > 0; ++i) {
+        auto it = requested_indices.find(manifest.schema_fields[i].field->name());
+        if (it != requested_indices.end() && it->second == -1) {
+            it->second = static_cast<int32_t>(i);
+            --remaining;
+        }
+    }
     std::shared_ptr<arrow::Schema> logical_file_schema;
 
     auto resolve_file_field = [&](int32_t file_field_idx,
@@ -1270,8 +1255,8 @@ Result<std::vector<int32_t>> ParquetFileBatchReader::ComputeNestedColumnIndices(
     };
 
     for (const auto& read_field : read_schema->fields()) {
-        const int32_t file_field_idx =
-            FindManifestFieldIndex(read_field->name(), manifest, group_node, &fallback_map);
+        auto it = requested_indices.find(read_field->name());
+        const int32_t file_field_idx = it == requested_indices.end() ? -1 : it->second;
         if (file_field_idx < 0) {
             return Status::Invalid(
                 fmt::format("Field '{}' in read schema does not exist in parquet file schema",
