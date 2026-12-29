@@ -38,6 +38,7 @@
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/c/helpers.h"
+#include "arrow/chunked_array.h"
 #include "arrow/ipc/json_simple.h"
 #include "arrow/type.h"
 #include "fmt/format.h"
@@ -69,6 +70,7 @@
 #include "paimon/realtime/realtime_context.h"
 #include "paimon/record_batch.h"
 #include "paimon/status.h"
+#include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/write_context.h"
@@ -1006,20 +1008,15 @@ TEST_F(KeyValueFileStoreWriteTest, TestDescendingSequenceOrderKeepsPrimaryKeysAs
     ASSERT_OK_AND_ASSIGN(auto file_format, FileFormatFactory::Get(format_str, options));
     ASSERT_OK_AND_ASSIGN(auto reader_builder, file_format->CreateReaderBuilder(16));
     ASSERT_OK_AND_ASSIGN(auto reader, reader_builder->Build(input_stream));
-    ASSERT_OK_AND_ASSIGN(auto c_file_schema, reader->GetFileSchema());
-    auto file_schema = arrow::ImportSchema(c_file_schema.get()).ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                         ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_NE(result, nullptr);
 
     std::vector<int32_t> ids;
     std::vector<int32_t> seqs;
     std::vector<std::string> vals;
-    while (true) {
-        ASSERT_OK_AND_ASSIGN(auto batch, reader->NextBatch());
-        if (BatchReader::IsEofBatch(batch)) {
-            break;
-        }
-        auto imported = arrow::ImportArray(batch.first.get(), arrow::struct_(file_schema->fields()))
-                            .ValueOrDie();
-        auto struct_arr = checked_pointer_cast<arrow::StructArray>(imported);
+    for (const auto& chunk : result->chunks()) {
+        auto struct_arr = checked_pointer_cast<arrow::StructArray>(chunk);
         auto id_arr = checked_pointer_cast<arrow::Int32Array>(struct_arr->GetFieldByName("id"));
         auto seq_arr = checked_pointer_cast<arrow::Int32Array>(struct_arr->GetFieldByName("seq"));
         auto val_arr = checked_pointer_cast<arrow::StringArray>(struct_arr->GetFieldByName("val"));
@@ -1029,7 +1026,6 @@ TEST_F(KeyValueFileStoreWriteTest, TestDescendingSequenceOrderKeepsPrimaryKeysAs
             vals.push_back(val_arr->GetString(i));
         }
     }
-    reader->Close();
 
     ASSERT_EQ(ids, (std::vector<int32_t>{1, 2, 3}));
     ASSERT_EQ(seqs, (std::vector<int32_t>{5, 10, 10}));
