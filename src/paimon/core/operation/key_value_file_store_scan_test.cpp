@@ -880,8 +880,8 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_TRUE(keep_empty);
     }
 
-    // Descending sequence.field.sort-order disables tuple pruning safely (falls back to key_stats),
-    // because cross-batch primary-key merges are not ordered ascending.
+    // Descending sequence.field.sort-order only affects user-defined sequence fields; primary
+    // keys remain ordered ascending, so tuple pruning still applies.
     {
         std::map<std::string, std::string> desc_options = {
             {"bucket", "4"}, {Options::SEQUENCE_FIELD_SORT_ORDER, "descending"}};
@@ -899,11 +899,11 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
                 /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
                 /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, desc_table_schema, schema,
                 desc_filter, desc_core_options, executor, pool_));
-        // file_13 would be pruned by ascending tuple bounds, but must be kept via key_stats.
+        ASSERT_OK_AND_ASSIGN(bool keep_desc_12, desc_scan->FilterByStats(file_12));
         ASSERT_OK_AND_ASSIGN(bool keep_desc_13, desc_scan->FilterByStats(file_13));
-        // file_14 is still pruned by key_stats (pk_prefix stats ["canary", "canary"] exclude "").
         ASSERT_OK_AND_ASSIGN(bool keep_desc_14, desc_scan->FilterByStats(file_14));
-        ASSERT_TRUE(keep_desc_13);
+        ASSERT_TRUE(keep_desc_12);
+        ASSERT_FALSE(keep_desc_13);
         ASSERT_FALSE(keep_desc_14);
     }
 

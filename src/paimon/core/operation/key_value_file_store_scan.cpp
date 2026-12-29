@@ -138,15 +138,9 @@ Status KeyValueFileStoreScan::SplitAndSetKeyValueFilter(
             return Status::Invalid("invalid key predicate, cannot cast to PredicateFilter");
         }
         WithKeyFilter(key_filter);
-        // PrimaryKeyFileStoreTable constructs the writer's primary-key merge comparator with
-        // options.SequenceFieldSortOrderIsAscending(). When sequence.field.sort-order is
-        // descending, cross-batch merges are not ascending, so DataFileMeta::min_key and max_key
-        // are not valid ascending lexicographic tuple bounds.
-        if (core_options_.SequenceFieldSortOrderIsAscending()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                key_tuple_filter_,
-                KeyTupleFilter::Create(key_predicate, table_schema_, trimmed_pk, pool_));
-        }
+        PAIMON_ASSIGN_OR_RAISE(
+            key_tuple_filter_,
+            KeyTupleFilter::Create(key_predicate, table_schema_, trimmed_pk, pool_));
     }
 
     // Only set value filtering when there are predicates on non-primary-key fields.

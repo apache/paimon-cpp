@@ -828,9 +828,9 @@ Result<std::vector<ManifestEntry>> FileStoreCommitImpl::TryUpgrade(
                            table_schema_->TrimmedPrimaryKeys());
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
                            table_schema_->GetFields(trimmed_primary_keys));
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldsComparator> key_comparator,
-                           FieldsComparator::Create(trimmed_primary_key_fields,
-                                                    options_.SequenceFieldSortOrderIsAscending()));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FieldsComparator> key_comparator,
+        FieldsComparator::Create(trimmed_primary_key_fields, /*is_ascending_order=*/true));
 
     for (const auto& entry : append_files) {
         if (entry.Level() > 0 || entry.Bucket() < 0) {

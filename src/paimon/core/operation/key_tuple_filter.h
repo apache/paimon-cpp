@@ -41,9 +41,8 @@ class KeyTupleFilter {
     ///
     /// Extracts non-null EQUAL leaf predicates from top-level AND conjuncts that form a contiguous
     /// leading prefix of `trimmed_pk`, stopping before the first floating-point (`FLOAT`/`DOUBLE`)
-    /// key column. Callers must only invoke this when data files are ordered ascending by
-    /// `trimmed_pk` (i.e. `sequence.field.sort-order` is ascending). Returns `nullptr` when tuple
-    /// pruning does not apply or cannot be performed safely.
+    /// key column. Returns `nullptr` when tuple pruning does not apply or cannot be performed
+    /// safely.
     ///
     /// @param key_predicate The key predicate on trimmed primary key fields.
     /// @param table_schema The current table schema.
