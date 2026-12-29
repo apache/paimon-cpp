@@ -5263,6 +5263,60 @@ TEST_F(FileStoreCommitImplTest, TryUpgradeReturnsInputWhenEntryLevelAboveZero) {
     ASSERT_EQ(2, result[0].Level());
 }
 
+TEST_F(FileStoreCommitImplTest, TryUpgradeUsesAscendingKeyOrderWithDescendingSequenceOrder) {
+    auto pk_dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(pk_dir);
+    std::string pk_root = pk_dir->Str();
+    ASSERT_OK_AND_ASSIGN(auto catalog, Catalog::Create(pk_root, {}));
+    ASSERT_OK(catalog->CreateDatabase("db", {}, false));
+
+    arrow::Schema pk_schema(
+        {arrow::field("pk", arrow::int32()), arrow::field("val", arrow::utf8())});
+    ::ArrowSchema arrow_schema;
+    ASSERT_TRUE(arrow::ExportSchema(pk_schema, &arrow_schema).ok());
+    std::map<std::string, std::string> table_options = {
+        {Options::BUCKET, "4"},
+        {Options::NUM_LEVELS, "5"},
+        {Options::SEQUENCE_FIELD_SORT_ORDER, "descending"}};
+    ASSERT_OK(catalog->CreateTable(Identifier("db", "pk_tbl"), &arrow_schema,
+                                   /*partition_keys=*/{}, /*primary_keys=*/{"pk"}, table_options,
+                                   /*ignore_if_exists=*/false));
+    std::string pk_table_path = PathUtil::JoinPath(pk_root, "db.db/pk_tbl");
+
+    CommitContextBuilder builder(pk_table_path, "test_user");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> commit_context,
+                         builder.AddOption(Options::FILE_SYSTEM, "local")
+                             .AddOption(Options::OVERWRITE_UPGRADE, "true")
+                             .Finish());
+    ASSERT_OK_AND_ASSIGN(auto commit, FileStoreCommit::Create(std::move(commit_context)));
+    auto commit_impl = std::dynamic_pointer_cast<FileStoreCommitImpl>(
+        std::shared_ptr<FileStoreCommit>(std::move(commit)));
+
+    // Overlapping ascending key ranges [1, 3] and [3, 5] must stay at level 0.
+    std::vector<ManifestEntry> overlapping = {
+        CreateManifestEntry("f1", BinaryRow::EmptyRow(), FileKind::Add(), CreateIntRow(1),
+                            CreateIntRow(3), /*level=*/0, /*bucket=*/0),
+        CreateManifestEntry("f2", BinaryRow::EmptyRow(), FileKind::Add(), CreateIntRow(3),
+                            CreateIntRow(5), /*level=*/0, /*bucket=*/0)};
+    ASSERT_OK_AND_ASSIGN(std::vector<ManifestEntry> overlapping_result,
+                         commit_impl->TryUpgrade(overlapping));
+    ASSERT_EQ(2, overlapping_result.size());
+    ASSERT_EQ(0, overlapping_result[0].Level());
+    ASSERT_EQ(0, overlapping_result[1].Level());
+
+    // Disjoint ascending key ranges [1, 3] and [4, 5] upgrade to max_level (4).
+    std::vector<ManifestEntry> disjoint = {
+        CreateManifestEntry("f1", BinaryRow::EmptyRow(), FileKind::Add(), CreateIntRow(1),
+                            CreateIntRow(3), /*level=*/0, /*bucket=*/0),
+        CreateManifestEntry("f2", BinaryRow::EmptyRow(), FileKind::Add(), CreateIntRow(4),
+                            CreateIntRow(5), /*level=*/0, /*bucket=*/0)};
+    ASSERT_OK_AND_ASSIGN(std::vector<ManifestEntry> disjoint_result,
+                         commit_impl->TryUpgrade(disjoint));
+    ASSERT_EQ(2, disjoint_result.size());
+    ASSERT_EQ(4, disjoint_result[0].Level());
+    ASSERT_EQ(4, disjoint_result[1].Level());
+}
+
 TEST_F(FileStoreCommitImplTest, CheckSameBucketFromSnapshotReturnsOkForEmptyDelta) {
     CommitContextBuilder context_builder(table_path_, "commit_user_1");
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommitContext> commit_context,

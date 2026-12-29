@@ -30,11 +30,15 @@
 #include <vector>
 
 #include "arrow/array/array_base.h"
+#include "arrow/array/array_binary.h"
+#include "arrow/array/array_nested.h"
+#include "arrow/array/array_primitive.h"
 #include "arrow/array/builder_binary.h"
 #include "arrow/array/builder_nested.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/bridge.h"
 #include "arrow/c/helpers.h"
+#include "arrow/chunked_array.h"
 #include "arrow/ipc/json_simple.h"
 #include "arrow/type.h"
 #include "fmt/format.h"
@@ -66,6 +70,7 @@
 #include "paimon/realtime/realtime_context.h"
 #include "paimon/record_batch.h"
 #include "paimon/status.h"
+#include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
 #include "paimon/write_context.h"
@@ -959,6 +964,72 @@ TEST_F(KeyValueFileStoreWriteTest, TestMultiRoundSpillWithSameKeyDeduplication) 
         ASSERT_EQ(total_row_count, 2);
     }
     ASSERT_EQ(TestHelper::CountChannelFiles(dir->GetFileSystem(), dir->Str()), 0);
+}
+
+TEST_F(KeyValueFileStoreWriteTest, TestDescendingSequenceOrderKeepsPrimaryKeysAscending) {
+    auto schema =
+        arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false),
+                       arrow::field("seq", arrow::int32()), arrow::field("val", arrow::utf8())});
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    std::map<std::string, std::string> options = {
+        {Options::BUCKET, "1"},
+        {Options::FILE_FORMAT, "orc"},
+        {Options::SEQUENCE_FIELD, "seq"},
+        {Options::SEQUENCE_FIELD_SORT_ORDER, "descending"}};
+    CreateTable(dir->Str(), schema, options);
+    std::string table_path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+    WriteContextBuilder builder(table_path, "test");
+    builder.SetOptions(options);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context, builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto file_store_write, FileStoreWrite::Create(std::move(write_context)));
+
+    // Write two separate batches so flush merges across batches using key_comparator and
+    // sequence_fields_comparator.
+    ASSERT_OK(file_store_write->Write(MakeBatch(schema, R"([[1, 10, "v1_high"], [3, 10, "v3"]])")));
+    ASSERT_OK(file_store_write->Write(MakeBatch(schema, R"([[1, 5, "v1_low"], [2, 10, "v2"]])")));
+    ASSERT_OK_AND_ASSIGN(auto commit_msgs,
+                         file_store_write->PrepareCommit(/*wait_compaction=*/false, 1));
+    ASSERT_OK(file_store_write->Close());
+
+    std::shared_ptr<DataFileMeta> file = OnlyNewFile(commit_msgs);
+    ASSERT_EQ(3, file->row_count);
+    ASSERT_EQ(1, file->min_key.GetInt(0));
+    ASSERT_EQ(3, file->max_key.GetInt(0));
+
+    // Read the written data file directly and confirm primary keys are stored in ascending order
+    // while descending sequence.field.sort-order keeps the smaller sequence value for id=1.
+    std::string file_path =
+        PathUtil::JoinPath(PathUtil::JoinPath(table_path, "bucket-0"), file->file_name);
+    auto fs = std::make_shared<LocalFileSystem>();
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input_stream, fs->Open(file_path));
+    ASSERT_OK_AND_ASSIGN(std::string format_str, file->FileFormat());
+    ASSERT_OK_AND_ASSIGN(auto file_format, FileFormatFactory::Get(format_str, options));
+    ASSERT_OK_AND_ASSIGN(auto reader_builder, file_format->CreateReaderBuilder(16));
+    ASSERT_OK_AND_ASSIGN(auto reader, reader_builder->Build(input_stream));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                         ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_NE(result, nullptr);
+
+    std::vector<int32_t> ids;
+    std::vector<int32_t> seqs;
+    std::vector<std::string> vals;
+    for (const auto& chunk : result->chunks()) {
+        auto struct_arr = checked_pointer_cast<arrow::StructArray>(chunk);
+        auto id_arr = checked_pointer_cast<arrow::Int32Array>(struct_arr->GetFieldByName("id"));
+        auto seq_arr = checked_pointer_cast<arrow::Int32Array>(struct_arr->GetFieldByName("seq"));
+        auto val_arr = checked_pointer_cast<arrow::StringArray>(struct_arr->GetFieldByName("val"));
+        for (int64_t i = 0; i < struct_arr->length(); ++i) {
+            ids.push_back(id_arr->Value(i));
+            seqs.push_back(seq_arr->Value(i));
+            vals.push_back(val_arr->GetString(i));
+        }
+    }
+
+    ASSERT_EQ(ids, (std::vector<int32_t>{1, 2, 3}));
+    ASSERT_EQ(seqs, (std::vector<int32_t>{5, 10, 10}));
+    ASSERT_EQ(vals, (std::vector<std::string>{"v1_low", "v2", "v3"}));
 }
 
 }  // namespace paimon::test

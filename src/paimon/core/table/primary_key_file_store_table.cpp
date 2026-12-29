@@ -135,9 +135,9 @@ Result<std::unique_ptr<FileStoreWrite>> PrimaryKeyFileStoreTable::CreateWrite(
                            schema->TrimmedPrimaryKeys());
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
                            schema->GetFields(trimmed_primary_keys));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FieldsComparator> key_comparator,
-                           FieldsComparator::Create(trimmed_primary_key_fields,
-                                                    options.SequenceFieldSortOrderIsAscending()));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FieldsComparator> key_comparator,
+        FieldsComparator::Create(trimmed_primary_key_fields, /*is_ascending_order=*/true));
     auto primary_keys = schema->PrimaryKeys();
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<MergeFunction> merge_function,
                            PrimaryKeyTableUtils::CreateMergeFunction(arrow_schema, primary_keys,
