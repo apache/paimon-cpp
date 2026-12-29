@@ -79,7 +79,6 @@ Result<std::shared_ptr<T>> GetOrLoad(Cache* cache, const std::string& uri,
         if (!object) {
             return Status::Invalid("Missing Parquet metadata at a declared location");
         }
-        // The LRU charges only the value, but every position key owns a copy of the URI.
         const int64_t overhead_bytes =
             sizeof(PositionCacheKey) + uri.size() + 1 + sizeof(ObjectCacheValue<T>);
         return std::make_shared<ObjectCacheValue<T>>(object, CacheCallback(),
