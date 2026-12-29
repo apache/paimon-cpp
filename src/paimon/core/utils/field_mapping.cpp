@@ -62,10 +62,23 @@ Result<std::shared_ptr<arrow::Schema>> FieldMapping::GetPartitionSchema(
 Result<std::unique_ptr<FieldMappingBuilder>> FieldMappingBuilder::Create(
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::vector<std::string>& partition_keys, const std::shared_ptr<Predicate>& predicate) {
+    return Create(read_schema, partition_keys, /*range_partition_keys=*/{}, predicate);
+}
+
+Result<std::unique_ptr<FieldMappingBuilder>> FieldMappingBuilder::Create(
+    const std::shared_ptr<arrow::Schema>& read_schema,
+    const std::vector<std::string>& partition_keys,
+    const std::set<std::string>& range_partition_keys,
+    const std::shared_ptr<Predicate>& predicate) {
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> read_fields,
                            DataField::ConvertArrowSchemaToDataFields(read_schema));
+    std::map<std::string, int32_t> partition_key_to_idx =
+        ObjectUtils::CreateIdentifierToIndexMap(partition_keys);
+    for (const auto& key : range_partition_keys) {
+        partition_key_to_idx.erase(key);
+    }
     return std::unique_ptr<FieldMappingBuilder>(
-        new FieldMappingBuilder(read_fields, partition_keys, predicate));
+        new FieldMappingBuilder(read_fields, partition_key_to_idx, predicate));
 }
 
 Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
@@ -83,15 +96,11 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
     // generate exist field info (includes nested type pruning)
     PAIMON_ASSIGN_OR_RAISE(ExistFieldInfo exist_field_info, CreateExistFieldInfo(data_fields));
 
-    // key: partition key, value: partition idx
-    std::map<std::string, int32_t> partition_key_to_idx =
-        ObjectUtils::CreateIdentifierToIndexMap(partition_keys_);
-
     PAIMON_ASSIGN_OR_RAISE(
         NonPartitionInfo non_partition_info,
-        CreateNonPartitionInfo(data_fields, exist_field_info, partition_key_to_idx));
+        CreateNonPartitionInfo(data_fields, exist_field_info, partition_key_to_idx_));
     PAIMON_ASSIGN_OR_RAISE(std::optional<PartitionInfo> partition_info,
-                           CreatePartitionInfo(exist_field_info, partition_key_to_idx));
+                           CreatePartitionInfo(exist_field_info, partition_key_to_idx_));
     return std::make_unique<FieldMapping>(partition_info, non_partition_info, non_exist_field_info);
 }
 
@@ -289,8 +298,10 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
         }
     }
     // exclude partition fields in predicate
-    std::set<std::string> partition_key_field_name_set(partition_keys_.begin(),
-                                                       partition_keys_.end());
+    std::set<std::string> partition_key_field_name_set;
+    for (const auto& [partition_key, _] : partition_key_to_idx_) {
+        partition_key_field_name_set.insert(partition_key);
+    }
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<Predicate>> remain_predicates,
                            PredicateUtils::ExcludePredicateWithFields(
                                converted_predicates, partition_key_field_name_set));

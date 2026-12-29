@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,10 @@ class InternalReadContext {
 
     const std::vector<std::string>& GetPartitionKeys() const {
         return table_schema_->PartitionKeys();
+    }
+    /// Partition keys whose values are read from data files, see `RangePartition`.
+    const std::set<std::string>& GetRangePartitionKeys() const {
+        return range_partition_keys_;
     }
     const std::vector<std::string>& GetPrimaryKeys() const {
         return table_schema_->PrimaryKeys();
@@ -183,6 +188,7 @@ class InternalReadContext {
     InternalReadContext(const std::shared_ptr<ReadContext>& read_context,
                         const std::shared_ptr<TableSchema>& table_schema,
                         std::shared_ptr<ReadSchemaPlan> schema_plan, const CoreOptions& options,
+                        const std::set<std::string>& range_partition_keys,
                         const std::shared_ptr<arrow::MemoryPool>& arrow_pool);
 
     static Result<std::shared_ptr<ReadSchemaPlan>> CreateReadSchemaPlan(
@@ -208,6 +214,7 @@ class InternalReadContext {
     std::shared_ptr<ReadSchemaPlan> schema_plan_;
     std::shared_ptr<arrow::MemoryPool> arrow_pool_;
     CoreOptions options_;
+    std::set<std::string> range_partition_keys_;
     std::optional<std::string> path_;
     std::map<std::string, std::string> fs_scheme_map_;
     std::map<int32_t, IndexScoreSource> index_score_bindings_;

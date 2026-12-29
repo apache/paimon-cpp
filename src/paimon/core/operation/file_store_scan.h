@@ -44,6 +44,7 @@
 #include "paimon/core/manifest/manifest_list.h"
 #include "paimon/core/manifest/partition_entry.h"
 #include "paimon/core/manifest/snapshot_live_manifest_entries.h"
+#include "paimon/core/partition/range_partition.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/scan_mode.h"
@@ -334,6 +335,7 @@ class FileStoreScan {
         bool* predicate_failed) const;
 
     Result<bool> FilterManifestEntry(const ManifestEntry& entry) const;
+    Result<bool> FilterByPartition(const BinaryRow& partition) const;
     Result<bool> FilterNonPartitionManifestEntry(const ManifestEntry& entry) const;
 
  protected:
@@ -354,6 +356,7 @@ class FileStoreScan {
     std::shared_ptr<ManifestFile> manifest_file_;
     std::shared_ptr<arrow::Schema> partition_schema_;
     std::shared_ptr<PredicateFilter> partition_filter_;
+    std::unique_ptr<RangePartitionPruner> range_partition_pruner_;
     std::shared_ptr<Executor> executor_;
     std::optional<int32_t> bucket_filter_;
     std::unique_ptr<BucketSelector> bucket_selector_;

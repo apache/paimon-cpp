@@ -609,7 +609,8 @@ Result<std::optional<RoaringBitmap32>> DataEvolutionSplitRead::SelectGroupRows(
 
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(), predicate));
+        FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(),
+                                    context_->GetRangePartitionKeys(), predicate));
     std::optional<RoaringBitmap32> selection;
     auto intersect_selection = [&selection](const RoaringBitmap32& candidate) {
         if (selection) {
