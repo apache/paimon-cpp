@@ -21,6 +21,8 @@
 
 #include <cstddef>
 #include <set>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "arrow/type.h"
@@ -28,7 +30,6 @@
 #include "paimon/common/predicate/compound_predicate_impl.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/types/geospatial_type.h"
-#include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/field_type_utils.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/core/casting/cast_executor_factory.h"
@@ -58,6 +59,27 @@ Result<std::shared_ptr<arrow::Schema>> FieldMapping::GetPartitionSchema(
         partition_fields.push_back(field);
     }
     return arrow::schema(partition_fields);
+}
+
+FieldMappingBuilder::FieldMappingBuilder(const std::vector<DataField>& read_fields,
+                                         const std::vector<std::string>& partition_keys,
+                                         const std::shared_ptr<Predicate>& predicate,
+                                         const std::map<std::string, DataField>& predicate_fields)
+    : read_fields_(read_fields),
+      num_mapped_fields_(static_cast<int32_t>(read_fields.size())),
+      partition_keys_(partition_keys),
+      predicate_(predicate),
+      predicate_fields_(predicate_fields) {
+    field_id_to_target_idx_.reserve(read_fields_.size() + predicate_fields_.size());
+    for (size_t i = 0; i < read_fields_.size(); ++i) {
+        field_id_to_target_idx_.emplace(read_fields_[i].Id(), static_cast<int32_t>(i));
+    }
+    // Match predicate-only fields after the read fields so they never enter the projection.
+    for (const auto& [name, field] : predicate_fields_) {
+        if (field_id_to_target_idx_.emplace(field.Id(), num_mapped_fields_).second) {
+            ++num_mapped_fields_;
+        }
+    }
 }
 
 Result<std::unique_ptr<FieldMappingBuilder>> FieldMappingBuilder::Create(
@@ -96,19 +118,100 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
 
 Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
     const std::vector<DataField>& data_fields) const {
-    // generate non-exist field info
-    std::optional<NonExistFieldInfo> non_exist_field_info = CreateNonExistFieldInfo(data_fields);
+    const std::vector<DataField> empty_prefix;
+    return CreateFieldMappingWithPrefixFields(empty_prefix, data_fields);
+}
 
-    // generate exist field info (includes nested type pruning)
-    PAIMON_ASSIGN_OR_RAISE(ExistFieldInfo exist_field_info, CreateExistFieldInfo(data_fields));
+Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWithPrefixFields(
+    const std::vector<DataField>& prefix_fields, const std::vector<DataField>& data_fields) const {
+    std::vector<const DataField*> matched_data_fields(num_mapped_fields_, nullptr);
+    std::vector<int32_t> matched_data_indices(num_mapped_fields_, -1);
+    std::vector<bool> projected_in_exist(read_fields_.size(), false);
+    ExistFieldInfo exist_field_info;
+    exist_field_info.exist_read_schema.reserve(read_fields_.size());
+    exist_field_info.exist_data_schema.reserve(read_fields_.size());
+    exist_field_info.idx_in_target_read_schema.reserve(read_fields_.size());
+
+    auto process_data_field = [&](const DataField& data_field, int32_t logical_idx) -> Status {
+        auto iter = field_id_to_target_idx_.find(data_field.Id());
+        if (iter == field_id_to_target_idx_.end()) {
+            return Status::OK();
+        }
+        const int32_t target_idx = iter->second;
+        if (matched_data_fields[target_idx] == nullptr) {
+            matched_data_fields[target_idx] = &data_field;
+            matched_data_indices[target_idx] = logical_idx;
+        }
+        if (static_cast<size_t>(target_idx) >= read_fields_.size()) {
+            return Status::OK();
+        }
+        const DataField& read_field = read_fields_[target_idx];
+
+        // Recursively prune nested types in data_field to match read_field's
+        // projection. For atomic types this is a no-op.
+        std::optional<std::shared_ptr<arrow::DataType>> pruned_type;
+        if (NestedProjectionUtils::IsMapSharedShreddingAccessField(read_field.ArrowField())) {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> map_access_data_type,
+                                   NestedProjectionUtils::BuildMapSharedShreddingAccessDataType(
+                                       read_field.ArrowField(), data_field.Type()));
+            pruned_type = std::move(map_access_data_type);
+        } else {
+            // Pruning can substitute the projected LIST/MAP type, so compare the original
+            // fields before their child metadata is replaced.
+            PAIMON_RETURN_NOT_OK(GeospatialType::ValidateEvolution(*data_field.ArrowField(),
+                                                                   *read_field.ArrowField()));
+            PAIMON_ASSIGN_OR_RAISE(pruned_type, NestedProjectionUtils::PruneDataType(
+                                                    read_field.Type(), data_field.Type()));
+        }
+        if (!pruned_type.has_value()) {
+            // All sub-fields pruned away — treat as non-existent.
+            return Status::OK();
+        }
+
+        exist_field_info.exist_read_schema.push_back(read_field);
+        if (pruned_type.value() == data_field.Type()) {
+            exist_field_info.exist_data_schema.push_back(data_field);
+        } else {
+            exist_field_info.exist_data_schema.emplace_back(
+                data_field.Id(), data_field.ArrowField()->WithType(pruned_type.value()),
+                data_field.Description());
+        }
+        exist_field_info.idx_in_target_read_schema.push_back(target_idx);
+        projected_in_exist[target_idx] = true;
+        return Status::OK();
+    };
+
+    int32_t logical_idx = 0;
+    for (const auto& field : prefix_fields) {
+        PAIMON_RETURN_NOT_OK(process_data_field(field, logical_idx++));
+    }
+    for (const auto& field : data_fields) {
+        PAIMON_RETURN_NOT_OK(process_data_field(field, logical_idx++));
+    }
+
+    // Generate non-exist field info for any read field not projected into exist_field_info
+    // (either absent from data_fields or recursively pruned to empty, e.g., STRUCT<a STRUCT<>>).
+    std::optional<NonExistFieldInfo> non_exist_field_info;
+    {
+        NonExistFieldInfo info;
+        for (size_t i = 0; i < read_fields_.size(); ++i) {
+            if (!projected_in_exist[i]) {
+                info.non_exist_read_schema.push_back(read_fields_[i]);
+                info.idx_in_target_read_schema.push_back(static_cast<int32_t>(i));
+            }
+        }
+        if (!info.idx_in_target_read_schema.empty()) {
+            non_exist_field_info = std::move(info);
+        }
+    }
 
     // key: partition key, value: partition idx
     std::map<std::string, int32_t> partition_key_to_idx =
         ObjectUtils::CreateIdentifierToIndexMap(partition_keys_);
 
-    PAIMON_ASSIGN_OR_RAISE(
-        NonPartitionInfo non_partition_info,
-        CreateNonPartitionInfo(data_fields, exist_field_info, partition_key_to_idx));
+    PAIMON_ASSIGN_OR_RAISE(NonPartitionInfo non_partition_info,
+                           CreateNonPartitionInfo(matched_data_fields, matched_data_indices,
+                                                  exist_field_info, partition_key_to_idx));
     PAIMON_ASSIGN_OR_RAISE(std::optional<PartitionInfo> partition_info,
                            CreatePartitionInfo(exist_field_info, partition_key_to_idx));
     return std::make_unique<FieldMapping>(partition_info, non_partition_info, non_exist_field_info);
@@ -116,7 +219,8 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
 
 std::map<std::string, std::string> FieldMappingBuilder::CreateFieldNameMapping(
     const std::vector<DataField>& table_fields, const std::vector<DataField>& data_fields) {
-    std::map<int32_t, std::string> field_id_to_data_name;
+    std::unordered_map<int32_t, std::string_view> field_id_to_data_name;
+    field_id_to_data_name.reserve(data_fields.size() * 2 + 1);
     for (const auto& field : data_fields) {
         field_id_to_data_name.emplace(field.Id(), field.Name());
     }
@@ -124,93 +228,10 @@ std::map<std::string, std::string> FieldMappingBuilder::CreateFieldNameMapping(
     for (const auto& field : table_fields) {
         auto iter = field_id_to_data_name.find(field.Id());
         if (iter != field_id_to_data_name.end()) {
-            field_name_mapping.emplace(field.Name(), iter->second);
+            field_name_mapping.emplace(field.Name(), std::string(iter->second));
         }
     }
     return field_name_mapping;
-}
-
-Result<ExistFieldInfo> FieldMappingBuilder::CreateExistFieldInfo(
-    const std::vector<DataField>& data_fields) const {
-    // key:field id, value: {target_idx, read field}
-    std::map<int32_t, std::pair<int32_t, DataField>> field_id_to_read_fields;
-    for (size_t i = 0; i < read_fields_.size(); i++) {
-        const auto& read_field = read_fields_[i];
-        field_id_to_read_fields.emplace(read_field.Id(), std::make_pair(i, read_field));
-    }
-
-    ExistFieldInfo exist_field_info;
-    for (const auto& data_field : data_fields) {
-        auto iter = field_id_to_read_fields.find(data_field.Id());
-        if (iter != field_id_to_read_fields.end()) {
-            const auto& [target_idx, read_field] = iter->second;
-
-            // Recursively prune nested types in data_field to match read_field's
-            // projection. For atomic types this is a no-op.
-            std::optional<std::shared_ptr<arrow::DataType>> pruned_type;
-            if (NestedProjectionUtils::IsMapSharedShreddingAccessField(read_field.ArrowField())) {
-                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> map_access_data_type,
-                                       NestedProjectionUtils::BuildMapSharedShreddingAccessDataType(
-                                           read_field.ArrowField(), data_field.Type()));
-                pruned_type = std::move(map_access_data_type);
-            } else {
-                // Pruning can substitute the projected LIST/MAP type, so compare the original
-                // fields before their child metadata is replaced.
-                PAIMON_RETURN_NOT_OK(GeospatialType::ValidateEvolution(*data_field.ArrowField(),
-                                                                       *read_field.ArrowField()));
-                PAIMON_ASSIGN_OR_RAISE(pruned_type, NestedProjectionUtils::PruneDataType(
-                                                        read_field.Type(), data_field.Type()));
-            }
-            if (!pruned_type.has_value()) {
-                // All sub-fields pruned away — treat as non-existent.
-                continue;
-            }
-
-            DataField pruned_data_field(data_field.Id(),
-                                        data_field.ArrowField()->WithType(pruned_type.value()),
-                                        data_field.Description());
-            exist_field_info.exist_read_schema.push_back(read_field);
-            exist_field_info.exist_data_schema.push_back(pruned_data_field);
-            exist_field_info.idx_in_target_read_schema.push_back(target_idx);
-        }
-    }
-    return exist_field_info;
-}
-
-std::optional<NonExistFieldInfo> FieldMappingBuilder::CreateNonExistFieldInfo(
-    const std::vector<DataField>& data_fields) const {
-    // key: field id, value: data field
-    std::map<int32_t, DataField> field_id_to_data_fields;
-    for (const auto& data_field : data_fields) {
-        field_id_to_data_fields.emplace(data_field.Id(), data_field);
-    }
-
-    NonExistFieldInfo non_exist_field_info;
-    for (size_t i = 0; i < read_fields_.size(); i++) {
-        const auto& read_field = read_fields_[i];
-        auto iter = field_id_to_data_fields.find(read_field.Id());
-        if (iter == field_id_to_data_fields.end()) {
-            non_exist_field_info.non_exist_read_schema.push_back(read_field);
-            non_exist_field_info.idx_in_target_read_schema.push_back(i);
-            continue;
-        }
-
-        // Empty STRUCT projection (f1: struct<>) is a valid request, but
-        // cannot be read from data files directly. Materialize it as nulls.
-        if (read_field.Type()->id() == arrow::Type::STRUCT &&
-            iter->second.Type()->id() == arrow::Type::STRUCT) {
-            auto read_struct = checked_pointer_cast<arrow::StructType>(read_field.Type());
-            auto data_struct = checked_pointer_cast<arrow::StructType>(iter->second.Type());
-            if (read_struct->num_fields() == 0 && data_struct->num_fields() > 0) {
-                non_exist_field_info.non_exist_read_schema.push_back(read_field);
-                non_exist_field_info.idx_in_target_read_schema.push_back(i);
-            }
-        }
-    }
-    if (non_exist_field_info.idx_in_target_read_schema.empty()) {
-        return std::nullopt;
-    }
-    return non_exist_field_info;
 }
 
 Result<std::vector<std::shared_ptr<CastExecutor>>> FieldMappingBuilder::CreateDataCastExecutors(
@@ -254,9 +275,13 @@ Result<std::vector<std::shared_ptr<CastExecutor>>> FieldMappingBuilder::CreateDa
 }
 
 Result<NonPartitionInfo> FieldMappingBuilder::CreateNonPartitionInfo(
-    const std::vector<DataField>& data_fields, const ExistFieldInfo& exist_field_info,
+    const std::vector<const DataField*>& matched_data_fields,
+    const std::vector<int32_t>& matched_data_indices, const ExistFieldInfo& exist_field_info,
     const std::map<std::string, int32_t>& partition_keys) const {
     NonPartitionInfo non_partition_info;
+    non_partition_info.non_partition_read_schema.reserve(exist_field_info.exist_data_schema.size());
+    non_partition_info.non_partition_data_schema.reserve(exist_field_info.exist_data_schema.size());
+    non_partition_info.idx_in_target_read_schema.reserve(exist_field_info.exist_data_schema.size());
     const std::vector<std::string> propagated_metadata_keys = {DataField::MAP_SELECTED_KEYS};
     for (size_t i = 0; i < exist_field_info.exist_data_schema.size(); i++) {
         const auto& data_field = exist_field_info.exist_data_schema[i];
@@ -275,7 +300,8 @@ Result<NonPartitionInfo> FieldMappingBuilder::CreateNonPartitionInfo(
                            CreateDataCastExecutors(non_partition_info.non_partition_read_schema,
                                                    non_partition_info.non_partition_data_schema));
     // prepare predicate: exclude the push down predicate with partition key and non-exist fields
-    PAIMON_ASSIGN_OR_RAISE(non_partition_info.non_partition_filter, CreateDataFilters(data_fields));
+    PAIMON_ASSIGN_OR_RAISE(non_partition_info.non_partition_filter,
+                           CreateDataFilters(matched_data_fields, matched_data_indices));
     return non_partition_info;
 }
 
@@ -284,11 +310,31 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
     if (!predicate_) {
         return predicate_;
     }
-    // data schema mapping: id -> {data field idx, data field}
+    std::vector<const DataField*> matched_data_fields(num_mapped_fields_, nullptr);
+    std::vector<int32_t> matched_data_indices(num_mapped_fields_, -1);
+    for (size_t i = 0; i < data_fields.size(); ++i) {
+        auto iter = field_id_to_target_idx_.find(data_fields[i].Id());
+        if (iter != field_id_to_target_idx_.end() && matched_data_fields[iter->second] == nullptr) {
+            matched_data_fields[iter->second] = &data_fields[i];
+            matched_data_indices[iter->second] = static_cast<int32_t>(i);
+        }
+    }
+    return CreateDataFilters(matched_data_fields, matched_data_indices);
+}
+
+Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
+    const std::vector<const DataField*>& matched_data_fields,
+    const std::vector<int32_t>& matched_data_indices) const {
+    if (!predicate_) {
+        return predicate_;
+    }
     std::map<int32_t, std::pair<int32_t, DataField>> field_id_to_data_fields;
-    for (size_t i = 0; i < data_fields.size(); i++) {
-        const auto& data_field = data_fields[i];
-        field_id_to_data_fields.emplace(data_field.Id(), std::make_pair(i, data_field));
+    for (size_t i = 0; i < matched_data_fields.size(); ++i) {
+        if (matched_data_fields[i] != nullptr) {
+            field_id_to_data_fields.emplace(
+                matched_data_fields[i]->Id(),
+                std::make_pair(matched_data_indices[i], *matched_data_fields[i]));
+        }
     }
     // reconstruct predicate (e.g., modify field idx, cast literal)
     auto split_predicates = PredicateUtils::SplitAnd(predicate_);

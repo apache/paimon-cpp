@@ -61,8 +61,7 @@ vx_session* vx_paimon_read_session_new();
 /// Must be thread-safe: Vortex issues concurrent positional reads for the same context.
 using vx_read_at_fn = int32_t (*)(void* ctx, uint64_t offset, uint8_t* dst, size_t length);
 
-/// Release `ctx`. Called exactly once, when the owning data source is freed (including when it
-/// fails to open).
+/// Release `ctx` once the last Rust reference to it is dropped, including on open failure.
 using vx_release_fn = void (*)(void* ctx);
 
 /// Host callbacks backing a positional reader.
@@ -75,13 +74,15 @@ struct vx_input_callbacks {
     vx_release_fn release_fn;
 };
 
-/// Create a callback data source with explicit I/O coalescing. `size` is the total file length
-/// in bytes. `max_size` must be in [1, INT64_MAX] and `max_gap` must not exceed it. Returns null
-/// and sets `err` on failure. The callback context is released exactly once, even on error.
-const vx_data_source* vx_data_source_new_callback_with_coalesce(const vx_session* session,
-                                                                vx_input_callbacks callbacks,
-                                                                uint64_t size, uint64_t max_gap,
-                                                                uint64_t max_size, vx_error** err);
+struct vx_callback_release;
+
+/// On failure, waits for the release callback, sets `err` and returns a null source and token.
+const vx_data_source* vx_data_source_new_callback_with_coalesce(
+    const vx_session* session, vx_input_callbacks callbacks, uint64_t size, uint64_t max_gap,
+    uint64_t max_size, vx_callback_release** release, vx_error** err);
+
+/// Consume after freeing the source and its scans; may drive other callbacks on the executor.
+void vx_callback_release_wait(vx_callback_release* release);
 
 /// Export standard Arrow batches with at most `batch_size` rows, slicing encoded arrays before
 /// materializing string/binary data. Each top-level string or binary column is limited to
@@ -144,9 +145,16 @@ vx_callback_sink* vx_callback_sink_open(const vx_session* session, vx_output_cal
 /// Push an array into the sink. Does not take ownership of `array`.
 void vx_callback_sink_push(vx_callback_sink* sink, const vx_array* array, vx_error** error_out);
 
-/// Flush everything pushed so far and write the file footer. Consumes `sink` even on error.
+struct vx_callback_sink_lifetime;
+
+/// Retain a lifetime handle for exported arrays. The caller must release its own reference before
+/// closing or aborting the sink; only in-flight arrays may retain it while the sink shuts down.
+const vx_callback_sink_lifetime* vx_callback_sink_retain(const vx_callback_sink* sink);
+void vx_callback_sink_lifetime_free(const vx_callback_sink_lifetime* lifetime);
+
+/// Write the file footer and wait for callbacks and retained arrays. Consumes `sink` even on error.
 void vx_callback_sink_close(vx_callback_sink* sink, vx_error** error_out);
 
-/// Discard the sink without writing a footer, leaving whatever the host received invalid.
+/// Cancel the write without finalizing and wait for callbacks and retained arrays to be released.
 void vx_callback_sink_abort(vx_callback_sink* sink);
 }
