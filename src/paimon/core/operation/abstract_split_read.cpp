@@ -86,18 +86,18 @@ class Predicate;
 
 namespace {
 
-bool ContainsVariantOrVariantAccess(const std::shared_ptr<arrow::Field>& field) {
-    if (VariantTypeUtils::IsVariantField(field) ||
+bool FieldMayNeedShredding(const std::shared_ptr<arrow::Field>& field) {
+    if (!field || !field->type()) {
+        return false;
+    }
+    if (field->type()->id() == arrow::Type::MAP ||
+        NestedProjectionUtils::IsMapSharedShreddingAccessField(field) ||
+        VariantTypeUtils::IsVariantField(field) ||
         VariantAccessUtils::IsVariantAccessType(field->type())) {
         return true;
     }
-    const arrow::Type::type type_id = field->type()->id();
-    if (type_id != arrow::Type::STRUCT && type_id != arrow::Type::LIST &&
-        type_id != arrow::Type::MAP) {
-        return false;
-    }
     for (const auto& child : field->type()->fields()) {
-        if (ContainsVariantOrVariantAccess(child)) {
+        if (FieldMayNeedShredding(child)) {
             return true;
         }
     }
@@ -105,10 +105,11 @@ bool ContainsVariantOrVariantAccess(const std::shared_ptr<arrow::Field>& field) 
 }
 
 bool MayNeedShredding(const std::shared_ptr<arrow::Schema>& read_schema) {
+    if (!read_schema) {
+        return false;
+    }
     for (const auto& field : read_schema->fields()) {
-        if (field->type()->id() == arrow::Type::MAP ||
-            NestedProjectionUtils::IsMapSharedShreddingAccessField(field) ||
-            ContainsVariantOrVariantAccess(field)) {
+        if (FieldMayNeedShredding(field)) {
             return true;
         }
     }
@@ -293,7 +294,8 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ApplyIndexAndDvReade
             "vectors in existing data files");
     }
     std::shared_ptr<FileIndexResult> file_index_result;
-    if (predicate && options_.FileIndexReadEnabled() && HasFileIndex(file) &&
+    if (predicate && options_.FileIndexReadEnabled() && data_schema != nullptr &&
+        HasFileIndex(file) &&
         dynamic_cast<Bitmap64DeletionVector*>(deletion_vector.get()) == nullptr) {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileIndexEvaluator> evaluator,

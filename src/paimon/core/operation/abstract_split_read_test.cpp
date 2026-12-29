@@ -36,11 +36,14 @@
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/core/io/data_file_meta.h"
+#include "paimon/core/operation/data_evolution_split_read.h"
 #include "paimon/core/operation/internal_read_context.h"
 #include "paimon/core/operation/raw_file_split_read.h"
 #include "paimon/core/stats/simple_stats.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/predicate/literal.h"
+#include "paimon/predicate/predicate_builder.h"
 #include "paimon/read_context.h"
 #include "paimon/testing/mock/mock_file_batch_reader.h"
 #include "paimon/testing/utils/testharness.h"
@@ -264,6 +267,7 @@ TEST(AbstractSplitReadTest, TestApplyShreddingReaderFastPath) {
         arrow::field("items", arrow::list(arrow::int32())),
     });
     ASSERT_NO_FATAL_FAILURE(run_case(plain_schema, plain_schema, /*expected_calls=*/0));
+    ASSERT_NO_FATAL_FAILURE(run_case(plain_schema, /*read_schema=*/nullptr, /*expected_calls=*/0));
 
     // MAP projection inspects the file schema for shared-shredding metadata.
     auto map_schema = arrow::schema({
@@ -272,6 +276,19 @@ TEST(AbstractSplitReadTest, TestApplyShreddingReaderFastPath) {
     });
     ASSERT_NO_FATAL_FAILURE(run_case(map_schema, map_schema, /*expected_calls=*/1));
 
+    // Nested MAP inside STRUCT and LIST also inspects the file schema.
+    auto map_in_struct_schema = arrow::schema({
+        arrow::field("wrap", arrow::struct_({arrow::field(
+                                 "attrs", arrow::map(arrow::utf8(), arrow::int32()))})),
+    });
+    ASSERT_NO_FATAL_FAILURE(
+        run_case(map_in_struct_schema, map_in_struct_schema, /*expected_calls=*/1));
+
+    auto map_in_list_schema = arrow::schema({
+        arrow::field("items", arrow::list(arrow::map(arrow::utf8(), arrow::int32()))),
+    });
+    ASSERT_NO_FATAL_FAILURE(run_case(map_in_list_schema, map_in_list_schema, /*expected_calls=*/1));
+
     // Top-level VARIANT projection inspects the file schema.
     auto variant_schema = arrow::schema({
         arrow::field("id", arrow::int32()),
@@ -279,12 +296,24 @@ TEST(AbstractSplitReadTest, TestApplyShreddingReaderFastPath) {
     });
     ASSERT_NO_FATAL_FAILURE(run_case(variant_schema, variant_schema, /*expected_calls=*/1));
 
-    // Nested VARIANT inside STRUCT also inspects the file schema.
+    // Nested VARIANT inside STRUCT, LARGE_LIST, and FIXED_SIZE_LIST inspects the file schema.
     auto nested_variant_schema = arrow::schema({
         arrow::field("wrap", arrow::struct_({VariantTypeUtils::ToArrowField("payload")})),
     });
     ASSERT_NO_FATAL_FAILURE(
         run_case(nested_variant_schema, nested_variant_schema, /*expected_calls=*/1));
+
+    auto variant_in_large_list_schema = arrow::schema({
+        arrow::field("items", arrow::large_list(VariantTypeUtils::ToArrowField("payload"))),
+    });
+    ASSERT_NO_FATAL_FAILURE(run_case(variant_in_large_list_schema, variant_in_large_list_schema,
+                                     /*expected_calls=*/1));
+
+    auto variant_in_fixed_size_list_schema = arrow::schema({
+        arrow::field("items", arrow::fixed_size_list(VariantTypeUtils::ToArrowField("payload"), 2)),
+    });
+    ASSERT_NO_FATAL_FAILURE(run_case(variant_in_fixed_size_list_schema,
+                                     variant_in_fixed_size_list_schema, /*expected_calls=*/1));
 
     // Variant-access projection inspects the file schema.
     auto variant_access_schema = arrow::schema({
@@ -296,7 +325,8 @@ TEST(AbstractSplitReadTest, TestApplyShreddingReaderFastPath) {
     });
     ASSERT_NO_FATAL_FAILURE(run_case(variant_schema, variant_access_schema, /*expected_calls=*/1));
 
-    // Map shared-shredding selected-key access projection inspects the file schema.
+    // Map shared-shredding selected-key access projection inspects the file schema (both top-level
+    // and nested inside STRUCT).
     auto map_access_file_schema = DataField::ConvertDataFieldsToArrowSchema({
         DataField(0, arrow::field("attrs", arrow::map(arrow::utf8(), arrow::int32()))),
     });
@@ -307,6 +337,69 @@ TEST(AbstractSplitReadTest, TestApplyShreddingReaderFastPath) {
     });
     ASSERT_NO_FATAL_FAILURE(
         run_case(map_access_file_schema, map_access_read_schema, /*expected_calls=*/1));
+
+    auto nested_map_access_read_schema = arrow::schema({
+        arrow::field("wrap", arrow::struct_({arrow::field("attrs", arrow::struct_({arrow::field(
+                                                                       "k1", arrow::int32())}))
+                                                 ->WithMetadata(arrow::key_value_metadata(
+                                                     {DataField::MAP_SELECTED_KEYS}, {"k1"}))})),
+    });
+    ASSERT_NO_FATAL_FAILURE(
+        run_case(map_in_struct_schema, nested_map_access_read_schema, /*expected_calls=*/1));
+}
+
+TEST(AbstractSplitReadTest, TestApplyIndexAndDvReaderWithNullDataSchema) {
+    auto pool = GetDefaultPool();
+    auto read_schema = arrow::schema({arrow::field("id", arrow::int32())});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema,
+                         TableSchema::Create(/*schema_id=*/0, read_schema, /*partition_keys=*/{},
+                                             /*primary_keys=*/{}, /*options=*/{}));
+    ReadContextBuilder builder("unused");
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> read_context, builder.Finish());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InternalReadContext> internal_context,
+                         InternalReadContext::Create(read_context, table_schema, /*options=*/{}));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<DataFileMeta> indexed_file,
+        DataFileMeta::ForAppend("data-0.parquet", /*file_size=*/128, /*row_count=*/10,
+                                SimpleStats::EmptyStats(), /*min_sequence_number=*/0,
+                                /*max_sequence_number=*/9, /*schema_id=*/0, /*extra_files=*/{},
+                                /*embedded_index=*/Bytes::EmptyBytes(),
+                                /*file_source=*/std::nullopt, /*value_stats_cols=*/std::nullopt,
+                                /*external_path=*/std::nullopt, /*first_row_id=*/std::nullopt,
+                                /*write_cols=*/std::nullopt));
+    auto predicate =
+        PredicateBuilder::Equal(/*field_index=*/0, /*field_name=*/"id", FieldType::INT, Literal(1));
+
+    // Both AbstractSplitRead and DataEvolutionSplitRead must guard data_schema != nullptr even
+    // when predicate is set, file-index read is enabled, and the file carries a file index.
+    RawFileSplitRead raw_split_read(/*path_factory=*/nullptr, internal_context, pool,
+                                    /*executor=*/nullptr);
+    {
+        auto mock_reader = std::make_unique<MockFileBatchReader>(
+            /*data=*/nullptr, arrow::struct_(read_schema->fields()), /*read_batch_size=*/1);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<FileBatchReader> result,
+            raw_split_read.ApplyIndexAndDvReaderIfNeeded(
+                std::move(mock_reader), indexed_file, /*data_schema=*/nullptr, read_schema,
+                predicate, /*dv_factory=*/nullptr, /*row_ranges=*/std::nullopt,
+                /*data_file_path_factory=*/nullptr, /*file_index_options=*/{}));
+        ASSERT_TRUE(result);
+    }
+
+    DataEvolutionSplitRead de_split_read(/*path_factory=*/nullptr, internal_context, pool,
+                                         /*executor=*/nullptr);
+    {
+        auto mock_reader = std::make_unique<MockFileBatchReader>(
+            /*data=*/nullptr, arrow::struct_(read_schema->fields()), /*read_batch_size=*/1);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<FileBatchReader> result,
+            de_split_read.ApplyIndexAndDvReaderIfNeeded(
+                std::move(mock_reader), indexed_file, /*data_schema=*/nullptr, read_schema,
+                predicate, /*dv_factory=*/nullptr, /*row_ranges=*/std::nullopt,
+                /*data_file_path_factory=*/nullptr, /*file_index_options=*/{}));
+        ASSERT_TRUE(result);
+    }
 }
 
 }  // namespace paimon::test

@@ -751,7 +751,7 @@ Result<std::unique_ptr<FileBatchReader>> DataEvolutionSplitRead::ApplyIndexAndDv
     const std::map<std::string, std::string>& file_index_options) const {
     std::shared_ptr<FileIndexResult> file_index_result;
     if (predicate && options_.FileIndexReadEnabled() && !file_indexes_evaluated_ &&
-        HasFileIndex(file)) {
+        data_schema != nullptr && HasFileIndex(file)) {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileIndexEvaluator> evaluator,
             FileIndexEvaluator::Create(data_schema, file_index_options, data_file_path_factory,
