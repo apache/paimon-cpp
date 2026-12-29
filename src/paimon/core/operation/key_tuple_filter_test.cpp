@@ -72,7 +72,7 @@ class KeyTupleFilterTest : public ::testing::Test {
 TEST_F(KeyTupleFilterTest, ReturnsNullptrWhenNotApplicableOrUnsafe) {
     auto schema = DataField::ConvertDataFieldsToArrowSchema(
         {DataField(0, arrow::field("k0", arrow::utf8(), /*nullable=*/false)),
-         DataField(1, arrow::field("k1", arrow::float64(), /*nullable=*/false)),
+         DataField(1, arrow::field("k1", arrow::int64(), /*nullable=*/false)),
          DataField(2, arrow::field("ts", arrow::timestamp(arrow::TimeUnit::MILLI),
                                    /*nullable=*/false)),
          DataField(3, arrow::field("dec", arrow::decimal128(10, 2), /*nullable=*/false))});
@@ -96,29 +96,13 @@ TEST_F(KeyTupleFilterTest, ReturnsNullptrWhenNotApplicableOrUnsafe) {
     ASSERT_EQ(null_pool, nullptr);
 
     // Missing leading key column returns nullptr.
-    auto eq_k1 = PredicateBuilder::Equal(1, "k1", FieldType::DOUBLE, Literal(1.5));
+    auto eq_k1 =
+        PredicateBuilder::Equal(1, "k1", FieldType::BIGINT, Literal(static_cast<int64_t>(7)));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> no_leading,
                          KeyTupleFilter::Create(eq_k1, table_schema, trimmed_pk, pool_));
     ASSERT_EQ(no_leading, nullptr);
 
-    // NaN / signed-zero / sub-ms compact timestamp / lossy decimal return nullptr.
-    const double kNan = std::numeric_limits<double>::quiet_NaN();
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> nan_pred,
-        PredicateBuilder::And(
-            {eq_k0, PredicateBuilder::Equal(1, "k1", FieldType::DOUBLE, Literal(kNan))}));
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> nan_filter,
-                         KeyTupleFilter::Create(nan_pred, table_schema, trimmed_pk, pool_));
-    ASSERT_EQ(nan_filter, nullptr);
-
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> zero_pred,
-        PredicateBuilder::And(
-            {eq_k0, PredicateBuilder::Equal(1, "k1", FieldType::DOUBLE, Literal(-0.0))}));
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> zero_filter,
-                         KeyTupleFilter::Create(zero_pred, table_schema, trimmed_pk, pool_));
-    ASSERT_EQ(zero_filter, nullptr);
-
+    // Sub-ms compact timestamp and lossy decimal return nullptr.
     ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<Predicate> compact_nano_pred,
         PredicateBuilder::And(
@@ -139,6 +123,101 @@ TEST_F(KeyTupleFilterTest, ReturnsNullptrWhenNotApplicableOrUnsafe) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> lossy_filter,
                          KeyTupleFilter::Create(lossy_dec_pred, table_schema, trimmed_pk, pool_));
     ASSERT_EQ(lossy_filter, nullptr);
+}
+
+TEST_F(KeyTupleFilterTest, StopsPrefixBeforeFloatingPointKey) {
+    // Leading DOUBLE PK disables tuple pruning completely (even for finite non-zero literals).
+    {
+        auto leading_double_schema = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("fk", arrow::float64(), /*nullable=*/false)),
+             DataField(1, arrow::field("ik", arrow::int32(), /*nullable=*/false))});
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> table_schema,
+            TableSchema::Create(/*schema_id=*/0, leading_double_schema, /*partition_keys=*/{},
+                                /*primary_keys=*/{"fk", "ik"}, {{"bucket", "4"}}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> pred,
+                             PredicateBuilder::And(
+                                 {PredicateBuilder::Equal(0, "fk", FieldType::DOUBLE, Literal(1.0)),
+                                  PredicateBuilder::Equal(1, "ik", FieldType::INT, Literal(0))}));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> filter,
+                             KeyTupleFilter::Create(pred, table_schema, {"fk", "ik"}, pool_));
+        ASSERT_EQ(filter, nullptr);
+    }
+
+    // Leading FLOAT PK also disables tuple pruning completely.
+    {
+        auto leading_float_schema = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("fk", arrow::float32(), /*nullable=*/false)),
+             DataField(1, arrow::field("ik", arrow::int32(), /*nullable=*/false))});
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> table_schema,
+            TableSchema::Create(/*schema_id=*/0, leading_float_schema, /*partition_keys=*/{},
+                                /*primary_keys=*/{"fk", "ik"}, {{"bucket", "4"}}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> pred,
+                             PredicateBuilder::And(
+                                 {PredicateBuilder::Equal(0, "fk", FieldType::FLOAT, Literal(1.0f)),
+                                  PredicateBuilder::Equal(1, "ik", FieldType::INT, Literal(0))}));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> filter,
+                             KeyTupleFilter::Create(pred, table_schema, {"fk", "ik"}, pool_));
+        ASSERT_EQ(filter, nullptr);
+    }
+
+    // Composite PK (STRING, DOUBLE, BIGINT): prefix stops before DOUBLE so k0='a' still prunes,
+    // while k1 (DOUBLE) and k2 (BIGINT) are excluded from tuple bounds.
+    {
+        auto schema = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("k0", arrow::utf8(), /*nullable=*/false)),
+             DataField(1, arrow::field("k1", arrow::float64(), /*nullable=*/false)),
+             DataField(2, arrow::field("k2", arrow::int64(), /*nullable=*/false))});
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> table_schema,
+            TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                /*primary_keys=*/{"k0", "k1", "k2"}, {{"bucket", "4"}}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> pred,
+                             PredicateBuilder::And(
+                                 {PredicateBuilder::Equal(0, "k0", FieldType::STRING,
+                                                          Literal(FieldType::STRING, "a", 1)),
+                                  PredicateBuilder::Equal(1, "k1", FieldType::DOUBLE, Literal(1.0)),
+                                  PredicateBuilder::Equal(2, "k2", FieldType::BIGINT,
+                                                          Literal(static_cast<int64_t>(42)))}));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyTupleFilter> filter,
+                             KeyTupleFilter::Create(pred, table_schema, {"k0", "k1", "k2"}, pool_));
+        ASSERT_NE(filter, nullptr);
+
+        // Pruned by safe leading prefix k0='a' < 'b'.
+        ManifestEntry pruned_entry = MakeEntry(
+            BinaryRowGenerator::GenerateRow(
+                {std::string("b"), static_cast<double>(0.0), static_cast<int64_t>(0)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("c"), static_cast<double>(9.0), static_cast<int64_t>(99)},
+                pool_.get()));
+        ASSERT_FALSE(filter->Test(pruned_entry));
+
+        // Kept even though k1=1.0 is below min_key.k1=2.0, because DOUBLE stops the prefix
+        // (protects against an interior NaN making floating-point min_key/max_key non-monotonic).
+        ManifestEntry kept_entry = MakeEntry(
+            BinaryRowGenerator::GenerateRow(
+                {std::string("a"), static_cast<double>(2.0), static_cast<int64_t>(0)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("a"), static_cast<double>(4.0), static_cast<int64_t>(99)},
+                pool_.get()));
+        ASSERT_TRUE(filter->Test(kept_entry));
+
+        // NaN literal on the excluded DOUBLE column still allows pruning on safe prefix k0='a'.
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Predicate> nan_pred,
+            PredicateBuilder::And(
+                {PredicateBuilder::Equal(0, "k0", FieldType::STRING,
+                                         Literal(FieldType::STRING, "a", 1)),
+                 PredicateBuilder::Equal(1, "k1", FieldType::DOUBLE, Literal(kNan))}));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyTupleFilter> nan_prefix_filter,
+            KeyTupleFilter::Create(nan_pred, table_schema, {"k0", "k1", "k2"}, pool_));
+        ASSERT_NE(nan_prefix_filter, nullptr);
+        ASSERT_FALSE(nan_prefix_filter->Test(pruned_entry));
+        ASSERT_TRUE(nan_prefix_filter->Test(kept_entry));
+    }
 }
 
 TEST_F(KeyTupleFilterTest, StopsPrefixAtMissingIntermediateKeyAndGuardsEntries) {

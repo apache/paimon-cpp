@@ -18,7 +18,6 @@
 
 #include "paimon/core/operation/key_tuple_filter.h"
 
-#include <cmath>
 #include <cstddef>
 #include <map>
 #include <set>
@@ -38,6 +37,7 @@
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/data/decimal.h"
 #include "paimon/data/timestamp.h"
+#include "paimon/defs.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/literal.h"
@@ -50,14 +50,12 @@ namespace paimon {
 KeyTupleFilter::KeyTupleFilter(int64_t schema_id, int32_t trimmed_pk_count,
                                std::shared_ptr<MemoryPool> pool,
                                std::unique_ptr<FieldsComparator> comparator,
-                               BinaryRow target_key_tuple,
-                               std::vector<std::pair<int32_t, FieldType>> float_prefix_fields)
+                               BinaryRow target_key_tuple)
     : schema_id_(schema_id),
       trimmed_pk_count_(trimmed_pk_count),
       pool_(std::move(pool)),
       comparator_(std::move(comparator)),
-      target_key_tuple_(std::move(target_key_tuple)),
-      float_prefix_fields_(std::move(float_prefix_fields)) {}
+      target_key_tuple_(std::move(target_key_tuple)) {}
 
 KeyTupleFilter::~KeyTupleFilter() = default;
 
@@ -103,6 +101,38 @@ Result<std::unique_ptr<KeyTupleFilter>> KeyTupleFilter::Create(
     std::vector<std::string> prefix_names(trimmed_pk.begin(), trimmed_pk.begin() + prefix_len);
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> prefix_fields,
                            table_schema->GetFields(prefix_names));
+
+    // Stop the prefix before the first FLOAT or DOUBLE primary-key column.
+    // WriteBuffer sorts in-memory batches via Arrow with NullPlacement::AtStart (NaN first),
+    // whereas cross-batch SortMergeReader uses FieldsComparator (NaN last) and distinguishes
+    // -0.0 from +0.0. An interior NaN can leave floating-point min_key/max_key invalid as
+    // monotonic bounds even for finite queries, while any strict leading prefix before the first
+    // floating-point key column remains identically ordered across writers and readers.
+    size_t safe_prefix_len = 0;
+    std::vector<FieldType> prefix_field_types;
+    prefix_field_types.reserve(prefix_fields.size());
+    for (; safe_prefix_len < prefix_fields.size(); ++safe_prefix_len) {
+        const std::shared_ptr<arrow::DataType>& arrow_type = prefix_fields[safe_prefix_len].Type();
+        if (!arrow_type) {
+            return std::unique_ptr<KeyTupleFilter>();
+        }
+        Result<FieldType> field_type_result = FieldTypeUtils::ConvertToFieldType(arrow_type->id());
+        if (!field_type_result.ok()) {
+            return std::unique_ptr<KeyTupleFilter>();
+        }
+        FieldType field_type = field_type_result.value();
+        if (field_type == FieldType::FLOAT || field_type == FieldType::DOUBLE) {
+            break;
+        }
+        prefix_field_types.push_back(field_type);
+    }
+    if (safe_prefix_len == 0) {
+        return std::unique_ptr<KeyTupleFilter>();
+    }
+    prefix_names.resize(safe_prefix_len);
+    prefix_fields.erase(prefix_fields.begin() + static_cast<std::ptrdiff_t>(safe_prefix_len),
+                        prefix_fields.end());
+
     Result<std::unique_ptr<FieldsComparator>> comparator_result =
         FieldsComparator::Create(prefix_fields, /*is_ascending_order=*/true);
     if (!comparator_result.ok()) {
@@ -110,36 +140,17 @@ Result<std::unique_ptr<KeyTupleFilter>> KeyTupleFilter::Create(
         return std::unique_ptr<KeyTupleFilter>();
     }
 
-    BinaryRow target_row(static_cast<int32_t>(prefix_len));
+    BinaryRow target_row(static_cast<int32_t>(safe_prefix_len));
     BinaryRowWriter writer(&target_row, /*initial_size=*/1024, pool.get());
     writer.Reset();
-    std::vector<std::pair<int32_t, FieldType>> float_prefix_fields;
-    for (size_t i = 0; i < prefix_len; ++i) {
+    for (size_t i = 0; i < safe_prefix_len; ++i) {
         const std::shared_ptr<arrow::DataType>& arrow_type = prefix_fields[i].Type();
-        Result<FieldType> field_type_result = FieldTypeUtils::ConvertToFieldType(arrow_type->id());
-        if (!field_type_result.ok()) {
-            return std::unique_ptr<KeyTupleFilter>();
-        }
-        FieldType field_type = field_type_result.value();
+        FieldType field_type = prefix_field_types[i];
         Literal literal = equal_literals.at(prefix_names[i]);
         if (literal.IsNull() || literal.GetType() != field_type) {
             return std::unique_ptr<KeyTupleFilter>();
         }
-        if (field_type == FieldType::FLOAT) {
-            auto value = literal.GetValue<float>();
-            // FieldsComparator orders -0.0 < +0.0 and NaN == NaN, which diverges from SQL
-            // equality; skip tuple pruning for NaN and signed zero.
-            if (std::isnan(value) || value == 0.0f) {
-                return std::unique_ptr<KeyTupleFilter>();
-            }
-            float_prefix_fields.emplace_back(static_cast<int32_t>(i), field_type);
-        } else if (field_type == FieldType::DOUBLE) {
-            auto value = literal.GetValue<double>();
-            if (std::isnan(value) || value == 0.0) {
-                return std::unique_ptr<KeyTupleFilter>();
-            }
-            float_prefix_fields.emplace_back(static_cast<int32_t>(i), field_type);
-        } else if (field_type == FieldType::TIMESTAMP) {
+        if (field_type == FieldType::TIMESTAMP) {
             if (!arrow_type || arrow_type->id() != arrow::Type::TIMESTAMP) {
                 return std::unique_ptr<KeyTupleFilter>();
             }
@@ -167,8 +178,7 @@ Result<std::unique_ptr<KeyTupleFilter>> KeyTupleFilter::Create(
 
     return std::unique_ptr<KeyTupleFilter>(
         new KeyTupleFilter(table_schema->Id(), static_cast<int32_t>(trimmed_pk.size()), pool,
-                           std::move(comparator_result).value(), std::move(target_row),
-                           std::move(float_prefix_fields)));
+                           std::move(comparator_result).value(), std::move(target_row)));
 }
 
 bool KeyTupleFilter::Test(const ManifestEntry& entry) const {
@@ -188,29 +198,11 @@ bool KeyTupleFilter::Test(const ManifestEntry& entry) const {
         max_key.GetSegment().Data() == nullptr ||
         min_key.GetSizeInBytes() < min_key.GetFixedLengthPartSize() ||
         max_key.GetSizeInBytes() < max_key.GetFixedLengthPartSize() ||
-        min_key.AnyNull(compare_fields) || max_key.AnyNull(compare_fields) ||
-        HasNaNInFields(min_key, float_prefix_fields_) ||
-        HasNaNInFields(max_key, float_prefix_fields_)) {
+        min_key.AnyNull(compare_fields) || max_key.AnyNull(compare_fields)) {
         return true;
     }
     return comparator_->CompareTo(target_key_tuple_, min_key) >= 0 &&
            comparator_->CompareTo(target_key_tuple_, max_key) <= 0;
-}
-
-bool KeyTupleFilter::HasNaNInFields(
-    const BinaryRow& row, const std::vector<std::pair<int32_t, FieldType>>& float_fields) {
-    for (const auto& [pos, type] : float_fields) {
-        if (type == FieldType::FLOAT) {
-            if (std::isnan(row.GetFloat(pos))) {
-                return true;
-            }
-        } else if (type == FieldType::DOUBLE) {
-            if (std::isnan(row.GetDouble(pos))) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 }  // namespace paimon

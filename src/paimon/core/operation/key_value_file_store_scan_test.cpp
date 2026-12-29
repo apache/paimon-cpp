@@ -857,6 +857,33 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_TRUE(keep_empty);
     }
 
+    // Descending sequence.field.sort-order disables tuple pruning safely (falls back to key_stats),
+    // because cross-batch primary-key merges are not ordered ascending.
+    {
+        std::map<std::string, std::string> desc_options = {
+            {"bucket", "4"}, {Options::SEQUENCE_FIELD_SORT_ORDER, "descending"}};
+        ASSERT_OK_AND_ASSIGN(CoreOptions desc_core_options, CoreOptions::FromMap(desc_options));
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> desc_table_schema,
+            TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                /*primary_keys=*/{"pk_prefix", "pk_id"}, desc_options));
+        auto desc_filter = std::make_shared<ScanFilter>(
+            make_point_predicate("", "7705"), std::vector<std::map<std::string, std::string>>(),
+            std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> desc_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, desc_table_schema, schema,
+                desc_filter, desc_core_options, executor, pool_));
+        // file_13 would be pruned by ascending tuple bounds, but must be kept via key_stats.
+        ASSERT_OK_AND_ASSIGN(bool keep_desc_13, desc_scan->FilterByStats(file_13));
+        // file_14 is still pruned by key_stats (pk_prefix stats ["canary", "canary"] exclude "").
+        ASSERT_OK_AND_ASSIGN(bool keep_desc_14, desc_scan->FilterByStats(file_14));
+        ASSERT_TRUE(keep_desc_13);
+        ASSERT_FALSE(keep_desc_14);
+    }
+
     // Mismatched schema_id must skip tuple pruning safely and fall back to key_stats.
     {
         ManifestEntry old_schema_file = make_entry(
@@ -1031,7 +1058,9 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_TRUE(keep_null_max);
     }
 
-    // Floating-point NaN in min_key / max_key must skip tuple pruning safely.
+    // Leading floating-point PK disables tuple pruning (including finite queries where an interior
+    // NaN can leave min_key/max_key non-monotonic), and mid-key FLOAT/DOUBLE stops the prefix
+    // before the floating-point column while still pruning on the preceding safe prefix.
     {
         auto float_schema = DataField::ConvertDataFieldsToArrowSchema(
             {DataField(0, arrow::field("fk", arrow::float64(), /*nullable=*/false)),
@@ -1043,24 +1072,25 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
                                 /*primary_keys=*/{"fk", "ik"}, options));
         const double kNan = std::numeric_limits<double>::quiet_NaN();
         SimpleStats float_key_stats = BinaryRowGenerator::GenerateStats(
-            {static_cast<double>(1.0), static_cast<int32_t>(0)},
-            {static_cast<double>(2.0), static_cast<int32_t>(0)}, {0, 0}, pool_.get());
-        ManifestEntry nan_min_entry(
-            /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
-            /*total_buckets=*/4,
-            std::make_shared<DataFileMeta>(
-                "data-nan-min.parquet", /*file_size=*/1024, /*row_count=*/3,
-                BinaryRowGenerator::GenerateRow({kNan, static_cast<int32_t>(0)}, pool_.get()),
-                BinaryRowGenerator::GenerateRow({static_cast<double>(2.0), static_cast<int32_t>(0)},
-                                                pool_.get()),
-                float_key_stats, /*value_stats=*/SimpleStats::EmptyStats(),
-                /*min_sequence_number=*/0, /*max_sequence_number=*/2, /*schema_id=*/0,
-                /*level=*/5, /*extra_files=*/std::vector<std::optional<std::string>>(),
-                /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
-                /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
-                /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
-                /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
-                /*column_max_sequence_numbers=*/std::nullopt));
+            {static_cast<double>(0.0), static_cast<int32_t>(0)},
+            {static_cast<double>(5.0), static_cast<int32_t>(10)}, {0, 0}, pool_.get());
+        auto make_float_entry = [&](const std::string& name, const BinaryRow& min_key,
+                                    const BinaryRow& max_key, const SimpleStats& key_stats) {
+            return ManifestEntry(
+                /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
+                /*total_buckets=*/4,
+                std::make_shared<DataFileMeta>(
+                    name, /*file_size=*/1024, /*row_count=*/3, min_key, max_key, key_stats,
+                    /*value_stats=*/SimpleStats::EmptyStats(), /*min_sequence_number=*/0,
+                    /*max_sequence_number=*/2, /*schema_id=*/0, /*level=*/5,
+                    /*extra_files=*/std::vector<std::optional<std::string>>(),
+                    /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
+                    /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
+                    /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
+                    /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
+                    /*column_max_sequence_numbers=*/std::nullopt));
+        };
+
         auto eq_fk = PredicateBuilder::Equal(0, "fk", FieldType::DOUBLE, Literal(1.0));
         auto eq_ik = PredicateBuilder::Equal(1, "ik", FieldType::INT, Literal(0));
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> float_pred,
@@ -1073,48 +1103,47 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
                 /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
                 /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, float_table_schema,
                 float_schema, float_scan_filter, core_options, executor, pool_));
+
+        // Interior-NaN safety: even with finite endpoints min_key=(2.0, 0), max_key=(4.0, 0) and
+        // finite query fk=1.0, tuple pruning is disabled so broad key_stats keeps the file.
+        ManifestEntry interior_nan_entry =
+            make_float_entry("data-interior-nan.parquet",
+                             BinaryRowGenerator::GenerateRow(
+                                 {static_cast<double>(2.0), static_cast<int32_t>(0)}, pool_.get()),
+                             BinaryRowGenerator::GenerateRow(
+                                 {static_cast<double>(4.0), static_cast<int32_t>(0)}, pool_.get()),
+                             float_key_stats);
+        ASSERT_OK_AND_ASSIGN(bool keep_interior_nan, float_scan->FilterByStats(interior_nan_entry));
+        ASSERT_TRUE(keep_interior_nan);
+
+        // NaN endpoints, NaN query literal, and signed zero (-0.0 / +0.0) also skip safely.
+        ManifestEntry nan_min_entry = make_float_entry(
+            "data-nan-min.parquet",
+            BinaryRowGenerator::GenerateRow({kNan, static_cast<int32_t>(0)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow({static_cast<double>(2.0), static_cast<int32_t>(0)},
+                                            pool_.get()),
+            float_key_stats);
         ASSERT_OK_AND_ASSIGN(bool keep_nan_min, float_scan->FilterByStats(nan_min_entry));
         ASSERT_TRUE(keep_nan_min);
 
-        // NaN in max_key, NaN query literal, and signed zero (-0.0 / +0.0) must also skip safely.
-        ManifestEntry nan_max_entry(
-            /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
-            /*total_buckets=*/4,
-            std::make_shared<DataFileMeta>(
-                "data-nan-max.parquet", /*file_size=*/1024, /*row_count=*/3,
-                BinaryRowGenerator::GenerateRow({static_cast<double>(2.0), static_cast<int32_t>(0)},
-                                                pool_.get()),
-                BinaryRowGenerator::GenerateRow({kNan, static_cast<int32_t>(0)}, pool_.get()),
-                float_key_stats, /*value_stats=*/SimpleStats::EmptyStats(),
-                /*min_sequence_number=*/0, /*max_sequence_number=*/2, /*schema_id=*/0, /*level=*/5,
-                /*extra_files=*/std::vector<std::optional<std::string>>(),
-                /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
-                /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
-                /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
-                /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
-                /*column_max_sequence_numbers=*/std::nullopt));
+        ManifestEntry nan_max_entry = make_float_entry(
+            "data-nan-max.parquet",
+            BinaryRowGenerator::GenerateRow({static_cast<double>(2.0), static_cast<int32_t>(0)},
+                                            pool_.get()),
+            BinaryRowGenerator::GenerateRow({kNan, static_cast<int32_t>(0)}, pool_.get()),
+            float_key_stats);
         ASSERT_OK_AND_ASSIGN(bool keep_nan_max, float_scan->FilterByStats(nan_max_entry));
         ASSERT_TRUE(keep_nan_max);
 
         SimpleStats unknown_float_key_stats = BinaryRowGenerator::GenerateStats(
             {NullType(), NullType()}, {NullType(), NullType()}, {0, 0}, pool_.get());
-        ManifestEntry nan_query_entry(
-            /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
-            /*total_buckets=*/4,
-            std::make_shared<DataFileMeta>(
-                "data-nan-query.parquet", /*file_size=*/1024, /*row_count=*/2,
-                BinaryRowGenerator::GenerateRow({static_cast<double>(1.0), static_cast<int32_t>(0)},
-                                                pool_.get()),
-                BinaryRowGenerator::GenerateRow({static_cast<double>(2.0), static_cast<int32_t>(0)},
-                                                pool_.get()),
-                unknown_float_key_stats, /*value_stats=*/SimpleStats::EmptyStats(),
-                /*min_sequence_number=*/0, /*max_sequence_number=*/1, /*schema_id=*/0, /*level=*/5,
-                /*extra_files=*/std::vector<std::optional<std::string>>(),
-                /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
-                /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
-                /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
-                /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
-                /*column_max_sequence_numbers=*/std::nullopt));
+        ManifestEntry nan_query_entry =
+            make_float_entry("data-nan-query.parquet",
+                             BinaryRowGenerator::GenerateRow(
+                                 {static_cast<double>(1.0), static_cast<int32_t>(0)}, pool_.get()),
+                             BinaryRowGenerator::GenerateRow(
+                                 {static_cast<double>(2.0), static_cast<int32_t>(0)}, pool_.get()),
+                             unknown_float_key_stats);
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> nan_query_pred,
             PredicateBuilder::And(
@@ -1134,23 +1163,13 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         SimpleStats zero_key_stats = BinaryRowGenerator::GenerateStats(
             {static_cast<double>(-1.0), static_cast<int32_t>(0)},
             {static_cast<double>(1.0), static_cast<int32_t>(10)}, {0, 0}, pool_.get());
-        ManifestEntry pos_zero_entry(
-            /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
-            /*total_buckets=*/4,
-            std::make_shared<DataFileMeta>(
-                "data-pos-zero.parquet", /*file_size=*/1024, /*row_count=*/2,
-                BinaryRowGenerator::GenerateRow({static_cast<double>(0.0), static_cast<int32_t>(5)},
-                                                pool_.get()),
-                BinaryRowGenerator::GenerateRow({static_cast<double>(1.0), static_cast<int32_t>(0)},
-                                                pool_.get()),
-                zero_key_stats, /*value_stats=*/SimpleStats::EmptyStats(),
-                /*min_sequence_number=*/0, /*max_sequence_number=*/1, /*schema_id=*/0, /*level=*/5,
-                /*extra_files=*/std::vector<std::optional<std::string>>(),
-                /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
-                /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
-                /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
-                /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
-                /*column_max_sequence_numbers=*/std::nullopt));
+        ManifestEntry pos_zero_entry =
+            make_float_entry("data-pos-zero.parquet",
+                             BinaryRowGenerator::GenerateRow(
+                                 {static_cast<double>(0.0), static_cast<int32_t>(5)}, pool_.get()),
+                             BinaryRowGenerator::GenerateRow(
+                                 {static_cast<double>(1.0), static_cast<int32_t>(0)}, pool_.get()),
+                             zero_key_stats);
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> neg_zero_pred,
             PredicateBuilder::And(
@@ -1166,6 +1185,71 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
                 float_schema, neg_zero_filter, core_options, executor, pool_));
         ASSERT_OK_AND_ASSIGN(bool keep_zero, neg_zero_scan->FilterByStats(pos_zero_entry));
         ASSERT_TRUE(keep_zero);
+
+        // Composite PK (STRING, DOUBLE, BIGINT): k0='a' still prunes [("b", 0.0, 0), ("c", 9.0,
+        // 99)], while [("a", 2.0, 0), ("a", 4.0, 99)] is kept because DOUBLE stops the prefix.
+        auto mid_float_schema = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("k0", arrow::utf8(), /*nullable=*/false)),
+             DataField(1, arrow::field("k1", arrow::float64(), /*nullable=*/false)),
+             DataField(2, arrow::field("k2", arrow::int64(), /*nullable=*/false)),
+             DataField(3, arrow::field("v", arrow::int64()))});
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> mid_float_table_schema,
+            TableSchema::Create(/*schema_id=*/0, mid_float_schema, /*partition_keys=*/{},
+                                /*primary_keys=*/{"k0", "k1", "k2"}, options));
+        SimpleStats mid_float_stats = BinaryRowGenerator::GenerateStats(
+            {std::string("0"), static_cast<double>(0.0), static_cast<int64_t>(0)},
+            {std::string("z"), static_cast<double>(10.0), static_cast<int64_t>(100)}, {0, 0, 0},
+            pool_.get());
+        auto make_mid_float_entry = [&](const std::string& name, const BinaryRow& min_key,
+                                        const BinaryRow& max_key) {
+            return ManifestEntry(
+                /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
+                /*total_buckets=*/4,
+                std::make_shared<DataFileMeta>(
+                    name, /*file_size=*/1024, /*row_count=*/10, min_key, max_key, mid_float_stats,
+                    /*value_stats=*/SimpleStats::EmptyStats(), /*min_sequence_number=*/0,
+                    /*max_sequence_number=*/9, /*schema_id=*/0, /*level=*/5,
+                    /*extra_files=*/std::vector<std::optional<std::string>>(),
+                    /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
+                    /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
+                    /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
+                    /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
+                    /*column_max_sequence_numbers=*/std::nullopt));
+        };
+        ManifestEntry mid_float_pruned = make_mid_float_entry(
+            "data-mid-float-pruned.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {std::string("b"), static_cast<double>(0.0), static_cast<int64_t>(0)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("c"), static_cast<double>(9.0), static_cast<int64_t>(99)},
+                pool_.get()));
+        ManifestEntry mid_float_kept = make_mid_float_entry(
+            "data-mid-float-kept.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {std::string("a"), static_cast<double>(2.0), static_cast<int64_t>(0)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("a"), static_cast<double>(4.0), static_cast<int64_t>(99)},
+                pool_.get()));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> mid_float_pred,
+                             PredicateBuilder::And(
+                                 {PredicateBuilder::Equal(0, "k0", FieldType::STRING,
+                                                          Literal(FieldType::STRING, "a", 1)),
+                                  PredicateBuilder::Equal(1, "k1", FieldType::DOUBLE, Literal(1.0)),
+                                  PredicateBuilder::Equal(2, "k2", FieldType::BIGINT,
+                                                          Literal(static_cast<int64_t>(42)))}));
+        auto mid_float_filter = std::make_shared<ScanFilter>(
+            mid_float_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> mid_float_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, mid_float_table_schema,
+                mid_float_schema, mid_float_filter, core_options, executor, pool_));
+        ASSERT_OK_AND_ASSIGN(bool keep_mid_pruned, mid_float_scan->FilterByStats(mid_float_pruned));
+        ASSERT_OK_AND_ASSIGN(bool keep_mid_kept, mid_float_scan->FilterByStats(mid_float_kept));
+        ASSERT_FALSE(keep_mid_pruned);
+        ASSERT_TRUE(keep_mid_kept);
     }
 
     // Missing intermediate primary key field: with composite PK (pk0, pk1, pk2) and predicate
@@ -1297,13 +1381,11 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         SimpleStats dt_out_of_range_stats = BinaryRowGenerator::GenerateStats(
             {TimestampType(Timestamp(3000, 0), 3), Decimal(10, 2, 100)},
             {TimestampType(Timestamp(4000, 0), 3), Decimal(10, 2, 900)}, {0, 0}, pool_.get());
-        ManifestEntry dt_stats_miss = make_dt_entry(
-            "data-dt-stats-miss.parquet",
-            BinaryRowGenerator::GenerateRow(
-                {TimestampType(Timestamp(3000, 0), 3), Decimal(10, 2, 100)}, pool_.get()),
-            BinaryRowGenerator::GenerateRow(
-                {TimestampType(Timestamp(4000, 0), 3), Decimal(10, 2, 900)}, pool_.get()),
-            dt_out_of_range_stats);
+        // Empty min_key/max_key bypasses KeyTupleFilter so ASSERT_FALSE proves
+        // key_filter_->Test(trimmed_primary_key_schema_, ...) independently pruned the file.
+        ManifestEntry dt_stats_miss =
+            make_dt_entry("data-dt-stats-miss.parquet", BinaryRow::EmptyRow(),
+                          BinaryRow::EmptyRow(), dt_out_of_range_stats);
 
         // Exact lossless decimal rescale (scale 1 -> scale 2: 2.0 -> 2.00) prunes boundary file.
         ASSERT_OK_AND_ASSIGN(
@@ -1393,8 +1475,64 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_OK_AND_ASSIGN(bool keep_reordered_boundary,
                              reordered_scan->FilterByStats(dt_boundary));
         ASSERT_OK_AND_ASSIGN(bool keep_reordered_hit, reordered_scan->FilterByStats(dt_hit));
+        ASSERT_OK_AND_ASSIGN(bool keep_reordered_stats_miss,
+                             reordered_scan->FilterByStats(dt_stats_miss));
         ASSERT_FALSE(keep_reordered_boundary);
         ASSERT_TRUE(keep_reordered_hit);
+        ASSERT_FALSE(keep_reordered_stats_miss);
+
+        // Two reordered DECIMAL primary-key columns with different scales:
+        // table = (d1: decimal(10, 4), d2: decimal(10, 2), v: int32), pk = (d2, d1).
+        // Empty min_key/max_key isolates key_filter_->Test(trimmed_primary_key_schema_, ...),
+        // proving TrimmedPrimaryKeySchema() avoids silent decimal scale misinterpretation.
+        auto dec_schema = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("d1", arrow::decimal128(10, 4), /*nullable=*/false)),
+             DataField(1, arrow::field("d2", arrow::decimal128(10, 2), /*nullable=*/false)),
+             DataField(2, arrow::field("v", arrow::int32()))});
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> dec_table_schema,
+                             TableSchema::Create(/*schema_id=*/0, dec_schema, /*partition_keys=*/{},
+                                                 /*primary_keys=*/{"d2", "d1"}, options));
+        SimpleStats dec_key_stats = BinaryRowGenerator::GenerateStats(
+            {Decimal(10, 2, 100), Decimal(10, 4, 50000)},
+            {Decimal(10, 2, 200), Decimal(10, 4, 60000)}, {0, 0}, pool_.get());
+        ManifestEntry dec_entry =
+            make_dt_entry("data-reordered-decimal.parquet", BinaryRow::EmptyRow(),
+                          BinaryRow::EmptyRow(), dec_key_stats);
+
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Predicate> dec_hit_pred,
+            PredicateBuilder::And(
+                {PredicateBuilder::Equal(1, "d2", FieldType::DECIMAL, Literal(Decimal(10, 2, 150))),
+                 PredicateBuilder::Equal(0, "d1", FieldType::DECIMAL,
+                                         Literal(Decimal(10, 4, 55000)))}));
+        auto dec_hit_filter = std::make_shared<ScanFilter>(
+            dec_hit_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> dec_hit_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, dec_table_schema, dec_schema,
+                dec_hit_filter, core_options, executor, pool_));
+        ASSERT_OK_AND_ASSIGN(bool keep_dec_hit, dec_hit_scan->FilterByStats(dec_entry));
+        ASSERT_TRUE(keep_dec_hit);
+
+        // d2=0.02 would falsely match if d2's scale-2 stats [100, 200] were read at d1's scale 4.
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Predicate> dec_miss_pred,
+            PredicateBuilder::And(
+                {PredicateBuilder::Equal(1, "d2", FieldType::DECIMAL, Literal(Decimal(10, 2, 2))),
+                 PredicateBuilder::Equal(0, "d1", FieldType::DECIMAL,
+                                         Literal(Decimal(10, 4, 55000)))}));
+        auto dec_miss_filter = std::make_shared<ScanFilter>(
+            dec_miss_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> dec_miss_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, dec_table_schema, dec_schema,
+                dec_miss_filter, core_options, executor, pool_));
+        ASSERT_OK_AND_ASSIGN(bool keep_dec_miss, dec_miss_scan->FilterByStats(dec_entry));
+        ASSERT_FALSE(keep_dec_miss);
     }
 }
 }  // namespace paimon::test

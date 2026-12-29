@@ -21,11 +21,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "paimon/common/data/binary_row.h"
-#include "paimon/defs.h"
 #include "paimon/result.h"
 
 namespace paimon {
@@ -36,14 +34,16 @@ class Predicate;
 class TableSchema;
 
 /// Filters key-value data files by comparing a target primary-key equality prefix tuple
-/// against each file's lexicographic `[min_key, max_key]` bounds.
+/// against each file's ascending lexicographic `[min_key, max_key]` bounds.
 class KeyTupleFilter {
  public:
     /// Build a `KeyTupleFilter` from a key predicate and table schema.
     ///
     /// Extracts non-null EQUAL leaf predicates from top-level AND conjuncts that form a contiguous
-    /// leading prefix of `trimmed_pk`. Returns `nullptr` when tuple pruning does not apply or
-    /// cannot be performed safely.
+    /// leading prefix of `trimmed_pk`, stopping before the first floating-point (`FLOAT`/`DOUBLE`)
+    /// key column. Callers must only invoke this when data files are ordered ascending by
+    /// `trimmed_pk` (i.e. `sequence.field.sort-order` is ascending). Returns `nullptr` when tuple
+    /// pruning does not apply or cannot be performed safely.
     ///
     /// @param key_predicate The key predicate on trimmed primary key fields.
     /// @param table_schema The current table schema.
@@ -65,11 +65,7 @@ class KeyTupleFilter {
 
  private:
     KeyTupleFilter(int64_t schema_id, int32_t trimmed_pk_count, std::shared_ptr<MemoryPool> pool,
-                   std::unique_ptr<FieldsComparator> comparator, BinaryRow target_key_tuple,
-                   std::vector<std::pair<int32_t, FieldType>> float_prefix_fields);
-
-    static bool HasNaNInFields(const BinaryRow& row,
-                               const std::vector<std::pair<int32_t, FieldType>>& float_fields);
+                   std::unique_ptr<FieldsComparator> comparator, BinaryRow target_key_tuple);
 
     int64_t schema_id_;
     int32_t trimmed_pk_count_;
@@ -77,7 +73,6 @@ class KeyTupleFilter {
     std::shared_ptr<MemoryPool> pool_;
     std::unique_ptr<FieldsComparator> comparator_;
     BinaryRow target_key_tuple_;
-    std::vector<std::pair<int32_t, FieldType>> float_prefix_fields_;
 };
 
 }  // namespace paimon
