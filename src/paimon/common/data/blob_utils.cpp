@@ -20,6 +20,7 @@
 #include "paimon/common/data/blob_utils.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <set>
 #include <string_view>
 #include <vector>
@@ -188,11 +189,11 @@ bool BlobUtils::IsBlobMetadata(const std::shared_ptr<const arrow::KeyValueMetada
     if (!metadata) {
         return false;
     }
-    auto extension_name = metadata->Get(BlobDefs::kExtensionTypeKey);
-    if (!extension_name.ok()) {
+    int32_t idx = metadata->FindKey(BlobDefs::kExtensionTypeKey);
+    if (idx < 0) {
         return false;
     }
-    return extension_name.ValueUnsafe() == BlobDefs::kExtensionTypeValue;
+    return metadata->value(idx) == BlobDefs::kExtensionTypeValue;
 }
 
 bool BlobUtils::IsVideoFile(const std::string& file_name) {

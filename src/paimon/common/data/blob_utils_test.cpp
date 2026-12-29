@@ -60,6 +60,14 @@ TEST_F(BlobUtilsTest, IsBlobMetadata) {
     auto no_extension_metadata =
         std::make_shared<arrow::KeyValueMetadata>(no_extension_metadata_map);
     ASSERT_FALSE(BlobUtils::IsBlobMetadata(no_extension_metadata));
+    auto dup_first_match =
+        arrow::KeyValueMetadata::Make({BlobDefs::kExtensionTypeKey, BlobDefs::kExtensionTypeKey},
+                                      {BlobDefs::kExtensionTypeValue, "other"});
+    ASSERT_TRUE(BlobUtils::IsBlobMetadata(dup_first_match));
+    auto dup_first_mismatch =
+        arrow::KeyValueMetadata::Make({BlobDefs::kExtensionTypeKey, BlobDefs::kExtensionTypeKey},
+                                      {"other", BlobDefs::kExtensionTypeValue});
+    ASSERT_FALSE(BlobUtils::IsBlobMetadata(dup_first_mismatch));
 }
 
 TEST_F(BlobUtilsTest, IsBlobField) {

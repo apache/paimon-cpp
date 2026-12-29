@@ -19,6 +19,8 @@
 
 #include "paimon/core/utils/nested_projection_utils.h"
 
+#include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -62,17 +64,17 @@ Result<int32_t> NestedProjectionUtils::GetPaimonFieldId(
         return Status::Invalid(fmt::format(
             "GetPaimonFieldId failed, do not exist metadata in field {}", field->name()));
     }
-    auto result = field->metadata()->Get(DataField::FIELD_ID);
-    if (!result.ok()) {
+    int32_t field_id_idx = field->metadata()->FindKey(DataField::FIELD_ID);
+    if (field_id_idx < 0) {
         return Status::Invalid(
             fmt::format("GetPaimonFieldId failed, cannot find field_id in metadata in field {}",
                         field->name()));
     }
-    std::optional<int32_t> field_id = StringUtils::StringToValue<int32_t>(result.ValueUnsafe());
+    const std::string& field_id_str = field->metadata()->value(field_id_idx);
+    std::optional<int32_t> field_id = StringUtils::StringToValue<int32_t>(field_id_str);
     if (!field_id) {
-        return Status::Invalid(
-            fmt::format("GetPaimonFieldId failed, cannot find convert field_id {} to int32",
-                        result.ValueUnsafe()));
+        return Status::Invalid(fmt::format(
+            "GetPaimonFieldId failed, cannot find convert field_id {} to int32", field_id_str));
     }
     return field_id.value();
 }
@@ -172,6 +174,17 @@ Result<bool> NestedProjectionUtils::HasNestedSubfieldProjectionType(
 
 namespace {
 
+std::optional<int32_t> TryGetPaimonFieldId(const std::shared_ptr<arrow::Field>& field) {
+    if (!field->HasMetadata() || !field->metadata()) {
+        return std::nullopt;
+    }
+    int32_t field_id_idx = field->metadata()->FindKey(DataField::FIELD_ID);
+    if (field_id_idx < 0) {
+        return std::nullopt;
+    }
+    return StringUtils::StringToValue<int32_t>(field->metadata()->value(field_id_idx));
+}
+
 // Structural equality that also compares paimon field IDs on STRUCT children, so a
 // drop+add of a same-name/same-type field (new ID) is not treated as a no-op.
 Result<bool> EqualWithFieldIds(const std::shared_ptr<arrow::DataType>& a,
@@ -202,10 +215,12 @@ Result<bool> EqualWithFieldIds(const std::shared_ptr<arrow::DataType>& a,
                 return false;
             }
             // Compare IDs only when present (a map entry's key/value carry none).
-            auto id_a = NestedProjectionUtils::GetPaimonFieldId(fa);
-            auto id_b = NestedProjectionUtils::GetPaimonFieldId(fb);
-            if (id_a.ok() && id_b.ok() && id_a.value() != id_b.value()) {
-                return false;
+            std::optional<int32_t> id_a = TryGetPaimonFieldId(fa);
+            if (id_a.has_value()) {
+                std::optional<int32_t> id_b = TryGetPaimonFieldId(fb);
+                if (id_b.has_value() && id_a.value() != id_b.value()) {
+                    return false;
+                }
             }
         }
         PAIMON_ASSIGN_OR_RAISE(bool child_equal, EqualWithFieldIds(fa->type(), fb->type()));
@@ -242,10 +257,12 @@ Result<bool> IsVariantAccessSubstitution(const std::shared_ptr<arrow::DataType>&
             if (read_child->name() != data_child->name()) {
                 return false;
             }
-            auto id_r = NestedProjectionUtils::GetPaimonFieldId(read_child);
-            auto id_d = NestedProjectionUtils::GetPaimonFieldId(data_child);
-            if (id_r.ok() && id_d.ok() && id_r.value() != id_d.value()) {
-                return false;
+            std::optional<int32_t> id_r = TryGetPaimonFieldId(read_child);
+            if (id_r.has_value()) {
+                std::optional<int32_t> id_d = TryGetPaimonFieldId(data_child);
+                if (id_d.has_value() && id_r.value() != id_d.value()) {
+                    return false;
+                }
             }
         }
         PAIMON_ASSIGN_OR_RAISE(bool sub,
@@ -460,15 +477,16 @@ Result<std::vector<std::string>> NestedProjectionUtils::GetMapSelectedKeys(
     if (!field->HasMetadata() || !field->metadata()) {
         return result;
     }
-    auto get_result = field->metadata()->Get(DataField::MAP_SELECTED_KEYS);
-    if (!get_result.ok()) {
+    int32_t selected_keys_idx = field->metadata()->FindKey(DataField::MAP_SELECTED_KEYS);
+    if (selected_keys_idx < 0) {
         return result;
     }
     if (BlobUtils::IsMapBlobField(field)) {
         return Status::NotImplemented(
             "paimon.map.selected-keys is not supported for MAP<..., BLOB>");
     }
-    auto tokens = StringUtils::Split(get_result.ValueUnsafe(), ",", /*ignore_empty=*/false);
+    auto tokens = StringUtils::Split(field->metadata()->value(selected_keys_idx), ",",
+                                     /*ignore_empty=*/false);
     std::unordered_set<std::string> deduplicated;
     deduplicated.reserve(tokens.size());
     for (const auto& token : tokens) {
@@ -878,16 +896,18 @@ Result<std::shared_ptr<arrow::Array>> NestedProjectionUtils::AlignArrayToReadTyp
             for (const auto& read_field : read_type->fields()) {
                 // Match by name (parquet drops nested field-id metadata); if both
                 // carry IDs they must agree, so a drop+add same-name field won't match.
-                auto read_id = GetPaimonFieldId(read_field);
+                std::optional<int32_t> read_id = TryGetPaimonFieldId(read_field);
                 int32_t match = -1;
                 for (int32_t j = 0; j < array_type->num_fields(); j++) {
                     const auto& array_field = array_type->field(j);
                     if (array_field->name() != read_field->name()) {
                         continue;
                     }
-                    auto data_id = GetPaimonFieldId(array_field);
-                    if (read_id.ok() && data_id.ok() && read_id.value() != data_id.value()) {
-                        continue;
+                    if (read_id.has_value()) {
+                        std::optional<int32_t> data_id = TryGetPaimonFieldId(array_field);
+                        if (data_id.has_value() && read_id.value() != data_id.value()) {
+                            continue;
+                        }
                     }
                     match = j;
                     break;

@@ -76,6 +76,12 @@ TEST(VariantAccessUtilsTest, ParseAccessSpecsRejectsNonProjection) {
     auto plain = arrow::field("v", arrow::struct_({arrow::field("x", arrow::int32())}));
     ASSERT_FALSE(VariantAccessUtils::IsVariantAccessType(plain->type()));
     ASSERT_NOK(VariantAccessUtils::ParseAccessSpecs(plain));
+
+    // A struct whose child carries metadata without a description key is not a projection either.
+    auto other_meta_child = arrow::field("x", arrow::int32(), /*nullable=*/true,
+                                         arrow::key_value_metadata({DataField::FIELD_ID}, {"1"}));
+    auto with_other_meta = arrow::field("v", arrow::struct_({other_meta_child}));
+    ASSERT_FALSE(VariantAccessUtils::IsVariantAccessType(with_other_meta->type()));
 }
 
 TEST(VariantAccessUtilsTest, ParseAccessSpecsRejectsMalformedDescription) {

@@ -19,6 +19,7 @@
 
 #include "paimon/common/types/data_type_json_parser.h"
 
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -413,6 +414,59 @@ TEST(DataTypeJsonParserTest, ParseTimeType) {
         rapidjson::Document doc;
         rapidjson::Value value(type, doc.GetAllocator());
         ASSERT_NOK(DataTypeJsonParser::ParseType("time", value));
+    }
+}
+
+TEST(DataTypeJsonParserTest, TokenizeEdgeCases) {
+    auto timezone = DateTimeUtils::GetLocalTimezoneName();
+    using ValidCase = std::tuple<std::string, std::shared_ptr<arrow::DataType>, bool>;
+    const std::vector<ValidCase> valid_cases = {
+        {"  bigint\t not   null  ", arrow::int64(), false},
+        {"decimal ( 18 , 4 ) not null", arrow::decimal128(18, 4), false},
+        {"  varchar ( 128 ) null ", arrow::utf8(), true},
+        {"timestamp ( 6 ) with local time zone", arrow::timestamp(arrow::TimeUnit::MICRO, timezone),
+         true},
+        {"vector < float not null , 8 > not null",
+         arrow::fixed_size_list(arrow::field("item", arrow::float32(), false), 8), false},
+    };
+    for (const auto& [type_str, expected_type, expected_nullable] : valid_cases) {
+        SCOPED_TRACE(type_str);
+        rapidjson::Document doc;
+        rapidjson::Value value(type_str.data(), doc.GetAllocator());
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Field> field,
+                             DataTypeJsonParser::ParseType("f", value));
+        ASSERT_TRUE(field->type()->Equals(expected_type));
+        ASSERT_EQ(field->nullable(), expected_nullable);
+    }
+
+    // Exercise ConsumeEscaped (single-quoted strings & backtick identifiers), ConsumeIdentifier,
+    // and delimiter tokens while verifying exact status code and full token values in errors.
+    const std::vector<std::pair<const char*, const char*>> error_cases = {
+        {"INT 'hello '' world'", "Unexpected token: hello ' world"},
+        {"INT ''", "Unexpected token: "},
+        {"INT 'unterminated", "Unexpected token: unterminated"},
+        {"INT 'abc'''", "Unexpected token: abc'"},
+        {"INT 'abc''", "Unexpected token: abc'"},
+        {R"(INT 'abc\')", R"(Unexpected token: abc\)"},
+        {R"(INT 'abc\)", R"(Unexpected token: abc\)"},
+        {"INT '\xc3\xa9''\xe4\xb8\xad'", "Unexpected token: \xc3\xa9'\xe4\xb8\xad"},
+        {"INT `my``ident`", "Unexpected token: my`ident"},
+        {"INT ``", "Unexpected token: "},
+        {"INT `unterminated", "Unexpected token: unterminated"},
+        {"INT `abc```", "Unexpected token: abc`"},
+        {"INT `abc``", "Unexpected token: abc`"},
+        {"INT custom_ident", "Unexpected token: custom_ident"},
+        {"INT \xc3\xa9_ident", "Unexpected token: \xc3\xa9_ident"},
+        {"INT .", "Unexpected token: 46"},
+        {"DECIMAL(10, 2) )", "Unexpected token: 41"},
+    };
+    for (const auto& [type_str, expected_msg] : error_cases) {
+        SCOPED_TRACE(type_str);
+        rapidjson::Document doc;
+        rapidjson::Value value(type_str, doc.GetAllocator());
+        Result<std::shared_ptr<arrow::Field>> result = DataTypeJsonParser::ParseType("f", value);
+        ASSERT_TRUE(result.status().IsInvalid()) << result.status().ToString();
+        ASSERT_EQ(result.status().message(), expected_msg);
     }
 }
 

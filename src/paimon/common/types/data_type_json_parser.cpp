@@ -25,7 +25,7 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -106,9 +106,9 @@ bool IsDigit(char c) {
     return c >= '0' && c <= '9';
 }
 int32_t ConsumeEscaped(const std::string& chars, int32_t cursor, char delimiter,
-                       std::ostringstream& builder);
-int32_t ConsumeInt(const std::string& chars, int32_t cursor, std::ostringstream& builder);
-int32_t ConsumeIdentifier(const std::string& chars, int32_t cursor, std::ostringstream& builder);
+                       std::string* builder);
+int32_t ConsumeInt(const std::string& chars, int32_t cursor, std::string* builder);
+int32_t ConsumeIdentifier(const std::string& chars, int32_t cursor, std::string* builder);
 
 // noted that keyword appears in Keyword is supposed to appear in KEYWORDS
 enum class Keyword : int32_t {
@@ -287,7 +287,7 @@ Result<std::shared_ptr<arrow::DataType>> ParseAtomicType(const std::string& str,
 
 std::vector<Token> Tokenize(const std::string& chars) {
     std::vector<Token> tokens;
-    std::ostringstream builder;
+    std::string builder;
     for (size_t cursor = 0; cursor < chars.length(); cursor++) {
         const auto& cur_char = chars[cursor];
         switch (cur_char) {
@@ -316,37 +316,32 @@ std::vector<Token> Tokenize(const std::string& chars) {
                                     std::to_string(CHAR_DOT));
                 break;
             case CHAR_STRING:
-                builder.str("");
                 builder.clear();
-                cursor = ConsumeEscaped(chars, cursor, CHAR_STRING, builder);
-                tokens.emplace_back(TokenType::LITERAL_STRING, cursor, builder.str());
+                cursor = ConsumeEscaped(chars, cursor, CHAR_STRING, &builder);
+                tokens.emplace_back(TokenType::LITERAL_STRING, cursor, builder);
                 break;
             case CHAR_IDENTIFIER:
-                builder.str("");
                 builder.clear();
-                cursor = ConsumeEscaped(chars, cursor, CHAR_IDENTIFIER, builder);
-                tokens.emplace_back(TokenType::IDENTIFIER, cursor, builder.str());
+                cursor = ConsumeEscaped(chars, cursor, CHAR_IDENTIFIER, &builder);
+                tokens.emplace_back(TokenType::IDENTIFIER, cursor, builder);
                 break;
             default:
                 if (IsWhitespace(cur_char)) {
                     continue;
                 }
                 if (IsDigit(cur_char)) {
-                    builder.str("");
                     builder.clear();
-                    cursor = ConsumeInt(chars, cursor, builder);
-                    tokens.emplace_back(TokenType::LITERAL_INT, cursor, builder.str());
+                    cursor = ConsumeInt(chars, cursor, &builder);
+                    tokens.emplace_back(TokenType::LITERAL_INT, cursor, builder);
                     break;
                 }
-                builder.str("");
                 builder.clear();
-                cursor = ConsumeIdentifier(chars, cursor, builder);
-                auto token = builder.str();
-                std::string normalized_token = StringUtils::ToUpperCase(token);
+                cursor = ConsumeIdentifier(chars, cursor, &builder);
+                std::string normalized_token = StringUtils::ToUpperCase(builder);
                 if (Keywords().find(normalized_token) != Keywords().end()) {
                     tokens.emplace_back(TokenType::KEYWORD, cursor, normalized_token);
                 } else {
-                    tokens.emplace_back(TokenType::IDENTIFIER, cursor, token);
+                    tokens.emplace_back(TokenType::IDENTIFIER, cursor, builder);
                 }
         }
     }
@@ -365,7 +360,7 @@ bool IsDelimiter(char character) {
 }
 
 int32_t ConsumeEscaped(const std::string& chars, int32_t cursor, char delimiter,
-                       std::ostringstream& builder) {
+                       std::string* builder) {
     // skip delimiter
     cursor++;
     for (; cursor < static_cast<int32_t>(chars.length()); cursor++) {
@@ -374,26 +369,26 @@ int32_t ConsumeEscaped(const std::string& chars, int32_t cursor, char delimiter,
             chars[cursor + 1] == delimiter) {
             // escaping of the escaping char e.g. "'Hello '' World'"
             cursor++;
-            builder << cur_char;
+            builder->push_back(cur_char);
         } else if (cur_char == delimiter) {
             break;
         } else {
-            builder << cur_char;
+            builder->push_back(cur_char);
         }
     }
     return cursor;
 }
 
-int32_t ConsumeInt(const std::string& chars, int32_t cursor, std::ostringstream& builder) {
+int32_t ConsumeInt(const std::string& chars, int32_t cursor, std::string* builder) {
     for (; cursor < static_cast<int32_t>(chars.length()) && IsDigit(chars[cursor]); cursor++) {
-        builder << chars[cursor];
+        builder->push_back(chars[cursor]);
     }
     return cursor - 1;
 }
 
-int32_t ConsumeIdentifier(const std::string& chars, int32_t cursor, std::ostringstream& builder) {
+int32_t ConsumeIdentifier(const std::string& chars, int32_t cursor, std::string* builder) {
     for (; cursor < static_cast<int32_t>(chars.length()) && !IsDelimiter(chars[cursor]); cursor++) {
-        builder << chars[cursor];
+        builder->push_back(chars[cursor]);
     }
     return cursor - 1;
 }

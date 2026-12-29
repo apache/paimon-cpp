@@ -67,9 +67,51 @@ TEST(NestedProjectionUtilsTest, GetPaimonFieldIdPresent) {
 }
 
 TEST(NestedProjectionUtilsTest, GetPaimonFieldIdMissing) {
+    auto expect_invalid = [](const std::shared_ptr<arrow::Field>& f,
+                             const std::string& expected_msg) {
+        Result<int32_t> result = NestedProjectionUtils::GetPaimonFieldId(f);
+        ASSERT_TRUE(result.status().IsInvalid()) << result.status().ToString();
+        ASSERT_EQ(result.status().message(), expected_msg);
+    };
+
     auto field = arrow::field("col", arrow::int32());
-    ASSERT_NOK_WITH_MSG(NestedProjectionUtils::GetPaimonFieldId(field),
-                        "do not exist metadata in field");
+    expect_invalid(field, "GetPaimonFieldId failed, do not exist metadata in field col");
+
+    auto empty_meta = arrow::field("col", arrow::int32(), /*nullable=*/true,
+                                   std::make_shared<arrow::KeyValueMetadata>());
+    expect_invalid(empty_meta, "GetPaimonFieldId failed, do not exist metadata in field col");
+
+    auto missing_key = arrow::field("col", arrow::int32(), /*nullable=*/true,
+                                    arrow::KeyValueMetadata::Make({"other"}, {"1"}));
+    expect_invalid(missing_key,
+                   "GetPaimonFieldId failed, cannot find field_id in metadata in field col");
+
+    auto invalid_id = arrow::field(
+        "col", arrow::int32(), /*nullable=*/true,
+        arrow::KeyValueMetadata::Make({std::string(DataField::FIELD_ID)}, {"not_int"}));
+    expect_invalid(invalid_id,
+                   "GetPaimonFieldId failed, cannot find convert field_id not_int to int32");
+
+    auto overflow_id = arrow::field(
+        "col", arrow::int32(), /*nullable=*/true,
+        arrow::KeyValueMetadata::Make({std::string(DataField::FIELD_ID)}, {"2147483648"}));
+    expect_invalid(overflow_id,
+                   "GetPaimonFieldId failed, cannot find convert field_id 2147483648 to int32");
+
+    auto dup_invalid_first =
+        arrow::field("col", arrow::int32(), /*nullable=*/true,
+                     arrow::KeyValueMetadata::Make(
+                         {std::string(DataField::FIELD_ID), std::string(DataField::FIELD_ID)},
+                         {"not_int", "9"}));
+    expect_invalid(dup_invalid_first,
+                   "GetPaimonFieldId failed, cannot find convert field_id not_int to int32");
+
+    auto dup_id = arrow::field(
+        "col", arrow::int32(), /*nullable=*/true,
+        arrow::KeyValueMetadata::Make(
+            {std::string(DataField::FIELD_ID), std::string(DataField::FIELD_ID)}, {"7", "9"}));
+    ASSERT_OK_AND_ASSIGN(int32_t field_id, NestedProjectionUtils::GetPaimonFieldId(dup_id));
+    ASSERT_EQ(field_id, 7);
 }
 
 // ============== FindFieldByPaimonId ==============
@@ -93,9 +135,17 @@ TEST(NestedProjectionUtilsTest, FindFieldByPaimonIdNotFound) {
 
 TEST(NestedProjectionUtilsTest, PruneDataTypeIdenticalTypes) {
     auto type = arrow::int32();
-    ASSERT_OK_AND_ASSIGN(auto result, NestedProjectionUtils::PruneDataType(type, type));
+    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<arrow::DataType>> result,
+                         NestedProjectionUtils::PruneDataType(type, type));
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result.value()->Equals(type));
+
+    // MAP entries' key/value fields omit paimon field-id metadata and must still compare equal.
+    auto map_type = arrow::map(arrow::utf8(), arrow::int32());
+    ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<arrow::DataType>> map_result,
+                         NestedProjectionUtils::PruneDataType(map_type, map_type));
+    ASSERT_TRUE(map_result.has_value());
+    ASSERT_TRUE(map_result.value()->Equals(map_type));
 }
 
 TEST(NestedProjectionUtilsTest, PruneDataTypeAtomicType) {
@@ -514,6 +564,90 @@ TEST(NestedProjectionUtilsTest, AlignArrayToReadTypeFieldIdChangeNullFillsNotLea
     ASSERT_EQ(a_out->null_count(), a_out->length());
 }
 
+TEST(NestedProjectionUtilsTest, OptionalFieldIdComparisonMalformedAndMismatch) {
+    auto* pool = arrow::default_memory_pool();
+    arrow::Int32Builder ab(pool);
+    ASSERT_TRUE(ab.AppendValues({42}).ok());
+    std::shared_ptr<arrow::Array> a_arr;
+    ASSERT_TRUE(ab.Finish(&a_arr).ok());
+
+    auto make_field_with_raw_ids = [](const std::string& name,
+                                      const std::shared_ptr<arrow::DataType>& type,
+                                      const std::vector<std::string>& ids) {
+        std::vector<std::string> keys(ids.size(), std::string(DataField::FIELD_ID));
+        return arrow::field(name, type, /*nullable=*/true,
+                            arrow::KeyValueMetadata::Make(keys, ids));
+    };
+
+    struct OptionalIdCase {
+        std::string label;
+        std::vector<std::string> read_ids;
+        std::vector<std::string> data_ids;
+        bool expect_match;
+    };
+    const std::vector<OptionalIdCase> cases = {
+        {"read_10_vs_data_non_int", {"10"}, {"not_int"}, true},
+        {"read_non_int_vs_data_10", {"not_int"}, {"10"}, true},
+        {"read_10_vs_data_overflow", {"10"}, {"2147483648"}, true},
+        {"read_10_vs_data_dup_invalid_first", {"10"}, {"not_int", "11"}, true},
+        {"read_neg1_vs_data_10", {"-1"}, {"10"}, false},
+        {"read_10_vs_data_11", {"10"}, {"11"}, false},
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.label);
+        auto read_field = make_field_with_raw_ids("a", arrow::int32(), tc.read_ids);
+        auto data_field = make_field_with_raw_ids("a", arrow::int32(), tc.data_ids);
+        auto read_struct = arrow::struct_({read_field});
+        auto data_struct = arrow::struct_({data_field});
+
+        // 1. AlignArrayToReadType: malformed/missing ID falls back to name; differing valid IDs
+        // null-fill.
+        arrow::Result<std::shared_ptr<arrow::StructArray>> struct_arr_res =
+            arrow::StructArray::Make({a_arr}, data_struct->fields());
+        ASSERT_TRUE(struct_arr_res.ok()) << struct_arr_res.status().ToString();
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<arrow::Array> aligned,
+            NestedProjectionUtils::AlignArrayToReadType(*struct_arr_res, read_struct, pool));
+        auto a_out = checked_pointer_cast<arrow::StructArray>(aligned)->GetFieldByName("a");
+        ASSERT_NE(a_out, nullptr);
+        if (tc.expect_match) {
+            ASSERT_EQ(a_out->null_count(), 0);
+            ASSERT_EQ(checked_pointer_cast<arrow::Int32Array>(a_out)->Value(0), 42);
+        } else {
+            ASSERT_EQ(a_out->null_count(), a_out->length());
+        }
+
+        // 2. EqualWithFieldIds (via PruneDataType on STRUCT): matching cases short-circuit and
+        // return data_struct; differing valid IDs fall through to strict ID lookup and fail.
+        if (tc.expect_match) {
+            ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<arrow::DataType>> pruned,
+                                 NestedProjectionUtils::PruneDataType(read_struct, data_struct));
+            ASSERT_TRUE(pruned.has_value());
+            ASSERT_TRUE(pruned.value()->Equals(*data_struct, /*check_metadata=*/true));
+        } else {
+            ASSERT_NOK_WITH_MSG(NestedProjectionUtils::PruneDataType(read_struct, data_struct),
+                                "cannot find field");
+        }
+
+        // 3. IsVariantAccessSubstitution (via PruneDataType on LIST<STRUCT<v: VARIANT, a: INT>>).
+        auto data_inner = arrow::struct_(
+            {MakeField("v", VariantTypeUtils::UnshreddedStructType(), 20), data_field});
+        auto read_inner = arrow::struct_({MakeField("v", MakeVariantAccessType(), 20), read_field});
+        auto data_list = arrow::list(arrow::field("element", data_inner));
+        auto read_list = arrow::list(arrow::field("element", read_inner));
+        if (tc.expect_match) {
+            ASSERT_OK_AND_ASSIGN(std::optional<std::shared_ptr<arrow::DataType>> pruned_list,
+                                 NestedProjectionUtils::PruneDataType(read_list, data_list));
+            ASSERT_TRUE(pruned_list.has_value());
+            ASSERT_TRUE(pruned_list.value()->Equals(*read_list, /*check_metadata=*/true));
+        } else {
+            ASSERT_NOK_WITH_MSG(NestedProjectionUtils::PruneDataType(read_list, data_list),
+                                "partial projection inside list");
+        }
+    }
+}
+
 TEST(NestedProjectionUtilsTest, AlignArrayToReadTypeRejectsLeafTypeChange) {
     auto* pool = arrow::default_memory_pool();
     arrow::Int32Builder ab(pool);
@@ -781,8 +915,24 @@ TEST(NestedProjectionUtilsTest, GetMapSelectedKeysPresent) {
 
 TEST(NestedProjectionUtilsTest, GetMapSelectedKeysAbsent) {
     auto field = arrow::field("m", arrow::map(arrow::utf8(), arrow::int32()));
-    ASSERT_OK_AND_ASSIGN(auto keys, NestedProjectionUtils::GetMapSelectedKeys(field));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::string> keys,
+                         NestedProjectionUtils::GetMapSelectedKeys(field));
     ASSERT_TRUE(keys.empty());
+
+    auto other_meta_field =
+        arrow::field("m", arrow::map(arrow::utf8(), arrow::int32()), /*nullable=*/true,
+                     arrow::KeyValueMetadata::Make({std::string(DataField::FIELD_ID)}, {"1"}));
+    ASSERT_OK_AND_ASSIGN(std::vector<std::string> other_keys,
+                         NestedProjectionUtils::GetMapSelectedKeys(other_meta_field));
+    ASSERT_TRUE(other_keys.empty());
+
+    auto dup_meta = arrow::KeyValueMetadata::Make(
+        {DataField::MAP_SELECTED_KEYS, DataField::MAP_SELECTED_KEYS}, {"k1,k2", "k3"});
+    auto dup_field = arrow::field("m", arrow::map(arrow::utf8(), arrow::int32()),
+                                  /*nullable=*/true, dup_meta);
+    ASSERT_OK_AND_ASSIGN(std::vector<std::string> dup_keys,
+                         NestedProjectionUtils::GetMapSelectedKeys(dup_field));
+    ASSERT_EQ(dup_keys, (std::vector<std::string>{"k1", "k2"}));
 }
 
 TEST(NestedProjectionUtilsTest, GetMapSelectedKeysEmptyString) {

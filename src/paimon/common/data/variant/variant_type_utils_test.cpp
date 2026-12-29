@@ -50,6 +50,11 @@ TEST(VariantTypeUtilsTest, ToArrowFieldAndDetection) {
 
     auto plain_struct = arrow::field("s", VariantTypeUtils::UnshreddedStructType());
     ASSERT_FALSE(VariantTypeUtils::IsVariantField(plain_struct));
+    auto struct_with_other_meta =
+        arrow::field("s_meta", VariantTypeUtils::UnshreddedStructType(), /*nullable=*/true,
+                     arrow::KeyValueMetadata::Make({"paimon.id"}, {"3"}));
+    ASSERT_FALSE(VariantTypeUtils::IsVariantField(struct_with_other_meta));
+    ASSERT_FALSE(VariantTypeUtils::IsVariantMetadata(nullptr));
     std::unordered_map<std::string, std::string> metadata = {
         {VariantDefs::kExtensionTypeKey, VariantDefs::kExtensionTypeValue}};
     auto marked_binary = arrow::field("b", arrow::binary(), true,
