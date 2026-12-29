@@ -29,7 +29,6 @@
 
 #include "arrow/buffer.h"
 #include "arrow/io/memory.h"
-#include "fmt/format.h"
 #include "paimon/cache/cache.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
@@ -42,6 +41,7 @@
 #include "paimon/memory/memory_segment.h"
 #include "paimon/reader/file_batch_reader.h"
 #include "paimon/result.h"
+#include "paimon/status.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
 
@@ -128,19 +128,63 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
     }
 
  private:
-    static int64_t EstimateFooterMemoryUsage(const ::parquet::FileMetaData& metadata,
-                                             const std::map<int64_t, int64_t>& page_index_ranges) {
+    class EncryptedFooterBypassDetail final : public StatusDetail {
+     public:
+        static constexpr const char* kTypeId = "parquet-encrypted-footer-bypass";
+
+        const char* type_id() const override {
+            return kTypeId;
+        }
+
+        std::string ToString() const override {
+            return "encrypted parquet footer bypasses metadata cache";
+        }
+    };
+
+    static int64_t SaturatingAdd(int64_t lhs, int64_t rhs) {
         constexpr int64_t kMaxWeight = std::numeric_limits<int64_t>::max();
+        if (rhs <= 0) {
+            return lhs;
+        }
+        return lhs > kMaxWeight - rhs ? kMaxWeight : lhs + rhs;
+    }
+
+    static int64_t SaturatingMul(int64_t lhs, int64_t rhs) {
+        constexpr int64_t kMaxWeight = std::numeric_limits<int64_t>::max();
+        if (lhs <= 0 || rhs <= 0) {
+            return 0;
+        }
+        return lhs > kMaxWeight / rhs ? kMaxWeight : lhs * rhs;
+    }
+
+    static int64_t EstimateParsedFooterMemoryUsage(
+        const ::parquet::FileMetaData& metadata,
+        const std::map<int64_t, int64_t>& page_index_ranges) {
+        constexpr int64_t kColumnChunkBytes = 768;
+        constexpr int64_t kRowGroupBytes = 128;
+        constexpr int64_t kColumnSchemaBytes = 256;
         constexpr int64_t kMapNodeBytes = 64;
-        // Parsed Thrift FileMetaData + SchemaDescriptor occupies roughly 2x the serialized
-        // footer size in memory, plus map node overhead for page_index_ranges.
-        int64_t footer_bytes = std::max<int64_t>(0, static_cast<int64_t>(metadata.size()));
-        int64_t weighted_footer = footer_bytes > kMaxWeight / 2 ? kMaxWeight : footer_bytes * 2;
-        int64_t range_count = static_cast<int64_t>(page_index_ranges.size());
-        int64_t remaining = kMaxWeight - weighted_footer;
-        int64_t ranges_bytes =
-            range_count > remaining / kMapNodeBytes ? remaining : range_count * kMapNodeBytes;
-        return std::max<int64_t>(1, weighted_footer + ranges_bytes);
+        // FileMetaData::size() only accounts for serialized Thrift bytes. Charge a conservative
+        // inline-struct estimate for parsed ColumnChunk / RowGroup / SchemaElement objects plus
+        // page-index range map nodes so cache accounting does not undercount wide multi-RG files.
+        const int64_t serialized_bytes =
+            std::max<int64_t>(0, static_cast<int64_t>(metadata.size()));
+        const int64_t num_row_groups =
+            std::max<int64_t>(0, static_cast<int64_t>(metadata.num_row_groups()));
+        const int64_t num_columns =
+            std::max<int64_t>(0, static_cast<int64_t>(metadata.num_columns()));
+        const int64_t range_count =
+            page_index_ranges.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max())
+                ? std::numeric_limits<int64_t>::max()
+                : static_cast<int64_t>(page_index_ranges.size());
+
+        const int64_t column_chunks = SaturatingMul(num_row_groups, num_columns);
+        int64_t total = serialized_bytes;
+        total = SaturatingAdd(total, SaturatingMul(column_chunks, kColumnChunkBytes));
+        total = SaturatingAdd(total, SaturatingMul(num_row_groups, kRowGroupBytes));
+        total = SaturatingAdd(total, SaturatingMul(num_columns, kColumnSchemaBytes));
+        total = SaturatingAdd(total, SaturatingMul(range_count, kMapNodeBytes));
+        return std::max<int64_t>(1, total);
     }
 
     static Result<std::shared_ptr<::parquet::FileMetaData>> ParseParquetMetadataFooter(
@@ -166,49 +210,41 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
         if (!cache_ || file_uri.empty()) {
             return std::shared_ptr<CachedParquetFooter>();
         }
-        // Build cached ReaderProperties/FileMetaData with process-lifetime GetDefaultPool() so
-        // global cache entries never pin caller-scoped transient memory pools.
-        std::shared_ptr<MemoryPool> cache_pool = GetDefaultPool();
-        std::shared_ptr<arrow::MemoryPool> cache_arrow_pool = GetArrowPool(cache_pool);
-        PAIMON_ASSIGN_OR_RAISE(
-            ::parquet::ReaderProperties reader_properties,
-            ParquetFileBatchReader::CreateReaderProperties(cache_arrow_pool, options_, hints_));
-        if (reader_properties.file_decryption_properties() != nullptr) {
-            // Encrypted FileMetaData holds a mutable InternalFileDecryptor whose keys are wiped
-            // on reader Close(); do not share parsed metadata across readers.
-            return std::shared_ptr<CachedParquetFooter>();
-        }
 
-        static constexpr char kEncryptedFooterCacheBypass[] =
-            "Encrypted parquet footer is not cached";
         auto cache_key = CacheKey::ForKind(file_uri, /*position=*/-1, /*length=*/-1,
                                            CacheKind::DATA_FILE_FOOTER);
         std::shared_ptr<CachedParquetFooter> uncached_encrypted_footer;
         auto supplier =
-            [&input_stream, &uncached_encrypted_footer, reader_properties, cache_pool,
-             cache_arrow_pool](
+            [&input_stream, &uncached_encrypted_footer](
                 const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
             try {
+                // Build cached ReaderProperties/FileMetaData with process-lifetime GetDefaultPool()
+                // inside the miss supplier only so warm hits avoid pool adapter allocation and
+                // global cache entries never pin caller-scoped transient memory pools.
+                std::shared_ptr<MemoryPool> cache_pool = GetDefaultPool();
+                std::shared_ptr<arrow::MemoryPool> cache_arrow_pool = GetArrowPool(cache_pool);
+                ::parquet::ReaderProperties reader_properties(cache_arrow_pool.get());
                 std::shared_ptr<::parquet::FileMetaData> metadata =
                     ::parquet::ParquetFileReader::Open(input_stream, reader_properties)->metadata();
                 if (metadata == nullptr) {
                     return Status::Invalid("Failed to read parquet metadata");
                 }
                 if (metadata->is_encryption_algorithm_set()) {
+                    // Bypass caching encrypted footers to avoid sharing mutable decryptor state
+                    // across readers.
                     uncached_encrypted_footer = std::make_shared<CachedParquetFooter>(
-                        CachedParquetFooter{cache_pool, cache_arrow_pool, std::move(metadata),
-                                            /*page_index_ranges=*/nullptr});
-                    return Status::NotImplemented(kEncryptedFooterCacheBypass);
+                        CachedParquetFooter{std::move(cache_pool), std::move(cache_arrow_pool),
+                                            std::move(metadata), /*page_index_ranges=*/nullptr});
+                    return Status::NotImplemented(
+                               "encrypted parquet footer bypasses metadata cache")
+                        .WithDetail(std::make_shared<EncryptedFooterBypassDetail>());
                 }
-                // Touch getters eagerly before publishing to the shared cache.
-                (void)metadata->schema();
-                (void)metadata->key_value_metadata();
                 auto page_index_ranges = ParquetInputStream::ComputePageIndexRanges(*metadata);
                 auto cached_footer = std::make_shared<CachedParquetFooter>(
-                    CachedParquetFooter{cache_pool, cache_arrow_pool, std::move(metadata),
-                                        std::move(page_index_ranges)});
-                int64_t memory_usage = EstimateFooterMemoryUsage(*cached_footer->file_metadata,
-                                                                 *cached_footer->page_index_ranges);
+                    CachedParquetFooter{std::move(cache_pool), std::move(cache_arrow_pool),
+                                        std::move(metadata), std::move(page_index_ranges)});
+                int64_t memory_usage = EstimateParsedFooterMemoryUsage(
+                    *cached_footer->file_metadata, *cached_footer->page_index_ranges);
                 return std::make_shared<ObjectCacheValue<CachedParquetFooter>>(
                     std::move(cached_footer), CacheCallback(), memory_usage);
             }
@@ -216,18 +252,21 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
         };
 
         Result<std::shared_ptr<CacheValue>> cache_result = cache_->Get(cache_key, supplier);
-        if (uncached_encrypted_footer != nullptr) {
-            return uncached_encrypted_footer;
+        if (!cache_result.ok()) {
+            const std::shared_ptr<StatusDetail>& detail = cache_result.status().detail();
+            if (detail != nullptr &&
+                std::dynamic_pointer_cast<EncryptedFooterBypassDetail>(detail) != nullptr) {
+                if (uncached_encrypted_footer != nullptr) {
+                    return uncached_encrypted_footer;
+                }
+                // A concurrent waiter in a single-flight/coalescing Cache can observe the bypass
+                // status produced by another caller's supplier without running its own supplier.
+                // Fall back cleanly to opening the file directly without cached metadata.
+                return std::shared_ptr<CachedParquetFooter>();
+            }
+            return cache_result.status();
         }
-        if (!cache_result.ok() && cache_result.status().IsNotImplemented() &&
-            cache_result.status().message().find(kEncryptedFooterCacheBypass) !=
-                std::string::npos) {
-            // A concurrent waiter in a single-flight/coalescing Cache can observe the bypass
-            // status produced by another caller's supplier without running its own supplier.
-            // Fall back cleanly to opening the file directly without cached metadata.
-            return std::shared_ptr<CachedParquetFooter>();
-        }
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<CacheValue> cache_value, std::move(cache_result));
+        std::shared_ptr<CacheValue> cache_value = std::move(cache_result).value();
         if (auto cached_footer = CacheValue::Get<CachedParquetFooter>(cache_value)) {
             if (cached_footer->file_metadata == nullptr) {
                 return Status::Invalid("Parquet metadata cache value has null FileMetaData");
@@ -236,14 +275,18 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
         }
         // Backward-compatible fallback for callers/tests populating MemorySegmentCacheValue.
         if (auto segment = CacheValue::Get<const MemorySegment>(cache_value)) {
+            std::shared_ptr<MemoryPool> cache_pool = GetDefaultPool();
+            std::shared_ptr<arrow::MemoryPool> cache_arrow_pool = GetArrowPool(cache_pool);
+            ::parquet::ReaderProperties reader_properties(cache_arrow_pool.get());
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<::parquet::FileMetaData> metadata,
                                    ParseParquetMetadataFooter(*segment, reader_properties));
             std::shared_ptr<const std::map<int64_t, int64_t>> page_index_ranges;
             if (!metadata->is_encryption_algorithm_set()) {
                 page_index_ranges = ParquetInputStream::ComputePageIndexRanges(*metadata);
             }
-            return std::make_shared<CachedParquetFooter>(CachedParquetFooter{
-                cache_pool, cache_arrow_pool, std::move(metadata), std::move(page_index_ranges)});
+            return std::make_shared<CachedParquetFooter>(
+                CachedParquetFooter{std::move(cache_pool), std::move(cache_arrow_pool),
+                                    std::move(metadata), std::move(page_index_ranges)});
         }
         return Status::Invalid("Parquet metadata cache returned an invalid value type");
     }
