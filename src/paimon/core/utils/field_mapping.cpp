@@ -29,7 +29,6 @@
 #include "paimon/common/predicate/compound_predicate_impl.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/types/geospatial_type.h"
-#include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/field_type_utils.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/core/casting/cast_executor_factory.h"
@@ -95,6 +94,7 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWit
 
     std::vector<const DataField*> matched_data_fields(read_fields_.size(), nullptr);
     std::vector<int32_t> matched_data_indices(read_fields_.size(), -1);
+    std::vector<bool> projected_in_exist(read_fields_.size(), false);
     ExistFieldInfo exist_field_info;
     exist_field_info.exist_read_schema.reserve(read_fields_.size());
     exist_field_info.exist_data_schema.reserve(read_fields_.size());
@@ -142,6 +142,7 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWit
                 data_field.Description());
         }
         exist_field_info.idx_in_target_read_schema.push_back(target_idx);
+        projected_in_exist[target_idx] = true;
         return Status::OK();
     };
 
@@ -153,30 +154,15 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWit
         PAIMON_RETURN_NOT_OK(process_data_field(field, logical_idx++));
     }
 
-    // Generate non-exist field info from the already-matched read fields.
+    // Generate non-exist field info for any read field not projected into exist_field_info
+    // (either absent from data_fields or recursively pruned to empty, e.g., STRUCT<a STRUCT<>>).
     std::optional<NonExistFieldInfo> non_exist_field_info;
     {
         NonExistFieldInfo info;
         for (size_t i = 0; i < read_fields_.size(); ++i) {
-            const auto& read_field = read_fields_[i];
-            auto iter = read_id_to_target_idx.find(read_field.Id());
-            const DataField* matched =
-                (iter != read_id_to_target_idx.end()) ? matched_data_fields[iter->second] : nullptr;
-            if (matched == nullptr) {
-                info.non_exist_read_schema.push_back(read_field);
+            if (!projected_in_exist[i]) {
+                info.non_exist_read_schema.push_back(read_fields_[i]);
                 info.idx_in_target_read_schema.push_back(static_cast<int32_t>(i));
-                continue;
-            }
-            // Empty STRUCT projection (f1: struct<>) is a valid request, but
-            // cannot be read from data files directly. Materialize it as nulls.
-            if (read_field.Type()->id() == arrow::Type::STRUCT &&
-                matched->Type()->id() == arrow::Type::STRUCT) {
-                auto read_struct = checked_pointer_cast<arrow::StructType>(read_field.Type());
-                auto data_struct = checked_pointer_cast<arrow::StructType>(matched->Type());
-                if (read_struct->num_fields() == 0 && data_struct->num_fields() > 0) {
-                    info.non_exist_read_schema.push_back(read_field);
-                    info.idx_in_target_read_schema.push_back(static_cast<int32_t>(i));
-                }
             }
         }
         if (!info.idx_in_target_read_schema.empty()) {
