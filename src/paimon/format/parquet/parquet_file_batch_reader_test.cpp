@@ -2998,11 +2998,18 @@ TEST_F(ParquetFileBatchReaderTest, TestFilterRowGroupsByPredicateDirectStatsEdge
         ASSERT_OK(out->Close());
     };
 
-    auto eval_rg_after = [&](const std::string& path,
-                             const std::shared_ptr<Predicate>& predicate) -> Result<uint64_t> {
+    auto eval_rg_after = [&](const std::string& path, const std::shared_ptr<Predicate>& predicate,
+                             const std::map<std::string, std::string>& extra_options = {},
+                             std::shared_ptr<arrow::ChunkedArray>* out_result =
+                                 nullptr) -> Result<uint64_t> {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, fs_->Open(path));
-        ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"}},
-                                     /*batch_size=*/8);
+        std::map<std::string, std::string> options = {
+            {PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"},
+        };
+        for (const auto& [k, v] : extra_options) {
+            options[k] = v;
+        }
+        ParquetReaderBuilder builder(options, /*batch_size=*/8);
         builder.WithMemoryPool(GetDefaultPool());
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
         ArrowSchema c_schema;
@@ -3011,6 +3018,10 @@ TEST_F(ParquetFileBatchReaderTest, TestFilterRowGroupsByPredicateDirectStatsEdge
         PAIMON_ASSIGN_OR_RAISE(
             uint64_t rg_after,
             reader->GetReaderMetrics()->GetCounter(ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        if (out_result != nullptr) {
+            PAIMON_ASSIGN_OR_RAISE(*out_result,
+                                   paimon::test::ReadResultCollector::CollectResult(reader.get()));
+        }
         reader->Close();
         return rg_after;
     };
@@ -3042,23 +3053,81 @@ TEST_F(ParquetFileBatchReaderTest, TestFilterRowGroupsByPredicateDirectStatsEdge
     ASSERT_OK_AND_ASSIGN(uint64_t or_rgs, eval_rg_after(file_path_, or_pred));
     ASSERT_EQ(2u, or_rgs);
 
-    // Not(GreaterOrEqual(id, 10)): prunes RG 2 ([10,20]) and RG 3 ([100,200]), keeps RG 0 (and
-    // safely handles all-null RG 1 per SQL 3-valued logic / Arrow simplification).
+    // Not(GreaterOrEqual(id, 10)) negates to LessThan(id, 10): prunes all-null RG 1, RG 2
+    // ([10,20]), and RG 3 ([100,200]), retaining only RG 0 ([1,2]).
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> not_pred,
                          PredicateBuilder::Not(PredicateBuilder::GreaterOrEqual(
                              0, "id", FieldType::INT, Literal(10))));
-    ASSERT_OK_AND_ASSIGN(uint64_t not_rgs, eval_rg_after(file_path_, not_pred));
-    ASSERT_GE(not_rgs, 1u);
-    ASSERT_LE(not_rgs, 2u);
+    std::shared_ptr<arrow::ChunkedArray> not_result;
+    ASSERT_OK_AND_ASSIGN(uint64_t not_rgs, eval_rg_after(file_path_, not_pred, {}, &not_result));
+    ASSERT_EQ(1u, not_rgs);
+    ASSERT_TRUE(not_result);
+    ASSERT_EQ(2, not_result->length());
+    ASSERT_EQ(1, not_result->num_chunks());
+    auto not_rows = std::dynamic_pointer_cast<arrow::StructArray>(not_result->chunk(0));
+    ASSERT_TRUE(not_rows);
+    auto not_ids = std::dynamic_pointer_cast<arrow::Int32Array>(not_rows->field(0));
+    ASSERT_TRUE(not_ids);
+    ASSERT_EQ(2, not_ids->length());
+    ASSERT_EQ(1, not_ids->Value(0));
+    ASSERT_EQ(2, not_ids->Value(1));
 
-    // NaN float stats: GreaterThan(score, 5.0f) prunes RG 0 ([1,2]) and all-null RG 1, keeps RG 3
-    // (and handles RG 2 NaN safely without error).
+    // NaN float stats: GreaterThan(score, 5.0f) prunes RG 0 ([1,2]) and all-null RG 1, and must
+    // retain both RG 2 (all-NaN, no min/max) and RG 3 ([10,20]).
+    std::shared_ptr<arrow::ChunkedArray> nan_result;
     ASSERT_OK_AND_ASSIGN(
         uint64_t nan_rgs,
         eval_rg_after(file_path_,
-                      PredicateBuilder::GreaterThan(1, "score", FieldType::FLOAT, Literal(5.0f))));
-    ASSERT_GE(nan_rgs, 1u);
-    ASSERT_LE(nan_rgs, 2u);
+                      PredicateBuilder::GreaterThan(1, "score", FieldType::FLOAT, Literal(5.0f)),
+                      {}, &nan_result));
+    ASSERT_EQ(2u, nan_rgs);
+    ASSERT_TRUE(nan_result);
+    ASSERT_EQ(4, nan_result->length());
+    std::shared_ptr<arrow::Array> nan_concat =
+        arrow::Concatenate(nan_result->chunks(), pool_.get()).ValueOrDie();
+    auto nan_rows = std::dynamic_pointer_cast<arrow::StructArray>(nan_concat);
+    ASSERT_TRUE(nan_rows);
+    auto nan_ids = std::dynamic_pointer_cast<arrow::Int32Array>(nan_rows->field(0));
+    auto nan_scores = std::dynamic_pointer_cast<arrow::FloatArray>(nan_rows->field(1));
+    ASSERT_TRUE(nan_ids);
+    ASSERT_TRUE(nan_scores);
+    ASSERT_EQ(4, nan_ids->length());
+    ASSERT_EQ(10, nan_ids->Value(0));
+    ASSERT_EQ(20, nan_ids->Value(1));
+    ASSERT_TRUE(std::isnan(nan_scores->Value(0)));
+    ASSERT_TRUE(std::isnan(nan_scores->Value(1)));
+    ASSERT_EQ(100, nan_ids->Value(2));
+    ASSERT_EQ(200, nan_ids->Value(3));
+    ASSERT_FLOAT_EQ(10.0f, nan_scores->Value(2));
+    ASSERT_FLOAT_EQ(20.0f, nan_scores->Value(3));
+
+    // Predicate exceeding PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT (3 nodes > limit 2) must safely
+    // skip pushdown and retain all 4 row groups.
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Predicate> large_and_pred,
+        PredicateBuilder::And({PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(1)),
+                               PredicateBuilder::Equal(2, "opt", FieldType::INT, Literal(10))}));
+    ASSERT_OK_AND_ASSIGN(uint64_t over_limit_rgs,
+                         eval_rg_after(file_path_, large_and_pred,
+                                       {{PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT, "2"}}, nullptr));
+    ASSERT_EQ(4u, over_limit_rgs);
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
+        auto stream = std::make_shared<ArrowInputStreamAdapter>(std::move(input), length, pool_);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<ParquetFileBatchReader> reader,
+            ParquetFileBatchReader::Create(std::move(stream),
+                                           {{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "false"},
+                                            {PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT, "2"}},
+                                           /*batch_size=*/8, /*file_metadata=*/nullptr,
+                                           /*storage_read_bytes=*/nullptr, pool_, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(
+            std::optional<std::vector<Range>> ranges,
+            reader->GetRowGroupCandidateRanges(/*expected_row_count=*/8, large_and_pred));
+        ASSERT_FALSE(ranges.has_value());
+        reader->Close();
+    }
 
     // DECIMAL IN pushdown with narrow predicate schema (including a different declared literal
     // precision) must still resolve column precision and prune non-matching row groups.
@@ -3204,11 +3273,14 @@ TEST_F(ParquetFileBatchReaderTest, TestDictionaryPredicateWithFloatNaNColumn) {
     ASSERT_NO_FATAL_FAILURE(run_query(and_pred, /*expected_rgs=*/1u, &and_result));
     ASSERT_TRUE(and_result);
     ASSERT_EQ(2, and_result->length());
+    ASSERT_EQ(1, and_result->num_chunks());
+    ASSERT_EQ(2, and_result->chunk(0)->length());
     auto rg0_struct = std::dynamic_pointer_cast<arrow::StructArray>(and_result->chunk(0));
     ASSERT_TRUE(rg0_struct);
     ASSERT_EQ(arrow::Type::DICTIONARY, rg0_struct->field(0)->type_id());
     auto score_col = std::dynamic_pointer_cast<arrow::FloatArray>(rg0_struct->field(1));
     ASSERT_TRUE(score_col);
+    ASSERT_EQ(2, score_col->length());
     ASSERT_FLOAT_EQ(0.0f, score_col->Value(0));
     ASSERT_TRUE(std::isnan(score_col->Value(1)));
 
@@ -3220,20 +3292,55 @@ TEST_F(ParquetFileBatchReaderTest, TestDictionaryPredicateWithFloatNaNColumn) {
 
 TEST_F(ParquetFileBatchReaderTest, TestPageIndexSkipsNonLeafPredicate) {
     // Non-null STRUCT whose child leaf is all-null must NOT be pruned by page-index
-    // filtering when predicate is IS NOT NULL(struct_col).
+    // filtering when predicate is IS NOT NULL(struct_col), while page-index filtering remains
+    // active on scalar sibling column `id` in the same file.
     std::string struct_null_child_path =
         PathUtil::JoinPath(dir_->Str(), "struct_null_child.parquet");
+    auto id_field = arrow::field("id", arrow::int32());
     auto child_field = arrow::field("x", arrow::int32());
     auto struct_field = arrow::field("s", arrow::struct_({child_field}));
-    auto s_schema = arrow::schema({struct_field});
+    auto s_schema = arrow::schema({id_field, struct_field});
+    arrow::Int32Builder id_builder;
+    ASSERT_TRUE(id_builder.AppendValues({1, 2, 100, 200}).ok());
+    std::shared_ptr<arrow::Array> id_arr;
+    ASSERT_TRUE(id_builder.Finish(&id_arr).ok());
     std::shared_ptr<arrow::Array> null_child =
         arrow::MakeArrayOfNull(arrow::int32(), 4, pool_.get()).ValueOrDie();
     auto s_arr = arrow::StructArray::Make({null_child}, {child_field}).ValueOrDie();
-    auto top_arr = arrow::StructArray::Make({s_arr}, {struct_field}).ValueOrDie();
-    WriteArray(struct_null_child_path, top_arr, s_schema, /*write_batch_size=*/2,
+    auto top_arr = arrow::StructArray::Make({id_arr, s_arr}, {id_field, struct_field}).ValueOrDie();
+    WriteArray(struct_null_child_path, top_arr, s_schema, /*write_batch_size=*/1,
                /*enable_dictionary=*/false, /*max_row_group_length=*/4, /*max_page_size=*/1,
                /*enable_page_index=*/true);
 
+    // Positive control: scalar predicate id = 200 uses page-index filtering within the single row
+    // group and prunes non-matching pages (< 4 rows returned).
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(struct_null_child_path));
+        ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}},
+                                     /*batch_size=*/4);
+        builder.WithMemoryPool(GetDefaultPool());
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> id_reader, builder.Build(input));
+        ArrowSchema c_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*s_schema, &c_schema).ok());
+        std::shared_ptr<Predicate> eq_id =
+            PredicateBuilder::Equal(0, "id", FieldType::INT, Literal(200));
+        ASSERT_OK(id_reader->SetReadSchema(&c_schema, eq_id, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_after, id_reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        ASSERT_EQ(1u, rg_after);
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> id_result,
+                             paimon::test::ReadResultCollector::CollectResult(id_reader.get()));
+        ASSERT_TRUE(id_result);
+        ASSERT_EQ(1, id_result->length());
+        auto rows = std::dynamic_pointer_cast<arrow::StructArray>(id_result->chunk(0));
+        ASSERT_TRUE(rows);
+        auto ids = std::dynamic_pointer_cast<arrow::Int32Array>(rows->field(0));
+        ASSERT_TRUE(ids);
+        ASSERT_EQ(200, ids->Value(0));
+        id_reader->Close();
+    }
+
+    // Non-leaf predicate IS NOT NULL(s) must skip page-index filtering and return all 4 rows.
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(struct_null_child_path));
     ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}},
                                  /*batch_size=*/4);
@@ -3242,7 +3349,7 @@ TEST_F(ParquetFileBatchReaderTest, TestPageIndexSkipsNonLeafPredicate) {
     ArrowSchema c_schema;
     ASSERT_TRUE(arrow::ExportSchema(*s_schema, &c_schema).ok());
     std::shared_ptr<Predicate> is_not_null_s =
-        PredicateBuilder::IsNotNull(0, "s", FieldType::STRUCT);
+        PredicateBuilder::IsNotNull(1, "s", FieldType::STRUCT);
     ASSERT_OK(s_reader->SetReadSchema(&c_schema, is_not_null_s, std::nullopt));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> s_result,
                          paimon::test::ReadResultCollector::CollectResult(s_reader.get()));
@@ -3253,7 +3360,7 @@ TEST_F(ParquetFileBatchReaderTest, TestPageIndexSkipsNonLeafPredicate) {
 
 TEST_F(ParquetFileBatchReaderTest, TestDuplicateColumnNamePredicateFails) {
     // Ambiguous duplicate top-level column names must fail predicate binding rather than
-    // silently binding to one column.
+    // silently binding to one column or collapsing DECIMAL IN to AlwaysTrue.
     std::string dup_path = PathUtil::JoinPath(dir_->Str(), "dup_col.parquet");
     auto dup_schema =
         arrow::schema({arrow::field("x", arrow::int32()), arrow::field("x", arrow::int32())});
@@ -3287,6 +3394,44 @@ TEST_F(ParquetFileBatchReaderTest, TestDuplicateColumnNamePredicateFails) {
     ASSERT_NOK_WITH_MSG(dup_reader->SetReadSchema(&c_schema, eq_x, std::nullopt),
                         "Multiple matches");
     dup_reader->Close();
+
+    // Duplicate DECIMAL(10, 2) columns with DECIMAL IN predicate and page index enabled must
+    // fail explicitly before PredicateConverter::Convert instead of collapsing to AlwaysTrue.
+    std::string dup_dec_path = PathUtil::JoinPath(dir_->Str(), "dup_decimal_col.parquet");
+    auto dec_type = arrow::decimal128(10, 2);
+    auto dup_dec_schema =
+        arrow::schema({arrow::field("amount", dec_type), arrow::field("amount", dec_type)});
+    std::shared_ptr<arrow::Array> d1 =
+        arrow::ipc::internal::json::ArrayFromJSON(dec_type, R"(["1.00", "2.00"])").ValueOrDie();
+    std::shared_ptr<arrow::Array> d2 =
+        arrow::ipc::internal::json::ArrayFromJSON(dec_type, R"(["10.00", "20.00"])").ValueOrDie();
+    auto dup_dec_arr = arrow::StructArray::Make({d1, d2}, dup_dec_schema->fields()).ValueOrDie();
+    WriteArray(dup_dec_path, dup_dec_arr, dup_dec_schema, /*write_batch_size=*/1,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/2,
+               /*max_page_size=*/1, /*enable_page_index=*/true);
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> dec_input, fs_->Open(dup_dec_path));
+    ASSERT_OK_AND_ASSIGN(int64_t dec_length, dec_input->Length());
+    auto dec_stream =
+        std::make_shared<ArrowInputStreamAdapter>(std::move(dec_input), dec_length, pool_);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ParquetFileBatchReader> dup_dec_reader,
+        ParquetFileBatchReader::Create(
+            std::move(dec_stream), {{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}},
+            /*batch_size=*/4,
+            /*file_metadata=*/nullptr, /*storage_read_bytes=*/nullptr, pool_, std::nullopt));
+    std::shared_ptr<Predicate> dec_in =
+        PredicateBuilder::In(0, "amount", FieldType::DECIMAL, {Literal(Decimal(10, 2, 100))});
+    ASSERT_NOK_WITH_MSG(
+        dup_dec_reader->GetRowGroupCandidateRanges(/*expected_row_count=*/2, dec_in),
+        "Multiple matches");
+    ArrowSchema c_dec_schema;
+    ASSERT_TRUE(
+        arrow::ExportSchema(*arrow::schema({arrow::field("amount", dec_type)}), &c_dec_schema)
+            .ok());
+    ASSERT_NOK_WITH_MSG(dup_dec_reader->SetReadSchema(&c_dec_schema, dec_in, std::nullopt),
+                        "Multiple matches");
+    dup_dec_reader->Close();
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestWideSchemaPredicateStatsPruning) {
@@ -3318,41 +3463,42 @@ TEST_F(ParquetFileBatchReaderTest, TestWideSchemaPredicateStatsPruning) {
         std::unique_ptr<ParquetFormatWriter> format_writer,
         ParquetFormatWriter::Create(out, write_schema, writer_props_builder.build(),
                                     DEFAULT_PARQUET_WRITER_MAX_MEMORY_USE, pool_));
+    // Construct overlapping k0 and k1 ranges across row groups so neither predicate alone can
+    // isolate RG 2:
+    //   RG 0: k0 in [0..15],   k1 in [0..15]
+    //   RG 1: k0 in [100..115], k1 in [100..115]  (matches k0 = 105)
+    //   RG 2: k0 in [100..115], k1 in [200..215]  (matches k0 = 105 AND k1 = 205)
+    //   RG 3: k0 in [300..315], k1 in [200..215]  (matches k1 = 205)
     for (int32_t rg = 0; rg < kNumRowGroups; ++rg) {
+        const int64_t k0_base = (rg == 1 || rg == 2) ? 100 : static_cast<int64_t>(rg) * 100;
+        const int64_t k1_base = (rg == 2 || rg == 3) ? 200 : static_cast<int64_t>(rg) * 100;
         arrow::Int64Builder k0_builder;
         arrow::Int64Builder k1_builder;
         ASSERT_TRUE(k0_builder.Reserve(kRowsPerGroup).ok());
         ASSERT_TRUE(k1_builder.Reserve(kRowsPerGroup).ok());
         for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
-            int32_t r = rg * kRowsPerGroup + local_r;
-            k0_builder.UnsafeAppend(static_cast<int64_t>(rg) * 1000 + local_r);
-            k1_builder.UnsafeAppend(static_cast<int64_t>(r) * 7);
+            k0_builder.UnsafeAppend(k0_base + local_r);
+            k1_builder.UnsafeAppend(k1_base + local_r);
         }
         std::shared_ptr<arrow::Array> k0_array;
         std::shared_ptr<arrow::Array> k1_array;
         ASSERT_TRUE(k0_builder.Finish(&k0_array).ok());
         ASSERT_TRUE(k1_builder.Finish(&k1_array).ok());
 
-        std::vector<std::shared_ptr<arrow::Array>> payload_templates;
-        payload_templates.reserve(16);
-        for (int32_t t = 0; t < 16; ++t) {
-            arrow::Int64Builder b;
-            ASSERT_TRUE(b.Reserve(kRowsPerGroup).ok());
-            for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
-                int32_t r = rg * kRowsPerGroup + local_r;
-                b.UnsafeAppend(static_cast<int64_t>(r) * 100 + t);
-            }
-            std::shared_ptr<arrow::Array> arr;
-            ASSERT_TRUE(b.Finish(&arr).ok());
-            payload_templates.push_back(std::move(arr));
-        }
-
         arrow::ArrayVector col_arrays;
         col_arrays.reserve(kNumCols);
         col_arrays.push_back(k0_array);
         col_arrays.push_back(k1_array);
         for (int32_t c = 2; c < kNumCols; ++c) {
-            col_arrays.push_back(payload_templates[c % payload_templates.size()]);
+            arrow::Int64Builder b;
+            ASSERT_TRUE(b.Reserve(kRowsPerGroup).ok());
+            for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
+                int32_t r = rg * kRowsPerGroup + local_r;
+                b.UnsafeAppend(static_cast<int64_t>(r) * 1000 + c);
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(b.Finish(&arr).ok());
+            col_arrays.push_back(std::move(arr));
         }
         auto rg_struct = arrow::StructArray::Make(col_arrays, write_schema->fields()).ValueOrDie();
         auto c_array = std::make_unique<ArrowArray>();
@@ -3383,13 +3529,30 @@ TEST_F(ParquetFileBatchReaderTest, TestWideSchemaPredicateStatsPruning) {
 
     // Target row in row group 2 (row 37).
     constexpr int32_t kTargetRow = 2 * kRowsPerGroup + 5;
-    const int64_t target_k0 = static_cast<int64_t>(2) * 1000 + 5;
-    const int64_t target_k1 = static_cast<int64_t>(kTargetRow) * 7;
-    ASSERT_OK_AND_ASSIGN(
-        std::shared_ptr<Predicate> predicate,
-        PredicateBuilder::And(
-            {PredicateBuilder::Equal(0, "k0", FieldType::BIGINT, Literal(target_k0)),
-             PredicateBuilder::Equal(1, "k1", FieldType::BIGINT, Literal(target_k1))}));
+    constexpr int64_t kTargetK0 = 105;
+    constexpr int64_t kTargetK1 = 205;
+    std::shared_ptr<Predicate> pred_k0 =
+        PredicateBuilder::Equal(0, "k0", FieldType::BIGINT, Literal(kTargetK0));
+    std::shared_ptr<Predicate> pred_k1 =
+        PredicateBuilder::Equal(1, "k1", FieldType::BIGINT, Literal(kTargetK1));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                         PredicateBuilder::And({pred_k0, pred_k1}));
+
+    // Verify k0 alone matches 2 row groups (RG 1 & RG 2) and k1 alone matches 2 row groups
+    // (RG 2 & RG 3), proving both clauses of AND are required to isolate RG 2.
+    for (const auto& single_pred : {pred_k0, pred_k1}) {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ParquetReaderBuilder builder(options, /*batch_size=*/64);
+        builder.WithMemoryPool(GetDefaultPool())->WithCache(cache);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
+        ArrowSchema c_read_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*read_schema, &c_read_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_read_schema, single_pred, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_after, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        ASSERT_EQ(2u, rg_after);
+        reader->Close();
+    }
 
     auto run_once = [&]() {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
@@ -3420,13 +3583,13 @@ TEST_F(ParquetFileBatchReaderTest, TestWideSchemaPredicateStatsPruning) {
         auto k1_col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(1));
         ASSERT_TRUE(k0_col);
         ASSERT_TRUE(k1_col);
-        ASSERT_EQ(target_k0, k0_col->Value(5));
-        ASSERT_EQ(target_k1, k1_col->Value(5));
+        ASSERT_EQ(kTargetK0, k0_col->Value(5));
+        ASSERT_EQ(kTargetK1, k1_col->Value(5));
         for (int32_t i = 2; i < kProjectedCols; ++i) {
             int32_t col_idx = 2 + ((i - 2) * (kNumCols - 2)) / (kProjectedCols - 2);
             auto col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(i));
             ASSERT_TRUE(col);
-            ASSERT_EQ(static_cast<int64_t>(kTargetRow) * 100 + (col_idx % 16), col->Value(5));
+            ASSERT_EQ(static_cast<int64_t>(kTargetRow) * 1000 + col_idx, col->Value(5));
         }
         reader->Close();
     };

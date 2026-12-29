@@ -64,6 +64,8 @@
 #include "paimon/format/parquet/parquet_read_type_adapter.h"
 #include "paimon/format/parquet/parquet_schema_util.h"
 #include "paimon/format/parquet/predicate_converter.h"
+#include "paimon/predicate/compound_predicate.h"
+#include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
@@ -102,38 +104,69 @@ std::shared_ptr<arrow::Schema> DecodeDictionaryFields(
     return arrow::schema(std::move(fields), schema->metadata());
 }
 
-const ::parquet::schema::GroupNode* GetParquetGroupNode(
-    const ::parquet::arrow::FileReader* file_reader) {
-    if (file_reader == nullptr || file_reader->parquet_reader() == nullptr) {
-        return nullptr;
+using ManifestFieldIndexMap = std::unordered_map<std::string_view, int32_t>;
+
+// Collects referenced field names iteratively while enforcing `node_limit`, matching
+// PredicateConverter::Convert's node budget without deep recursion. Returns false when the
+// predicate exceeds `node_limit` so callers can safely skip pushdown.
+Result<bool> CollectPredicateFieldNames(const std::shared_ptr<Predicate>& predicate,
+                                        uint32_t node_limit, std::set<std::string>* names) {
+    if (!predicate) {
+        return true;
     }
-    const std::shared_ptr<::parquet::FileMetaData> file_metadata =
-        file_reader->parquet_reader()->metadata();
-    return (file_metadata && file_metadata->schema()) ? file_metadata->schema()->group_node()
-                                                      : nullptr;
+    if (node_limit == 0) {
+        return false;
+    }
+    uint32_t visited = 0;
+    std::vector<std::shared_ptr<Predicate>> worklist;
+    worklist.push_back(predicate);
+    while (!worklist.empty()) {
+        std::shared_ptr<Predicate> current = std::move(worklist.back());
+        worklist.pop_back();
+        ++visited;
+        if (auto leaf = std::dynamic_pointer_cast<LeafPredicate>(current)) {
+            names->insert(leaf->FieldName());
+        } else if (auto compound = std::dynamic_pointer_cast<CompoundPredicate>(current)) {
+            const auto& children = compound->Children();
+            const size_t budget_left = static_cast<size_t>(node_limit - visited) - worklist.size();
+            if (children.size() > budget_left) {
+                return false;
+            }
+            for (const auto& child : children) {
+                worklist.push_back(child);
+            }
+        } else {
+            return Status::Invalid("must be LeafPredicate or CompoundPredicate");
+        }
+    }
+    return true;
 }
 
-int32_t FindManifestFieldIndex(
-    const std::string& name, const ::parquet::arrow::SchemaManifest& manifest,
-    const ::parquet::schema::GroupNode* group_node,
-    std::optional<std::unordered_map<std::string_view, int32_t>>* fallback_map) {
-    if (group_node != nullptr) {
-        const int32_t idx = group_node->FieldIndex(name);
-        if (idx >= 0 && static_cast<size_t>(idx) < manifest.schema_fields.size() &&
-            manifest.schema_fields[idx].field->name() == name) {
-            return idx;
-        }
+// Resolves top-level manifest field indices for `field_names` in a single O(N) forward scan,
+// rejecting duplicate top-level column names explicitly. Missing names map to -1.
+Result<ManifestFieldIndexMap> ResolveUniqueManifestFields(
+    const ::parquet::arrow::SchemaManifest& manifest, const std::set<std::string>& field_names) {
+    ManifestFieldIndexMap resolved;
+    resolved.reserve(field_names.size());
+    for (const std::string& name : field_names) {
+        resolved.emplace(name, -1);
     }
-    if (!fallback_map->has_value()) {
-        std::unordered_map<std::string_view, int32_t> map;
-        map.reserve(manifest.schema_fields.size());
-        for (size_t i = 0; i < manifest.schema_fields.size(); ++i) {
-            map.emplace(manifest.schema_fields[i].field->name(), static_cast<int32_t>(i));
-        }
-        *fallback_map = std::move(map);
+    if (resolved.empty()) {
+        return resolved;
     }
-    auto it = (*fallback_map)->find(name);
-    return it == (*fallback_map)->end() ? -1 : it->second;
+    for (size_t i = 0; i < manifest.schema_fields.size(); ++i) {
+        const std::string& col_name = manifest.schema_fields[i].field->name();
+        auto it = resolved.find(col_name);
+        if (it == resolved.end()) {
+            continue;
+        }
+        if (it->second != -1) {
+            return Status::Invalid(
+                fmt::format("Multiple matches for field '{}' in Parquet schema", col_name));
+        }
+        it->second = static_cast<int32_t>(i);
+    }
+    return resolved;
 }
 
 // LIST, MAP, and FIXED_SIZE_LIST do not support partial projection of their nested values.
@@ -497,30 +530,37 @@ Status ParquetFileBatchReader::SetReadSchema(
             // Map only leaf predicate-referenced columns to their Parquet leaf index.
             // Skip page-level filtering if any referenced column is non-leaf (e.g., STRUCT
             // IS NOT NULL), because a non-null struct may contain an all-null child leaf page.
+            PAIMON_ASSIGN_OR_RAISE(uint32_t predicate_node_count_limit,
+                                   OptionsUtils::GetValueFromMap<uint32_t>(
+                                       options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
+                                       DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
             const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
-            const ::parquet::schema::GroupNode* group_node =
-                GetParquetGroupNode(reader_->GetFileReader());
             std::set<std::string> pred_field_names;
-            PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &pred_field_names));
-            std::map<std::string, int32_t> column_name_to_index;
-            std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
-            bool all_leaf_predicate_fields = true;
-            for (const std::string& name : pred_field_names) {
-                const int32_t idx =
-                    FindManifestFieldIndex(name, manifest, group_node, &fallback_map);
-                if (idx >= 0) {
-                    const ::parquet::arrow::SchemaField& schema_field = manifest.schema_fields[idx];
-                    if (!schema_field.is_leaf()) {
-                        all_leaf_predicate_fields = false;
-                        break;
+            PAIMON_ASSIGN_OR_RAISE(bool within_limit,
+                                   CollectPredicateFieldNames(predicate, predicate_node_count_limit,
+                                                              &pred_field_names));
+            if (within_limit) {
+                PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_fields,
+                                       ResolveUniqueManifestFields(manifest, pred_field_names));
+                std::map<std::string, int32_t> column_name_to_index;
+                bool all_leaf_predicate_fields = true;
+                for (const std::string& name : pred_field_names) {
+                    const int32_t idx = resolved_fields.at(name);
+                    if (idx >= 0) {
+                        const ::parquet::arrow::SchemaField& schema_field =
+                            manifest.schema_fields[idx];
+                        if (!schema_field.is_leaf()) {
+                            all_leaf_predicate_fields = false;
+                            break;
+                        }
+                        column_name_to_index.emplace(name, schema_field.column_index);
                     }
-                    column_name_to_index.emplace(name, schema_field.column_index);
                 }
-            }
-            if (all_leaf_predicate_fields) {
-                PAIMON_ASSIGN_OR_RAISE(
-                    target_row_groups,
-                    FilterRowGroupsByPageIndex(predicate, column_name_to_index, target_row_groups));
+                if (all_leaf_predicate_fields) {
+                    PAIMON_ASSIGN_OR_RAISE(target_row_groups,
+                                           FilterRowGroupsByPageIndex(
+                                               predicate, column_name_to_index, target_row_groups));
+                }
             }
         }
 
@@ -563,16 +603,25 @@ Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCan
             return std::optional<std::vector<Range>>();
         }
 
+        PAIMON_ASSIGN_OR_RAISE(uint32_t predicate_node_count_limit,
+                               OptionsUtils::GetValueFromMap<uint32_t>(
+                                   options_, PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
+                                   DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT));
+
         const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
-        const ::parquet::schema::GroupNode* group_node =
-            GetParquetGroupNode(reader_->GetFileReader());
 
         std::set<std::string> pred_field_names;
-        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &pred_field_names));
+        PAIMON_ASSIGN_OR_RAISE(
+            bool within_limit,
+            CollectPredicateFieldNames(predicate, predicate_node_count_limit, &pred_field_names));
+        if (!within_limit) {
+            return std::optional<std::vector<Range>>();
+        }
+        PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_fields,
+                               ResolveUniqueManifestFields(manifest, pred_field_names));
         std::map<std::string, int32_t> physical_fields;
-        std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
         for (const std::string& name : pred_field_names) {
-            const int32_t idx = FindManifestFieldIndex(name, manifest, group_node, &fallback_map);
+            const int32_t idx = resolved_fields.at(name);
             if (idx < 0) {
                 continue;
             }
@@ -639,52 +688,34 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     const auto* parquet_reader = reader_->GetFileReader()->parquet_reader();
     const std::shared_ptr<::parquet::FileMetaData> file_metadata =
         parquet_reader ? parquet_reader->metadata() : nullptr;
-    const ::parquet::schema::GroupNode* group_node = (file_metadata && file_metadata->schema())
-                                                         ? file_metadata->schema()->group_node()
-                                                         : nullptr;
 
     // Build a narrow schema with only predicate-referenced columns so we avoid materializing
     // the full Arrow schema or full-width ParquetFileFragment metadata.
     std::set<std::string> pred_field_names;
-    PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &pred_field_names));
+    PAIMON_ASSIGN_OR_RAISE(
+        bool within_limit,
+        CollectPredicateFieldNames(predicate, predicate_node_count_limit, &pred_field_names));
+    if (!within_limit) {
+        return src_row_groups;
+    }
+
+    // Reject duplicate top-level column names explicitly before PredicateConverter::Convert so
+    // ambiguous schemas never silently collapse (e.g., DECIMAL IN returning AlwaysTrue).
+    PAIMON_ASSIGN_OR_RAISE(ManifestFieldIndexMap resolved_fields,
+                           ResolveUniqueManifestFields(manifest, pred_field_names));
 
     arrow::FieldVector pred_arrow_fields;
     pred_arrow_fields.reserve(pred_field_names.size());
     std::unordered_map<std::string_view, const ::parquet::arrow::SchemaField*> pred_manifest_fields;
     pred_manifest_fields.reserve(pred_field_names.size());
-    std::optional<std::unordered_map<std::string_view, int32_t>> fallback_map;
     for (const std::string& name : pred_field_names) {
-        const int32_t idx = FindManifestFieldIndex(name, manifest, group_node, &fallback_map);
+        const int32_t idx = resolved_fields.at(name);
         if (idx < 0) {
             continue;
         }
         const ::parquet::arrow::SchemaField& schema_field = manifest.schema_fields[idx];
         pred_arrow_fields.push_back(DecodeDictionaryField(schema_field.field));
         pred_manifest_fields.emplace(schema_field.field->name(), &schema_field);
-    }
-    // Preserve Arrow's duplicate-column ambiguity error for predicate binding in a single pass.
-    if (pred_manifest_fields.size() == 1) {
-        const auto& [target_name, target_field] = *pred_manifest_fields.begin();
-        for (const auto& candidate : manifest.schema_fields) {
-            if (&candidate != target_field && candidate.field->name() == target_name) {
-                pred_arrow_fields.push_back(DecodeDictionaryField(candidate.field));
-                break;
-            }
-        }
-    } else if (pred_manifest_fields.size() > 1) {
-        std::unordered_set<std::string_view> added_duplicates;
-        added_duplicates.reserve(pred_manifest_fields.size());
-        for (const auto& candidate : manifest.schema_fields) {
-            const std::string_view candidate_name = candidate.field->name();
-            auto it = pred_manifest_fields.find(candidate_name);
-            if (it != pred_manifest_fields.end() && &candidate != it->second &&
-                added_duplicates.insert(candidate_name).second) {
-                pred_arrow_fields.push_back(DecodeDictionaryField(candidate.field));
-                if (added_duplicates.size() == pred_manifest_fields.size()) {
-                    break;
-                }
-            }
-        }
     }
     std::shared_ptr<arrow::Schema> pred_schema = arrow::schema(std::move(pred_arrow_fields));
 
@@ -808,8 +839,7 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
             }
             std::shared_ptr<::parquet::Statistics> statistics =
                 rg_meta->ColumnChunk(pred_col.schema_field->column_index)->statistics();
-            if (statistics == nullptr ||
-                (pred_col.logical_field->nullable() && !statistics->HasNullCount())) {
+            if (statistics == nullptr) {
                 continue;
             }
             std::optional<arrow::compute::Expression> minmax =
