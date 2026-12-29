@@ -225,9 +225,11 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFi
     static void SkipLeafIndices(const std::shared_ptr<arrow::DataType>& file_type,
                                 int32_t* leaf_index);
 
-    /// Compute leaf column indices by matching read_schema against manifest using
-    /// GroupNode's O(1) name index. STRUCT supports sub-field projection (unmatched
-    /// sub-fields are skipped). LIST, MAP, and FIXED_SIZE_LIST require matching nested shapes.
+    /// Compute leaf column indices by resolving top-level read_schema fields against
+    /// manifest.schema_fields via a deterministic single-pass O(N + M) forward scan
+    /// (first-occurrence match for duplicate names). STRUCT supports sub-field projection
+    /// (unmatched sub-fields are skipped). LIST, MAP, and FIXED_SIZE_LIST require matching
+    /// nested shapes.
     Result<std::vector<int32_t>> ComputeNestedColumnIndices(
         const std::shared_ptr<arrow::Schema>& read_schema,
         const ::parquet::arrow::SchemaManifest& manifest,

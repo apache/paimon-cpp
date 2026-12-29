@@ -189,16 +189,12 @@ Result<std::shared_ptr<arrow::Schema>> FileReaderWrapper::GetSchema() const {
         for (const auto& schema_field : manifest.schema_fields) {
             fields.push_back(schema_field.field);
         }
-        const std::shared_ptr<::parquet::FileMetaData> file_metadata =
-            file_reader_->parquet_reader() ? file_reader_->parquet_reader()->metadata() : nullptr;
-        std::shared_ptr<const arrow::KeyValueMetadata> metadata;
-        if (manifest.origin_schema) {
-            metadata = manifest.origin_schema->metadata();
-        } else if (file_metadata) {
-            metadata = file_metadata->key_value_metadata();
-        }
+        std::shared_ptr<const arrow::KeyValueMetadata> metadata =
+            manifest.origin_schema ? manifest.origin_schema->metadata() : manifest.schema_metadata;
         std::shared_ptr<arrow::Schema> file_schema =
             arrow::schema(std::move(fields), std::move(metadata));
+        const std::shared_ptr<::parquet::FileMetaData> file_metadata =
+            file_reader_->parquet_reader() ? file_reader_->parquet_reader()->metadata() : nullptr;
         if (file_metadata) {
             PAIMON_ASSIGN_OR_RAISE(
                 file_schema, RestoreGeospatialMetadata(file_schema, *file_metadata->schema()));
