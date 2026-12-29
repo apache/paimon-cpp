@@ -582,10 +582,10 @@ TEST_F(ParquetFileBatchReaderTest, BitmapReadsLimitOffsetIndexesToProjectedColum
         ASSERT_TRUE(row->field(0)->Equals(struct_array_->field(col)->Slice(1, 1)));
     };
 
-    ASSERT_OK_AND_ASSIGN(auto first_input, fs_->Open(file_path_));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> first_input, fs_->Open(file_path_));
     ASSERT_OK_AND_ASSIGN(auto first, builder.Build(first_input));
     ASSERT_NO_FATAL_FAILURE(check_projection(first.get(), 3, false));
-    ASSERT_OK_AND_ASSIGN(auto second_input, fs_->Open(file_path_));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> second_input, fs_->Open(file_path_));
     ASSERT_OK_AND_ASSIGN(auto second, builder.Build(second_input));
     ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 7, false));
     // A changed projection must discard the previous row-group reader's restricted range.
