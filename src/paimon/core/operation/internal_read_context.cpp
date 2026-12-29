@@ -291,7 +291,8 @@ Result<std::shared_ptr<ReadSchemaPlan>> InternalReadContext::CreateReadSchemaPla
     const std::shared_ptr<ReadContext>& context) {
     std::set<std::string> required_names;
     if (context->GetPredicate() &&
-        (context->EnablePredicateFilter() || context->EnablePreciseFileIndexEvaluate())) {
+        (context->EnablePredicateFilter() || context->EnablePreciseFileIndexEvaluate() ||
+         context->EnableLateMaterializing())) {
         PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(context->GetPredicate(), &required_names));
     }
     return ReadSchemaPlan::Create(source_schema, output_schema, required_names);

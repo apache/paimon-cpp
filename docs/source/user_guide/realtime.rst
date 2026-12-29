@@ -432,8 +432,8 @@ is at most 100.
 Statistics cover entire batches, so mixed batches still need row-level
 filtering. Enable ``ReadContextBuilder::EnablePredicateFilter(true)`` for exact
 filtering. Predicate fields are resolved by name; supplied ``field_index`` values
-are not validated, and execution indices are rebound internally. When both
-predicate filtering and precise file-index evaluation are disabled, the store
+are not validated, and execution indices are rebound internally. When predicate
+filtering, precise file-index evaluation and late materialization are disabled, the store
 can still use statistics and indexes on unprojected fields without adding
 those fields to the read projection. Results may include nonmatching rows.
 

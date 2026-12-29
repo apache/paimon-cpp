@@ -2863,10 +2863,9 @@ TEST_P(ReadInteTest, TestAppendReadWithPredicateOnlyPushdown) {
     ASSERT_TRUE(array_status.ok());
     ASSERT_TRUE(result_array->Equals(*expected_array)) << result_array->ToString();
 
-    // f2 is outside the projection. Even with late materialization enabled, only statistics
-    // can prune this mixed predicate, so Bob remains a candidate with the matching rows.
-    auto f2_not_null = PredicateBuilder::IsNotNull(2, "f2", FieldType::INT);
-    ASSERT_OK_AND_ASSIGN(auto mixed, PredicateBuilder::And({predicate, f2_not_null}));
+    // The probe must use f3 to exclude Bob and the unprojected f2 to exclude Paul.
+    auto f2_zero = PredicateBuilder::Equal(2, "f2", FieldType::INT, Literal(0));
+    ASSERT_OK_AND_ASSIGN(auto mixed, PredicateBuilder::And({predicate, f2_zero}));
     ReadContextBuilder projected_builder(path);
     projected_builder.SetReadFieldNames({"f3", "f0", "f1"})
         .SetPredicate(mixed)
@@ -2877,6 +2876,12 @@ TEST_P(ReadInteTest, TestAppendReadWithPredicateOnlyPushdown) {
     ASSERT_OK_AND_ASSIGN(batch_reader, table_read->CreateReader(data_splits));
     ASSERT_OK_AND_ASSIGN(result_array, ReadResultCollector::CollectResult(std::move(batch_reader)));
     ASSERT_TRUE(result_array);
+    array_status = arrow::ipc::internal::json::ChunkedArrayFromJSON(arrow_data_type, {R"([
+        [0, 15.1, "Emily", 10], [0, 16.1, "Alex", 10],
+        [0, 17.1, "David", 10], [0, 17.1, "Lily", 10]
+    ])"},
+                                                                    &expected_array);
+    ASSERT_TRUE(array_status.ok());
     ASSERT_TRUE(result_array->Equals(*expected_array)) << result_array->ToString();
 }
 

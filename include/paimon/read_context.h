@@ -406,10 +406,9 @@ class PAIMON_EXPORT ReadContextBuilder {
     /// @return Reference to this builder for method chaining.
     ReadContextBuilder& EnablePreciseFileIndexEvaluate(bool enabled);
 
-    /// Whether to filter rows by the predicate after reading. When both this option and precise
-    /// file-index evaluation are disabled, Paimon can prune candidates using indexes and statistics
-    /// without adding predicate-only fields to the read projection. Results may include rows that
-    /// do not match the predicate.
+    /// Whether to filter rows by the predicate after reading. When this option, precise file-index
+    /// evaluation and late materialization are disabled, Paimon can prune candidates using indexes
+    /// and statistics without reading predicate-only fields. Results may include nonmatching rows.
     /// @note On a table with `query-auth.enabled=true` the predicate is evaluated on the masked
     ///       values, and its conjuncts on masked columns are evaluated even when this is false.
     /// @param enabled Whether to enable precise filtering (default: false)
@@ -431,7 +430,8 @@ class PAIMON_EXPORT ReadContextBuilder {
     /// columns first and only materializes payload columns for matched rows.
     /// @param enabled Whether to enable late materialization (default: false)
     /// @return Reference to this builder for method chaining.
-    /// @note Probing requires all pushed-down predicate fields to be in the read schema.
+    /// @note The probe includes all pushed-down predicate fields, even those outside the output
+    ///       projection.
     ReadContextBuilder& EnableLateMaterializing(bool enabled);
 
     /// Enable or disable the read-ahead cache for read operations.
