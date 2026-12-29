@@ -584,13 +584,20 @@ TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheReusesParsedFooterAnd
         CacheKind::DATA_FILE_FOOTER, 128 * 1024 * 1024);
     ASSERT_OK(legacy_cache->Put(
         footer_key, std::make_shared<MemorySegmentCacheValue>(segment, CacheCallback())));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input3, fs_->Open(file_path_));
-    ParquetReaderBuilder builder3({}, batch_size_);
-    builder3.WithMemoryPool(GetDefaultPool())->WithCache(legacy_cache);
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader3, builder3.Build(input3));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result3,
-                         paimon::test::ReadResultCollector::CollectResult(reader3.get()));
-    ASSERT_TRUE(result3->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+    std::weak_ptr<MemoryPool> fallback_pool_weak;
+    {
+        std::shared_ptr<MemoryPool> fallback_pool = GetMemoryPool();
+        fallback_pool_weak = fallback_pool;
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input3, fs_->Open(file_path_));
+        ParquetReaderBuilder builder3({}, batch_size_);
+        builder3.WithMemoryPool(fallback_pool)->WithCache(legacy_cache);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader3, builder3.Build(input3));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result3,
+                             paimon::test::ReadResultCollector::CollectResult(reader3.get()));
+        ASSERT_TRUE(result3->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+        ASSERT_GT(fallback_pool->MaxMemoryUsage(), 0u);
+    }
+    ASSERT_TRUE(fallback_pool_weak.expired());
     ASSERT_EQ(0, legacy_cache->SupplierCallCount());
 
     // Corrupted parquet footer must return Status (never throw out of Cache::Get) and not cache.
@@ -950,6 +957,29 @@ TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheEncryptedBypassFallba
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> waiter_result,
                          paimon::test::ReadResultCollector::CollectResult(waiter_reader.get()));
     ASSERT_TRUE(waiter_result->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+
+    // (c3) Matching by StatusDetail::type_id() succeeds even for a distinct StatusDetail subclass
+    // (simulating a DSO boundary where RTTI dynamic_pointer_cast could fail).
+    class ForeignBypassDetail final : public StatusDetail {
+     public:
+        const char* type_id() const override {
+            return "parquet-encrypted-footer-bypass";
+        }
+        std::string ToString() const override {
+            return "foreign bypass detail";
+        }
+    };
+    auto foreign_detail_cache = std::make_shared<StatusReturningCache>(
+        Status::NotImplemented("bypass").WithDetail(std::make_shared<ForeignBypassDetail>()));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> plain_input3, fs_->Open(file_path_));
+    ParquetReaderBuilder builder_foreign({}, batch_size_);
+    builder_foreign.WithMemoryPool(GetDefaultPool())->WithCache(foreign_detail_cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> foreign_reader,
+                         builder_foreign.Build(plain_input3));
+    ASSERT_EQ(1, foreign_detail_cache->GetCalls());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> foreign_result,
+                         paimon::test::ReadResultCollector::CollectResult(foreign_reader.get()));
+    ASSERT_TRUE(foreign_result->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheWideSchemaReuse) {
@@ -1915,6 +1945,15 @@ TEST_F(ParquetFileBatchReaderTest, TestCreateReaderProperties) {
                                                          pool_, options,
                                                          /*hints=*/std::nullopt));
         ASSERT_EQ(reader_properties.is_buffered_stream_enabled(), true);
+        ASSERT_EQ(reader_properties.memory_pool(), pool_.get());
+    }
+    {
+        // null pool falls back to Arrow's default memory pool
+        std::map<std::string, std::string> options;
+        ASSERT_OK_AND_ASSIGN(auto reader_properties,
+                             ParquetFileBatchReader::CreateReaderProperties(
+                                 /*pool=*/nullptr, options, /*hints=*/std::nullopt));
+        ASSERT_EQ(reader_properties.memory_pool(), ::arrow::default_memory_pool());
     }
 }
 

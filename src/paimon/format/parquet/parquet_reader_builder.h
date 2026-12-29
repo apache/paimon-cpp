@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "arrow/buffer.h"
@@ -210,12 +211,18 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
         if (!cache_ || file_uri.empty()) {
             return std::shared_ptr<CachedParquetFooter>();
         }
+        PAIMON_ASSIGN_OR_RAISE(
+            ::parquet::ReaderProperties caller_reader_properties,
+            ParquetFileBatchReader::CreateReaderProperties(arrow_pool_, options_, hints_));
+        if (caller_reader_properties.file_decryption_properties() != nullptr) {
+            return std::shared_ptr<CachedParquetFooter>();
+        }
 
         auto cache_key = CacheKey::ForKind(file_uri, /*position=*/-1, /*length=*/-1,
                                            CacheKind::DATA_FILE_FOOTER);
         std::shared_ptr<CachedParquetFooter> uncached_encrypted_footer;
         auto supplier =
-            [&input_stream, &uncached_encrypted_footer](
+            [this, &input_stream, &uncached_encrypted_footer](
                 const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
             try {
                 // Build cached ReaderProperties/FileMetaData with process-lifetime GetDefaultPool()
@@ -223,7 +230,9 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
                 // global cache entries never pin caller-scoped transient memory pools.
                 std::shared_ptr<MemoryPool> cache_pool = GetDefaultPool();
                 std::shared_ptr<arrow::MemoryPool> cache_arrow_pool = GetArrowPool(cache_pool);
-                ::parquet::ReaderProperties reader_properties(cache_arrow_pool.get());
+                PAIMON_ASSIGN_OR_RAISE(::parquet::ReaderProperties reader_properties,
+                                       ParquetFileBatchReader::CreateReaderProperties(
+                                           cache_arrow_pool, options_, hints_));
                 std::shared_ptr<::parquet::FileMetaData> metadata =
                     ::parquet::ParquetFileReader::Open(input_stream, reader_properties)->metadata();
                 if (metadata == nullptr) {
@@ -254,8 +263,8 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
         Result<std::shared_ptr<CacheValue>> cache_result = cache_->Get(cache_key, supplier);
         if (!cache_result.ok()) {
             const std::shared_ptr<StatusDetail>& detail = cache_result.status().detail();
-            if (detail != nullptr &&
-                std::dynamic_pointer_cast<EncryptedFooterBypassDetail>(detail) != nullptr) {
+            if (detail != nullptr && detail->type_id() != nullptr &&
+                std::string_view(detail->type_id()) == EncryptedFooterBypassDetail::kTypeId) {
                 if (uncached_encrypted_footer != nullptr) {
                     return uncached_encrypted_footer;
                 }
@@ -275,18 +284,14 @@ class ParquetReaderBuilder : public RowGroupFilterReaderBuilder {
         }
         // Backward-compatible fallback for callers/tests populating MemorySegmentCacheValue.
         if (auto segment = CacheValue::Get<const MemorySegment>(cache_value)) {
-            std::shared_ptr<MemoryPool> cache_pool = GetDefaultPool();
-            std::shared_ptr<arrow::MemoryPool> cache_arrow_pool = GetArrowPool(cache_pool);
-            ::parquet::ReaderProperties reader_properties(cache_arrow_pool.get());
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<::parquet::FileMetaData> metadata,
-                                   ParseParquetMetadataFooter(*segment, reader_properties));
+                                   ParseParquetMetadataFooter(*segment, caller_reader_properties));
             std::shared_ptr<const std::map<int64_t, int64_t>> page_index_ranges;
             if (!metadata->is_encryption_algorithm_set()) {
                 page_index_ranges = ParquetInputStream::ComputePageIndexRanges(*metadata);
             }
-            return std::make_shared<CachedParquetFooter>(
-                CachedParquetFooter{std::move(cache_pool), std::move(cache_arrow_pool),
-                                    std::move(metadata), std::move(page_index_ranges)});
+            return std::make_shared<CachedParquetFooter>(CachedParquetFooter{
+                pool_, arrow_pool_, std::move(metadata), std::move(page_index_ranges)});
         }
         return Status::Invalid("Parquet metadata cache returned an invalid value type");
     }
