@@ -757,6 +757,29 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_TRUE(keep_12);
         ASSERT_FALSE(keep_13);
         ASSERT_FALSE(keep_14);
+
+        // Replacing key_filter_ via WithKeyFilter() must reset key_tuple_filter_ so stale tuple
+        // bounds from ("", "7705") cannot falsely prune file_13 for a new predicate.
+        auto new_key_filter =
+            std::dynamic_pointer_cast<PredicateFilter>(make_point_predicate("canary", "5000"));
+        ASSERT_NE(new_key_filter, nullptr);
+        scan->WithKeyFilter(new_key_filter);
+        ASSERT_EQ(scan->key_tuple_filter_, nullptr);
+        ASSERT_OK_AND_ASSIGN(bool keep_13_after_replace, scan->FilterByStats(file_13));
+        ASSERT_TRUE(keep_13_after_replace);
+    }
+
+    // Clearing key_filter_ via WithKeyFilter(nullptr) must also reset key_tuple_filter_.
+    {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<KeyValueFileStoreScan> scan,
+                             make_scan(make_point_predicate("", "7705")));
+        ASSERT_NE(scan->key_tuple_filter_, nullptr);
+        ASSERT_OK_AND_ASSIGN(bool keep_13_before_clear, scan->FilterByStats(file_13));
+        ASSERT_FALSE(keep_13_before_clear);
+        scan->WithKeyFilter(nullptr);
+        ASSERT_EQ(scan->key_tuple_filter_, nullptr);
+        ASSERT_OK_AND_ASSIGN(bool keep_13_after_clear, scan->FilterByStats(file_13));
+        ASSERT_TRUE(keep_13_after_clear);
     }
 
     // Reversed AND operand order (eq_id AND eq_prefix) must produce identical tuple pruning.

@@ -108,6 +108,13 @@ Result<std::vector<ManifestEntry>> KeyValueFileStoreScan::FilterWholeBucketBySta
                                   : FilterWholeBucketAllFiles(std::move(entries));
 }
 
+KeyValueFileStoreScan* KeyValueFileStoreScan::WithKeyFilter(
+    const std::shared_ptr<PredicateFilter>& predicate) {
+    key_filter_ = predicate;
+    key_tuple_filter_.reset();
+    return this;
+}
+
 Status KeyValueFileStoreScan::SplitAndSetKeyValueFilter(
     const std::vector<std::string>& trimmed_pk) {
     if (predicates_ == nullptr) {

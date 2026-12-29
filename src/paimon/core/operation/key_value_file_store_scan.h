@@ -88,10 +88,7 @@ class KeyValueFileStoreScan : public FileStoreScan {
         std::vector<ManifestEntry>&& entries) const override;
 
  private:
-    KeyValueFileStoreScan* WithKeyFilter(const std::shared_ptr<PredicateFilter>& predicate) {
-        key_filter_ = predicate;
-        return this;
-    }
+    KeyValueFileStoreScan* WithKeyFilter(const std::shared_ptr<PredicateFilter>& predicate);
 
     KeyValueFileStoreScan* WithValueFilter(const std::shared_ptr<PredicateFilter>& predicate) {
         value_filter_ = predicate;
