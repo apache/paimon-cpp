@@ -18,10 +18,12 @@
  */
 
 #pragma once
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,12 @@ class FieldMappingBuilder {
 
     Result<std::unique_ptr<FieldMapping>> CreateFieldMapping(
         const std::vector<DataField>& data_fields) const;
+
+    /// Builds a field mapping as if `prefix_fields` were prepended to `data_fields`, without
+    /// copying `data_fields`.
+    Result<std::unique_ptr<FieldMapping>> CreateFieldMappingWithPrefixFields(
+        const std::vector<DataField>& prefix_fields,
+        const std::vector<DataField>& data_fields) const;
     Result<std::unique_ptr<FieldMapping>> CreateFieldMapping(
         const std::shared_ptr<arrow::Schema>& data_schema) const;
 
@@ -87,16 +95,15 @@ class FieldMappingBuilder {
  private:
     FieldMappingBuilder(const std::vector<DataField>& read_fields,
                         const std::vector<std::string>& partition_keys,
-                        const std::shared_ptr<Predicate>& predicate)
-        : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {}
-
-    std::optional<NonExistFieldInfo> CreateNonExistFieldInfo(
-        const std::vector<DataField>& data_fields) const;
-    Result<ExistFieldInfo> CreateExistFieldInfo(const std::vector<DataField>& data_fields) const;
+                        const std::shared_ptr<Predicate>& predicate);
 
     Result<NonPartitionInfo> CreateNonPartitionInfo(
-        const std::vector<DataField>& data_fields, const ExistFieldInfo& exist_field_info,
+        const std::vector<const DataField*>& matched_data_fields,
+        const std::vector<int32_t>& matched_data_indices, const ExistFieldInfo& exist_field_info,
         const std::map<std::string, int32_t>& partition_keys) const;
+    Result<std::shared_ptr<Predicate>> CreateDataFilters(
+        const std::vector<const DataField*>& matched_data_fields,
+        const std::vector<int32_t>& matched_data_indices) const;
 
     static Result<std::optional<std::shared_ptr<Predicate>>> ReconstructLeafPredicate(
         const std::shared_ptr<LeafPredicateImpl>& leaf_predicate,
@@ -109,6 +116,7 @@ class FieldMappingBuilder {
 
  private:
     std::vector<DataField> read_fields_;
+    std::unordered_map<int32_t, int32_t> read_id_to_target_idx_;
     std::vector<std::string> partition_keys_;
     std::shared_ptr<Predicate> predicate_;
 };

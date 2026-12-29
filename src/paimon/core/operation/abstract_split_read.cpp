@@ -35,6 +35,7 @@
 #include "paimon/common/data/shredding/map_shared_shredding_read_plan_factory.h"
 #include "paimon/common/data/shredding/map_shared_shredding_utils.h"
 #include "paimon/common/data/shredding/shredding_file_reader.h"
+#include "paimon/common/data/variant/variant_access_utils.h"
 #include "paimon/common/data/variant/variant_shredding_read_plan_factory.h"
 #include "paimon/common/data/variant/variant_type_utils.h"
 #include "paimon/common/executor/future.h"
@@ -51,6 +52,7 @@
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/object_utils.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
 #include "paimon/core/deletionvectors/bitmap64_deletion_vector.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
@@ -81,6 +83,56 @@ class Executor;
 class FileStorePathFactory;
 class MemoryPool;
 class Predicate;
+
+namespace {
+
+bool FieldMayNeedShredding(const std::shared_ptr<arrow::Field>& field) {
+    if (!field || !field->type()) {
+        return false;
+    }
+    if (field->type()->id() == arrow::Type::MAP ||
+        NestedProjectionUtils::IsMapSharedShreddingAccessField(field) ||
+        VariantTypeUtils::IsVariantField(field) ||
+        VariantAccessUtils::IsVariantAccessType(field->type())) {
+        return true;
+    }
+    for (const auto& child : field->type()->fields()) {
+        if (FieldMayNeedShredding(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MayNeedShredding(const std::shared_ptr<arrow::Schema>& read_schema) {
+    if (!read_schema) {
+        return false;
+    }
+    for (const auto& field : read_schema->fields()) {
+        if (FieldMayNeedShredding(field)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool AbstractSplitRead::HasFileIndex(const std::shared_ptr<DataFileMeta>& file_meta) {
+    if (!file_meta) {
+        return false;
+    }
+    if (file_meta->embedded_index != nullptr) {
+        return true;
+    }
+    for (const auto& extra_file : file_meta->extra_files) {
+        if (extra_file &&
+            StringUtils::EndsWith(extra_file.value(), DataFilePathFactory::INDEX_PATH_SUFFIX)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 AbstractSplitRead::AbstractSplitRead(const std::shared_ptr<FileStorePathFactory>& path_factory,
                                      const std::shared_ptr<InternalReadContext>& context,
@@ -242,7 +294,8 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ApplyIndexAndDvReade
             "vectors in existing data files");
     }
     std::shared_ptr<FileIndexResult> file_index_result;
-    if (predicate && options_.FileIndexReadEnabled() &&
+    if (predicate && options_.FileIndexReadEnabled() && data_schema != nullptr &&
+        HasFileIndex(file) &&
         dynamic_cast<Bitmap64DeletionVector*>(deletion_vector.get()) == nullptr) {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileIndexEvaluator> evaluator,
@@ -455,13 +508,13 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
     }
     std::unique_ptr<FieldMapping> field_mapping;
     if (!data_schema->PrimaryKeys().empty()) {
-        // for pk table, add special fields to file schema when field mapping
-        std::vector<DataField> file_fields = {SpecialFields::SequenceNumber(),
-                                              SpecialFields::ValueKind()};
-        file_fields.insert(file_fields.end(), data_schema->Fields().begin(),
-                           data_schema->Fields().end());
+        // for pk table, add special fields to file schema when field mapping without copying all
+        // table fields
+        const std::vector<DataField> prefix_fields = {SpecialFields::SequenceNumber(),
+                                                      SpecialFields::ValueKind()};
         PAIMON_ASSIGN_OR_RAISE(field_mapping,
-                               field_mapping_builder->CreateFieldMapping(file_fields));
+                               field_mapping_builder->CreateFieldMappingWithPrefixFields(
+                                   prefix_fields, data_schema->Fields()));
     } else {
         PAIMON_ASSIGN_OR_RAISE(
             std::vector<DataField> projected_data_fields,
@@ -558,9 +611,10 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
             final_reader,
             ApplyBitmapSelection(std::move(file_reader), read_schema, predicate, *exact_selection));
     } else {
-        auto all_data_schema = data_schema->LogicalArrowSchema();
+        std::shared_ptr<arrow::Schema> all_data_schema;
         std::map<std::string, std::string> file_index_options;
-        if (predicate && options_.FileIndexReadEnabled()) {
+        if (predicate && options_.FileIndexReadEnabled() && HasFileIndex(file_meta)) {
+            all_data_schema = data_schema->LogicalArrowSchema();
             auto field_name_mapping = FieldMappingBuilder::CreateFieldNameMapping(
                 context_->GetTableSchema()->Fields(), data_schema->Fields());
             PAIMON_ASSIGN_OR_RAISE(file_index_options, FileIndexOptions::RewriteFieldNames(
@@ -585,6 +639,9 @@ Result<std::pair<std::unique_ptr<FileBatchReader>, std::set<int32_t>>>
 AbstractSplitRead::ApplyShreddingReaderIfNeeded(
     std::unique_ptr<FileBatchReader>&& file_reader,
     const std::shared_ptr<arrow::Schema>& read_schema) const {
+    if (!MayNeedShredding(read_schema)) {
+        return std::make_pair(std::move(file_reader), std::set<int32_t>());
+    }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<::ArrowSchema> file_schema,
                            file_reader->GetFileSchema());
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> file_arrow_schema,
