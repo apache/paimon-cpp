@@ -1168,14 +1168,93 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         ASSERT_TRUE(keep_zero);
     }
 
-    // Partitioned table (trimmed_pk excludes partition key), TIMESTAMP precision<=3 nano guard,
-    // and DECIMAL lossless rescale vs lossy skip.
+    // Missing intermediate primary key field: with composite PK (pk0, pk1, pk2) and predicate
+    // pk0 = 'a' AND pk2 = 50, only pk0 is used for tuple pruning and pk2 is excluded because pk1
+    // is missing.
+    {
+        auto schema3 = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("pk0", arrow::utf8(), /*nullable=*/false)),
+             DataField(1, arrow::field("pk1", arrow::utf8(), /*nullable=*/false)),
+             DataField(2, arrow::field("pk2", arrow::int64(), /*nullable=*/false)),
+             DataField(3, arrow::field("v", arrow::int64()))});
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema3,
+                             TableSchema::Create(/*schema_id=*/0, schema3, /*partition_keys=*/{},
+                                                 /*primary_keys=*/{"pk0", "pk1", "pk2"}, options));
+        SimpleStats wide_key_stats = BinaryRowGenerator::GenerateStats(
+            {std::string("0"), std::string("01"), static_cast<int64_t>(0)},
+            {std::string("z"), std::string("99"), static_cast<int64_t>(100)}, {0, 0, 0},
+            pool_.get());
+        auto make_3pk_entry = [&](const std::string& name, const BinaryRow& min_key,
+                                  const BinaryRow& max_key) {
+            return ManifestEntry(
+                /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
+                /*total_buckets=*/4,
+                std::make_shared<DataFileMeta>(
+                    name, /*file_size=*/1024, /*row_count=*/100, min_key, max_key, wide_key_stats,
+                    /*value_stats=*/SimpleStats::EmptyStats(), /*min_sequence_number=*/0,
+                    /*max_sequence_number=*/99, /*schema_id=*/0, /*level=*/5,
+                    /*extra_files=*/std::vector<std::optional<std::string>>(),
+                    /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
+                    /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
+                    /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
+                    /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
+                    /*column_max_sequence_numbers=*/std::nullopt));
+        };
+
+        // File spans [('a', '01', 100), ('a', '99', 10)]: pk2=50 lies below min_key.pk2 (100) and
+        // above max_key.pk2 (10), yet ('a', '50', 50) lies inside the file. Must be kept.
+        ManifestEntry gap_keep = make_3pk_entry(
+            "data-3pk-gap-keep.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {std::string("a"), std::string("01"), static_cast<int64_t>(100)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("a"), std::string("99"), static_cast<int64_t>(10)}, pool_.get()));
+        // Wide key_stats pass, so these two files are pruned solely by the 1-column prefix pk0='a'.
+        ManifestEntry gap_pruned_below = make_3pk_entry(
+            "data-3pk-gap-pruned-below.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {std::string("b"), std::string("01"), static_cast<int64_t>(50)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("c"), std::string("99"), static_cast<int64_t>(50)}, pool_.get()));
+        ManifestEntry gap_pruned_above = make_3pk_entry(
+            "data-3pk-gap-pruned-above.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {std::string("0"), std::string("01"), static_cast<int64_t>(50)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {std::string("9"), std::string("99"), static_cast<int64_t>(50)}, pool_.get()));
+
+        auto eq_pk0 = PredicateBuilder::Equal(0, "pk0", FieldType::STRING,
+                                              Literal(FieldType::STRING, "a", 1));
+        auto eq_pk2 =
+            PredicateBuilder::Equal(2, "pk2", FieldType::BIGINT, Literal(static_cast<int64_t>(50)));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> gap_pred,
+                             PredicateBuilder::And({eq_pk0, eq_pk2}));
+        auto gap_filter = std::make_shared<ScanFilter>(
+            gap_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> gap_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, table_schema3, schema3,
+                gap_filter, core_options, executor, pool_));
+        ASSERT_OK_AND_ASSIGN(bool keep_gap, gap_scan->FilterByStats(gap_keep));
+        ASSERT_OK_AND_ASSIGN(bool keep_below, gap_scan->FilterByStats(gap_pruned_below));
+        ASSERT_OK_AND_ASSIGN(bool keep_above, gap_scan->FilterByStats(gap_pruned_above));
+        ASSERT_TRUE(keep_gap);
+        ASSERT_FALSE(keep_below);
+        ASSERT_FALSE(keep_above);
+    }
+
+    // Partitioned table with non-leading primary key columns (pt, ts, dec, v) where trimmed_pk
+    // (ts, dec) does not start at index 0 in the table schema. Covers key_stats evaluation using
+    // TrimmedPrimaryKeySchema(), TIMESTAMP precision<=3 nano guard, and DECIMAL lossless rescale
+    // vs lossy skip.
     {
         auto dt_schema = DataField::ConvertDataFieldsToArrowSchema(
-            {DataField(0, arrow::field("ts", arrow::timestamp(arrow::TimeUnit::MILLI),
+            {DataField(0, arrow::field("pt", arrow::utf8(), /*nullable=*/false)),
+             DataField(1, arrow::field("ts", arrow::timestamp(arrow::TimeUnit::MILLI),
                                        /*nullable=*/false)),
-             DataField(1, arrow::field("dec", arrow::decimal128(10, 2), /*nullable=*/false)),
-             DataField(2, arrow::field("pt", arrow::utf8(), /*nullable=*/false)),
+             DataField(2, arrow::field("dec", arrow::decimal128(10, 2), /*nullable=*/false)),
              DataField(3, arrow::field("v", arrow::int64()))});
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<TableSchema> dt_table_schema,
@@ -1184,31 +1263,54 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         SimpleStats dt_key_stats = BinaryRowGenerator::GenerateStats(
             {TimestampType(Timestamp(1000, 0), 3), Decimal(10, 2, 100)},
             {TimestampType(Timestamp(2000, 0), 3), Decimal(10, 2, 900)}, {0, 0}, pool_.get());
+        auto make_dt_entry = [&](const std::string& name, const BinaryRow& min_key,
+                                 const BinaryRow& max_key, const SimpleStats& key_stats) {
+            return ManifestEntry(
+                /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
+                /*total_buckets=*/4,
+                std::make_shared<DataFileMeta>(
+                    name, /*file_size=*/1024, /*row_count=*/10, min_key, max_key, key_stats,
+                    /*value_stats=*/SimpleStats::EmptyStats(), /*min_sequence_number=*/0,
+                    /*max_sequence_number=*/9, /*schema_id=*/0, /*level=*/5,
+                    /*extra_files=*/std::vector<std::optional<std::string>>(),
+                    /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
+                    /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
+                    /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
+                    /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
+                    /*column_max_sequence_numbers=*/std::nullopt));
+        };
         // File starts at (ts=1000, dec=5.00) and ends at (ts=2000, dec=1.00).
-        ManifestEntry dt_boundary(
-            /*kind=*/FileKind::Add(), /*partition=*/BinaryRow::EmptyRow(), /*bucket=*/0,
-            /*total_buckets=*/4,
-            std::make_shared<DataFileMeta>(
-                "data-dt-boundary.parquet", /*file_size=*/1024, /*row_count=*/10,
-                BinaryRowGenerator::GenerateRow(
-                    {TimestampType(Timestamp(1000, 0), 3), Decimal(10, 2, 500)}, pool_.get()),
-                BinaryRowGenerator::GenerateRow(
-                    {TimestampType(Timestamp(2000, 0), 3), Decimal(10, 2, 100)}, pool_.get()),
-                dt_key_stats, /*value_stats=*/SimpleStats::EmptyStats(),
-                /*min_sequence_number=*/0, /*max_sequence_number=*/9, /*schema_id=*/0, /*level=*/5,
-                /*extra_files=*/std::vector<std::optional<std::string>>(),
-                /*creation_time=*/Timestamp(0, 0), /*delete_row_count=*/0,
-                /*embedded_index=*/nullptr, /*file_source=*/FileSource::Compact(),
-                /*value_stats_cols=*/std::nullopt, /*external_path=*/std::nullopt,
-                /*first_row_id=*/std::nullopt, /*write_cols=*/std::nullopt,
-                /*column_max_sequence_numbers=*/std::nullopt));
+        ManifestEntry dt_boundary = make_dt_entry(
+            "data-dt-boundary.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {TimestampType(Timestamp(1000, 0), 3), Decimal(10, 2, 500)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {TimestampType(Timestamp(2000, 0), 3), Decimal(10, 2, 100)}, pool_.get()),
+            dt_key_stats);
+        ManifestEntry dt_hit = make_dt_entry(
+            "data-dt-hit.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {TimestampType(Timestamp(1000, 0), 3), Decimal(10, 2, 100)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {TimestampType(Timestamp(1000, 0), 3), Decimal(10, 2, 500)}, pool_.get()),
+            dt_key_stats);
+        SimpleStats dt_out_of_range_stats = BinaryRowGenerator::GenerateStats(
+            {TimestampType(Timestamp(3000, 0), 3), Decimal(10, 2, 100)},
+            {TimestampType(Timestamp(4000, 0), 3), Decimal(10, 2, 900)}, {0, 0}, pool_.get());
+        ManifestEntry dt_stats_miss = make_dt_entry(
+            "data-dt-stats-miss.parquet",
+            BinaryRowGenerator::GenerateRow(
+                {TimestampType(Timestamp(3000, 0), 3), Decimal(10, 2, 100)}, pool_.get()),
+            BinaryRowGenerator::GenerateRow(
+                {TimestampType(Timestamp(4000, 0), 3), Decimal(10, 2, 900)}, pool_.get()),
+            dt_out_of_range_stats);
 
         // Exact lossless decimal rescale (scale 1 -> scale 2: 2.0 -> 2.00) prunes boundary file.
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> exact_pred,
-            PredicateBuilder::And({PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
+            PredicateBuilder::And({PredicateBuilder::Equal(1, "ts", FieldType::TIMESTAMP,
                                                            Literal(Timestamp(1000, 0))),
-                                   PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
+                                   PredicateBuilder::Equal(2, "dec", FieldType::DECIMAL,
                                                            Literal(Decimal(10, 1, 20)))}));
         auto exact_filter = std::make_shared<ScanFilter>(
             exact_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
@@ -1219,14 +1321,18 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
                 /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, dt_table_schema, dt_schema,
                 exact_filter, core_options, executor, pool_));
         ASSERT_OK_AND_ASSIGN(bool keep_exact, exact_scan->FilterByStats(dt_boundary));
+        ASSERT_OK_AND_ASSIGN(bool keep_hit, exact_scan->FilterByStats(dt_hit));
+        ASSERT_OK_AND_ASSIGN(bool keep_stats_miss, exact_scan->FilterByStats(dt_stats_miss));
         ASSERT_FALSE(keep_exact);
+        ASSERT_TRUE(keep_hit);
+        ASSERT_FALSE(keep_stats_miss);
 
         // Non-zero nanoOfMillisecond on precision<=3 timestamp skips tuple pruning safely.
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> nano_pred,
-            PredicateBuilder::And({PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
+            PredicateBuilder::And({PredicateBuilder::Equal(1, "ts", FieldType::TIMESTAMP,
                                                            Literal(Timestamp(1000, 500))),
-                                   PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
+                                   PredicateBuilder::Equal(2, "dec", FieldType::DECIMAL,
                                                            Literal(Decimal(10, 2, 200)))}));
         auto nano_filter = std::make_shared<ScanFilter>(
             nano_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
@@ -1242,9 +1348,9 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
         // Lossy decimal literal (scale 3 -> scale 2: 2.005) skips tuple pruning safely.
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<Predicate> lossy_pred,
-            PredicateBuilder::And({PredicateBuilder::Equal(0, "ts", FieldType::TIMESTAMP,
+            PredicateBuilder::And({PredicateBuilder::Equal(1, "ts", FieldType::TIMESTAMP,
                                                            Literal(Timestamp(1000, 0))),
-                                   PredicateBuilder::Equal(1, "dec", FieldType::DECIMAL,
+                                   PredicateBuilder::Equal(2, "dec", FieldType::DECIMAL,
                                                            Literal(Decimal(10, 3, 2005)))}));
         auto lossy_filter = std::make_shared<ScanFilter>(
             lossy_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
@@ -1256,6 +1362,39 @@ TEST_F(KeyValueFileStoreScanTest, TestCompositePrimaryKeyTuplePruning) {
                 lossy_filter, core_options, executor, pool_));
         ASSERT_OK_AND_ASSIGN(bool keep_lossy, lossy_scan->FilterByStats(dt_boundary));
         ASSERT_TRUE(keep_lossy);
+
+        // Primary key columns in a different relative order from the table schema:
+        // table schema is (pt, v, dec, ts), while primary keys are (pt, ts, dec) -> trimmed_pk is
+        // (ts, dec).
+        auto reordered_schema = DataField::ConvertDataFieldsToArrowSchema(
+            {DataField(0, arrow::field("pt", arrow::utf8(), /*nullable=*/false)),
+             DataField(1, arrow::field("v", arrow::int64())),
+             DataField(2, arrow::field("dec", arrow::decimal128(10, 2), /*nullable=*/false)),
+             DataField(3, arrow::field("ts", arrow::timestamp(arrow::TimeUnit::MILLI),
+                                       /*nullable=*/false))});
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<TableSchema> reordered_table_schema,
+            TableSchema::Create(/*schema_id=*/0, reordered_schema, /*partition_keys=*/{"pt"},
+                                /*primary_keys=*/{"pt", "ts", "dec"}, options));
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Predicate> reordered_pred,
+            PredicateBuilder::And({PredicateBuilder::Equal(3, "ts", FieldType::TIMESTAMP,
+                                                           Literal(Timestamp(1000, 0))),
+                                   PredicateBuilder::Equal(2, "dec", FieldType::DECIMAL,
+                                                           Literal(Decimal(10, 2, 200)))}));
+        auto reordered_filter = std::make_shared<ScanFilter>(
+            reordered_pred, std::vector<std::map<std::string, std::string>>(), std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<KeyValueFileStoreScan> reordered_scan,
+            KeyValueFileStoreScan::Create(
+                /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, reordered_table_schema,
+                reordered_schema, reordered_filter, core_options, executor, pool_));
+        ASSERT_OK_AND_ASSIGN(bool keep_reordered_boundary,
+                             reordered_scan->FilterByStats(dt_boundary));
+        ASSERT_OK_AND_ASSIGN(bool keep_reordered_hit, reordered_scan->FilterByStats(dt_hit));
+        ASSERT_FALSE(keep_reordered_boundary);
+        ASSERT_TRUE(keep_reordered_hit);
     }
 }
 }  // namespace paimon::test
