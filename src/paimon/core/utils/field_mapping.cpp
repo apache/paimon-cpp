@@ -60,6 +60,16 @@ Result<std::shared_ptr<arrow::Schema>> FieldMapping::GetPartitionSchema(
     return arrow::schema(partition_fields);
 }
 
+FieldMappingBuilder::FieldMappingBuilder(const std::vector<DataField>& read_fields,
+                                         const std::vector<std::string>& partition_keys,
+                                         const std::shared_ptr<Predicate>& predicate)
+    : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {
+    read_id_to_target_idx_.reserve(read_fields_.size());
+    for (size_t i = 0; i < read_fields_.size(); ++i) {
+        read_id_to_target_idx_.emplace(read_fields_[i].Id(), static_cast<int32_t>(i));
+    }
+}
+
 Result<std::unique_ptr<FieldMappingBuilder>> FieldMappingBuilder::Create(
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::vector<std::string>& partition_keys, const std::shared_ptr<Predicate>& predicate) {
@@ -84,14 +94,6 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
 
 Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWithPrefixFields(
     const std::vector<DataField>& prefix_fields, const std::vector<DataField>& data_fields) const {
-    // Index only read_fields_ (projected columns) so we scan data_fields once without building
-    // full-width std::map trees over all file columns.
-    std::unordered_map<int32_t, int32_t> read_id_to_target_idx;
-    read_id_to_target_idx.reserve(read_fields_.size() * 2 + 1);
-    for (size_t i = 0; i < read_fields_.size(); ++i) {
-        read_id_to_target_idx.emplace(read_fields_[i].Id(), static_cast<int32_t>(i));
-    }
-
     std::vector<const DataField*> matched_data_fields(read_fields_.size(), nullptr);
     std::vector<int32_t> matched_data_indices(read_fields_.size(), -1);
     std::vector<bool> projected_in_exist(read_fields_.size(), false);
@@ -101,8 +103,8 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWit
     exist_field_info.idx_in_target_read_schema.reserve(read_fields_.size());
 
     auto process_data_field = [&](const DataField& data_field, int32_t logical_idx) -> Status {
-        auto iter = read_id_to_target_idx.find(data_field.Id());
-        if (iter == read_id_to_target_idx.end()) {
+        auto iter = read_id_to_target_idx_.find(data_field.Id());
+        if (iter == read_id_to_target_idx_.end()) {
             return Status::OK();
         }
         const int32_t target_idx = iter->second;
@@ -275,16 +277,11 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
     if (!predicate_) {
         return predicate_;
     }
-    std::unordered_map<int32_t, int32_t> read_id_to_target_idx;
-    read_id_to_target_idx.reserve(read_fields_.size() * 2 + 1);
-    for (size_t i = 0; i < read_fields_.size(); ++i) {
-        read_id_to_target_idx.emplace(read_fields_[i].Id(), static_cast<int32_t>(i));
-    }
     std::vector<const DataField*> matched_data_fields(read_fields_.size(), nullptr);
     std::vector<int32_t> matched_data_indices(read_fields_.size(), -1);
     for (size_t i = 0; i < data_fields.size(); ++i) {
-        auto iter = read_id_to_target_idx.find(data_fields[i].Id());
-        if (iter != read_id_to_target_idx.end() && matched_data_fields[iter->second] == nullptr) {
+        auto iter = read_id_to_target_idx_.find(data_fields[i].Id());
+        if (iter != read_id_to_target_idx_.end() && matched_data_fields[iter->second] == nullptr) {
             matched_data_fields[iter->second] = &data_fields[i];
             matched_data_indices[iter->second] = static_cast<int32_t>(i);
         }

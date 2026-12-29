@@ -18,10 +18,12 @@
  */
 
 #pragma once
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -93,8 +95,7 @@ class FieldMappingBuilder {
  private:
     FieldMappingBuilder(const std::vector<DataField>& read_fields,
                         const std::vector<std::string>& partition_keys,
-                        const std::shared_ptr<Predicate>& predicate)
-        : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {}
+                        const std::shared_ptr<Predicate>& predicate);
 
     Result<NonPartitionInfo> CreateNonPartitionInfo(
         const std::vector<const DataField*>& matched_data_fields,
@@ -115,6 +116,7 @@ class FieldMappingBuilder {
 
  private:
     std::vector<DataField> read_fields_;
+    std::unordered_map<int32_t, int32_t> read_id_to_target_idx_;
     std::vector<std::string> partition_keys_;
     std::shared_ptr<Predicate> predicate_;
 };
