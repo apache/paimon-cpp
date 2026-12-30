@@ -20,8 +20,10 @@
 
 #include <algorithm>
 
+#include "arrow/array/array_dict.h"
 #include "arrow/array/array_nested.h"
 #include "arrow/type.h"
+#include "arrow/type_traits.h"
 #include "paimon/common/data/columnar/columnar_array.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
@@ -102,12 +104,9 @@ Result<bool> Contains(const std::shared_ptr<arrow::DataType>& type, const Intern
     }
 }
 
-}  // namespace
-
-Result<bool> ArrayMembership::Test(const std::shared_ptr<arrow::DataType>& element_type,
-                                   const InternalArray& array,
-                                   const std::vector<Literal>& literals) const {
-    const bool require_all = type_ == Type::ARRAY_CONTAINS_ALL;
+Result<bool> TestArray(const std::shared_ptr<arrow::DataType>& element_type,
+                       const InternalArray& array, const std::vector<Literal>& literals,
+                       bool require_all) {
     for (const auto& literal : literals) {
         bool found = false;
         if (!literal.IsNull()) {
@@ -121,6 +120,29 @@ Result<bool> ArrayMembership::Test(const std::shared_ptr<arrow::DataType>& eleme
         }
     }
     return require_all;
+}
+
+}  // namespace
+
+Result<bool> ArrayMembership::Test(const std::shared_ptr<arrow::DataType>& element_type,
+                                   const InternalArray& array,
+                                   const std::vector<Literal>& literals) const {
+    const bool require_all = type_ == Type::ARRAY_CONTAINS_ALL;
+    // A logical schema can describe plain values even when the physical child is encoded.
+    const auto* columnar = dynamic_cast<const ColumnarArray*>(&array);
+    const auto* dict = columnar ? columnar->GetDictionaryArray() : nullptr;
+    if (!dict) {
+        return TestArray(element_type, array, literals, require_all);
+    }
+    // ColumnarArray::GetStringView handles dictionary-encoded strings and binary values.
+    const auto& values = dict->dict_type()->value_type();
+    if (!arrow::is_signed_integer(*dict->dict_type()->index_type()) ||
+        !(arrow::is_binary_like(*values) || values->id() == arrow::Type::LARGE_STRING)) {
+        return Status::NotImplemented("Unsupported dictionary for array membership: ",
+                                      dict->type()->ToString());
+    }
+    return TestArray(values->id() == arrow::Type::LARGE_STRING ? arrow::utf8() : values, array,
+                     literals, require_all);
 }
 
 Result<std::vector<char>> ArrayMembership::Test(const arrow::Array& array,
@@ -146,7 +168,8 @@ Result<std::vector<char>> ArrayMembership::Test(const arrow::Array& array,
             // Only scalar getters and non-owning string views are used.
             ColumnarArray elements(values.get(), /*pool=*/nullptr, lists.value_offset(i) - start,
                                    lists.value_length(i));
-            PAIMON_ASSIGN_OR_RAISE(matches[i], Test(values->type(), elements, literals));
+            PAIMON_ASSIGN_OR_RAISE(matches[i], TestArray(values->type(), elements, literals,
+                                                         type_ == Type::ARRAY_CONTAINS_ALL));
         }
     }
     return matches;

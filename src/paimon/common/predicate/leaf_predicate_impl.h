@@ -56,11 +56,14 @@ class LeafPredicateImpl : public LeafPredicate, public PredicateFilter {
 
     Result<bool> Test(const std::shared_ptr<arrow::Schema>& schema,
                       const InternalRow& row) const override {
-        if (field_index_ >= row.GetFieldCount()) {
+        if (field_index_ < 0 || field_index_ >= row.GetFieldCount()) {
             return Status::Invalid(fmt::format("field index {} exceed field count {} in row",
                                                field_index_, row.GetFieldCount()));
         }
         if (leaf_function_.IsArrayMembership()) {
+            if (field_index_ >= schema->num_fields()) {
+                return Status::Invalid("Array field index out of bounds in schema: ", field_index_);
+            }
             if (row.IsNullAt(field_index_)) {
                 return false;
             }
@@ -80,8 +83,14 @@ class LeafPredicateImpl : public LeafPredicate, public PredicateFilter {
     Result<bool> Test(const std::shared_ptr<arrow::Schema>& schema, int64_t row_count,
                       const InternalRow& min_values, const InternalRow& max_values,
                       const InternalArray& null_counts) const override {
+        const int32_t null_counts_size = null_counts.Size();
+        if (field_index_ < 0 || field_index_ >= min_values.GetFieldCount() ||
+            field_index_ >= max_values.GetFieldCount() ||
+            (null_counts_size != 0 && field_index_ >= null_counts_size)) {
+            return Status::Invalid("Field index out of bounds for statistics: ", field_index_);
+        }
         std::optional<int64_t> null_count =
-            null_counts.Size() == 0 || null_counts.IsNullAt(field_index_)
+            null_counts_size == 0 || null_counts.IsNullAt(field_index_)
                 ? std::optional<int64_t>()
                 : null_counts.GetLong(field_index_);
         if (null_count == std::nullopt || row_count != null_count.value()) {

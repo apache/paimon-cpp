@@ -218,10 +218,32 @@ TEST(PredicateValidatorTest, TestArrayMembershipNullAndEmptyLiterals) {
     for (const auto& predicate : {contains, overlap, all}) {
         ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, predicate));
     }
+    for (auto type : {FieldType::STRING, FieldType::ARRAY}) {
+        ASSERT_OK_AND_ASSIGN(auto invalid, PredicateBuilder::ArrayContains(
+                                               0, "tags", FieldType::ARRAY, Literal(type)));
+        ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*schema, invalid),
+                            "Literal type does not match element type");
+    }
     auto scalar = PredicateBuilder::Equal(1, "id", FieldType::INT, null_value);
     ASSERT_OK_AND_ASSIGN(auto compound, PredicateBuilder::And({contains, scalar}));
     ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*schema, compound),
                         "literal cannot be null in predicate, field name id");
+}
+
+TEST(PredicateValidatorTest, TestArrayMembershipUnsupportedElements) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("item"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("item"));
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY, {}));
+    for (const auto& element :
+         {arrow::field("item", arrow::list(arrow::int32())),
+          arrow::field("item", arrow::map(arrow::int32(), arrow::utf8())),
+          arrow::field("item", arrow::struct_({arrow::field("id", arrow::int32())})),
+          arrow::field("item", arrow::large_binary()), geom, geog}) {
+        SCOPED_TRACE(element->ToString(true));
+        auto schema = arrow::schema({arrow::field("tags", arrow::list(element))});
+        ASSERT_NOK(PredicateValidator::ValidatePredicateWithSchema(*schema, predicate));
+    }
 }
 
 TEST(PredicateValidatorTest, TestArrayMembershipElementPrecision) {

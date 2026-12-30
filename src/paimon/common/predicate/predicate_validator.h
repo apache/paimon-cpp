@@ -188,7 +188,7 @@ class PredicateValidator {
                                        FieldTypeUtils::ConvertToFieldType(list.value_field()));
                 schema_type = list.value_type();
                 for (const auto& literal : leaf_predicate->Literals()) {
-                    if (!literal.IsNull() && literal.GetType() != field_type) {
+                    if (literal.GetType() != field_type) {
                         return Status::Invalid("Literal type does not match element type ",
                                                schema_type->ToString(), " for field ", field_name);
                     }

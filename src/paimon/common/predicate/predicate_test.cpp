@@ -847,6 +847,56 @@ TEST_F(PredicateTest, TestArrayMembershipSlices) {
     }
 }
 
+TEST_F(PredicateTest, TestArrayMembershipRowBounds) {
+    auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+    for (int32_t index : {-1, 1}) {
+        ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::ArrayContains(
+                                                 index, "tags", FieldType::ARRAY, Literal(1)));
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        ASSERT_NOK_WITH_MSG(filter->Test(schema, GenericRow(1)), "field index");
+        ASSERT_NOK_WITH_MSG(filter->Test(schema, GenericRow(2)), "field index");
+    }
+}
+
+TEST_F(PredicateTest, TestArrayMembershipDictionaryRow) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto indices = ArrayFromJSON(arrow::int32(), "[0, null, 1, 2, 0]").ValueOrDie();
+    auto offsets = ArrayFromJSON(arrow::int32(), "[0, 1, 3, 4, 5]").ValueOrDie();
+    for (auto type : {FieldType::STRING, FieldType::BINARY}) {
+        auto value_type = type == FieldType::STRING ? arrow::utf8() : arrow::binary();
+        auto dictionary = ArrayFromJSON(value_type, R"(["hit", null, ""])").ValueOrDie();
+        auto child = arrow::DictionaryArray::FromArrays(indices, dictionary).ValueOrDie();
+        auto lists = arrow::ListArray::FromArrays(*offsets, *child).ValueOrDie();
+        ASSERT_OK_AND_ASSIGN(
+            auto predicate,
+            PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(type, "", 0)));
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        for (const auto& element : {value_type, child->type()}) {
+            SCOPED_TRACE(element->ToString());
+            auto schema = arrow::schema({arrow::field("tags", arrow::list(element))});
+            // Both a null index and a null dictionary value must differ from an empty string.
+            for (int32_t i = 0; i < lists->length(); ++i) {
+                ColumnarRow row({lists}, GetDefaultPool(), i);
+                ASSERT_OK_AND_ASSIGN(bool matched, filter->Test(schema, row));
+                ASSERT_EQ(matched, i == 2);
+            }
+        }
+    }
+
+    auto dictionary = ArrayFromJSON(arrow::int32(), "[1, 2, 3]").ValueOrDie();
+    auto child = arrow::DictionaryArray::FromArrays(indices, dictionary).ValueOrDie();
+    auto lists = arrow::ListArray::FromArrays(*offsets, *child).ValueOrDie();
+    ColumnarRow row({lists}, GetDefaultPool(), 0);
+    auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(1)));
+    auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+    ASSERT_TRUE(filter);
+    ASSERT_NOK_WITH_MSG(filter->Test(schema, row), "Unsupported dictionary");
+}
+
 TEST_F(PredicateTest, TestArrayMembershipStats) {
     auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
     GenericRow bounds(1);
