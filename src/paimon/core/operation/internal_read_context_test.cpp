@@ -92,28 +92,32 @@ TEST(InternalReadContext, SystemPredicatesResolveOnlyRequestedFields) {
     }
 }
 
-TEST(InternalReadContext, ReadsPredicateOnlyFieldsForExactFiltering) {
+TEST(InternalReadContext, ReadsPredicateOnlyFieldsForFilteringOrLateMaterialization) {
     auto schema =
         arrow::schema({arrow::field("id", arrow::int32()), arrow::field("value", arrow::int32())});
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table_schema,
                          TableSchema::Create(0, schema, {}, {}, {}));
     for (bool precise : {false, true}) {
         for (bool filter : {false, true}) {
-            ReadContextBuilder builder("unused");
-            builder.SetReadFieldNames({"id"})
-                .SetPredicate(PredicateBuilder::IsNotNull(77, "value", FieldType::INT))
-                .EnablePredicateFilter(filter)
-                .EnablePreciseFileIndexEvaluate(precise);
-            ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
-            ASSERT_OK_AND_ASSIGN(std::shared_ptr<InternalReadContext> internal,
-                                 InternalReadContext::Create(context, table_schema, {}));
-            const auto& plan = internal->GetReadSchemaPlan();
-            ASSERT_EQ(plan->GetSourceSchema()->field_names(), schema->field_names());
-            ASSERT_EQ(plan->GetOutputSchema()->field_names(), std::vector<std::string>{"id"});
-            ASSERT_EQ(plan->NeedsProjection(), precise || filter);
-            ASSERT_EQ(plan->GetReadSchema()->field_names(),
-                      (precise || filter ? std::vector<std::string>{"id", "value"}
-                                         : std::vector<std::string>{"id"}));
+            for (bool late : {false, true}) {
+                ReadContextBuilder builder("unused");
+                builder.SetReadFieldNames({"id"})
+                    .SetPredicate(PredicateBuilder::IsNotNull(77, "value", FieldType::INT))
+                    .EnablePredicateFilter(filter)
+                    .EnablePreciseFileIndexEvaluate(precise)
+                    .EnableLateMaterializing(late);
+                ASSERT_OK_AND_ASSIGN(std::shared_ptr<ReadContext> context, builder.Finish());
+                ASSERT_OK_AND_ASSIGN(std::shared_ptr<InternalReadContext> internal,
+                                     InternalReadContext::Create(context, table_schema, {}));
+                const auto& plan = internal->GetReadSchemaPlan();
+                const bool needs_value = precise || filter || late;
+                ASSERT_EQ(plan->GetSourceSchema()->field_names(), schema->field_names());
+                ASSERT_EQ(plan->GetOutputSchema()->field_names(), std::vector<std::string>{"id"});
+                ASSERT_EQ(plan->NeedsProjection(), needs_value);
+                ASSERT_EQ(plan->GetReadSchema()->field_names(),
+                          (needs_value ? std::vector<std::string>{"id", "value"}
+                                       : std::vector<std::string>{"id"}));
+            }
         }
     }
 }

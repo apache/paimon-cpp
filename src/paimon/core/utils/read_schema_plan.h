@@ -33,17 +33,17 @@ namespace paimon {
 /// Plans which fields a reader needs to produce the requested output.
 ///
 /// Consider `SELECT name, id FROM users WHERE age >= 18 AND _ROW_ID > 100` on a table with
-/// row tracking enabled. With `EnablePredicateFilter()` set to true.
+/// row tracking enabled. If any of `EnablePredicateFilter()`, `EnablePreciseFileIndexEvaluate()`
+/// or `EnableLateMaterializing()` is enabled, the plan includes the predicate fields.
 ///
 /// - `source_schema_ = [id, name, age, _ROW_ID, _SEQUENCE_NUMBER]` includes the table columns
 ///   and system fields available to predicates.
 /// - `output_schema_ = [name, id]` specifies the requested columns and their order.
 /// - `required_fields = {"age", "_ROW_ID"}` names the fields needed to evaluate the predicate.
 /// - `read_schema_` preserves the output projection and appends any missing required fields in
-/// source order. Here it is `[name, id, age, _ROW_ID]` before the final projection.
+///   source order. Here it is `[name, id, age, _ROW_ID]` before the final projection.
 ///
-/// For the same query with both `EnablePredicateFilter()` and `EnablePreciseFileIndexEvaluate()`
-/// disabled.
+/// With all three options disabled, the same query needs only the output columns.
 ///
 /// - `source_schema_ = [id, name, age, _ROW_ID, _SEQUENCE_NUMBER]`
 /// - `output_schema_ = [name, id]`
