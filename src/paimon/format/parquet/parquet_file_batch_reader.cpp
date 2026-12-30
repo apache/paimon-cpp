@@ -98,11 +98,13 @@ std::shared_ptr<arrow::Schema> DecodeDictionaryFields(
 Result<TargetRowGroups> FilterWithDecodedStatistics(const ::parquet::arrow::FileReader& file_reader,
                                                     const arrow::Schema& file_schema,
                                                     const arrow::compute::Expression& expr,
-                                                    const TargetRowGroups& src_row_groups) {
+                                                    const TargetRowGroups& src_row_groups,
+                                                    arrow::compute::ExecContext* context) {
     // The data reader emits dictionary indices, but min/max describe values. Arrow's fragment
     // would use the data reader's dictionary type for both. Keep its physical column indices
     // and evaluate the same footer statistics against the decoded fields instead.
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr, expr.Bind(file_schema));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr,
+                                      expr.Bind(file_schema, context));
     const auto& manifest = file_reader.manifest();
     std::map<int32_t, std::shared_ptr<arrow::Field>> predicate_columns;
     for (const auto& ref : arrow::compute::FieldsInExpression(bind_expr)) {
@@ -134,7 +136,7 @@ Result<TargetRowGroups> FilterWithDecodedStatistics(const ::parquet::arrow::File
             }
         }
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression guarantee,
-                                          arrow::compute::and_(bounds).Bind(file_schema));
+                                          arrow::compute::and_(bounds).Bind(file_schema, context));
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
             arrow::compute::Expression simplified,
             arrow::compute::SimplifyWithGuarantee(bind_expr, guarantee));
@@ -637,6 +639,7 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     PAIMON_ASSIGN_OR_RAISE(arrow::compute::Expression expr,
                            PredicateConverter::Convert(predicate, predicate_node_count_limit,
                                                        file_schema.get(), arrow_pool_.get()));
+    arrow::compute::ExecContext context(arrow_pool_.get());
     // The manifest reflects dictionary output from both passthrough and a stored Arrow schema,
     // even when the logical schema used for projection already exposes the underlying value type.
     const auto& file_reader = *reader_->GetFileReader();
@@ -649,10 +652,12 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
                 file_schema->field(path[0])->type()->id() == arrow::Type::DICTIONARY
                     ? DecodeDictionaryFields(file_schema)
                     : file_schema;
-            return FilterWithDecodedStatistics(file_reader, *stats_schema, expr, src_row_groups);
+            return FilterWithDecodedStatistics(file_reader, *stats_schema, expr, src_row_groups,
+                                               &context);
         }
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr, expr.Bind(*file_schema));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::Expression bind_expr,
+                                      expr.Bind(*file_schema, &context));
     // prepare file source
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(int64_t file_length, input_stream_->GetSize());
     auto file_source = arrow::dataset::FileSource(input_stream_, /*size=*/file_length);
