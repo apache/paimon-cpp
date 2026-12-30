@@ -28,15 +28,14 @@
 #include "fmt/format.h"
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/data/binary_row_writer.h"
+#include "paimon/common/predicate/literal_converter.h"
 #include "paimon/common/utils/checked_cast.h"
-#include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/field_type_utils.h"
 #include "paimon/core/bucket/bucket_function.h"
 #include "paimon/core/bucket/default_bucket_function.h"
 #include "paimon/core/bucket/hive_bucket_function.h"
 #include "paimon/core/bucket/mod_bucket_function.h"
 #include "paimon/core/casting/decimal_to_decimal_cast_executor.h"
-#include "paimon/data/timestamp.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/predicate.h"
@@ -112,8 +111,8 @@ Result<std::unique_ptr<BucketSelector>> BucketSelectConverter::ConvertToSelector
             }
             literal = std::move(scaled);
         }
-        PAIMON_RETURN_NOT_OK(
-            WriteLiteralToRow(i, literal, bucket_key_types[i], bucket_key_arrow_types[i], &writer));
+        PAIMON_RETURN_NOT_OK(LiteralConverter::WriteLiteralToRow(
+            i, literal, bucket_key_types[i], bucket_key_arrow_types[i], &writer));
     }
     writer.Complete();
 
@@ -160,62 +159,6 @@ std::optional<std::map<std::string, Literal>> BucketSelectConverter::ExtractEqua
         }
     }
     return result;
-}
-
-Status BucketSelectConverter::WriteLiteralToRow(int32_t pos, const Literal& literal,
-                                                FieldType field_type,
-                                                const std::shared_ptr<arrow::DataType>& arrow_type,
-                                                BinaryRowWriter* writer) {
-    switch (field_type) {
-        case FieldType::BOOLEAN:
-            writer->WriteBoolean(pos, literal.GetValue<bool>());
-            break;
-        case FieldType::TINYINT:
-            writer->WriteByte(pos, literal.GetValue<int8_t>());
-            break;
-        case FieldType::SMALLINT:
-            writer->WriteShort(pos, literal.GetValue<int16_t>());
-            break;
-        case FieldType::INT:
-        case FieldType::DATE:
-        case FieldType::TIME:
-            writer->WriteInt(pos, literal.GetValue<int32_t>());
-            break;
-        case FieldType::BIGINT:
-            writer->WriteLong(pos, literal.GetValue<int64_t>());
-            break;
-        case FieldType::FLOAT:
-            writer->WriteFloat(pos, literal.GetValue<float>());
-            break;
-        case FieldType::DOUBLE:
-            writer->WriteDouble(pos, literal.GetValue<double>());
-            break;
-        case FieldType::STRING:
-        case FieldType::BINARY: {
-            auto value = literal.GetValue<std::string>();
-            writer->WriteStringView(pos, std::string_view{value});
-            break;
-        }
-        case FieldType::TIMESTAMP: {
-            auto ts = literal.GetValue<Timestamp>();
-            auto timestamp_type = checked_pointer_cast<arrow::TimestampType>(arrow_type);
-            int32_t precision = DateTimeUtils::GetPrecisionFromType(timestamp_type);
-            writer->WriteTimestamp(pos, ts, precision);
-            break;
-        }
-        case FieldType::DECIMAL: {
-            auto dec = literal.GetValue<Decimal>();
-            const auto* decimal_type = checked_cast<const arrow::Decimal128Type*>(arrow_type.get());
-            int32_t precision = decimal_type->precision();
-            writer->WriteDecimal(pos, dec, precision);
-            break;
-        }
-        default:
-            return Status::Invalid(
-                fmt::format("unsupported field type {} for bucket select conversion",
-                            static_cast<int>(field_type)));
-    }
-    return Status::OK();
 }
 
 Result<std::unique_ptr<BucketFunction>> BucketSelectConverter::CreateBucketFunction(

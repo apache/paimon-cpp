@@ -24,11 +24,11 @@
 #include <vector>
 
 #include "paimon/core/core_options.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/table/source/plan_impl.h"
 #include "paimon/core/table/source/snapshot/snapshot_reader.h"
+#include "paimon/options/merge_engine.h"
 #include "paimon/status.h"
 
 namespace paimon {

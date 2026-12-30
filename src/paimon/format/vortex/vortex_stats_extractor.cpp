@@ -56,9 +56,9 @@ VortexStatsExtractor::ExtractWithFileInfo(const std::shared_ptr<FileSystem>& fil
 
     VxSessionPtr session(vx_session_new());
     vx_error* error = nullptr;
-    VxDataSourcePtr data_source(vx_data_source_new_callback_with_coalesce(
+    VxDataSourceHandle data_source = OpenVxCallbackDataSource(
         session.get(), VortexInputContext::MakeCallbacks(input_context), length,
-        kDefaultVortexReadIoCoalesceMaxGap, kDefaultVortexReadIoCoalesceMaxSize, &error));
+        kDefaultVortexReadIoCoalesceMaxGap, kDefaultVortexReadIoCoalesceMaxSize, &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex file for stats", error,
                                              input_context->GetCallbackStatus()));
     vx_estimate row_count{};

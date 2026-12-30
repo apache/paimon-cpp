@@ -430,6 +430,7 @@ set(PAIMON_CORE_SRCS
     core/operation/file_store_scan.cpp
     core/operation/file_store_write.cpp
     core/operation/internal_read_context.cpp
+    core/operation/key_tuple_filter.cpp
     core/operation/key_value_file_store_scan.cpp
     core/operation/key_value_file_store_write.cpp
     core/operation/manifest_file_merger.cpp
@@ -522,6 +523,8 @@ set(PAIMON_CORE_SRCS
     core/table/source/query_auth_table_scan.cpp
     core/table/source/realtime_table_scan.cpp
     core/table/source/snapshot/snapshot_reader.cpp
+    core/table/source/split_read_descriptor.cpp
+    core/table/source/split_read_descriptor_builder.cpp
     core/table/source/startup_mode.cpp
     core/table/source/table_read.cpp
     core/table/source/table_read_utils.cpp
@@ -1082,6 +1085,7 @@ if(PAIMON_BUILD_TESTS)
                     core/operation/file_store_commit_impl_test.cpp
                     core/operation/file_store_commit_test.cpp
                     core/operation/append_only_file_store_scan_test.cpp
+                    core/operation/key_tuple_filter_test.cpp
                     core/operation/key_value_file_store_scan_test.cpp
                     core/operation/file_store_scan_test.cpp
                     core/operation/file_system_write_restore_test.cpp
@@ -1131,6 +1135,7 @@ if(PAIMON_BUILD_TESTS)
                     core/table/source/data_split_test.cpp
                     core/table/source/deletion_file_test.cpp
                     core/table/source/split_generator_test.cpp
+                    core/table/source/split_read_descriptor_test.cpp
                     core/table/source/snapshot/snapshot_reader_test.cpp
                     core/table/source/startup_mode_test.cpp
                     core/table/source/table_scan_test.cpp

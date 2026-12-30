@@ -2023,7 +2023,7 @@ TEST_P(RealtimeDeduplicateCompactionInteTest, TestCommitTransfersLatestDvToCompa
     }
     ASSERT_OK_AND_ASSIGN(RealtimeCompactionPlan compact_plan,
                          RealtimeCompactionPlan::Create(changes.compact_table_files));
-    ASSERT_EQ(1, compact_plan.intermediate_files.size());
+    ASSERT_EQ(prepare_between_rounds ? 1u : 0u, compact_plan.intermediate_files.size());
     std::shared_ptr<DataFileMeta> final_output;
     for (const ManifestEntry& entry : compact_plan.delta_files) {
         if (entry.Kind() == FileKind::Add()) {
@@ -2034,6 +2034,24 @@ TEST_P(RealtimeDeduplicateCompactionInteTest, TestCommitTransfersLatestDvToCompa
     ASSERT_NE(nullptr, final_output);
     ASSERT_EQ(4, final_output->row_count);
     ASSERT_FALSE(final_output->extra_files.empty());
+    const std::string bucket_path = PathUtil::JoinPath(table_path_, "bucket-0");
+    if (!prepare_between_rounds) {
+        std::set<std::string> expected_bucket_files;
+        for (const ManifestEntry& entry : compact_plan.delta_files) {
+            expected_bucket_files.insert(entry.File()->file_name);
+            for (const auto& extra : entry.File()->extra_files) {
+                ASSERT_TRUE(extra);
+                expected_bucket_files.insert(*extra);
+            }
+        }
+        std::vector<BasicFileStatus> bucket_statuses;
+        ASSERT_OK(dir_->GetFileSystem()->ListDir(bucket_path, &bucket_statuses));
+        std::set<std::string> actual_bucket_files;
+        for (const BasicFileStatus& status : bucket_statuses) {
+            actual_bucket_files.insert(PathUtil::GetName(status.GetPath()));
+        }
+        ASSERT_EQ(expected_bucket_files, actual_bucket_files);
+    }
 
     // D1 is published against compact-before AFTER both rewrites have completed.
     ASSERT_OK_AND_ASSIGN(
@@ -2082,20 +2100,21 @@ TEST_P(RealtimeDeduplicateCompactionInteTest, TestCommitTransfersLatestDvToCompa
     ASSERT_OK(commit->Commit(messages, /*commit_identifier=*/0));
     ASSERT_TRUE(interleaved);
     // Only unpublished intermediate outputs and their sidecars are reclaimed after publication.
-    const std::string bucket_path = PathUtil::JoinPath(table_path_, "bucket-0");
-    const auto& intermediate = compact_plan.intermediate_files[0].File();
-    ASSERT_EQ(2, intermediate->extra_files.size());
     std::vector<std::pair<std::shared_ptr<DataFileMeta>, bool>> expected_files = {
-        {intermediate, /*exists_after_commit=*/false},
-        {final_output, /*exists_after_commit=*/true}};
+        {final_output, true}};
+    if (prepare_between_rounds) {
+        const auto& intermediate = compact_plan.intermediate_files[0].File();
+        ASSERT_EQ(2, intermediate->extra_files.size());
+        expected_files.emplace_back(intermediate, false);
+    }
     // Original inputs and their sidecars are still referenced by historical snapshots.
     for (const ManifestEntry& entry : compact_plan.delta_files) {
         if (entry.Kind() == FileKind::Delete()) {
             ASSERT_EQ(2, entry.File()->extra_files.size());
-            expected_files.emplace_back(entry.File(), /*exists_after_commit=*/true);
+            expected_files.emplace_back(entry.File(), true);
         }
     }
-    ASSERT_EQ(4, expected_files.size());
+    ASSERT_EQ(prepare_between_rounds ? 4u : 3u, expected_files.size());
     for (const auto& [file, expected_exists] : expected_files) {
         ASSERT_OK_AND_ASSIGN(bool exists, dir_->GetFileSystem()->Exists(
                                               PathUtil::JoinPath(bucket_path, file->file_name)));
@@ -7716,16 +7735,9 @@ class RealtimeHashIndexInteTest : public RealtimeWriteInteTest {
                              const std::vector<std::string>& read_fields,
                              bool enable_predicate_filter, const std::string& expected_json) const {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<Plan> plan, CreatePlan(realtime_context, predicate));
-        std::map<std::string, int32_t> field_positions;
-        for (int32_t i = 0; i < static_cast<int32_t>(read_fields.size()); ++i) {
-            field_positions.emplace(read_fields[i], i);
-        }
-        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> read_predicate,
-                             PredicateUtils::CreatePickedFieldFilter(predicate, field_positions));
-        ASSERT_NE(nullptr, read_predicate);
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<arrow::ChunkedArray> actual,
-            ReadPlan(plan, realtime_context, read_fields, read_predicate, enable_predicate_filter));
+            ReadPlan(plan, realtime_context, read_fields, predicate, enable_predicate_filter));
         arrow::FieldVector fields = {arrow::field("_VALUE_KIND", arrow::int8())};
         for (const std::string& name : read_fields) {
             fields.push_back(schema_->GetFieldByName(name));
@@ -7814,6 +7826,10 @@ TEST_F(RealtimeHashIndexInteTest, TestIndexedFieldCombinesWithStatisticsOnAnothe
                 CheckProjectedQuery(realtime_context, predicates[i], {"id", "score"},
                                     /*enable_predicate_filter=*/false, expected[i]));
         }
+        // Both the hash index on id and the statistics on score can prune without reading either.
+        ASSERT_NO_FATAL_FAILURE(CheckProjectedQuery(realtime_context, combined, {"payload"},
+                                                    /*enable_predicate_filter=*/false,
+                                                    R"([[0, "match"]])"));
     };
     ASSERT_NO_FATAL_FAILURE(check_candidates());
     ASSERT_OK_AND_ASSIGN(std::vector<RealtimeCommitProgress> progress,

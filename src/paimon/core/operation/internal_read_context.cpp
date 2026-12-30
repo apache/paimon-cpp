@@ -47,6 +47,7 @@
 #include "paimon/core/realtime/realtime_utils.h"
 #include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/schema/schema_manager.h"
+#include "paimon/core/schema/schema_validation.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/predicate/compound_predicate.h"
@@ -287,12 +288,12 @@ std::optional<DataField> InternalReadContext::TryResolveSpecialFieldByName(
 Result<std::shared_ptr<ReadSchemaPlan>> InternalReadContext::CreateReadSchemaPlan(
     const std::shared_ptr<arrow::Schema>& source_schema,
     const std::shared_ptr<arrow::Schema>& output_schema,
-    const std::shared_ptr<Predicate>& predicate) {
-    // TODO(lisizhuo.lsz): In non-precise reads without row filtering, avoid materializing fields
-    // used only for predicate pushdown.
+    const std::shared_ptr<ReadContext>& context) {
     std::set<std::string> required_names;
-    if (predicate) {
-        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &required_names));
+    if (context->GetPredicate() &&
+        (context->EnablePredicateFilter() || context->EnablePreciseFileIndexEvaluate() ||
+         context->EnableLateMaterializing())) {
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(context->GetPredicate(), &required_names));
     }
     return ReadSchemaPlan::Create(source_schema, output_schema, required_names);
 }
@@ -440,9 +441,8 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
             *source_schema, context->GetPredicate()));
     }
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<ReadSchemaPlan> schema_plan,
-        CreateReadSchemaPlan(source_schema, read_schema, context->GetPredicate()));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadSchemaPlan> schema_plan,
+                           CreateReadSchemaPlan(source_schema, read_schema, context));
     if (!context->GetMemoryPool()) {
         return Status::Invalid("memory pool is null");
     }
@@ -545,9 +545,9 @@ Result<std::shared_ptr<InternalReadContext>> InternalReadContext::CreateWithSche
     }
     // Create a new InternalReadContext sharing all properties except read_schema.
     // The new read_schema is the minimal column set for COUNT(*).
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<ReadSchemaPlan> schema_plan,
-        CreateReadSchemaPlan(original->GetReadSchema(), new_read_schema, original->GetPredicate()));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadSchemaPlan> schema_plan,
+                           CreateReadSchemaPlan(original->GetReadSchemaPlan()->GetSourceSchema(),
+                                                new_read_schema, original->read_context_));
     auto result = std::shared_ptr<InternalReadContext>(
         new InternalReadContext(original->read_context_, original->table_schema_,
                                 std::move(schema_plan), original->options_, original->arrow_pool_));
@@ -562,6 +562,11 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateForTable
     const std::map<std::string, std::string>& fs_scheme_map) {
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<InternalReadContext> result,
                            CreateFromCoreOptions(context, schema, std::move(options)));
+    const auto& core_options = result->GetCoreOptions();
+    if (result->GetRealtimeContext() && !core_options.RealtimeEnabled()) {
+        return Status::Invalid("real-time read requires realtime.enabled=true");
+    }
+    PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateRealtime(*schema, core_options));
     result->path_ = root_path;
     result->fs_scheme_map_ = fs_scheme_map;
     return result;

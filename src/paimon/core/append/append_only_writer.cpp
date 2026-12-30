@@ -285,7 +285,7 @@ Result<CommitIncrement> AppendOnlyWriter::PrepareCommit(bool wait_compaction) {
 
 Result<CommitIncrement> AppendOnlyWriter::DrainIncrement() {
     DataIncrement data_increment(std::move(new_files_), std::move(deleted_files_), {});
-    CompactIncrement compact_increment(std::move(compact_before_), std::move(compact_after_), {});
+    CompactIncrement compact_increment(compact_before_.value_vec(), compact_after_.value_vec(), {});
     auto drain_deletion_file = compact_deletion_file_;
 
     new_files_.clear();
@@ -301,14 +301,28 @@ Status AppendOnlyWriter::TrySyncLatestCompaction(bool blocking) {
     PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<CompactResult>> result,
                            compact_manager_->GetCompactionResult(blocking));
     if (result.has_value()) {
-        const auto& compaction_result = result.value();
-        const auto& before = compaction_result->Before();
-        compact_before_.insert(compact_before_.end(), before.begin(), before.end());
-        const auto& after = compaction_result->After();
-        compact_after_.insert(compact_after_.end(), after.begin(), after.end());
-        PAIMON_RETURN_NOT_OK(UpdateCompactDeletionFile(compaction_result->DeletionFile()));
+        return UpdateCompactResult(result.value());
     }
     return Status::OK();
+}
+
+Status AppendOnlyWriter::UpdateCompactResult(const std::shared_ptr<CompactResult>& compact_result) {
+    for (const auto& file : compact_result->Before()) {
+        auto iter = compact_after_.find(file->file_name);
+        if (iter != compact_after_.end()) {
+            std::shared_ptr<DataFileMeta> intermediate = iter->second;
+            compact_after_.erase(file->file_name);
+            // Append compaction rewrites files. An output compacted again before the next
+            // PrepareCommit has not been handed to a committer and can be deleted directly.
+            DeleteDataFile(intermediate);
+        } else {
+            compact_before_.insert_or_assign(file->file_name, file);
+        }
+    }
+    for (const auto& file : compact_result->After()) {
+        compact_after_.insert_or_assign(file->file_name, file);
+    }
+    return UpdateCompactDeletionFile(compact_result->DeletionFile());
 }
 
 Status AppendOnlyWriter::UpdateCompactDeletionFile(
@@ -526,14 +540,13 @@ Status AppendOnlyWriter::Close() {
     }
     PAIMON_RETURN_NOT_OK(status);
 
-    auto fs = options_.GetFileSystem();
-    for (const auto& file : compact_after_) {
-        // AppendOnlyCompactManager will rewrite the file and no file upgrade will occur, so we
-        // can directly delete the file in compact_after_.
-        for (const std::string& path : path_factory_->CollectFiles(file)) {
-            [[maybe_unused]] Status s = fs->Delete(path);
-        }
+    for (const auto& [_, file] : compact_after_) {
+        // Append compaction rewrites files rather than upgrading them, so its uncommitted output
+        // can be deleted directly.
+        DeleteDataFile(file);
     }
+    compact_before_.clear();
+    compact_after_.clear();
 
     if (writer_) {
         writer_->Abort();

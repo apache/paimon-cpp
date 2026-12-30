@@ -37,11 +37,24 @@ class MemoryPool;
 class FieldsComparator;
 class DataField;
 class TableSchema;
+class DataSplitImpl;
+class Predicate;
 
 class PrimaryKeyTableUtils {
  public:
     PrimaryKeyTableUtils() = delete;
     ~PrimaryKeyTableUtils() = delete;
+
+    static bool CanReadRaw(const DataSplitImpl& split, bool is_indexed_split,
+                           bool force_keep_delete);
+
+    static Result<std::shared_ptr<Predicate>> ExtractKeyPredicate(
+        const TableSchema& table_schema, const std::shared_ptr<Predicate>& predicate);
+
+    /// Append unprojected sequence fields and partial-update sequence group inputs.
+    static Status CompleteSequenceFields(const TableSchema& table_schema,
+                                         const CoreOptions& options,
+                                         std::vector<DataField>* read_fields);
 
     /// Create the merge engine configured for a primary key table.
     ///

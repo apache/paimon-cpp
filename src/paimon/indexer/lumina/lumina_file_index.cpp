@@ -23,6 +23,7 @@
 #include <numeric>
 #include <utility>
 
+#include "arrow/array/concatenate.h"
 #include "arrow/c/bridge.h"
 #include "fmt/format.h"
 #include "lumina/api/LuminaBuilder.h"
@@ -31,6 +32,7 @@
 #include "paimon/common/io/byte_array_output_stream.h"
 #include "paimon/common/io/memory_segment_output_stream.h"
 #include "paimon/common/io/offset_input_stream.h"
+#include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/file_index/file_index_result.h"
 #include "paimon/indexer/lumina/lumina_file_writer.h"
@@ -74,7 +76,8 @@ LuminaFileIndexWriter::LuminaFileIndexWriter(std::string field_name,
       index_info_(index_info),
       builder_options_(std::move(builder_options)),
       tag_fields_(std::move(tag_fields)),
-      pool_(std::move(pool)) {}
+      pool_(std::move(pool)),
+      arrow_pool_(GetArrowPool(pool_->GetPaimonPool())) {}
 
 Status LuminaFileIndexWriter::AddBatch(::ArrowArray* batch) {
     if (serialized_) {
@@ -102,10 +105,18 @@ Status LuminaFileIndexWriter::AddBatch(::ArrowArray* batch) {
     if (!vectors) {
         return Status::Invalid("Lumina File Index field must be a list array");
     }
+    if (vectors->null_count() == vectors->length()) {
+        row_count_ += array->length();
+        return Status::OK();
+    }
 
+    // An imported vector slice can keep the entire input batch alive. Copy only the
+    // vector column so the other columns' buffers can be released after AddBatch().
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> copied_vectors,
+                                      arrow::Concatenate({vectors}, arrow_pool_.get()));
     std::vector<int64_t> relative_row_ids(array->length());
     std::iota(relative_row_ids.begin(), relative_row_ids.end(), row_count_);
-    PAIMON_RETURN_NOT_OK(accumulator_.AddBatch(struct_array, vectors, index_info_.dimension,
+    PAIMON_RETURN_NOT_OK(accumulator_.AddBatch(struct_array, copied_vectors, index_info_.dimension,
                                                tag_fields_, relative_row_ids));
     row_count_ += array->length();
     return Status::OK();

@@ -51,6 +51,11 @@ race:_R*5alloc6string6String
 # Vortex 0.96 schedules timers and tasks on shared Rust workers. Match both mangled and
 # demangled Rust symbols for the timer queue and executor wakeups.
 race:async_io*Reactor*process_timer
+# The reactor can wake or drop a block_on waker on a different thread.
+race:async_io*driver*block_on*BlockOnWaker
+# Inlined timer operations can leave only the BTreeMap<(Instant, usize), Waker>
+# frames. The raw Rust symbol ends with the instantiating crate, async_io.
+race:btree*Instant*Waker*async_io
 race:async_executor*Ticker*wake
 race:concurrent_queue*ConcurrentQueue*Runnable
 
@@ -60,6 +65,10 @@ race:concurrent_queue*ConcurrentQueue*Runnable
 race:RawVecInner*finish_grow*async_executor
 race:RawVecInner*finish_grow*crossbeam_utils
 race:RawVecInner*finish_grow*smol
+# Vortex's uninstrumented Crossbeam epoch queue hides the handoff from flush to collect.
+race:crossbeam_epoch*internal*Global*collect$
+# Crossbeam defers reclamation of a finalized Local to a collector on another thread.
+race:crossbeam_epoch*internal*Local*finalize$
 
 # Compression workers read Arrow buffers and release compression and predicate state
 # handed to them through the Rust executor.
