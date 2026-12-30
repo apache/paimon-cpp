@@ -1,0 +1,71 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_file_reader_capabilities" kind="class" language="C++" prot="public">
+    <compoundname>paimon::FileReaderCapabilities</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_file_reader_capabilities_1a8f611fba1dc6bd43d3d16e44b37dc1fd" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type></type>
+        <definition>virtual paimon::FileReaderCapabilities::~FileReaderCapabilities</definition>
+        <argsstring>()=default</argsstring>
+        <name>~FileReaderCapabilities</name>
+        <qualifiedname>paimon::FileReaderCapabilities::~FileReaderCapabilities</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="74" column="13"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_reader_capabilities_1ad5348d616da1b60420a5c0f94a3189e9" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+        <definition>virtual bool paimon::FileReaderCapabilities::SupportsFile</definition>
+        <argsstring>(const FileReadDescriptor &amp;) const</argsstring>
+        <name>SupportsFile</name>
+        <qualifiedname>paimon::FileReaderCapabilities::SupportsFile</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_file_read_descriptor" kindref="compound">FileReadDescriptor</ref> &amp;</type>
+        </param>
+        <briefdescription>
+<para>Check each file&apos;s format and planned read schema. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Rejecting one file sends the complete split to <ref refid="classpaimon_1_1_table_read" kindref="compound">TableRead</ref>. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="77" column="18" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="77" bodyend="79"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_reader_capabilities_1a99e4d9b1c62d08593cc01763eb3b6945" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+        <definition>virtual bool paimon::FileReaderCapabilities::SupportsMerge</definition>
+        <argsstring>(const MergeSpec &amp;) const</argsstring>
+        <name>SupportsMerge</name>
+        <qualifiedname>paimon::FileReaderCapabilities::SupportsMerge</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_merge_spec" kindref="compound">MergeSpec</ref> &amp;</type>
+        </param>
+        <briefdescription>
+<para>Opt in only when the complete merge can be executed. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Defaults to false. Return false for AGGREGATE and PARTIAL_UPDATE to fall back to TABLE_READ until <ref refid="classpaimon_1_1_merge_spec" kindref="compound">MergeSpec</ref> describes their full merge semantics. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="85" column="18" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="85" bodyend="87"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="72" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="72" bodyend="88"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_file_reader_capabilities_1ad5348d616da1b60420a5c0f94a3189e9" prot="public" virt="virtual"><scope>paimon::FileReaderCapabilities</scope><name>SupportsFile</name></member>
+      <member refid="classpaimon_1_1_file_reader_capabilities_1a99e4d9b1c62d08593cc01763eb3b6945" prot="public" virt="virtual"><scope>paimon::FileReaderCapabilities</scope><name>SupportsMerge</name></member>
+      <member refid="classpaimon_1_1_file_reader_capabilities_1a8f611fba1dc6bd43d3d16e44b37dc1fd" prot="public" virt="virtual"><scope>paimon::FileReaderCapabilities</scope><name>~FileReaderCapabilities</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

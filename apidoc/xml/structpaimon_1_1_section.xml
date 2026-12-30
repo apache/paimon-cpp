@@ -1,0 +1,32 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_section" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::Section</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_section_1a7b16393634b72b5100eea1555389f891" prot="public" static="no" mutable="no">
+        <type>std::vector&lt; <ref refid="structpaimon_1_1_sorted_run_info" kindref="compound">SortedRunInfo</ref> &gt;</type>
+        <definition>std::vector&lt;SortedRunInfo&gt; paimon::Section::sorted_runs</definition>
+        <argsstring></argsstring>
+        <name>sorted_runs</name>
+        <qualifiedname>paimon::Section::sorted_runs</qualifiedname>
+        <briefdescription>
+<para>Merge these runs together. Distinct sections have disjoint key ranges. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="184" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="184" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="182" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="182" bodyend="185"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_section_1a7b16393634b72b5100eea1555389f891" prot="public" virt="non-virtual"><scope>paimon::Section</scope><name>sorted_runs</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

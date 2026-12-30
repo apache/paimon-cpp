@@ -1,0 +1,114 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_rest_auth_parameter" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::RestAuthParameter</compoundname>
+    <includes refid="auth__provider_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_rest_auth_parameter_1a711bf75b52a08bfda6e8ccb41be989df" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::RestAuthParameter::method</definition>
+        <argsstring></argsstring>
+        <name>method</name>
+        <qualifiedname>paimon::RestAuthParameter::method</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="34" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" bodystart="34" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_rest_auth_parameter_1af8b580cbc1f3c1ae8e43d0263e71e510" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::RestAuthParameter::resource_path</definition>
+        <argsstring></argsstring>
+        <name>resource_path</name>
+        <qualifiedname>paimon::RestAuthParameter::resource_path</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="35" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" bodystart="35" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_rest_auth_parameter_1aad323efcd8969c7fd4c9787046c8cf9b" prot="public" static="no" mutable="no">
+        <type>std::map&lt; std::string, std::string &gt;</type>
+        <definition>std::map&lt;std::string, std::string&gt; paimon::RestAuthParameter::parameters</definition>
+        <argsstring></argsstring>
+        <name>parameters</name>
+        <qualifiedname>paimon::RestAuthParameter::parameters</qualifiedname>
+        <briefdescription>
+<para>Query parameters with url-encoded values. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="37" column="14" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" bodystart="37" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_rest_auth_parameter_1abe245c6901a4cdc26c38c0be2bcb3ebf" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::RestAuthParameter::data</definition>
+        <argsstring></argsstring>
+        <name>data</name>
+        <qualifiedname>paimon::RestAuthParameter::data</qualifiedname>
+        <briefdescription>
+<para>Request body, empty when the request carries none. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="39" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" bodystart="39" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="structpaimon_1_1_rest_auth_parameter_1a90b099a7ff9b5e6690bc9e30ba8e4925" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="structpaimon_1_1_rest_auth_parameter" kindref="compound">RestAuthParameter</ref></type>
+        <definition>static RestAuthParameter paimon::RestAuthParameter::Create</definition>
+        <argsstring>(const std::string &amp;method, const std::string &amp;resource_path, const std::map&lt; std::string, std::string &gt; &amp;query_params, const std::string &amp;data)</argsstring>
+        <name>Create</name>
+        <qualifiedname>paimon::RestAuthParameter::Create</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>method</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>resource_path</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>query_params</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>data</declname>
+        </param>
+        <briefdescription>
+<para>Builds the parameter of one request. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><computeroutput>query_params</computeroutput> are stored url-encoded, since a signing provider signs the query string as it is sent; building the parameter only through here keeps a request from being signed over unencoded values. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="44" column="30"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Input of one REST request signature. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="33" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" bodystart="33" bodyend="47"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_rest_auth_parameter_1a90b099a7ff9b5e6690bc9e30ba8e4925" prot="public" virt="non-virtual"><scope>paimon::RestAuthParameter</scope><name>Create</name></member>
+      <member refid="structpaimon_1_1_rest_auth_parameter_1abe245c6901a4cdc26c38c0be2bcb3ebf" prot="public" virt="non-virtual"><scope>paimon::RestAuthParameter</scope><name>data</name></member>
+      <member refid="structpaimon_1_1_rest_auth_parameter_1a711bf75b52a08bfda6e8ccb41be989df" prot="public" virt="non-virtual"><scope>paimon::RestAuthParameter</scope><name>method</name></member>
+      <member refid="structpaimon_1_1_rest_auth_parameter_1aad323efcd8969c7fd4c9787046c8cf9b" prot="public" virt="non-virtual"><scope>paimon::RestAuthParameter</scope><name>parameters</name></member>
+      <member refid="structpaimon_1_1_rest_auth_parameter_1af8b580cbc1f3c1ae8e43d0263e71e510" prot="public" virt="non-virtual"><scope>paimon::RestAuthParameter</scope><name>resource_path</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

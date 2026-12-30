@@ -1,0 +1,121 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_row_group_filter" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::RowGroupFilter</compoundname>
+    <includes refid="file__batch__reader_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/reader/file_batch_reader.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_row_group_filter_1a3767baa6d2df9219d362987f0c0f5069" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type></type>
+        <definition>virtual paimon::RowGroupFilter::~RowGroupFilter</definition>
+        <argsstring>()</argsstring>
+        <name>~RowGroupFilter</name>
+        <qualifiedname>paimon::RowGroupFilter::~RowGroupFilter</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/reader/file_batch_reader.h" line="95" column="13"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_row_group_filter_1a5c6014c8e0a7a14bbe07086bff837cc3" prot="public" static="no" const="yes" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::optional&lt; std::vector&lt; <ref refid="structpaimon_1_1_range" kindref="compound">Range</ref> &gt; &gt; &gt;</type>
+        <definition>virtual Result&lt; std::optional&lt; std::vector&lt; Range &gt; &gt; &gt; paimon::RowGroupFilter::GetRowGroupCandidateRanges</definition>
+        <argsstring>(int64_t expected_row_count, const std::shared_ptr&lt; Predicate &gt; &amp;predicate) const =0</argsstring>
+        <name>GetRowGroupCandidateRanges</name>
+        <qualifiedname>paimon::RowGroupFilter::GetRowGroupCandidateRanges</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>expected_row_count</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_predicate" kindref="compound">Predicate</ref> &gt; &amp;</type>
+          <declname>predicate</declname>
+        </param>
+        <briefdescription>
+<para>Uses metadata without configuring the reader or reading column data. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>The caller must still evaluate the predicate on candidate rows.</para>
+<para><parameterlist kind="param"><parameteritem>
+<parameternamelist>
+<parametername>expected_row_count</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Row count from the file manifest. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>predicate</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Filter expressed using physical column names. </para>
+</parameterdescription>
+</parameteritem>
+</parameterlist>
+<simplesect kind="return"><para>Sorted, disjoint, inclusive file-local row ranges. An empty vector rules out all rows. <computeroutput>std::nullopt</computeroutput> means no narrower selection is available. </para>
+</simplesect>
+</para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/reader/file_batch_reader.h" line="104" column="20"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_row_group_filter_1a1963137f57022ce2e42e8db67bd90e54" prot="public" static="no" const="yes" explicit="no" inline="no" virt="pure-virtual">
+        <type>std::shared_ptr&lt; <ref refid="classpaimon_1_1_metrics" kindref="compound">Metrics</ref> &gt;</type>
+        <definition>virtual std::shared_ptr&lt; Metrics &gt; paimon::RowGroupFilter::GetSkippedReaderMetrics</definition>
+        <argsstring>(bool count_row_groups, std::optional&lt; uint64_t &gt; storage_read_bytes) const =0</argsstring>
+        <name>GetSkippedReaderMetrics</name>
+        <qualifiedname>paimon::RowGroupFilter::GetSkippedReaderMetrics</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+          <declname>count_row_groups</declname>
+        </param>
+        <param>
+          <type>std::optional&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">uint64_t</ref> &gt;</type>
+          <declname>storage_read_bytes</declname>
+        </param>
+        <briefdescription>
+<para>Records metadata I/O for an open reader discarded before scanning rows. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><parameterlist kind="param"><parameteritem>
+<parameternamelist>
+<parametername>count_row_groups</parametername>
+</parameternamelist>
+<parameterdescription>
+<para>Whether to count row groups. Prefetch wrappers count them once. </para>
+</parameterdescription>
+</parameteritem>
+<parameteritem>
+<parameternamelist>
+<parametername>storage_read_bytes</parametername>
+</parameternamelist>
+<parameterdescription>
+<para><ref refid="classpaimon_1_1_bytes" kindref="compound">Bytes</ref> read through a shared cache, if available. </para>
+</parameterdescription>
+</parameteritem>
+</parameterlist>
+<simplesect kind="return"><para><ref refid="classpaimon_1_1_metrics" kindref="compound">Metrics</ref> for the skipped reader. </para>
+</simplesect>
+</para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/reader/file_batch_reader.h" line="112" column="29"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Optional statistics filtering interface for an open file reader. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/reader/file_batch_reader.h" line="93" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/reader/file_batch_reader.h" bodystart="93" bodyend="114"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_row_group_filter_1a5c6014c8e0a7a14bbe07086bff837cc3" prot="public" virt="pure-virtual"><scope>paimon::RowGroupFilter</scope><name>GetRowGroupCandidateRanges</name></member>
+      <member refid="classpaimon_1_1_row_group_filter_1a1963137f57022ce2e42e8db67bd90e54" prot="public" virt="pure-virtual"><scope>paimon::RowGroupFilter</scope><name>GetSkippedReaderMetrics</name></member>
+      <member refid="classpaimon_1_1_row_group_filter_1a3767baa6d2df9219d362987f0c0f5069" prot="public" virt="virtual"><scope>paimon::RowGroupFilter</scope><name>~RowGroupFilter</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

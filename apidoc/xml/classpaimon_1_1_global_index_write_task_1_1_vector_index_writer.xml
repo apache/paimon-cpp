@@ -1,0 +1,68 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::GlobalIndexWriteTask::VectorIndexWriter</compoundname>
+    <includes refid="global__index__write__task_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_write_task.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1aad6c7c0595b38d693f75087e2222faa6" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type></type>
+        <definition>virtual paimon::GlobalIndexWriteTask::VectorIndexWriter::~VectorIndexWriter</definition>
+        <argsstring>()=default</argsstring>
+        <name>~VectorIndexWriter</name>
+        <qualifiedname>paimon::GlobalIndexWriteTask::VectorIndexWriter::~VectorIndexWriter</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_write_task.h" line="73" column="17"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1aa2ba4d6e461c75040aa66279f5f28009" prot="public" static="no" const="no" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_status" kindref="compound">Status</ref></type>
+        <definition>virtual Status paimon::GlobalIndexWriteTask::VectorIndexWriter::AddBatch</definition>
+        <argsstring>(::ArrowArray *batch)=0</argsstring>
+        <name>AddBatch</name>
+        <qualifiedname>paimon::GlobalIndexWriteTask::VectorIndexWriter::AddBatch</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">::ArrowArray</ref> *</type>
+          <declname>batch</declname>
+        </param>
+        <briefdescription>
+<para>Consumes an Arrow struct array matching the input schema. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Each _ROW_ID must be a non-null global row ID in context.source_row_range. The writer converts it to a shard-local ID. Buffers may be retained until <ref refid="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1a00f9f2bb6566d674d9e989e43126b8b5" kindref="member">Finish()</ref>. A failed batch closes the writer. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_write_task.h" line="79" column="24"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1a00f9f2bb6566d674d9e989e43126b8b5" prot="public" static="no" const="no" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_commit_message" kindref="compound">CommitMessage</ref> &gt; &gt;</type>
+        <definition>virtual Result&lt; std::shared_ptr&lt; CommitMessage &gt; &gt; paimon::GlobalIndexWriteTask::VectorIndexWriter::Finish</definition>
+        <argsstring>()=0</argsstring>
+        <name>Finish</name>
+        <qualifiedname>paimon::GlobalIndexWriteTask::VectorIndexWriter::Finish</qualifiedname>
+        <briefdescription>
+<para>Closes the writer and returns the index increment for the Spark driver. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_write_task.h" line="82" column="24"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_write_task.h" line="71" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_write_task.h" bodystart="71" bodyend="83"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1aa2ba4d6e461c75040aa66279f5f28009" prot="public" virt="pure-virtual"><scope>paimon::GlobalIndexWriteTask::VectorIndexWriter</scope><name>AddBatch</name></member>
+      <member refid="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1a00f9f2bb6566d674d9e989e43126b8b5" prot="public" virt="pure-virtual"><scope>paimon::GlobalIndexWriteTask::VectorIndexWriter</scope><name>Finish</name></member>
+      <member refid="classpaimon_1_1_global_index_write_task_1_1_vector_index_writer_1aad6c7c0595b38d693f75087e2222faa6" prot="public" virt="virtual"><scope>paimon::GlobalIndexWriteTask::VectorIndexWriter</scope><name>~VectorIndexWriter</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

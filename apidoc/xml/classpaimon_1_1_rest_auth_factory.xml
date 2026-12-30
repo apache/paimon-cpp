@@ -1,0 +1,112 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_rest_auth_factory" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::RestAuthFactory</compoundname>
+    <basecompoundref refid="classpaimon_1_1_factory" prot="public" virt="non-virtual">paimon::Factory</basecompoundref>
+    <includes refid="auth__provider_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_rest_auth_factory_1ab9e4601484a14812a0773b0d06fa652e" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::RestAuthFactory::~RestAuthFactory</definition>
+        <argsstring>() override=default</argsstring>
+        <name>~RestAuthFactory</name>
+        <qualifiedname>paimon::RestAuthFactory::~RestAuthFactory</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="81" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_rest_auth_factory_1af953c84d4d3ba719544fce8435f6014f" prot="public" static="no" const="yes" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_auth_provider" kindref="compound">AuthProvider</ref> &gt; &gt;</type>
+        <definition>virtual Result&lt; std::unique_ptr&lt; AuthProvider &gt; &gt; paimon::RestAuthFactory::Create</definition>
+        <argsstring>(const std::map&lt; std::string, std::string &gt; &amp;options) const =0</argsstring>
+        <name>Create</name>
+        <qualifiedname>paimon::RestAuthFactory::Create</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <briefdescription>
+<para>Creates an <computeroutput><ref refid="classpaimon_1_1_auth_provider" kindref="compound">AuthProvider</ref></computeroutput> instance from REST catalog configuration options. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="84" column="20"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_rest_auth_factory_1a72897a28050c0a036164675bce70df3d" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_auth_provider" kindref="compound">AuthProvider</ref> &gt; &gt;</type>
+        <definition>static Result&lt; std::unique_ptr&lt; AuthProvider &gt; &gt; paimon::RestAuthFactory::Get</definition>
+        <argsstring>(const std::string &amp;identifier, const std::map&lt; std::string, std::string &gt; &amp;options)</argsstring>
+        <name>Get</name>
+        <qualifiedname>paimon::RestAuthFactory::Get</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>identifier</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <briefdescription>
+<para>Gets an <computeroutput><ref refid="classpaimon_1_1_auth_provider" kindref="compound">AuthProvider</ref></computeroutput> instance using the factory registered under <computeroutput>identifier</computeroutput>. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><simplesect kind="pre"><para><ref refid="classpaimon_1_1_factory" kindref="compound">Factory</ref> is already registered. </para>
+</simplesect>
+</para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="89" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>A factory for creating REST <computeroutput><ref refid="classpaimon_1_1_auth_provider" kindref="compound">AuthProvider</ref></computeroutput> instances. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>Register an implementation with <computeroutput>REGISTER_PAIMON_FACTORY</computeroutput> so <computeroutput><ref refid="classpaimon_1_1_auth_provider_1a5ba194417af5baff44511fa9473ccb0e" kindref="member">AuthProvider::Create</ref></computeroutput> can resolve a custom <computeroutput><ref refid="structpaimon_1_1_catalog_options_1ab43262fdf9f4e1ab7d169f65a600f801" kindref="member">CatalogOptions::TOKEN_PROVIDER</ref></computeroutput> identifier through <computeroutput><ref refid="classpaimon_1_1_factory_creator" kindref="compound">FactoryCreator</ref></computeroutput>. <computeroutput><ref refid="classpaimon_1_1_auth_provider_1a5ba194417af5baff44511fa9473ccb0e" kindref="member">AuthProvider::Create</ref></computeroutput> lowercases <computeroutput><ref refid="structpaimon_1_1_catalog_options_1ab43262fdf9f4e1ab7d169f65a600f801" kindref="member">CatalogOptions::TOKEN_PROVIDER</ref></computeroutput> before lookup, so custom factories should register lowercase identifiers.</para>
+<para><simplesect kind="note"><para>All factories share one identifier space, so avoid colliding with built-in catalog, file system, format, index, or auth identifiers such as <computeroutput>&quot;bear&quot;</computeroutput>, <computeroutput>&quot;dlf&quot;</computeroutput>, <computeroutput>&quot;filesystem&quot;</computeroutput>, <computeroutput>&quot;rest&quot;</computeroutput>, <computeroutput>&quot;local&quot;</computeroutput>, <computeroutput>&quot;oss&quot;</computeroutput>, <computeroutput>&quot;s3&quot;</computeroutput>, or <computeroutput>&quot;parquet&quot;</computeroutput>. </para>
+</simplesect>
+</para>
+    </detaileddescription>
+    <inheritancegraph>
+      <node id="2">
+        <label>paimon::Factory</label>
+        <link refid="classpaimon_1_1_factory"/>
+      </node>
+      <node id="1">
+        <label>paimon::RestAuthFactory</label>
+        <link refid="classpaimon_1_1_rest_auth_factory"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+    </inheritancegraph>
+    <collaborationgraph>
+      <node id="2">
+        <label>paimon::Factory</label>
+        <link refid="classpaimon_1_1_factory"/>
+      </node>
+      <node id="1">
+        <label>paimon::RestAuthFactory</label>
+        <link refid="classpaimon_1_1_rest_auth_factory"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" line="79" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/rest/auth_provider.h" bodystart="79" bodyend="91"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_rest_auth_factory_1af953c84d4d3ba719544fce8435f6014f" prot="public" virt="pure-virtual"><scope>paimon::RestAuthFactory</scope><name>Create</name></member>
+      <member refid="classpaimon_1_1_rest_auth_factory_1a72897a28050c0a036164675bce70df3d" prot="public" virt="non-virtual"><scope>paimon::RestAuthFactory</scope><name>Get</name></member>
+      <member refid="classpaimon_1_1_factory_1ac808cd0782a47c534bc16b3b5e3b0edd" prot="public" virt="pure-virtual"><scope>paimon::RestAuthFactory</scope><name>Identifier</name></member>
+      <member refid="classpaimon_1_1_factory_1a9dd9931db9fb33c829b1401d2b2b80ad" prot="public" virt="virtual"><scope>paimon::RestAuthFactory</scope><name>~Factory</name></member>
+      <member refid="classpaimon_1_1_rest_auth_factory_1ab9e4601484a14812a0773b0d06fa652e" prot="public" virt="non-virtual"><scope>paimon::RestAuthFactory</scope><name>~RestAuthFactory</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

@@ -1,0 +1,273 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_simple_data_file_meta" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::SimpleDataFileMeta</compoundname>
+    <includes refid="simple__data__file__meta_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a499bba3f0a8b8669df08755c41904a24" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::SimpleDataFileMeta::file_path</definition>
+        <argsstring></argsstring>
+        <name>file_path</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::file_path</qualifiedname>
+        <briefdescription>
+<para>Path to the data file, including the partition and bucket directories for managed files. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>External files retain their storage paths in both commit messages and splits. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="51" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="51" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1ac4edda9288a12f59f96741c7ba63ce5e" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::SimpleDataFileMeta::file_name</definition>
+        <argsstring></argsstring>
+        <name>file_name</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::file_name</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="52" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="52" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1ad6effd523c7330c1c2cac3d81e7ea9e5" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::SimpleDataFileMeta::file_size</definition>
+        <argsstring></argsstring>
+        <name>file_size</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::file_size</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="53" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="53" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1ad045e3a946f2ab96099e4cbf640e5915" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::SimpleDataFileMeta::row_count</definition>
+        <argsstring></argsstring>
+        <name>row_count</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::row_count</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="54" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="54" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a917da9f24243ff1e37304e46dafb17f9" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::SimpleDataFileMeta::min_sequence_number</definition>
+        <argsstring></argsstring>
+        <name>min_sequence_number</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::min_sequence_number</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="55" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="55" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a4e6b39670117108c1d51e12690e44437" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::SimpleDataFileMeta::max_sequence_number</definition>
+        <argsstring></argsstring>
+        <name>max_sequence_number</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::max_sequence_number</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="56" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="56" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a2f7f8fad9a36eb2fa30838f62f0ae61c" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::SimpleDataFileMeta::schema_id</definition>
+        <argsstring></argsstring>
+        <name>schema_id</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::schema_id</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="57" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="57" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a138efbf232281c71262ae17e00544c15" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+        <definition>int32_t paimon::SimpleDataFileMeta::level</definition>
+        <argsstring></argsstring>
+        <name>level</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::level</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="58" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="58" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a2da4e42cd5b271ad1ecaa0e563a10109" prot="public" static="no" mutable="no">
+        <type><ref refid="classpaimon_1_1_timestamp" kindref="compound">Timestamp</ref></type>
+        <definition>Timestamp paimon::SimpleDataFileMeta::creation_time</definition>
+        <argsstring></argsstring>
+        <name>creation_time</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::creation_time</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="59" column="15" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="59" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_simple_data_file_meta_1a74630a98a7400b36239c5e1627868676" prot="public" static="no" mutable="no">
+        <type>std::optional&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref> &gt;</type>
+        <definition>std::optional&lt;int64_t&gt; paimon::SimpleDataFileMeta::delete_row_count</definition>
+        <argsstring></argsstring>
+        <name>delete_row_count</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::delete_row_count</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="60" column="19" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="60" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="structpaimon_1_1_simple_data_file_meta_1a37f0ddfbeb457bcca34aa7a2a5a32bfa" prot="public" static="no" const="no" explicit="no" inline="yes" virt="non-virtual">
+        <type></type>
+        <definition>paimon::SimpleDataFileMeta::SimpleDataFileMeta</definition>
+        <argsstring>(const std::string &amp;_file_path, const std::string &amp;_file_name, int64_t _file_size, int64_t _row_count, int64_t _min_sequence_number, int64_t _max_sequence_number, int64_t _schema_id, int32_t _level, const Timestamp &amp;_creation_time, const std::optional&lt; int64_t &gt; &amp;_delete_row_count)</argsstring>
+        <name>SimpleDataFileMeta</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::SimpleDataFileMeta</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>_file_path</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>_file_name</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>_file_size</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>_row_count</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>_min_sequence_number</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>_max_sequence_number</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>_schema_id</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>_level</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_timestamp" kindref="compound">Timestamp</ref> &amp;</type>
+          <declname>_creation_time</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::optional&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref> &gt; &amp;</type>
+          <declname>_delete_row_count</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="33" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="33" bodyend="47"/>
+      </memberdef>
+      <memberdef kind="function" id="structpaimon_1_1_simple_data_file_meta_1a0e9c3f009429b6b27331b812b19bd285" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+        <definition>bool paimon::SimpleDataFileMeta::operator==</definition>
+        <argsstring>(const SimpleDataFileMeta &amp;other) const</argsstring>
+        <name>operator==</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::operator==</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="structpaimon_1_1_simple_data_file_meta" kindref="compound">SimpleDataFileMeta</ref> &amp;</type>
+          <declname>other</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="62" column="10"/>
+      </memberdef>
+      <memberdef kind="function" id="structpaimon_1_1_simple_data_file_meta_1a9bf7b41633e2cf6e319cee566133667c" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type>std::string</type>
+        <definition>std::string paimon::SimpleDataFileMeta::ToString</definition>
+        <argsstring>() const</argsstring>
+        <name>ToString</name>
+        <qualifiedname>paimon::SimpleDataFileMeta::ToString</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="64" column="17"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Data file metadata shared by commit messages and splits. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <collaborationgraph>
+      <node id="1">
+        <label>paimon::SimpleDataFileMeta</label>
+        <link refid="structpaimon_1_1_simple_data_file_meta"/>
+        <childnode refid="2" relation="usage">
+          <edgelabel>creation_time</edgelabel>
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::Timestamp</label>
+        <link refid="classpaimon_1_1_timestamp"/>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" line="32" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/simple_data_file_meta.h" bodystart="32" bodyend="65"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a2da4e42cd5b271ad1ecaa0e563a10109" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>creation_time</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a74630a98a7400b36239c5e1627868676" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>delete_row_count</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1ac4edda9288a12f59f96741c7ba63ce5e" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>file_name</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a499bba3f0a8b8669df08755c41904a24" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>file_path</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1ad6effd523c7330c1c2cac3d81e7ea9e5" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>file_size</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a138efbf232281c71262ae17e00544c15" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>level</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a4e6b39670117108c1d51e12690e44437" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>max_sequence_number</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a917da9f24243ff1e37304e46dafb17f9" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>min_sequence_number</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a0e9c3f009429b6b27331b812b19bd285" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>operator==</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1ad045e3a946f2ab96099e4cbf640e5915" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>row_count</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a2f7f8fad9a36eb2fa30838f62f0ae61c" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>schema_id</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a37f0ddfbeb457bcca34aa7a2a5a32bfa" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>SimpleDataFileMeta</name></member>
+      <member refid="structpaimon_1_1_simple_data_file_meta_1a9bf7b41633e2cf6e319cee566133667c" prot="public" virt="non-virtual"><scope>paimon::SimpleDataFileMeta</scope><name>ToString</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

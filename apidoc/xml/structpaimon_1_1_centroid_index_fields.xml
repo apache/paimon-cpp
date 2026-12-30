@@ -1,0 +1,105 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_centroid_index_fields" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::CentroidIndexFields</compoundname>
+    <includes refid="global__index__scan_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_centroid_index_fields_1a500ce65ce651c40fb971b4a9479aef7c" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::CentroidIndexFields::field_name</definition>
+        <argsstring></argsstring>
+        <name>field_name</name>
+        <qualifiedname>paimon::CentroidIndexFields::field_name</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" line="41" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" bodystart="41" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_centroid_index_fields_1ab9abb64bf1692b14abbbd405717406ef" prot="public" static="no" mutable="no">
+        <type>std::string</type>
+        <definition>std::string paimon::CentroidIndexFields::index_type</definition>
+        <argsstring></argsstring>
+        <name>index_type</name>
+        <qualifiedname>paimon::CentroidIndexFields::index_type</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" line="42" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" bodystart="42" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_centroid_index_fields_1ab6819eed3458f950b69184e17e6788c2" prot="public" static="no" mutable="no">
+        <type>std::vector&lt; std::string &gt;</type>
+        <definition>std::vector&lt;std::string&gt; paimon::CentroidIndexFields::extra_field_names</definition>
+        <argsstring></argsstring>
+        <name>extra_field_names</name>
+        <qualifiedname>paimon::CentroidIndexFields::extra_field_names</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" line="43" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" bodystart="43" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_centroid_index_fields_1a66605285789d24bbe0c205e43f4900b0" prot="public" static="no" mutable="no">
+        <type>std::map&lt; std::string, std::string &gt;</type>
+        <definition>std::map&lt;std::string, std::string&gt; paimon::CentroidIndexFields::partition</definition>
+        <argsstring></argsstring>
+        <name>partition</name>
+        <qualifiedname>paimon::CentroidIndexFields::partition</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" line="44" column="14" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" bodystart="44" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_centroid_index_fields_1aed93cc3170dfebb613a9cb9ed69bb919" prot="public" static="no" mutable="no">
+        <type><ref refid="structpaimon_1_1_range" kindref="compound">Range</ref></type>
+        <definition>Range paimon::CentroidIndexFields::row_range</definition>
+        <argsstring></argsstring>
+        <name>row_range</name>
+        <qualifiedname>paimon::CentroidIndexFields::row_range</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" line="45" column="11" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" bodystart="45" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Identifies one centroid index in the snapshot bound to the scan. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <collaborationgraph>
+      <node id="1">
+        <label>paimon::CentroidIndexFields</label>
+        <link refid="structpaimon_1_1_centroid_index_fields"/>
+        <childnode refid="2" relation="usage">
+          <edgelabel>row_range</edgelabel>
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::Range</label>
+        <link refid="structpaimon_1_1_range"/>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" line="40" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/global_index_scan.h" bodystart="40" bodyend="46"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_centroid_index_fields_1ab6819eed3458f950b69184e17e6788c2" prot="public" virt="non-virtual"><scope>paimon::CentroidIndexFields</scope><name>extra_field_names</name></member>
+      <member refid="structpaimon_1_1_centroid_index_fields_1a500ce65ce651c40fb971b4a9479aef7c" prot="public" virt="non-virtual"><scope>paimon::CentroidIndexFields</scope><name>field_name</name></member>
+      <member refid="structpaimon_1_1_centroid_index_fields_1ab9abb64bf1692b14abbbd405717406ef" prot="public" virt="non-virtual"><scope>paimon::CentroidIndexFields</scope><name>index_type</name></member>
+      <member refid="structpaimon_1_1_centroid_index_fields_1a66605285789d24bbe0c205e43f4900b0" prot="public" virt="non-virtual"><scope>paimon::CentroidIndexFields</scope><name>partition</name></member>
+      <member refid="structpaimon_1_1_centroid_index_fields_1aed93cc3170dfebb613a9cb9ed69bb919" prot="public" virt="non-virtual"><scope>paimon::CentroidIndexFields</scope><name>row_range</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

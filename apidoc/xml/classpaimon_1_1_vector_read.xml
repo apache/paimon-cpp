@@ -1,0 +1,52 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_vector_read" kind="class" language="C++" prot="public" abstract="yes">
+    <compoundname>paimon::VectorRead</compoundname>
+    <includes refid="vector__read_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_read.h</includes>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_vector_read_1af09eae58ef7d6bca44674a0990ce272d" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type></type>
+        <definition>virtual paimon::VectorRead::~VectorRead</definition>
+        <argsstring>()=default</argsstring>
+        <name>~VectorRead</name>
+        <qualifiedname>paimon::VectorRead::~VectorRead</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_read.h" line="34" column="13"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_read_1a4a589b32d03031736eec53ac76920f83" prot="public" static="no" const="yes" explicit="no" inline="no" virt="pure-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_scored_global_index_result" kindref="compound">ScoredGlobalIndexResult</ref> &gt; &gt;</type>
+        <definition>virtual Result&lt; std::shared_ptr&lt; ScoredGlobalIndexResult &gt; &gt; paimon::VectorRead::Read</definition>
+        <argsstring>(const VectorScan::Plan &amp;plan) const =0</argsstring>
+        <name>Read</name>
+        <qualifiedname>paimon::VectorRead::Read</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_vector_scan_1_1_plan" kindref="compound">VectorScan::Plan</ref> &amp;</type>
+          <declname>plan</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_read.h" line="35" column="20"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Searches a vector plan from the same table, branch and field. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>The plan supplies the snapshot and filters. Each read supplies its query, limit, oversampling and refinement settings. </para>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_read.h" line="32" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_read.h" bodystart="32" bodyend="37"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_vector_read_1a4a589b32d03031736eec53ac76920f83" prot="public" virt="pure-virtual"><scope>paimon::VectorRead</scope><name>Read</name></member>
+      <member refid="classpaimon_1_1_vector_read_1af09eae58ef7d6bca44674a0990ce272d" prot="public" virt="virtual"><scope>paimon::VectorRead</scope><name>~VectorRead</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

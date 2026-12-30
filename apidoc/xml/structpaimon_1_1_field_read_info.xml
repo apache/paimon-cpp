@@ -1,0 +1,84 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_field_read_info" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::FieldReadInfo</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="public-type">
+      <memberdef kind="enum" id="structpaimon_1_1_field_read_info_1a74160e6e2258c204e456015839952a77" prot="public" static="no" strong="yes">
+        <type></type>
+        <name>Source</name>
+        <qualifiedname>paimon::FieldReadInfo::Source</qualifiedname>
+        <enumvalue id="structpaimon_1_1_field_read_info_1a74160e6e2258c204e456015839952a77a9fc5887c030f7a3e19821ebec457e719" prot="public">
+          <name>FILE</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="structpaimon_1_1_field_read_info_1a74160e6e2258c204e456015839952a77a85144455b78d4b11ee8c715122a66694" prot="public">
+          <name>PARTITION</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="structpaimon_1_1_field_read_info_1a74160e6e2258c204e456015839952a77aa9f0aff2067f91437e50e4872b229e6a" prot="public">
+          <name>NULL_VALUE</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="124" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="124" bodyend="124"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_field_read_info_1a17a295d2b42b48714f1d74d3cc600ab2" prot="public" static="no" mutable="no">
+        <type><ref refid="structpaimon_1_1_field_read_info_1a74160e6e2258c204e456015839952a77" kindref="member">Source</ref></type>
+        <definition>Source paimon::FieldReadInfo::source</definition>
+        <argsstring></argsstring>
+        <name>source</name>
+        <qualifiedname>paimon::FieldReadInfo::source</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="126" column="12" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="126" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_field_read_info_1adc5eb4a57633f3938c862ed1e99e657a" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+        <definition>int32_t paimon::FieldReadInfo::source_index</definition>
+        <argsstring></argsstring>
+        <name>source_index</name>
+        <qualifiedname>paimon::FieldReadInfo::source_index</qualifiedname>
+        <briefdescription>
+<para>Zero-based index into <ref refid="classpaimon_1_1_file_read_descriptor_1ab4fc2c510fadfe2d0303274d79c9fa9a" kindref="member">FileReadDescriptor::GetFileReadSchema()</ref> for FILE or <ref refid="classpaimon_1_1_split_read_descriptor_1a29a6c929a7f122b0b3dcc05b06693162" kindref="member">SplitReadDescriptor::Partition()</ref> for PARTITION. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Set to -1 for NULL_VALUE. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="129" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="129" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="123" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="123" bodyend="130"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_field_read_info_1a74160e6e2258c204e456015839952a77" prot="public" virt="non-virtual"><scope>paimon::FieldReadInfo</scope><name>Source</name></member>
+      <member refid="structpaimon_1_1_field_read_info_1a17a295d2b42b48714f1d74d3cc600ab2" prot="public" virt="non-virtual"><scope>paimon::FieldReadInfo</scope><name>source</name></member>
+      <member refid="structpaimon_1_1_field_read_info_1adc5eb4a57633f3938c862ed1e99e657a" prot="public" virt="non-virtual"><scope>paimon::FieldReadInfo</scope><name>source_index</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

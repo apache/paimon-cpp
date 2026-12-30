@@ -1,0 +1,117 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_split_read_descriptor_builder" kind="class" language="C++" prot="public" final="yes">
+    <compoundname>paimon::SplitReadDescriptorBuilder</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_split_read_descriptor_builder_1a04c0c80da3944a4face1680185070be7" prot="private" static="no" mutable="no">
+        <type>std::unique_ptr&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Impl</ref> &gt;</type>
+        <definition>std::unique_ptr&lt;Impl&gt; paimon::SplitReadDescriptorBuilder::impl_</definition>
+        <argsstring></argsstring>
+        <name>impl_</name>
+        <qualifiedname>paimon::SplitReadDescriptorBuilder::impl_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="212" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="212" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_split_read_descriptor_builder_1a3b2aaf19ed700b1917ee7031e604de11" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_split_read_descriptor_builder" kindref="compound">SplitReadDescriptorBuilder</ref> &gt; &gt;</type>
+        <definition>static Result&lt; std::unique_ptr&lt; SplitReadDescriptorBuilder &gt; &gt; paimon::SplitReadDescriptorBuilder::Create</definition>
+        <argsstring>(std::unique_ptr&lt; ReadContext &gt; read_context)</argsstring>
+        <name>Create</name>
+        <qualifiedname>paimon::SplitReadDescriptorBuilder::Create</qualifiedname>
+        <param>
+          <type>std::unique_ptr&lt; <ref refid="classpaimon_1_1_read_context" kindref="compound">ReadContext</ref> &gt;</type>
+          <declname>read_context</declname>
+        </param>
+        <briefdescription>
+<para>Consumes the request. Rebuild an equivalent <ref refid="classpaimon_1_1_read_context" kindref="compound">ReadContext</ref> for a <ref refid="classpaimon_1_1_table_read" kindref="compound">TableRead</ref> fallback. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="196" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_split_read_descriptor_builder_1af16affab940c837f854413a0421b084c" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::SplitReadDescriptorBuilder::~SplitReadDescriptorBuilder</definition>
+        <argsstring>()</argsstring>
+        <name>~SplitReadDescriptorBuilder</name>
+        <qualifiedname>paimon::SplitReadDescriptorBuilder::~SplitReadDescriptorBuilder</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="198" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_split_read_descriptor_builder_1abbbec32c5a76f958589666a588981866" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="classpaimon_1_1_split_read_descriptor" kindref="compound">SplitReadDescriptor</ref> &gt;</type>
+        <definition>Result&lt; SplitReadDescriptor &gt; paimon::SplitReadDescriptorBuilder::Build</definition>
+        <argsstring>(const std::shared_ptr&lt; Split &gt; &amp;split, const FileReaderCapabilities &amp;capabilities) const</argsstring>
+        <name>Build</name>
+        <qualifiedname>paimon::SplitReadDescriptorBuilder::Build</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_split" kindref="compound">Split</ref> &gt; &amp;</type>
+          <declname>split</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_file_reader_capabilities" kindref="compound">FileReaderCapabilities</ref> &amp;</type>
+          <declname>capabilities</declname>
+        </param>
+        <briefdescription>
+<para>Describe a scanned or deserialized split from this read. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><ref refid="classpaimon_1_1_split_read_descriptor_builder_1abbbec32c5a76f958589666a588981866" kindref="member">Build()</ref> may be called concurrently on the same builder. In that case, the file systems and memory pool used by the builder, including those supplied through <ref refid="classpaimon_1_1_read_context" kindref="compound">ReadContext</ref>, must be thread-safe. A capabilities instance shared across calls must also be thread-safe. Capabilities are borrowed only for this call. Returned descriptors can outlive both the builder and the split. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="206" column="12"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-func">
+      <memberdef kind="function" id="classpaimon_1_1_split_read_descriptor_builder_1a5cc7a0943d4b3178c9fcaf6fa2fab944" prot="private" static="no" const="no" explicit="yes" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::SplitReadDescriptorBuilder::SplitReadDescriptorBuilder</definition>
+        <argsstring>(std::unique_ptr&lt; Impl &gt; impl)</argsstring>
+        <name>SplitReadDescriptorBuilder</name>
+        <qualifiedname>paimon::SplitReadDescriptorBuilder::SplitReadDescriptorBuilder</qualifiedname>
+        <param>
+          <type>std::unique_ptr&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Impl</ref> &gt;</type>
+          <declname>impl</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="211" column="14"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Reuses table metadata and projections across splits of a single batch read. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="193" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="193" bodyend="213"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_split_read_descriptor_builder_1abbbec32c5a76f958589666a588981866" prot="public" virt="non-virtual"><scope>paimon::SplitReadDescriptorBuilder</scope><name>Build</name></member>
+      <member refid="classpaimon_1_1_split_read_descriptor_builder_1a3b2aaf19ed700b1917ee7031e604de11" prot="public" virt="non-virtual"><scope>paimon::SplitReadDescriptorBuilder</scope><name>Create</name></member>
+      <member refid="classpaimon_1_1_split_read_descriptor_builder_1a04c0c80da3944a4face1680185070be7" prot="private" virt="non-virtual"><scope>paimon::SplitReadDescriptorBuilder</scope><name>impl_</name></member>
+      <member refid="classpaimon_1_1_split_read_descriptor_builder_1a5cc7a0943d4b3178c9fcaf6fa2fab944" prot="private" virt="non-virtual"><scope>paimon::SplitReadDescriptorBuilder</scope><name>SplitReadDescriptorBuilder</name></member>
+      <member refid="classpaimon_1_1_split_read_descriptor_builder_1af16affab940c837f854413a0421b084c" prot="public" virt="non-virtual"><scope>paimon::SplitReadDescriptorBuilder</scope><name>~SplitReadDescriptorBuilder</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

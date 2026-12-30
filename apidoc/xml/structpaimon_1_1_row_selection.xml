@@ -1,0 +1,91 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_row_selection" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::RowSelection</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="public-type">
+      <memberdef kind="enum" id="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37" prot="public" static="no" strong="yes">
+        <type></type>
+        <name>Type</name>
+        <qualifiedname>paimon::RowSelection::Type</qualifiedname>
+        <enumvalue id="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37a5fb1f955b45e38e31789286a1790398d" prot="public">
+          <name>ALL</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37ab50339a10e1de285ac99d4c3990b8693" prot="public">
+          <name>NONE</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37a04ff6a9583ba9957ebe1128d0f988ad8" prot="public">
+          <name>INCLUDE</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37a4f34e973c167c2296f66c7986cb558f8" prot="public">
+          <name>EXCLUDE</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="133" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="133" bodyend="133"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_row_selection_1abd2ee21807e6413fb3dfbbba1e0b984c" prot="public" static="no" mutable="no">
+        <type><ref refid="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37" kindref="member">Type</ref></type>
+        <definition>Type paimon::RowSelection::type</definition>
+        <argsstring></argsstring>
+        <name>type</name>
+        <qualifiedname>paimon::RowSelection::type</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="135" column="10" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="135" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_row_selection_1a6d3350b99d71fb50401f45f412f0b7d6" prot="public" static="no" mutable="no">
+        <type>std::optional&lt; <ref refid="classpaimon_1_1_roaring_bitmap64" kindref="compound">RoaringBitmap64</ref> &gt;</type>
+        <definition>std::optional&lt;RoaringBitmap64&gt; paimon::RowSelection::bitmap</definition>
+        <argsstring></argsstring>
+        <name>bitmap</name>
+        <qualifiedname>paimon::RowSelection::bitmap</qualifiedname>
+        <briefdescription>
+<para>Present only for INCLUDE and EXCLUDE. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Positions are zero-based row indices in the original data file. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="138" column="19" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="138" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="132" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="132" bodyend="139"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_row_selection_1a6d3350b99d71fb50401f45f412f0b7d6" prot="public" virt="non-virtual"><scope>paimon::RowSelection</scope><name>bitmap</name></member>
+      <member refid="structpaimon_1_1_row_selection_1ad8f36cf19082e51c1589f9c704890f37" prot="public" virt="non-virtual"><scope>paimon::RowSelection</scope><name>Type</name></member>
+      <member refid="structpaimon_1_1_row_selection_1abd2ee21807e6413fb3dfbbba1e0b984c" prot="public" virt="non-virtual"><scope>paimon::RowSelection</scope><name>type</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

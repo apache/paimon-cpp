@@ -1,0 +1,292 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_bitmap_result" kind="class" language="C++" prot="public">
+    <compoundname>paimon::BitmapResult</compoundname>
+    <basecompoundref refid="classpaimon_1_1_index_result" prot="public" virt="non-virtual">paimon::IndexResult&lt; Bitmap &gt;</basecompoundref>
+    <includes refid="bitmap__result_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h</includes>
+    <templateparamlist>
+      <param>
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">typename</ref> <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref></type>
+      </param>
+    </templateparamlist>
+    <sectiondef kind="public-type">
+      <memberdef kind="typedef" id="classpaimon_1_1_bitmap_result_1a39d700e6d3df5a3dc2c65c5a1b830c67" prot="public" static="no">
+        <type>std::function&lt; <ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt;()&gt;</type>
+        <definition>using paimon::BitmapResult&lt; Bitmap &gt;::BitmapSupplier =  std::function&lt;Result&lt;Bitmap&gt;()&gt;</definition>
+        <argsstring></argsstring>
+        <name>BitmapSupplier</name>
+        <qualifiedname>paimon::BitmapResult::BitmapSupplier</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="33" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" bodystart="33" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_bitmap_result_1af7ee45b6c6e2423945a10bb085e2b36b" prot="private" static="no" mutable="yes">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+        <definition>bool paimon::BitmapResult&lt; Bitmap &gt;::initialized_</definition>
+        <argsstring></argsstring>
+        <name>initialized_</name>
+        <qualifiedname>paimon::BitmapResult::initialized_</qualifiedname>
+        <initializer>= <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">false</ref></initializer>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="54" column="18" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" bodystart="54" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="classpaimon_1_1_bitmap_result_1a8649b386950dc10aba982a4568d54cd3" prot="private" static="no" mutable="no">
+        <type><ref refid="classpaimon_1_1_bitmap_result_1a39d700e6d3df5a3dc2c65c5a1b830c67" kindref="member">BitmapSupplier</ref></type>
+        <definition>BitmapSupplier paimon::BitmapResult&lt; Bitmap &gt;::bitmap_supplier_</definition>
+        <argsstring></argsstring>
+        <name>bitmap_supplier_</name>
+        <qualifiedname>paimon::BitmapResult::bitmap_supplier_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="55" column="20" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" bodystart="55" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="classpaimon_1_1_bitmap_result_1add200610350435f83aa3c5038dff1039" prot="private" static="no" mutable="yes">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref></type>
+        <definition>Bitmap paimon::BitmapResult&lt; Bitmap &gt;::bitmap_</definition>
+        <argsstring></argsstring>
+        <name>bitmap_</name>
+        <qualifiedname>paimon::BitmapResult::bitmap_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="56" column="20" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" bodystart="56" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1ade37c881b32cd7e5d14b38b38f177aa8" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_bitmap_result" kindref="compound">BitmapResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &gt;</type>
+        <definition>static Result&lt; std::shared_ptr&lt; BitmapResult&lt; Bitmap &gt; &gt; &gt; paimon::BitmapResult&lt; Bitmap &gt;::Create</definition>
+        <argsstring>(Bitmap rows, bool is_exact)</argsstring>
+        <name>Create</name>
+        <qualifiedname>paimon::BitmapResult::Create</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref></type>
+          <declname>rows</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+          <declname>is_exact</declname>
+        </param>
+        <briefdescription>
+<para>Construct a materialized result, rejecting negative row positions. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="36" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1a16ed551ca82b15e1181d9362a60a2509" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::BitmapResult&lt; Bitmap &gt;::BitmapResult</definition>
+        <argsstring>(BitmapSupplier bitmap_supplier, bool is_exact)</argsstring>
+        <name>BitmapResult</name>
+        <qualifiedname>paimon::BitmapResult::BitmapResult</qualifiedname>
+        <param>
+          <type><ref refid="classpaimon_1_1_bitmap_result_1a39d700e6d3df5a3dc2c65c5a1b830c67" kindref="member">BitmapSupplier</ref></type>
+          <declname>bitmap_supplier</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+          <declname>is_exact</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="38" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1ab6cd4bd888e8f03afcc388f7e123df88" prot="public" static="no" const="yes" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref> &gt;</type>
+        <definition>Result&lt; bool &gt; paimon::BitmapResult&lt; Bitmap &gt;::IsRemain</definition>
+        <argsstring>() const override</argsstring>
+        <name>IsRemain</name>
+        <qualifiedname>paimon::BitmapResult::IsRemain</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1a070225e70bdc7e47661aeb7ab9bf51c9">IsRemain</reimplements>
+        <briefdescription>
+<para>Whether the result retains candidates. This alone does not establish exactness. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="40" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1a68141f9f93d3a698780de472d42f244c" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> * &gt;</type>
+        <definition>Result&lt; const Bitmap * &gt; paimon::BitmapResult&lt; Bitmap &gt;::GetBitmap</definition>
+        <argsstring>() const</argsstring>
+        <name>GetBitmap</name>
+        <qualifiedname>paimon::BitmapResult::GetBitmap</qualifiedname>
+        <briefdescription>
+<para>Load the bitmap if needed. The result owns the returned bitmap. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="43" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1a5819519664eb121807c6f5dcf84afa40" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &gt;</type>
+        <definition>Result&lt; std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &gt; paimon::BitmapResult&lt; Bitmap &gt;::And</definition>
+        <argsstring>(const std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &amp;other) override</argsstring>
+        <name>And</name>
+        <qualifiedname>paimon::BitmapResult::And</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1acf327d6953de03740f22822fbe5907aa">And</reimplements>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &amp;</type>
+          <declname>other</declname>
+        </param>
+        <briefdescription>
+<para>Combine different predicates over the same source, view and candidate scope. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="45" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1a509433a6a6c8271cc1a732a18fbd8060" prot="public" static="no" const="no" explicit="no" inline="no" virt="virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &gt;</type>
+        <definition>Result&lt; std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &gt; paimon::BitmapResult&lt; Bitmap &gt;::Or</definition>
+        <argsstring>(const std::shared_ptr&lt; IndexResult&lt; Bitmap &gt; &gt; &amp;other) override</argsstring>
+        <name>Or</name>
+        <qualifiedname>paimon::BitmapResult::Or</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1ad70a5df003f79d729281e9f119be7653">Or</reimplements>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_index_result" kindref="compound">IndexResult</ref>&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref> &gt; &gt; &amp;</type>
+          <declname>other</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="47" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1ae4b3bd9111434436d021a4b156dccfc4" prot="public" static="no" const="yes" explicit="no" inline="no" virt="virtual">
+        <type>std::string</type>
+        <definition>std::string paimon::BitmapResult&lt; Bitmap &gt;::ToString</definition>
+        <argsstring>() const override</argsstring>
+        <name>ToString</name>
+        <qualifiedname>paimon::BitmapResult::ToString</qualifiedname>
+        <reimplements refid="classpaimon_1_1_index_result_1a8aaffb583f6ed5d6f56b4c2d3e18c99d">ToString</reimplements>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="49" column="17"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-func">
+      <memberdef kind="function" id="classpaimon_1_1_bitmap_result_1ae1626a4112a594293aeed81539052674" prot="private" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::BitmapResult&lt; Bitmap &gt;::BitmapResult</definition>
+        <argsstring>(Bitmap rows, bool is_exact)</argsstring>
+        <name>BitmapResult</name>
+        <qualifiedname>paimon::BitmapResult::BitmapResult</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Bitmap</ref></type>
+          <declname>rows</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+          <declname>is_exact</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="52" column="5"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Lazily loaded row positions, shared by file and real-time index results. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <inheritancegraph>
+      <node id="1">
+        <label>paimon::BitmapResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_bitmap_result"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::IndexResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_index_result"/>
+        <childnode refid="3" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="3">
+        <label>std::enable_shared_from_this&lt; IndexResult&lt; Bitmap &gt; &gt;</label>
+      </node>
+    </inheritancegraph>
+    <collaborationgraph>
+      <node id="1">
+        <label>paimon::BitmapResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_bitmap_result"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="2">
+        <label>paimon::IndexResult&lt; Bitmap &gt;</label>
+        <link refid="classpaimon_1_1_index_result"/>
+        <childnode refid="3" relation="public-inheritance">
+        </childnode>
+      </node>
+      <node id="3">
+        <label>std::enable_shared_from_this&lt; IndexResult&lt; Bitmap &gt; &gt;</label>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" line="31" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/index/bitmap_result.h" bodystart="31" bodyend="57"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_bitmap_result_1a5819519664eb121807c6f5dcf84afa40" prot="public" virt="virtual"><scope>paimon::BitmapResult</scope><name>And</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1add200610350435f83aa3c5038dff1039" prot="private" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>bitmap_</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1a8649b386950dc10aba982a4568d54cd3" prot="private" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>bitmap_supplier_</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1a16ed551ca82b15e1181d9362a60a2509" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>BitmapResult</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1ae1626a4112a594293aeed81539052674" prot="private" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>BitmapResult</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1a39d700e6d3df5a3dc2c65c5a1b830c67" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>BitmapSupplier</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1ade37c881b32cd7e5d14b38b38f177aa8" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>Create</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1a68141f9f93d3a698780de472d42f244c" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>GetBitmap</name></member>
+      <member refid="classpaimon_1_1_index_result_1a0733acd85fe797230128924a47bc9661" prot="protected" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>IndexResult</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1af7ee45b6c6e2423945a10bb085e2b36b" prot="private" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>initialized_</name></member>
+      <member refid="classpaimon_1_1_index_result_1a3c3ca591662b5209c8e37ce75c09f2a4" prot="private" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>is_exact_</name></member>
+      <member refid="classpaimon_1_1_index_result_1aeda21df5481cc6415f69745f3e2398d8" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>IsExact</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1ab6cd4bd888e8f03afcc388f7e123df88" prot="public" virt="virtual"><scope>paimon::BitmapResult</scope><name>IsRemain</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1a509433a6a6c8271cc1a732a18fbd8060" prot="public" virt="virtual"><scope>paimon::BitmapResult</scope><name>Or</name></member>
+      <member refid="classpaimon_1_1_index_result_1ad2704b01e98c119fdaaec8a65ad3b427" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>Remain</name></member>
+      <member refid="classpaimon_1_1_index_result_1af27ffc4e2c58b2b7013b3f8040226eff" prot="public" virt="non-virtual"><scope>paimon::BitmapResult</scope><name>Skip</name></member>
+      <member refid="classpaimon_1_1_bitmap_result_1ae4b3bd9111434436d021a4b156dccfc4" prot="public" virt="virtual"><scope>paimon::BitmapResult</scope><name>ToString</name></member>
+      <member refid="classpaimon_1_1_index_result_1ab7ac0765a0c424d6cc879ebddaae2d7b" prot="public" virt="virtual"><scope>paimon::BitmapResult</scope><name>~IndexResult</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

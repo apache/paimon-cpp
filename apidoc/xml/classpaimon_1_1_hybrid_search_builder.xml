@@ -1,0 +1,433 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_hybrid_search_builder" kind="class" language="C++" prot="public">
+    <compoundname>paimon::HybridSearchBuilder</compoundname>
+    <includes refid="hybrid__search__builder_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h</includes>
+    <sectiondef kind="friend">
+      <memberdef kind="friend" id="classpaimon_1_1_hybrid_search_builder_1a2d5cebf7c408c4440ddd72ee4d70321b" prot="private" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">class</ref></type>
+        <definition>friend class FileStoreTable</definition>
+        <argsstring></argsstring>
+        <name>FileStoreTable</name>
+        <qualifiedname>paimon::HybridSearchBuilder::FileStoreTable</qualifiedname>
+        <param>
+          <type>FileStoreTable</type>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="88" column="18" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" bodystart="88" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_hybrid_search_builder_1a0dfea77a5cd590319fd181efa27e19c4" prot="private" static="no" mutable="no">
+        <type>std::unique_ptr&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Impl</ref> &gt;</type>
+        <definition>std::unique_ptr&lt;Impl&gt; paimon::HybridSearchBuilder::impl_</definition>
+        <argsstring></argsstring>
+        <name>impl_</name>
+        <qualifiedname>paimon::HybridSearchBuilder::impl_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="90" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" bodystart="90" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1af118aa567a431f46eb68a08f07144500" prot="public" static="no" const="no" explicit="yes" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::HybridSearchBuilder::HybridSearchBuilder</definition>
+        <argsstring>(const std::string &amp;table_path)</argsstring>
+        <name>HybridSearchBuilder</name>
+        <qualifiedname>paimon::HybridSearchBuilder::HybridSearchBuilder</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>table_path</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="43" column="14"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a1e6a723c9bbeba3fe78c7130b2655f7d" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::HybridSearchBuilder::~HybridSearchBuilder</definition>
+        <argsstring>()</argsstring>
+        <name>~HybridSearchBuilder</name>
+        <qualifiedname>paimon::HybridSearchBuilder::~HybridSearchBuilder</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="44" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a5885abfab7bcb6a0cf26a97faccf9e64" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::WithPartitionFilter</definition>
+        <argsstring>(const std::vector&lt; std::map&lt; std::string, std::string &gt; &gt; &amp;partitions)</argsstring>
+        <name>WithPartitionFilter</name>
+        <qualifiedname>paimon::HybridSearchBuilder::WithPartitionFilter</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; std::map&lt; std::string, std::string &gt; &gt; &amp;</type>
+          <declname>partitions</declname>
+        </param>
+        <briefdescription>
+<para>Intersects the current partition selection with the union of the given specs on each call. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>An empty list adds no restriction. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="48" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a0f6bafd72232cbb2df31171579487de0" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::WithFilter</definition>
+        <argsstring>(const std::shared_ptr&lt; Predicate &gt; &amp;predicate)</argsstring>
+        <name>WithFilter</name>
+        <qualifiedname>paimon::HybridSearchBuilder::WithFilter</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_predicate" kindref="compound">Predicate</ref> &gt; &amp;</type>
+          <declname>predicate</declname>
+        </param>
+        <briefdescription>
+<para>Adds a conjunct to the row filter applied by every route. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="51" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1ad1c4bd6e33ef3c77fbde8a8d116929a0" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::AddVectorRoute</definition>
+        <argsstring>(const std::string &amp;field, const std::vector&lt; float &gt; &amp;vector, VectorSearch::DistanceType distance_type, int32_t limit)</argsstring>
+        <name>AddVectorRoute</name>
+        <qualifiedname>paimon::HybridSearchBuilder::AddVectorRoute</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref> &gt; &amp;</type>
+          <declname>vector</declname>
+        </param>
+        <param>
+          <type><ref refid="structpaimon_1_1_vector_search_1a6f960bf74c4872082c36d26c05c95bef" kindref="member">VectorSearch::DistanceType</ref></type>
+          <declname>distance_type</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <briefdescription>
+<para>Adds a vector route with weight 1.0. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="53" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a6bf94c14567b623a310a9be6a4a2fc7b" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::AddVectorRoute</definition>
+        <argsstring>(const std::string &amp;field, const std::vector&lt; float &gt; &amp;vector, VectorSearch::DistanceType distance_type, int32_t limit, float weight)</argsstring>
+        <name>AddVectorRoute</name>
+        <qualifiedname>paimon::HybridSearchBuilder::AddVectorRoute</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref> &gt; &amp;</type>
+          <declname>vector</declname>
+        </param>
+        <param>
+          <type><ref refid="structpaimon_1_1_vector_search_1a6f960bf74c4872082c36d26c05c95bef" kindref="member">VectorSearch::DistanceType</ref></type>
+          <declname>distance_type</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref></type>
+          <declname>weight</declname>
+        </param>
+        <briefdescription>
+<para>Adds a vector route with a finite positive weight. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="56" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a87757de72c640894bffd2be1f8467289" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::AddVectorRoute</definition>
+        <argsstring>(const std::string &amp;field, const std::vector&lt; float &gt; &amp;vector, VectorSearch::DistanceType distance_type, int32_t limit, float weight, const std::map&lt; std::string, std::string &gt; &amp;options)</argsstring>
+        <name>AddVectorRoute</name>
+        <qualifiedname>paimon::HybridSearchBuilder::AddVectorRoute</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref> &gt; &amp;</type>
+          <declname>vector</declname>
+        </param>
+        <param>
+          <type><ref refid="structpaimon_1_1_vector_search_1a6f960bf74c4872082c36d26c05c95bef" kindref="member">VectorSearch::DistanceType</ref></type>
+          <declname>distance_type</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref></type>
+          <declname>weight</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <briefdescription>
+<para>Adds a vector route with a finite positive weight and backend query options. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="60" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1ac5996cd8a43e8b4779946b6ff6b00c49" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::AddFullTextRoute</definition>
+        <argsstring>(const std::string &amp;field, const std::string &amp;query, int32_t limit)</argsstring>
+        <name>AddFullTextRoute</name>
+        <qualifiedname>paimon::HybridSearchBuilder::AddFullTextRoute</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>query</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <briefdescription>
+<para>Passes the query unchanged to the full-text index with weight 1.0. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="65" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a6f309d964c09b89ec39a85446a0c3bee" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::AddFullTextRoute</definition>
+        <argsstring>(const std::string &amp;field, const std::string &amp;query, int32_t limit, float weight)</argsstring>
+        <name>AddFullTextRoute</name>
+        <qualifiedname>paimon::HybridSearchBuilder::AddFullTextRoute</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>query</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref></type>
+          <declname>weight</declname>
+        </param>
+        <briefdescription>
+<para>Passes the query unchanged to the full-text index with a finite positive weight. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="68" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a8220cec701edddc437cb8cc01bfe50ec" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::SetLimit</definition>
+        <argsstring>(int32_t limit)</argsstring>
+        <name>SetLimit</name>
+        <qualifiedname>paimon::HybridSearchBuilder::SetLimit</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <briefdescription>
+<para>Sets the positive limit on the fused results. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="71" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a2e2715bdaf9e091537db460c10627726" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::WithRanker</definition>
+        <argsstring>(HybridSearchRanker::Type ranker)</argsstring>
+        <name>WithRanker</name>
+        <qualifiedname>paimon::HybridSearchBuilder::WithRanker</qualifiedname>
+        <param>
+          <type><ref refid="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2f" kindref="member">HybridSearchRanker::Type</ref></type>
+          <declname>ranker</declname>
+        </param>
+        <briefdescription>
+<para>Selects the fusion ranker (defaults to <computeroutput><ref refid="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2fab4c4a018461c1edc0686dc4506422c72" kindref="member">HybridSearchRanker::Type::RRF</ref></computeroutput>). </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="73" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a433d23c0e08a8e477fa0573bf1216e7b" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::SetOptions</definition>
+        <argsstring>(const std::map&lt; std::string, std::string &gt; &amp;options)</argsstring>
+        <name>SetOptions</name>
+        <qualifiedname>paimon::HybridSearchBuilder::SetOptions</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <briefdescription>
+<para>Replaces table option overrides, including the snapshot, tag or timestamp to search. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>A builder created by a <ref refid="classpaimon_1_1_table" kindref="compound">Table</ref> uses that table&apos;s branch. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="77" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a791bbe89f9671271c74ee6436a4a8692" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::WithFileSystem</definition>
+        <argsstring>(const std::shared_ptr&lt; FileSystem &gt; &amp;file_system)</argsstring>
+        <name>WithFileSystem</name>
+        <qualifiedname>paimon::HybridSearchBuilder::WithFileSystem</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_file_system" kindref="compound">FileSystem</ref> &gt; &amp;</type>
+          <declname>file_system</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="78" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1a1ed942becdedd15214597035180a6ee8" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::WithMemoryPool</definition>
+        <argsstring>(const std::shared_ptr&lt; MemoryPool &gt; &amp;pool)</argsstring>
+        <name>WithMemoryPool</name>
+        <qualifiedname>paimon::HybridSearchBuilder::WithMemoryPool</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_memory_pool" kindref="compound">MemoryPool</ref> &gt; &amp;</type>
+          <declname>pool</declname>
+        </param>
+        <briefdescription>
+<para>The pool must support concurrent allocations when searching multiple shards. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="80" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1ab8b9681f2683ddc4df4f53df3d796026" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_hybrid_search_builder" kindref="compound">HybridSearchBuilder</ref> &amp;</type>
+        <definition>HybridSearchBuilder &amp; paimon::HybridSearchBuilder::WithExecutor</definition>
+        <argsstring>(const std::shared_ptr&lt; Executor &gt; &amp;executor)</argsstring>
+        <name>WithExecutor</name>
+        <qualifiedname>paimon::HybridSearchBuilder::WithExecutor</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_executor" kindref="compound">Executor</ref> &gt; &amp;</type>
+          <declname>executor</declname>
+        </param>
+        <briefdescription>
+<para>Sets the executor for shard searches and data reads. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="82" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_builder_1ad13d0b0aa4f5926545c9ecfcbf86bd07" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_scored_global_index_result" kindref="compound">ScoredGlobalIndexResult</ref> &gt; &gt;</type>
+        <definition>Result&lt; std::shared_ptr&lt; ScoredGlobalIndexResult &gt; &gt; paimon::HybridSearchBuilder::ExecuteLocal</definition>
+        <argsstring>() const</argsstring>
+        <name>ExecuteLocal</name>
+        <qualifiedname>paimon::HybridSearchBuilder::ExecuteLocal</qualifiedname>
+        <briefdescription>
+<para>Returns the fused scores in ascending row-id order, suitable for SetGlobalIndexResult(). </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="85" column="12"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Combines vector and full-text searches on one snapshot of a data-evolution table. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>Each route has its own candidate limit. </para>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" line="41" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/hybrid_search_builder.h" bodystart="41" bodyend="91"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1ac5996cd8a43e8b4779946b6ff6b00c49" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>AddFullTextRoute</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a6f309d964c09b89ec39a85446a0c3bee" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>AddFullTextRoute</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1ad1c4bd6e33ef3c77fbde8a8d116929a0" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>AddVectorRoute</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a6bf94c14567b623a310a9be6a4a2fc7b" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>AddVectorRoute</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a87757de72c640894bffd2be1f8467289" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>AddVectorRoute</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1ad13d0b0aa4f5926545c9ecfcbf86bd07" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>ExecuteLocal</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1af118aa567a431f46eb68a08f07144500" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>HybridSearchBuilder</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a0dfea77a5cd590319fd181efa27e19c4" prot="private" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>impl_</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a8220cec701edddc437cb8cc01bfe50ec" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>SetLimit</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a433d23c0e08a8e477fa0573bf1216e7b" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>SetOptions</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1ab8b9681f2683ddc4df4f53df3d796026" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>WithExecutor</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a791bbe89f9671271c74ee6436a4a8692" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>WithFileSystem</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a0f6bafd72232cbb2df31171579487de0" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>WithFilter</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a1ed942becdedd15214597035180a6ee8" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>WithMemoryPool</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a5885abfab7bcb6a0cf26a97faccf9e64" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>WithPartitionFilter</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a2e2715bdaf9e091537db460c10627726" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>WithRanker</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_builder_1a1e6a723c9bbeba3fe78c7130b2655f7d" prot="public" virt="non-virtual"><scope>paimon::HybridSearchBuilder</scope><name>~HybridSearchBuilder</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

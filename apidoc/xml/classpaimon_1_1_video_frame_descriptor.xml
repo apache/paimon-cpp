@@ -1,0 +1,278 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_video_frame_descriptor" kind="class" language="C++" prot="public">
+    <compoundname>paimon::VideoFrameDescriptor</compoundname>
+    <includes refid="video__frame__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h</includes>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_video_frame_descriptor_1aaae2a5e66daf0eb0e7a02092edda3797" prot="private" static="no" mutable="no">
+        <type>std::unique_ptr&lt; <ref refid="classpaimon_1_1_blob_descriptor" kindref="compound">BlobDescriptor</ref> &gt;</type>
+        <definition>std::unique_ptr&lt;BlobDescriptor&gt; paimon::VideoFrameDescriptor::payload_</definition>
+        <argsstring></argsstring>
+        <name>payload_</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::payload_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="66" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="66" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="classpaimon_1_1_video_frame_descriptor_1a2fcd6118289fd8c46ba8ce2a2ec912fa" prot="private" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::VideoFrameDescriptor::frame_index_</definition>
+        <argsstring></argsstring>
+        <name>frame_index_</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::frame_index_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="67" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="67" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="classpaimon_1_1_video_frame_descriptor_1a306b0a3a073f9dfa6807697c81b2121e" prot="private" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::VideoFrameDescriptor::moov_offset_</definition>
+        <argsstring></argsstring>
+        <name>moov_offset_</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::moov_offset_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="68" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="68" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="classpaimon_1_1_video_frame_descriptor_1ab24091698c2c085ae74df46e2138e745" prot="private" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::VideoFrameDescriptor::moov_length_</definition>
+        <argsstring></argsstring>
+        <name>moov_length_</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::moov_length_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="69" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="69" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a46d8ac9fdb4d735146bfb48e9b30351a" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_video_frame_descriptor" kindref="compound">VideoFrameDescriptor</ref> &gt; &gt;</type>
+        <definition>static Result&lt; std::unique_ptr&lt; VideoFrameDescriptor &gt; &gt; paimon::VideoFrameDescriptor::Create</definition>
+        <argsstring>(const std::string &amp;uri, int64_t offset, int64_t length, int64_t frame_index, int64_t moov_offset, int64_t moov_length)</argsstring>
+        <name>Create</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::Create</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>uri</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>offset</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>length</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>frame_index</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>moov_offset</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>moov_length</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="34" column="19"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a1d0eee667a368fdb33fec16aa4e1cccc" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">bool</ref></type>
+        <definition>static bool paimon::VideoFrameDescriptor::HasMagic</definition>
+        <argsstring>(const char *buffer, uint64_t size)</argsstring>
+        <name>HasMagic</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::HasMagic</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">char</ref> *</type>
+          <declname>buffer</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">uint64_t</ref></type>
+          <declname>size</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="40" column="17"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a01f575310298fb85d13ab4ae6eb42553" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_video_frame_descriptor" kindref="compound">VideoFrameDescriptor</ref> &gt; &gt;</type>
+        <definition>static Result&lt; std::unique_ptr&lt; VideoFrameDescriptor &gt; &gt; paimon::VideoFrameDescriptor::Deserialize</definition>
+        <argsstring>(const char *buffer, uint64_t size)</argsstring>
+        <name>Deserialize</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::Deserialize</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">char</ref> *</type>
+          <declname>buffer</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">uint64_t</ref></type>
+          <declname>size</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="41" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a3e33fdf16150b8ada48fe86ce7a2b1e8" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">PAIMON_UNIQUE_PTR</ref>&lt; <ref refid="classpaimon_1_1_bytes" kindref="compound">Bytes</ref> &gt;</type>
+        <definition>PAIMON_UNIQUE_PTR&lt; Bytes &gt; paimon::VideoFrameDescriptor::Serialize</definition>
+        <argsstring>(const std::shared_ptr&lt; MemoryPool &gt; &amp;pool) const</argsstring>
+        <name>Serialize</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::Serialize</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_memory_pool" kindref="compound">MemoryPool</ref> &gt; &amp;</type>
+          <declname>pool</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="44" column="23"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a774b241a85cfc06145680ae6cf67fba0" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_blob_descriptor" kindref="compound">BlobDescriptor</ref> &amp;</type>
+        <definition>const BlobDescriptor &amp; paimon::VideoFrameDescriptor::Payload</definition>
+        <argsstring>() const</argsstring>
+        <name>Payload</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::Payload</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="46" column="26" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="46" bodyend="48"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1ad709a49866597c8b43671b3043c21d5b" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::VideoFrameDescriptor::FrameIndex</definition>
+        <argsstring>() const</argsstring>
+        <name>FrameIndex</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::FrameIndex</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="50" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="50" bodyend="52"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a16cf23c09d069e899a78223edeb0a7ba" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::VideoFrameDescriptor::MoovOffset</definition>
+        <argsstring>() const</argsstring>
+        <name>MoovOffset</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::MoovOffset</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="54" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="54" bodyend="56"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a5c6e58ead8a5b156c4aacdf5968c5f92" prot="public" static="no" const="yes" explicit="no" inline="yes" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+        <definition>int64_t paimon::VideoFrameDescriptor::MoovLength</definition>
+        <argsstring>() const</argsstring>
+        <name>MoovLength</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::MoovLength</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="58" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="58" bodyend="60"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-func">
+      <memberdef kind="function" id="classpaimon_1_1_video_frame_descriptor_1a9f71b2641ec71e4f4cc9daf7d64435a7" prot="private" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::VideoFrameDescriptor::VideoFrameDescriptor</definition>
+        <argsstring>(std::unique_ptr&lt; BlobDescriptor &gt; payload, int64_t frame_index, int64_t moov_offset, int64_t moov_length)</argsstring>
+        <name>VideoFrameDescriptor</name>
+        <qualifiedname>paimon::VideoFrameDescriptor::VideoFrameDescriptor</qualifiedname>
+        <param>
+          <type>std::unique_ptr&lt; <ref refid="classpaimon_1_1_blob_descriptor" kindref="compound">BlobDescriptor</ref> &gt;</type>
+          <declname>payload</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>frame_index</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>moov_offset</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int64_t</ref></type>
+          <declname>moov_length</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="63" column="5"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Wire representation of a frame in an encoded video. The moov range is relative to its payload. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" line="32" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/data/video_frame_descriptor.h" bodystart="32" bodyend="70"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a46d8ac9fdb4d735146bfb48e9b30351a" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>Create</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a01f575310298fb85d13ab4ae6eb42553" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>Deserialize</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a2fcd6118289fd8c46ba8ce2a2ec912fa" prot="private" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>frame_index_</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1ad709a49866597c8b43671b3043c21d5b" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>FrameIndex</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a1d0eee667a368fdb33fec16aa4e1cccc" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>HasMagic</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1ab24091698c2c085ae74df46e2138e745" prot="private" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>moov_length_</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a306b0a3a073f9dfa6807697c81b2121e" prot="private" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>moov_offset_</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a5c6e58ead8a5b156c4aacdf5968c5f92" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>MoovLength</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a16cf23c09d069e899a78223edeb0a7ba" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>MoovOffset</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a774b241a85cfc06145680ae6cf67fba0" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>Payload</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1aaae2a5e66daf0eb0e7a02092edda3797" prot="private" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>payload_</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a3e33fdf16150b8ada48fe86ce7a2b1e8" prot="public" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>Serialize</name></member>
+      <member refid="classpaimon_1_1_video_frame_descriptor_1a9f71b2641ec71e4f4cc9daf7d64435a7" prot="private" virt="non-virtual"><scope>paimon::VideoFrameDescriptor</scope><name>VideoFrameDescriptor</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

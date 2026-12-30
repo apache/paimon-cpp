@@ -1,0 +1,46 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_row_group_filter_reader_builder" kind="class" language="C++" prot="public">
+    <compoundname>paimon::RowGroupFilterReaderBuilder</compoundname>
+    <basecompoundref refid="classpaimon_1_1_reader_builder" prot="public" virt="non-virtual">paimon::ReaderBuilder</basecompoundref>
+    <includes refid="reader__builder_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/format/reader_builder.h</includes>
+    <briefdescription>
+<para>A format can opt in to metadata pruning before its input stream is opened. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>Its <ref refid="classpaimon_1_1_reader_builder_1a0a025fdbb6bd1fbb5254a5ab8e01ed17" kindref="member">Build()</ref> implementation returns a reader that implements <ref refid="classpaimon_1_1_row_group_filter" kindref="compound">RowGroupFilter</ref>. </para>
+    </detaileddescription>
+    <inheritancegraph>
+      <node id="2">
+        <label>paimon::ReaderBuilder</label>
+        <link refid="classpaimon_1_1_reader_builder"/>
+      </node>
+      <node id="1">
+        <label>paimon::RowGroupFilterReaderBuilder</label>
+        <link refid="classpaimon_1_1_row_group_filter_reader_builder"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+    </inheritancegraph>
+    <collaborationgraph>
+      <node id="2">
+        <label>paimon::ReaderBuilder</label>
+        <link refid="classpaimon_1_1_reader_builder"/>
+      </node>
+      <node id="1">
+        <label>paimon::RowGroupFilterReaderBuilder</label>
+        <link refid="classpaimon_1_1_row_group_filter_reader_builder"/>
+        <childnode refid="2" relation="public-inheritance">
+        </childnode>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/format/reader_builder.h" line="66" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/format/reader_builder.h" bodystart="66" bodyend="66"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_reader_builder_1a0a025fdbb6bd1fbb5254a5ab8e01ed17" prot="public" virt="pure-virtual"><scope>paimon::RowGroupFilterReaderBuilder</scope><name>Build</name></member>
+      <member refid="classpaimon_1_1_reader_builder_1aa1581c13e4a0500f9574748e30cd73ec" prot="public" virt="virtual"><scope>paimon::RowGroupFilterReaderBuilder</scope><name>WithCache</name></member>
+      <member refid="classpaimon_1_1_reader_builder_1a3256a0e67c0174668a605a5a6513409d" prot="public" virt="pure-virtual"><scope>paimon::RowGroupFilterReaderBuilder</scope><name>WithMemoryPool</name></member>
+      <member refid="classpaimon_1_1_reader_builder_1a9210e4d8b69174bc5d494b9773b96f37" prot="public" virt="virtual"><scope>paimon::RowGroupFilterReaderBuilder</scope><name>WithReadHints</name></member>
+      <member refid="classpaimon_1_1_reader_builder_1aa4f6427f3e7265ac1ec43047027b2e91" prot="public" virt="virtual"><scope>paimon::RowGroupFilterReaderBuilder</scope><name>~ReaderBuilder</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

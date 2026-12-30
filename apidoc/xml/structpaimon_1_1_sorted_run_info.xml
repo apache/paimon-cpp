@@ -1,0 +1,32 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_sorted_run_info" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::SortedRunInfo</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_sorted_run_info_1a4d6c9db1f1ddd95553d9ba1623557ebe" prot="public" static="no" mutable="no">
+        <type>std::vector&lt; std::size_t &gt;</type>
+        <definition>std::vector&lt;std::size_t&gt; paimon::SortedRunInfo::file_indices</definition>
+        <argsstring></argsstring>
+        <name>file_indices</name>
+        <qualifiedname>paimon::SortedRunInfo::file_indices</qualifiedname>
+        <briefdescription>
+<para>Zero-based indices into <ref refid="classpaimon_1_1_split_read_descriptor_1ae028ffd4136e8bdac2a3fd8f47b470d9" kindref="member">SplitReadDescriptor::Files()</ref>, in concatenation order. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="179" column="17" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="179" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="177" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="177" bodyend="180"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_sorted_run_info_1a4d6c9db1f1ddd95553d9ba1623557ebe" prot="public" virt="non-virtual"><scope>paimon::SortedRunInfo</scope><name>file_indices</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

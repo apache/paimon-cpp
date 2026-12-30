@@ -1,0 +1,60 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="structpaimon_1_1_partition_value" kind="struct" language="C++" prot="public">
+    <compoundname>paimon::PartitionValue</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="public-attrib">
+      <memberdef kind="variable" id="structpaimon_1_1_partition_value_1abe480ebc9be924aaad9a629924defc28" prot="public" static="no" mutable="no">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+        <definition>int32_t paimon::PartitionValue::field_id</definition>
+        <argsstring></argsstring>
+        <name>field_id</name>
+        <qualifiedname>paimon::PartitionValue::field_id</qualifiedname>
+        <briefdescription>
+<para>Stable Paimon field ID of the partition column. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="92" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="92" bodyend="-1"/>
+      </memberdef>
+      <memberdef kind="variable" id="structpaimon_1_1_partition_value_1aca44a70a4ea7729b0aa6cef6fd28cfe7" prot="public" static="no" mutable="no">
+        <type><ref refid="classpaimon_1_1_literal" kindref="compound">Literal</ref></type>
+        <definition>Literal paimon::PartitionValue::value</definition>
+        <argsstring></argsstring>
+        <name>value</name>
+        <qualifiedname>paimon::PartitionValue::value</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="93" column="13" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="93" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <collaborationgraph>
+      <node id="2">
+        <label>paimon::Literal</label>
+        <link refid="classpaimon_1_1_literal"/>
+      </node>
+      <node id="1">
+        <label>paimon::PartitionValue</label>
+        <link refid="structpaimon_1_1_partition_value"/>
+        <childnode refid="2" relation="usage">
+          <edgelabel>value</edgelabel>
+        </childnode>
+      </node>
+    </collaborationgraph>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="90" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="90" bodyend="94"/>
+    <listofallmembers>
+      <member refid="structpaimon_1_1_partition_value_1abe480ebc9be924aaad9a629924defc28" prot="public" virt="non-virtual"><scope>paimon::PartitionValue</scope><name>field_id</name></member>
+      <member refid="structpaimon_1_1_partition_value_1aca44a70a4ea7729b0aa6cef6fd28cfe7" prot="public" virt="non-virtual"><scope>paimon::PartitionValue</scope><name>value</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

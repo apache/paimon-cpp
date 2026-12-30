@@ -1,0 +1,237 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_file_read_descriptor" kind="class" language="C++" prot="public" final="yes">
+    <compoundname>paimon::FileReadDescriptor</compoundname>
+    <includes refid="split__read__descriptor_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h</includes>
+    <sectiondef kind="friend">
+      <memberdef kind="friend" id="classpaimon_1_1_file_read_descriptor_1a99cb73c4a088a01b02099794c87a1507" prot="private" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">class</ref></type>
+        <definition>friend class SplitReadDescriptorBuilder</definition>
+        <argsstring></argsstring>
+        <name>SplitReadDescriptorBuilder</name>
+        <qualifiedname>paimon::FileReadDescriptor::SplitReadDescriptorBuilder</qualifiedname>
+        <param>
+          <type><ref refid="classpaimon_1_1_split_read_descriptor_builder" kindref="compound">SplitReadDescriptorBuilder</ref></type>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="171" column="18" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="171" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_file_read_descriptor_1a440a61a2c25638e846ef03d2b727621f" prot="private" static="no" mutable="no">
+        <type>std::unique_ptr&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Impl</ref> &gt;</type>
+        <definition>std::unique_ptr&lt;Impl&gt; paimon::FileReadDescriptor::impl_</definition>
+        <argsstring></argsstring>
+        <name>impl_</name>
+        <qualifiedname>paimon::FileReadDescriptor::impl_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="174" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="174" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1ac3f9bfe4ee60940dfa9b726e19257290" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::FileReadDescriptor::~FileReadDescriptor</definition>
+        <argsstring>()</argsstring>
+        <name>~FileReadDescriptor</name>
+        <qualifiedname>paimon::FileReadDescriptor::~FileReadDescriptor</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="143" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1ac528e272a0527807fb3028836e2594d3" prot="public" static="no" const="no" explicit="no" inline="no" noexcept="yes" virt="non-virtual">
+        <type></type>
+        <definition>paimon::FileReadDescriptor::FileReadDescriptor</definition>
+        <argsstring>(FileReadDescriptor &amp;&amp;) noexcept</argsstring>
+        <name>FileReadDescriptor</name>
+        <qualifiedname>paimon::FileReadDescriptor::FileReadDescriptor</qualifiedname>
+        <param>
+          <type><ref refid="classpaimon_1_1_file_read_descriptor" kindref="compound">FileReadDescriptor</ref> &amp;&amp;</type>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="144" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1a44b7b5f283269479e0ab2e4556fe9bd9" prot="public" static="no" const="no" explicit="no" inline="no" noexcept="yes" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_file_read_descriptor" kindref="compound">FileReadDescriptor</ref> &amp;</type>
+        <definition>FileReadDescriptor &amp; paimon::FileReadDescriptor::operator=</definition>
+        <argsstring>(FileReadDescriptor &amp;&amp;) noexcept</argsstring>
+        <name>operator=</name>
+        <qualifiedname>paimon::FileReadDescriptor::operator=</qualifiedname>
+        <param>
+          <type><ref refid="classpaimon_1_1_file_read_descriptor" kindref="compound">FileReadDescriptor</ref> &amp;&amp;</type>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="145" column="24"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1ae3c8a99fc768452c086109fdac0909ea" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="structpaimon_1_1_simple_data_file_meta" kindref="compound">SimpleDataFileMeta</ref> &amp;</type>
+        <definition>const SimpleDataFileMeta &amp; paimon::FileReadDescriptor::FileMeta</definition>
+        <argsstring>() const</argsstring>
+        <name>FileMeta</name>
+        <qualifiedname>paimon::FileReadDescriptor::FileMeta</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="147" column="30"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1a953f2fa2d3bf0111bbde686c89aaf056" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+        <definition>const std::string &amp; paimon::FileReadDescriptor::FileFormat</definition>
+        <argsstring>() const</argsstring>
+        <name>FileFormat</name>
+        <qualifiedname>paimon::FileReadDescriptor::FileFormat</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="148" column="23"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1a85f847f068faa67af55bb4c4ab025993" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt;<ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">::ArrowSchema</ref> &gt; &gt;</type>
+        <definition>Result&lt; std::unique_ptr&lt;::ArrowSchema &gt; &gt; paimon::FileReadDescriptor::GetFileSchema</definition>
+        <argsstring>() const</argsstring>
+        <name>GetFileSchema</name>
+        <qualifiedname>paimon::FileReadDescriptor::GetFileSchema</qualifiedname>
+        <briefdescription>
+<para>Returns the full schema used for predicate pushdown, derived from the writer schema without opening the file. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>For primary-key tables it includes _SEQUENCE_NUMBER and _VALUE_KIND before the table columns. Dynamic write options such as MAP shared shredding can change the physical layout. External readers should verify the layout when opening each file. If any layout is unsupported, fall back to <ref refid="classpaimon_1_1_table_read" kindref="compound">TableRead</ref> for the entire split before emitting any rows. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="155" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1ab4fc2c510fadfe2d0303274d79c9fa9a" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt;<ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">::ArrowSchema</ref> &gt; &gt;</type>
+        <definition>Result&lt; std::unique_ptr&lt;::ArrowSchema &gt; &gt; paimon::FileReadDescriptor::GetFileReadSchema</definition>
+        <argsstring>() const</argsstring>
+        <name>GetFileReadSchema</name>
+        <qualifiedname>paimon::FileReadDescriptor::GetFileReadSchema</qualifiedname>
+        <briefdescription>
+<para>Returns the projected columns the external reader should materialize. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="157" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1a1e5bdeec1805161e4c1ec59613ee1f8e" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="structpaimon_1_1_field_read_info" kindref="compound">FieldReadInfo</ref> &gt; &amp;</type>
+        <definition>const std::vector&lt; FieldReadInfo &gt; &amp; paimon::FileReadDescriptor::FieldMapping</definition>
+        <argsstring>() const</argsstring>
+        <name>FieldMapping</name>
+        <qualifiedname>paimon::FileReadDescriptor::FieldMapping</qualifiedname>
+        <briefdescription>
+<para><ref refid="classpaimon_1_1_file_read_descriptor_1a1e5bdeec1805161e4c1ec59613ee1f8e" kindref="member">FieldMapping()</ref>[i] gives the source of column i in <ref refid="classpaimon_1_1_split_read_descriptor_1a7aa1702f1dbf67fcf1fd3390119147da" kindref="member">SplitReadDescriptor::GetReadSchema()</ref>. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="159" column="23"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1af7dae47a39a1543be38042114d3b2571" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> <ref refid="classpaimon_1_1_predicate" kindref="compound">Predicate</ref> *</type>
+        <definition>const Predicate * paimon::FileReadDescriptor::GetPushDownPredicate</definition>
+        <argsstring>() const</argsstring>
+        <name>GetPushDownPredicate</name>
+        <qualifiedname>paimon::FileReadDescriptor::GetPushDownPredicate</qualifiedname>
+        <briefdescription>
+<para>Optional pruning predicate. </para>
+        </briefdescription>
+        <detaileddescription>
+<para><ref refid="classpaimon_1_1_leaf_predicate_1a3968cf668abed5a531f62578c07ae16b" kindref="member">LeafPredicate::FieldIndex()</ref> is the zero-based column index in <ref refid="classpaimon_1_1_file_read_descriptor_1a85f847f068faa67af55bb4c4ab025993" kindref="member">GetFileSchema()</ref>. <ref refid="classpaimon_1_1_predicate" kindref="compound">Predicate</ref> columns may be absent from <ref refid="classpaimon_1_1_file_read_descriptor_1ab4fc2c510fadfe2d0303274d79c9fa9a" kindref="member">GetFileReadSchema()</ref>. The stable Paimon field ID is in the column&apos;s paimon.id metadata. Apply the full residual after visibility and merging. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="164" column="21"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1ad2dad520f98fac9f5efa9290b3dc2a1b" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="structpaimon_1_1_row_selection" kindref="compound">RowSelection</ref> &gt;</type>
+        <definition>Result&lt; RowSelection &gt; paimon::FileReadDescriptor::ReadRowSelection</definition>
+        <argsstring>() const</argsstring>
+        <name>ReadRowSelection</name>
+        <qualifiedname>paimon::FileReadDescriptor::ReadRowSelection</qualifiedname>
+        <briefdescription>
+<para>Evaluates the file index and deletion vector on demand. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>File indexes can prune on columns outside <ref refid="classpaimon_1_1_file_read_descriptor_1ab4fc2c510fadfe2d0303274d79c9fa9a" kindref="member">GetFileReadSchema()</ref>. May perform synchronous I/O to read an external file index or a deletion vector. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="168" column="12"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-func">
+      <memberdef kind="function" id="classpaimon_1_1_file_read_descriptor_1ab881c90eafe40a7268dd0519b0386a15" prot="private" static="no" const="no" explicit="yes" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::FileReadDescriptor::FileReadDescriptor</definition>
+        <argsstring>(std::unique_ptr&lt; Impl &gt; impl)</argsstring>
+        <name>FileReadDescriptor</name>
+        <qualifiedname>paimon::FileReadDescriptor::FileReadDescriptor</qualifiedname>
+        <param>
+          <type>std::unique_ptr&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Impl</ref> &gt;</type>
+          <declname>impl</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="173" column="14"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" line="141" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/split_read_descriptor.h" bodystart="141" bodyend="175"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_file_read_descriptor_1a1e5bdeec1805161e4c1ec59613ee1f8e" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>FieldMapping</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1a953f2fa2d3bf0111bbde686c89aaf056" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>FileFormat</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1ae3c8a99fc768452c086109fdac0909ea" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>FileMeta</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1ac528e272a0527807fb3028836e2594d3" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>FileReadDescriptor</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1ab881c90eafe40a7268dd0519b0386a15" prot="private" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>FileReadDescriptor</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1ab4fc2c510fadfe2d0303274d79c9fa9a" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>GetFileReadSchema</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1a85f847f068faa67af55bb4c4ab025993" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>GetFileSchema</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1af7dae47a39a1543be38042114d3b2571" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>GetPushDownPredicate</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1a440a61a2c25638e846ef03d2b727621f" prot="private" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>impl_</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1a44b7b5f283269479e0ab2e4556fe9bd9" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>operator=</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1ad2dad520f98fac9f5efa9290b3dc2a1b" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>ReadRowSelection</name></member>
+      <member refid="classpaimon_1_1_file_read_descriptor_1ac3f9bfe4ee60940dfa9b726e19257290" prot="public" virt="non-virtual"><scope>paimon::FileReadDescriptor</scope><name>~FileReadDescriptor</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

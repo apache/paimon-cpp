@@ -1,0 +1,135 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_hybrid_search_ranker" kind="class" language="C++" prot="public">
+    <compoundname>paimon::HybridSearchRanker</compoundname>
+    <includes refid="hybrid__search__ranker_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h</includes>
+    <innerclass refid="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result" prot="public">paimon::HybridSearchRanker::WeightedResult</innerclass>
+    <sectiondef kind="public-type">
+      <memberdef kind="enum" id="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2f" prot="public" static="no" strong="yes">
+        <type></type>
+        <name>Type</name>
+        <qualifiedname>paimon::HybridSearchRanker::Type</qualifiedname>
+        <enumvalue id="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2fab4c4a018461c1edc0686dc4506422c72" prot="public">
+          <name>RRF</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2fa134500684ca8236738c8deb97cc3215b" prot="public">
+          <name>WEIGHTED_SCORE</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <enumvalue id="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2fa35432afe8f2c722f9be0fab4464aedaf" prot="public">
+          <name>MRR</name>
+          <briefdescription>
+          </briefdescription>
+          <detaileddescription>
+          </detaileddescription>
+        </enumvalue>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="36" column="5" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" bodystart="36" bodyend="36"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_ranker_1ae6d099bef9a793870a2ec7e4c68674fb" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::HybridSearchRanker::HybridSearchRanker</definition>
+        <argsstring>()=delete</argsstring>
+        <name>HybridSearchRanker</name>
+        <qualifiedname>paimon::HybridSearchRanker::HybridSearchRanker</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="33" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_ranker_1a6e919e6fafbe1382d9736ef07f30bf29" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::HybridSearchRanker::~HybridSearchRanker</definition>
+        <argsstring>()=delete</argsstring>
+        <name>~HybridSearchRanker</name>
+        <qualifiedname>paimon::HybridSearchRanker::~HybridSearchRanker</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="34" column="5"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-static-func">
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_ranker_1ab28d883c7a8bf635417daba9f013c031" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; <ref refid="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2f" kindref="member">Type</ref> &gt;</type>
+        <definition>static Result&lt; Type &gt; paimon::HybridSearchRanker::Parse</definition>
+        <argsstring>(const std::string &amp;name)</argsstring>
+        <name>Parse</name>
+        <qualifiedname>paimon::HybridSearchRanker::Parse</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>name</declname>
+        </param>
+        <briefdescription>
+<para>Parses rrf (the default for a blank name), weighted_score or mrr, ignoring case and surrounding whitespace. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="45" column="19"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_hybrid_search_ranker_1a27e20df8bc42890da6411ae5c0c42f9e" prot="public" static="yes" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_scored_global_index_result" kindref="compound">ScoredGlobalIndexResult</ref> &gt; &gt;</type>
+        <definition>static Result&lt; std::shared_ptr&lt; ScoredGlobalIndexResult &gt; &gt; paimon::HybridSearchRanker::Rank</definition>
+        <argsstring>(Type ranker, const std::vector&lt; WeightedResult &gt; &amp;routes, int32_t limit)</argsstring>
+        <name>Rank</name>
+        <qualifiedname>paimon::HybridSearchRanker::Rank</qualifiedname>
+        <param>
+          <type><ref refid="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2f" kindref="member">Type</ref></type>
+          <declname>ranker</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="structpaimon_1_1_hybrid_search_ranker_1_1_weighted_result" kindref="compound">WeightedResult</ref> &gt; &amp;</type>
+          <declname>routes</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <briefdescription>
+<para>Keeps the top limit rows by fused score, breaking ties by ascending row id. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>Each route must supply higher-is-better similarity scores (raw lower-is-better distances must be converted before fusion; the table-level search builders do this per shard). RRF sums weight / (60 + rank), MRR sums weight / rank, with ranks starting at one. Weighted score sums each route&apos;s min-max normalized scores times its weight. All hits of a constant-score route receive its full weight. <ref refid="classpaimon_1_1_result" kindref="compound">Result</ref> iteration is in row-id order. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="53" column="19"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Fuses scored results in the same global row-id space. </para>
+    </briefdescription>
+    <detaileddescription>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" line="31" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/global_index/hybrid_search_ranker.h" bodystart="31" bodyend="55"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_hybrid_search_ranker_1ae6d099bef9a793870a2ec7e4c68674fb" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker</scope><name>HybridSearchRanker</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_ranker_1ab28d883c7a8bf635417daba9f013c031" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker</scope><name>Parse</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_ranker_1a27e20df8bc42890da6411ae5c0c42f9e" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker</scope><name>Rank</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_ranker_1ab59a4fe66b0693bdf788c8355f8c7e2f" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker</scope><name>Type</name></member>
+      <member refid="classpaimon_1_1_hybrid_search_ranker_1a6e919e6fafbe1382d9736ef07f30bf29" prot="public" virt="non-virtual"><scope>paimon::HybridSearchRanker</scope><name>~HybridSearchRanker</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>

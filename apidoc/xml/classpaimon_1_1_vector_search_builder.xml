@@ -1,0 +1,337 @@
+<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<doxygen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="compound.xsd" version="1.9.8" xml:lang="en-US">
+  <compounddef id="classpaimon_1_1_vector_search_builder" kind="class" language="C++" prot="public">
+    <compoundname>paimon::VectorSearchBuilder</compoundname>
+    <includes refid="vector__search__builder_8h" local="no">/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h</includes>
+    <sectiondef kind="friend">
+      <memberdef kind="friend" id="classpaimon_1_1_vector_search_builder_1a2d5cebf7c408c4440ddd72ee4d70321b" prot="private" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">class</ref></type>
+        <definition>friend class FileStoreTable</definition>
+        <argsstring></argsstring>
+        <name>FileStoreTable</name>
+        <qualifiedname>paimon::VectorSearchBuilder::FileStoreTable</qualifiedname>
+        <param>
+          <type>FileStoreTable</type>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="83" column="18" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" bodystart="83" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="private-attrib">
+      <memberdef kind="variable" id="classpaimon_1_1_vector_search_builder_1ad085fa476a6256c9952c2e3f2ed51259" prot="private" static="no" mutable="no">
+        <type>std::unique_ptr&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">Impl</ref> &gt;</type>
+        <definition>std::unique_ptr&lt;Impl&gt; paimon::VectorSearchBuilder::impl_</definition>
+        <argsstring></argsstring>
+        <name>impl_</name>
+        <qualifiedname>paimon::VectorSearchBuilder::impl_</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="85" column="21" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" bodystart="85" bodyend="-1"/>
+      </memberdef>
+    </sectiondef>
+    <sectiondef kind="public-func">
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1afddd3800fbb5fd3b189e5c231dd20ee8" prot="public" static="no" const="no" explicit="yes" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::VectorSearchBuilder::VectorSearchBuilder</definition>
+        <argsstring>(const std::string &amp;table_path)</argsstring>
+        <name>VectorSearchBuilder</name>
+        <qualifiedname>paimon::VectorSearchBuilder::VectorSearchBuilder</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>table_path</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="45" column="14"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1ad17bc71ce0a9277c0f900d12b24e8671" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type></type>
+        <definition>paimon::VectorSearchBuilder::~VectorSearchBuilder</definition>
+        <argsstring>()</argsstring>
+        <name>~VectorSearchBuilder</name>
+        <qualifiedname>paimon::VectorSearchBuilder::~VectorSearchBuilder</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="46" column="5"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1a7c9e7ef9a3f757b9be07d5eab647bc8e" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::SetQuery</definition>
+        <argsstring>(const std::string &amp;field, const std::vector&lt; float &gt; &amp;vector, VectorSearch::DistanceType distance_type)</argsstring>
+        <name>SetQuery</name>
+        <qualifiedname>paimon::VectorSearchBuilder::SetQuery</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref> &gt; &amp;</type>
+          <declname>vector</declname>
+        </param>
+        <param>
+          <type><ref refid="structpaimon_1_1_vector_search_1a6f960bf74c4872082c36d26c05c95bef" kindref="member">VectorSearch::DistanceType</ref></type>
+          <declname>distance_type</declname>
+        </param>
+        <briefdescription>
+<para>Supplies the primary index column, query vector and distance metric. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="49" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1ac76279624a03b4bcea508a24073779e6" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::SetQuery</definition>
+        <argsstring>(const std::string &amp;field, const std::vector&lt; float &gt; &amp;vector, VectorSearch::DistanceType distance_type, const std::map&lt; std::string, std::string &gt; &amp;options)</argsstring>
+        <name>SetQuery</name>
+        <qualifiedname>paimon::VectorSearchBuilder::SetQuery</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::string &amp;</type>
+          <declname>field</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; <ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">float</ref> &gt; &amp;</type>
+          <declname>vector</declname>
+        </param>
+        <param>
+          <type><ref refid="structpaimon_1_1_vector_search_1a6f960bf74c4872082c36d26c05c95bef" kindref="member">VectorSearch::DistanceType</ref></type>
+          <declname>distance_type</declname>
+        </param>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <briefdescription>
+<para>Supplies the primary index column, vector, distance metric and query-time options passed to the backend. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="53" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1a7fa5e1b7b8f14b6e6cd88a9976ce2210" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::SetLimit</definition>
+        <argsstring>(int32_t limit)</argsstring>
+        <name>SetLimit</name>
+        <qualifiedname>paimon::VectorSearchBuilder::SetLimit</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">int32_t</ref></type>
+          <declname>limit</declname>
+        </param>
+        <briefdescription>
+<para>Sets the positive maximum number of results. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="57" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1aa18c45c83e64d3d8d2ba018647060d85" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::WithPartitionFilter</definition>
+        <argsstring>(const std::vector&lt; std::map&lt; std::string, std::string &gt; &gt; &amp;partitions)</argsstring>
+        <name>WithPartitionFilter</name>
+        <qualifiedname>paimon::VectorSearchBuilder::WithPartitionFilter</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::vector&lt; std::map&lt; std::string, std::string &gt; &gt; &amp;</type>
+          <declname>partitions</declname>
+        </param>
+        <briefdescription>
+<para>Intersects the current partition selection with the union of the given specs on each call. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>An empty list adds no restriction. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="60" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1ad8dcdad082e835f47c4962cfd441c7ec" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::WithFilter</definition>
+        <argsstring>(const std::shared_ptr&lt; Predicate &gt; &amp;predicate)</argsstring>
+        <name>WithFilter</name>
+        <qualifiedname>paimon::VectorSearchBuilder::WithFilter</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_predicate" kindref="compound">Predicate</ref> &gt; &amp;</type>
+          <declname>predicate</declname>
+        </param>
+        <briefdescription>
+<para>Adds a conjunct to the row filter. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="63" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1af84968f730d02c89366dd108d7d4950c" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::SetOptions</definition>
+        <argsstring>(const std::map&lt; std::string, std::string &gt; &amp;options)</argsstring>
+        <name>SetOptions</name>
+        <qualifiedname>paimon::VectorSearchBuilder::SetOptions</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::map&lt; std::string, std::string &gt; &amp;</type>
+          <declname>options</declname>
+        </param>
+        <briefdescription>
+<para>Sets table options such as scan.snapshot-id and scan.tag-name. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>A builder created by a <ref refid="classpaimon_1_1_table" kindref="compound">Table</ref> uses that table&apos;s branch. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="66" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1ae04938d3bb6b7dfc8dcede69a63edb42" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::WithFileSystem</definition>
+        <argsstring>(const std::shared_ptr&lt; FileSystem &gt; &amp;file_system)</argsstring>
+        <name>WithFileSystem</name>
+        <qualifiedname>paimon::VectorSearchBuilder::WithFileSystem</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_file_system" kindref="compound">FileSystem</ref> &gt; &amp;</type>
+          <declname>file_system</declname>
+        </param>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="67" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1adaa0f5dbacc30ef10d4ac98c4d64b594" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::WithMemoryPool</definition>
+        <argsstring>(const std::shared_ptr&lt; MemoryPool &gt; &amp;pool)</argsstring>
+        <name>WithMemoryPool</name>
+        <qualifiedname>paimon::VectorSearchBuilder::WithMemoryPool</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_memory_pool" kindref="compound">MemoryPool</ref> &gt; &amp;</type>
+          <declname>pool</declname>
+        </param>
+        <briefdescription>
+<para>The pool must support concurrent allocations when searching multiple shards. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="69" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1aea74457e0fecb2ffa397b90c0854924b" prot="public" static="no" const="no" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_vector_search_builder" kindref="compound">VectorSearchBuilder</ref> &amp;</type>
+        <definition>VectorSearchBuilder &amp; paimon::VectorSearchBuilder::WithExecutor</definition>
+        <argsstring>(const std::shared_ptr&lt; Executor &gt; &amp;executor)</argsstring>
+        <name>WithExecutor</name>
+        <qualifiedname>paimon::VectorSearchBuilder::WithExecutor</qualifiedname>
+        <param>
+          <type><ref refid="memory__pool_8h_1a147ba4ba34a215b3a4f3a95c1ee11704" kindref="member">const</ref> std::shared_ptr&lt; <ref refid="classpaimon_1_1_executor" kindref="compound">Executor</ref> &gt; &amp;</type>
+          <declname>executor</declname>
+        </param>
+        <briefdescription>
+<para>Sets the executor for shard searches and data reads. A reused plan keeps its executor. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="71" column="25"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1a2a95d266c232d6383ab0df86743405ed" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_vector_scan" kindref="compound">VectorScan</ref> &gt; &gt;</type>
+        <definition>Result&lt; std::unique_ptr&lt; VectorScan &gt; &gt; paimon::VectorSearchBuilder::NewVectorScan</definition>
+        <argsstring>() const</argsstring>
+        <name>NewVectorScan</name>
+        <qualifiedname>paimon::VectorSearchBuilder::NewVectorScan</qualifiedname>
+        <briefdescription>
+<para>Creates a scan whose plans capture the selected snapshot, partition/row filters and executor. </para>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="75" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1a241228948444fb6d6bd77bcf47a0312a" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::unique_ptr&lt; <ref refid="classpaimon_1_1_vector_read" kindref="compound">VectorRead</ref> &gt; &gt;</type>
+        <definition>Result&lt; std::unique_ptr&lt; VectorRead &gt; &gt; paimon::VectorSearchBuilder::NewVectorRead</definition>
+        <argsstring>() const</argsstring>
+        <name>NewVectorRead</name>
+        <qualifiedname>paimon::VectorSearchBuilder::NewVectorRead</qualifiedname>
+        <briefdescription>
+<para>Creates a reader supplying the query vector, limit, candidate multiplier and <computeroutput>global-index.filter.refine-from-data</computeroutput> setting. </para>
+        </briefdescription>
+        <detaileddescription>
+<para>See <computeroutput><ref refid="classpaimon_1_1_vector_read" kindref="compound">VectorRead</ref></computeroutput> for the table, branch and field identity checks when reading a plan. </para>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="79" column="12"/>
+      </memberdef>
+      <memberdef kind="function" id="classpaimon_1_1_vector_search_builder_1af5aecd33a9e7c6222faeaef9ba75ae89" prot="public" static="no" const="yes" explicit="no" inline="no" virt="non-virtual">
+        <type><ref refid="classpaimon_1_1_result" kindref="compound">Result</ref>&lt; std::shared_ptr&lt; <ref refid="classpaimon_1_1_scored_global_index_result" kindref="compound">ScoredGlobalIndexResult</ref> &gt; &gt;</type>
+        <definition>Result&lt; std::shared_ptr&lt; ScoredGlobalIndexResult &gt; &gt; paimon::VectorSearchBuilder::ExecuteLocal</definition>
+        <argsstring>() const</argsstring>
+        <name>ExecuteLocal</name>
+        <qualifiedname>paimon::VectorSearchBuilder::ExecuteLocal</qualifiedname>
+        <briefdescription>
+        </briefdescription>
+        <detaileddescription>
+        </detaileddescription>
+        <inbodydescription>
+        </inbodydescription>
+        <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="80" column="12"/>
+      </memberdef>
+    </sectiondef>
+    <briefdescription>
+<para>Searches indexed, live rows of a data-evolution table. </para>
+    </briefdescription>
+    <detaileddescription>
+<para>When scalar indexes cannot evaluate the filter, each shard supplies candidates for checking against the planned snapshot. </para>
+    </detaileddescription>
+    <location file="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" line="43" column="1" bodyfile="/home/runner/work/paimon-cpp/paimon-cpp/include/paimon/table/source/vector_search_builder.h" bodystart="43" bodyend="86"/>
+    <listofallmembers>
+      <member refid="classpaimon_1_1_vector_search_builder_1af5aecd33a9e7c6222faeaef9ba75ae89" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>ExecuteLocal</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1ad085fa476a6256c9952c2e3f2ed51259" prot="private" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>impl_</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1a241228948444fb6d6bd77bcf47a0312a" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>NewVectorRead</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1a2a95d266c232d6383ab0df86743405ed" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>NewVectorScan</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1a7fa5e1b7b8f14b6e6cd88a9976ce2210" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>SetLimit</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1af84968f730d02c89366dd108d7d4950c" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>SetOptions</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1a7c9e7ef9a3f757b9be07d5eab647bc8e" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>SetQuery</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1ac76279624a03b4bcea508a24073779e6" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>SetQuery</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1afddd3800fbb5fd3b189e5c231dd20ee8" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>VectorSearchBuilder</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1aea74457e0fecb2ffa397b90c0854924b" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>WithExecutor</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1ae04938d3bb6b7dfc8dcede69a63edb42" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>WithFileSystem</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1ad8dcdad082e835f47c4962cfd441c7ec" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>WithFilter</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1adaa0f5dbacc30ef10d4ac98c4d64b594" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>WithMemoryPool</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1aa18c45c83e64d3d8d2ba018647060d85" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>WithPartitionFilter</name></member>
+      <member refid="classpaimon_1_1_vector_search_builder_1ad17bc71ce0a9277c0f900d12b24e8671" prot="public" virt="non-virtual"><scope>paimon::VectorSearchBuilder</scope><name>~VectorSearchBuilder</name></member>
+    </listofallmembers>
+  </compounddef>
+</doxygen>
