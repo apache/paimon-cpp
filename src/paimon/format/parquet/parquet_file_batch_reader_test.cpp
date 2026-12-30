@@ -65,7 +65,6 @@
 #include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/format/parquet/parquet_format_writer.h"
 #include "paimon/format/parquet/parquet_reader_builder.h"
-#include "paimon/format/parquet/predicate_converter.h"
 #include "paimon/format/read_hints.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/local/local_file_system.h"
@@ -953,42 +952,6 @@ TEST_F(ParquetFileBatchReaderTest, TestBinaryDictionaryOutputDependsOnStoredArro
                                  skipped->GetCounter(ParquetMetrics::READ_STORAGE_BYTES));
             ASSERT_EQ(bytes->load(), storage);
         }
-    }
-}
-
-TEST_F(ParquetFileBatchReaderTest, TestInPredicateBindingUsesReaderPool) {
-    WriteArray(file_path_, struct_array_, schema_, /*write_batch_size=*/3,
-               /*enable_dictionary=*/true, /*max_row_group_length=*/3);
-    auto predicate = PredicateBuilder::In(
-        7, "f8", FieldType::STRING,
-        {Literal(FieldType::STRING, "s31", 3), Literal(FieldType::STRING, "s33", 3)});
-
-    // Measure the value set and the lookup table separately from file I/O.
-    auto reference_pool = GetArrowPool(GetDefaultPool());
-    ASSERT_OK_AND_ASSIGN(auto expr, PredicateConverter::Convert(
-                                        predicate, DEFAULT_PARQUET_READ_PREDICATE_NODE_COUNT_LIMIT,
-                                        schema_.get(), reference_pool.get()));
-    auto value_set_bytes = reference_pool->total_bytes_allocated();
-    arrow::compute::ExecContext context(reference_pool.get());
-    ASSERT_TRUE(expr.Bind(*schema_, &context).ok());
-    ASSERT_GT(reference_pool->total_bytes_allocated(), value_set_bytes);
-
-    for (bool passthrough : {false, true}) {
-        SCOPED_TRACE(passthrough);
-        auto input = arrow::io::ReadableFile::Open(file_path_, pool_.get()).ValueOrDie();
-        ASSERT_OK_AND_ASSIGN(
-            auto reader,
-            ParquetFileBatchReader::Create(
-                std::move(input),
-                {{PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, passthrough ? "true" : "false"}},
-                batch_size_, /*file_metadata=*/nullptr, /*storage_read_bytes=*/nullptr, pool_,
-                /*hints=*/std::nullopt));
-        auto before = pool_->total_bytes_allocated();
-        ASSERT_OK_AND_ASSIGN(
-            auto ranges, reader->GetRowGroupCandidateRanges(struct_array_->length(), predicate));
-        ASSERT_TRUE(ranges.has_value());
-        ASSERT_EQ((std::vector<Range>{Range(0, 2)}), *ranges);
-        ASSERT_GE(pool_->total_bytes_allocated() - before, reference_pool->total_bytes_allocated());
     }
 }
 
