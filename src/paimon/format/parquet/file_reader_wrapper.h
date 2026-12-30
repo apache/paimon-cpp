@@ -151,7 +151,7 @@ class FileReaderWrapper {
         int32_t row_group_index, const std::shared_ptr<Predicate>& predicate,
         const std::map<std::string, int32_t>& column_name_to_index);
 
-    /// Get the page index reader for the projected physical columns of a row group.
+    /// Get the offset index reader for the projected physical columns of a row group.
     std::shared_ptr<::parquet::RowGroupPageIndexReader> GetRowGroupPageIndexReader(
         int32_t row_group_index, const std::vector<int32_t>& column_indices);
 
@@ -232,8 +232,7 @@ class FileReaderWrapper {
     std::unique_ptr<ParquetMetadataCache> metadata_cache_;
     bool enable_offset_index_cache_ = false;
 
-    // Arrow caches the file-level PageIndexReader, but RowGroup() creates a new reader each time.
-    // Share the row-group readers across read stages for the same projection.
+    // Reuse Arrow's index buffers or locally cached offsets across read stages.
     std::vector<int32_t> page_index_columns_;
     std::map<int32_t, std::shared_ptr<::parquet::RowGroupPageIndexReader>>
         row_group_page_index_readers_;

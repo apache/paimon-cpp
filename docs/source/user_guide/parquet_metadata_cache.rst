@@ -27,12 +27,17 @@ Arrow open the file with the existing object and skip reading and decoding the
 footer. Queries add ``parquet::ColumnIndex`` and ``parquet::OffsetIndex`` objects
 as needed for page filtering, bitmap trimming and projected reads.
 
-Each index belongs to one physical leaf column in one row group. Predicate
-filters and projected reads share the same entries even when Arrow groups
-their storage reads differently. For projected reads with a shared cache, Arrow
-limits the offset index range to the span of the projected physical columns.
-Each reader owns its stream, read settings and page index readers. Data pages
-and dictionary values stay out of this cache.
+Each row group has up to two entries. The first request for an offset index
+loads and parses the available offset indexes for all physical leaf columns in
+that row group. A request for a column index does the same for column indexes.
+Bitmap reads can therefore populate just the offsets. Predicate filtering can
+use both entries. Later queries can change columns and reuse the same entries.
+
+This bounds the number of entries per file to one plus twice the row group
+count. On wide tables, even a single-column query can incur the cost of parsing
+a whole row group's indexes of the requested type. Each reader owns its stream,
+read settings and page index readers. Data pages and dictionary values stay out
+of this cache.
 
 Configuration
 -------------
@@ -44,9 +49,13 @@ receive the cache from the read context and create cache keys with
 ``CacheKind::DATA_FILE_FOOTER`` internally.
 
 The footer key uses the file URI with position and length both set to ``-1``.
-Each index key uses its own offset and length from the footer. Custom caches
-must preserve the type and lifetime of the parsed objects. The cache estimates
-each entry's size in bytes. For the footer, it counts the encoded size and
+For page indexes, the position is the zero-based row group number. The length
+identifies the index type, with ``-2`` for column indexes and ``-3`` for offset
+indexes. Each value holds an immutable vector indexed by physical leaf ordinal,
+with empty slots for missing indexes. Custom caches must preserve the type and
+lifetime of the parsed objects.
+
+The cache estimates each entry's size in bytes. For the footer, it counts the encoded size and
 object overhead. For indexes, it counts the parsed arrays, vector headers and
 encoded bounds. Each estimate includes the key, URI copy and cache value wrapper.
 Readers can keep objects alive after eviction. The footer retains the memory
@@ -128,16 +137,21 @@ one file reader. The option defaults to ``false``; it does not require
 ``WithCache()``. Enable it only after measuring the CPU/memory trade-off for the
 workload, especially when projecting many columns.
 
-When a shared metadata cache is enabled, the local cache can retain references
-to its parsed offset indexes to avoid repeat lookups. The local cache also
-works without a shared cache. It retains up to 1,024 row-group readers.
-Restricted predicate index readers remain separate so their column hints do
-not restrict later projected-column reads.
+With a shared metadata cache, enabling the local cache retains references to
+the complete offset index vectors for up to 1,024 row groups, even after shared
+cache eviction.
+
+Without a shared cache, Arrow buffers the contiguous offset index range
+spanning the projected physical columns. Changing the projection discards
+these row-group readers. The optional local cache retains parsed offsets only
+for accessed columns. Predicate filtering uses separate readers restricted
+to the predicate columns.
 
 Parsed page locations require approximately
-``retained row groups x accessed columns x pages per column x sizeof(PageLocation)``
-bytes, plus vector/map/object overhead, in addition to serialized index buffers.
-For example, with a 24-byte ``PageLocation``, 1,024 retained row groups, 10 accessed
+``retained row groups x retained columns x pages per column x sizeof(PageLocation)``
+bytes, plus vector, map and object overhead. Without a shared cache, the reader
+also retains Arrow's serialized index buffers.
+For example, with a 24-byte ``PageLocation``, 1,024 retained row groups, 10 retained
 columns and 1,000 pages per column require about 234 MiB for page locations alone.
 There is no fixed byte upper bound; memory scales with the file's index sizes.
 

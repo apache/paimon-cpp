@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -46,8 +47,8 @@ class ParquetMetadataCache {
                    const ::parquet::ReaderProperties& properties,
                    const std::shared_ptr<arrow::MemoryPool>& pool) const;
 
-    std::shared_ptr<::parquet::RowGroupPageIndexReader> Wrap(
-        std::shared_ptr<::parquet::RowGroupPageIndexReader> reader,
+    std::shared_ptr<::parquet::RowGroupPageIndexReader> CreateRowGroupReader(
+        std::shared_ptr<::parquet::PageIndexReader> reader, int32_t row_group_index,
         std::unique_ptr<::parquet::RowGroupMetaData> row_group) const;
 
  private:

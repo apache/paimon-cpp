@@ -83,6 +83,7 @@
 #include "parquet/arrow/reader.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
+#include "parquet/page_index.h"
 #include "parquet/properties.h"
 
 namespace paimon {
@@ -213,8 +214,8 @@ class ParquetFileBatchReaderTest : public ::testing::Test,
     void WriteArray(const std::string& file_path, const std::shared_ptr<arrow::Array>& src_array,
                     const std::shared_ptr<arrow::Schema>& arrow_schema, int64_t write_batch_size,
                     bool enable_dictionary, int64_t max_row_group_length,
-                    int64_t max_page_size = 1024 * 1024 * 1024,
-                    bool enable_page_index = true) const {
+                    int64_t max_page_size = 1024 * 1024 * 1024, bool enable_page_index = true,
+                    const std::string& unindexed_column = "") const {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> out,
                              fs_->Create(file_path, /*overwrite=*/true));
         ::parquet::WriterProperties::Builder builder;
@@ -223,6 +224,9 @@ class ParquetFileBatchReaderTest : public ::testing::Test,
         builder.data_pagesize(max_page_size);
         if (enable_page_index) {
             builder.enable_write_page_index();
+            if (!unindexed_column.empty()) {
+                builder.disable_write_page_index(unindexed_column);
+            }
         } else {
             builder.disable_write_page_index();
         }
@@ -422,7 +426,8 @@ TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheBypassesWhenGetUriFai
 }
 
 TEST_F(ParquetFileBatchReaderTest, PreloadCacheSharesAllPhysicalIndexesAcrossReaders) {
-    WriteArray(file_path_, struct_array_, schema_, 1, false, 3, 1);
+    WriteArray(file_path_, struct_array_, schema_, 1, false, 3, 1, /*enable_page_index=*/true,
+               /*unindexed_column=*/"f2");
     auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
                                                                       128 * 1024 * 1024);
     ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}}, batch_size_);
@@ -453,39 +458,40 @@ TEST_F(ParquetFileBatchReaderTest, PreloadCacheSharesAllPhysicalIndexesAcrossRea
     const int64_t key_bytes = sizeof(PositionCacheKey) + file_path_.size();
     ASSERT_GE(value->GetMemoryUsage(), key_bytes + footer->size());
     ASSERT_GT(footer->num_columns(), schema_->num_fields());
-    size_t entries = 1;
-    std::shared_ptr<CacheKey> offset_key;
+    using ColumnIndexes = const std::vector<std::shared_ptr<::parquet::ColumnIndex>>;
+    using OffsetIndexes = const std::vector<std::shared_ptr<::parquet::OffsetIndex>>;
+    ASSERT_EQ(1u + 2u * footer->num_row_groups(), cache->Size());
     for (int32_t rg = 0; rg < footer->num_row_groups(); ++rg) {
         auto group = footer->RowGroup(rg);
+        ASSERT_OK_AND_ASSIGN(auto column, cache->Get(key(rg, -2), miss));
+        ASSERT_OK_AND_ASSIGN(auto offset, cache->Get(key(rg, -3), miss));
+        auto columns = CacheValue::Get<ColumnIndexes>(column);
+        auto offsets = CacheValue::Get<OffsetIndexes>(offset);
+        ASSERT_TRUE(columns);
+        ASSERT_TRUE(offsets);
+        ASSERT_EQ(group->num_columns(), columns->size());
+        ASSERT_EQ(group->num_columns(), offsets->size());
+        ASSERT_FALSE((*columns)[1]);
+        ASSERT_FALSE((*offsets)[1]);
+        ASSERT_GE(column->GetMemoryUsage(), key_bytes);
+        int64_t offset_bytes = key_bytes + sizeof(ObjectCacheValue<OffsetIndexes>) +
+                               sizeof(OffsetIndexes) + offsets->size() * sizeof(offsets->front());
         for (int32_t col = 0; col < group->num_columns(); ++col) {
             auto chunk = group->ColumnChunk(col);
-            if (auto location = chunk->GetColumnIndexLocation()) {
-                ASSERT_OK_AND_ASSIGN(auto column,
-                                     cache->Get(key(location->offset, location->length), miss));
-                ASSERT_TRUE(CacheValue::Get<::parquet::ColumnIndex>(column));
-                ASSERT_GE(column->GetMemoryUsage(), key_bytes);
-                ++entries;
-            }
-            if (auto location = chunk->GetOffsetIndexLocation()) {
-                offset_key = key(location->offset, location->length);
-                ASSERT_OK_AND_ASSIGN(auto offset, cache->Get(offset_key, miss));
-                auto index = CacheValue::Get<::parquet::OffsetIndex>(offset);
-                ASSERT_TRUE(index);
-                const int64_t index_bytes =
-                    sizeof(::parquet::OffsetIndex) + sizeof(index->page_locations()) +
-                    sizeof(index->unencoded_byte_array_data_bytes()) +
-                    index->page_locations().size() * sizeof(::parquet::PageLocation) +
-                    index->unencoded_byte_array_data_bytes().size() * sizeof(int64_t);
-                const int64_t wrapper_bytes = sizeof(ObjectCacheValue<::parquet::OffsetIndex>);
-                ASSERT_GE(offset->GetMemoryUsage(), key_bytes + wrapper_bytes + index_bytes);
-                ++entries;
+            ASSERT_EQ(chunk->GetColumnIndexLocation().has_value(), (*columns)[col] != nullptr);
+            const auto& index = (*offsets)[col];
+            ASSERT_EQ(chunk->GetOffsetIndexLocation().has_value(), index != nullptr);
+            if (index) {
+                offset_bytes += sizeof(::parquet::OffsetIndex) + sizeof(index->page_locations()) +
+                                sizeof(index->unencoded_byte_array_data_bytes()) +
+                                index->page_locations().size() * sizeof(::parquet::PageLocation) +
+                                index->unencoded_byte_array_data_bytes().size() * sizeof(int64_t);
             }
         }
+        ASSERT_GE(offset->GetMemoryUsage(), offset_bytes);
     }
-    ASSERT_TRUE(offset_key);
-    ASSERT_EQ(entries, cache->Size());
     const auto loads = cache->SupplierCallCount();
-    cache->Invalidate(offset_key);
+    cache->Invalidate(key(0, -3));
     ASSERT_OK(builder.PreloadCache(file_path_, supplier));
     ASSERT_EQ(2, opens);
     ASSERT_TRUE(warm_input.expired());
@@ -552,19 +558,16 @@ TEST_F(ParquetFileBatchReaderTest, TestOffsetIndexCacheOption) {
     }
 }
 
-TEST_F(ParquetFileBatchReaderTest, BitmapReadsLimitOffsetIndexesToProjectedColumns) {
+TEST_F(ParquetFileBatchReaderTest, BitmapReadsUseProjectedOrSharedRowGroupOffsets) {
     WriteArray(file_path_, struct_array_, schema_, 1, false, 3, 1);
     auto footer = ::parquet::ParquetFileReader::OpenFile(file_path_)->metadata();
     auto group = footer->RowGroup(0);
-    auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
-                                                                      128 * 1024 * 1024);
+    auto ranges = ::parquet::PageIndexReader::DeterminePageIndexRangesInRowGroup(*group, {});
+    ASSERT_TRUE(ranges.offset_index);
     ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"},
                                   {PARQUET_READ_BITMAP_ROW_RANGE_REFINING_STRATEGY, "trim"}},
                                  batch_size_);
-    builder.WithCache(cache);
-    auto check_projection = [&](FileBatchReader* reader, int32_t col, bool cached) {
-        auto location = group->ColumnChunk(col)->GetOffsetIndexLocation();
-        ASSERT_TRUE(location);
+    auto check_projection = [&](FileBatchReader* reader, int32_t col, uint64_t expected_bytes) {
         auto projection = arrow::schema({schema_->field(col)});
         ArrowSchema c_schema;
         ASSERT_TRUE(arrow::ExportSchema(*projection, &c_schema).ok());
@@ -573,8 +576,7 @@ TEST_F(ParquetFileBatchReaderTest, BitmapReadsLimitOffsetIndexesToProjectedColum
         ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, RoaringBitmap32::From({1})));
         ASSERT_OK_AND_ASSIGN(uint64_t after, reader->GetReaderMetrics()->GetCounter(
                                                  ParquetMetrics::READ_STORAGE_BYTES));
-        const uint64_t expected = cached ? 0 : location->length;
-        ASSERT_EQ(expected, after - before);
+        ASSERT_EQ(expected_bytes, after - before);
         ASSERT_OK_AND_ASSIGN(auto result, paimon::test::ReadResultCollector::CollectResult(reader));
         ASSERT_TRUE(result);
         ASSERT_EQ(1, result->length());
@@ -582,15 +584,29 @@ TEST_F(ParquetFileBatchReaderTest, BitmapReadsLimitOffsetIndexesToProjectedColum
         ASSERT_TRUE(row->field(0)->Equals(struct_array_->field(col)->Slice(1, 1)));
     };
 
+    // Without a shared cache, reuse the projected range until the projection changes.
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+    ASSERT_OK_AND_ASSIGN(auto reader, builder.Build(input));
+    for (int32_t col : {3, 7, 3}) {
+        auto location = group->ColumnChunk(col)->GetOffsetIndexLocation();
+        ASSERT_TRUE(location);
+        ASSERT_NO_FATAL_FAILURE(check_projection(reader.get(), col, location->length));
+        ASSERT_NO_FATAL_FAILURE(check_projection(reader.get(), col, 0));
+    }
+
+    auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
+                                                                      128 * 1024 * 1024);
+    builder.WithCache(cache);
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> first_input, fs_->Open(file_path_));
     ASSERT_OK_AND_ASSIGN(auto first, builder.Build(first_input));
-    ASSERT_NO_FATAL_FAILURE(check_projection(first.get(), 3, false));
+    ASSERT_NO_FATAL_FAILURE(check_projection(first.get(), 3, ranges.offset_index->length));
+    ASSERT_EQ(2u, cache->Size());  // Footer and only the first row group's offsets.
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> second_input, fs_->Open(file_path_));
     ASSERT_OK_AND_ASSIGN(auto second, builder.Build(second_input));
-    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 7, false));
-    // A changed projection must discard the previous row-group reader's restricted range.
-    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 4, false));
-    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 3, true));
+    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 7, 0));
+    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 4, 0));
+    ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 3, 0));
+    ASSERT_EQ(2, cache->SupplierCallCount());
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestPointReadReusesFooterAndPageIndexes) {
@@ -600,15 +616,18 @@ TEST_F(ParquetFileBatchReaderTest, TestPointReadReusesFooterAndPageIndexes) {
     auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
                                                                       128 * 1024 * 1024);
     auto projection = arrow::schema({schema_->GetFieldByName("f4"), schema_->GetFieldByName("f8")});
-    auto predicate = PredicateBuilder::Equal(0, "f4", FieldType::INT, Literal(300002));
+    // Both predicates select the same row but use different physical column indexes.
+    const auto predicates = {
+        PredicateBuilder::Equal(0, "f4", FieldType::INT, Literal(300002)),
+        PredicateBuilder::Equal(1, "f8", FieldType::STRING, Literal(FieldType::STRING, "s32", 3))};
     int64_t cold_reads = 0;
     std::shared_ptr<arrow::ChunkedArray> cold_result;
-    for (int32_t round = 0; round < 2; ++round) {
+    for (const auto& predicate : predicates) {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
         ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}}, 10);
         builder.WithCache(cache);
         ASSERT_OK_AND_ASSIGN(auto reader, builder.Build(input));
-        if (round == 0) {
+        if (!cold_result) {
             ASSERT_EQ(cache->Size(), 1u);  // Build only caches the footer.
         }
         ArrowSchema c_schema;
@@ -617,9 +636,9 @@ TEST_F(ParquetFileBatchReaderTest, TestPointReadReusesFooterAndPageIndexes) {
         ASSERT_OK_AND_ASSIGN(auto result,
                              paimon::test::ReadResultCollector::CollectResult(reader.get()));
         ASSERT_EQ(1, result->length());
-        if (round == 0) {
+        if (!cold_result) {
             cold_reads = cache->SupplierCallCount();
-            ASSERT_GT(cold_reads, 1);  // Footer plus the indexes used by the query.
+            ASSERT_EQ(3, cold_reads);  // Footer and both index types for the first row group.
             cold_result = result;
         } else {
             ASSERT_TRUE(result->Equals(cold_result));

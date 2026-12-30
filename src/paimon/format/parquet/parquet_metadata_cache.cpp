@@ -19,16 +19,24 @@
 #include "paimon/format/parquet/parquet_metadata_cache.h"
 
 #include <cstdint>
-#include <optional>
+#include <type_traits>
 #include <vector>
 
 #include "paimon/common/io/cache/cache_key.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
+#include "paimon/format/parquet/parquet_format_defs.h"
 #include "parquet/file_reader.h"
 
 namespace paimon::parquet {
 
 namespace {
+
+// Negative lengths distinguish metadata entries from byte ranges. The position is
+// the row-group ordinal for indexes and -1 for the footer.
+enum class MetadataKind : int32_t { FOOTER = -1, COLUMN_INDEX = -2, OFFSET_INDEX = -3 };
+
+template <typename T>
+using RowGroupIndexes = std::vector<std::shared_ptr<T>>;
 
 int64_t EstimateSizeBytes(const ::parquet::FileMetaData& footer) {
     return sizeof(::parquet::FileMetaData) + footer.size();
@@ -69,11 +77,22 @@ int64_t EstimateSizeBytes(const ::parquet::OffsetIndex& index) {
            index.unencoded_byte_array_data_bytes().capacity() * sizeof(int64_t);
 }
 
+template <typename T>
+int64_t EstimateSizeBytes(const RowGroupIndexes<T>& indexes) {
+    int64_t bytes = sizeof(indexes) + indexes.capacity() * sizeof(std::shared_ptr<T>);
+    for (const auto& index : indexes) {
+        if (index) {
+            bytes += EstimateSizeBytes(*index);
+        }
+    }
+    return bytes;
+}
+
 template <typename T, typename Loader>
-Result<std::shared_ptr<T>> GetOrLoad(Cache* cache, const std::string& uri,
-                                     const ::parquet::IndexLocation& location, const Loader& load) {
-    auto key =
-        CacheKey::ForKind(uri, location.offset, location.length, CacheKind::DATA_FILE_FOOTER);
+Result<std::shared_ptr<T>> GetOrLoad(Cache* cache, const std::string& uri, int32_t row_group_index,
+                                     MetadataKind kind, const Loader& load) {
+    auto key = CacheKey::ForKind(uri, row_group_index, static_cast<int32_t>(kind),
+                                 CacheKind::DATA_FILE_FOOTER);
     auto supplier = [&](const std::shared_ptr<CacheKey>&) -> Result<std::shared_ptr<CacheValue>> {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<T> object, load());
         if (!object) {
@@ -92,46 +111,114 @@ Result<std::shared_ptr<T>> GetOrLoad(Cache* cache, const std::string& uri,
     return object;
 }
 
-// Arrow's row-group reader borrows the file stream and read settings. Only the
-// parsed indexes returned by it may be shared across independent readers.
+template <typename T>
+bool HasIndex(const ::parquet::RowGroupMetaData& row_group, int32_t col) {
+    auto chunk = row_group.ColumnChunk(col);
+    if constexpr (std::is_same_v<T, ::parquet::ColumnIndex>) {
+        return chunk->GetColumnIndexLocation().has_value();
+    } else {
+        return chunk->GetOffsetIndexLocation().has_value();
+    }
+}
+
+template <typename T>
+std::shared_ptr<T> ReadIndex(::parquet::RowGroupPageIndexReader* reader, int32_t col) {
+    if constexpr (std::is_same_v<T, ::parquet::ColumnIndex>) {
+        return reader->GetColumnIndex(col);
+    } else {
+        return reader->GetOffsetIndex(col);
+    }
+}
+
+template <typename T, typename Loader>
+Result<std::shared_ptr<const RowGroupIndexes<T>>> GetOrLoadIndexes(
+    Cache* cache, const std::string& uri, int32_t row_group_index,
+    const ::parquet::RowGroupMetaData& row_group, const Loader& load_reader) {
+    constexpr bool is_column = std::is_same_v<T, ::parquet::ColumnIndex>;
+    constexpr auto kind = is_column ? MetadataKind::COLUMN_INDEX : MetadataKind::OFFSET_INDEX;
+    auto load = [&]() -> Result<std::shared_ptr<const RowGroupIndexes<T>>> {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<::parquet::RowGroupPageIndexReader> reader,
+                               load_reader());
+        if (!reader) {
+            return Status::Invalid("Missing Parquet page index reader");
+        }
+        // Preserve physical leaf ordinals, including null slots for missing indexes.
+        try {
+            auto indexes = std::make_shared<RowGroupIndexes<T>>(row_group.num_columns());
+            for (int32_t col = 0; col < row_group.num_columns(); ++col) {
+                auto& index = (*indexes)[col];
+                index = ReadIndex<T>(reader.get(), col);
+                if (!index && HasIndex<T>(row_group, col)) {
+                    return Status::Invalid("Missing Parquet page index at a declared location");
+                }
+            }
+            return indexes;
+        }
+        PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("Loading Parquet row group indexes")
+    };
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<const RowGroupIndexes<T>> indexes,
+        GetOrLoad<const RowGroupIndexes<T>>(cache, uri, row_group_index, kind, load));
+    if (indexes->size() != static_cast<size_t>(row_group.num_columns())) {
+        return Status::Invalid("Cached Parquet page index count does not match the row group");
+    }
+    return indexes;
+}
+
+// A read stage looks up each index type once, even when the group exceeds the LRU budget.
+// The shared cache owns only the parsed vectors, never Arrow's reader or its input buffers.
 class SharedIndexReader final : public ::parquet::RowGroupPageIndexReader {
  public:
     SharedIndexReader(std::shared_ptr<Cache> cache, std::string uri,
-                      std::shared_ptr<::parquet::RowGroupPageIndexReader> reader,
+                      std::shared_ptr<::parquet::PageIndexReader> reader, int32_t row_group_index,
                       std::unique_ptr<::parquet::RowGroupMetaData> row_group)
         : cache_(std::move(cache)),
           uri_(std::move(uri)),
           reader_(std::move(reader)),
+          row_group_index_(row_group_index),
           row_group_(std::move(row_group)) {}
 
     std::shared_ptr<::parquet::ColumnIndex> GetColumnIndex(int32_t i) override {
-        return Read<::parquet::ColumnIndex>(row_group_->ColumnChunk(i)->GetColumnIndexLocation(),
-                                            [&]() { return reader_->GetColumnIndex(i); });
+        return Read(i, &column_indexes_);
     }
 
     std::shared_ptr<::parquet::OffsetIndex> GetOffsetIndex(int32_t i) override {
-        return Read<::parquet::OffsetIndex>(row_group_->ColumnChunk(i)->GetOffsetIndexLocation(),
-                                            [&]() { return reader_->GetOffsetIndex(i); });
+        return Read(i, &offset_indexes_);
     }
 
  private:
-    template <typename T, typename Loader>
-    std::shared_ptr<T> Read(const std::optional<::parquet::IndexLocation>& location,
-                            const Loader& load) {
-        if (!location) {
+    template <typename T>
+    std::shared_ptr<T> Read(int32_t i, std::shared_ptr<const RowGroupIndexes<T>>* indexes) {
+        if (i < 0 || i >= row_group_->num_columns()) {
             return nullptr;
         }
-        auto index = GetOrLoad<T>(cache_.get(), uri_, *location,
-                                  [&]() -> Result<std::shared_ptr<T>> { return load(); });
-        // Arrow's interface has no Status channel. Fall back to the original reader
-        // on cache errors, preserving Arrow's normal handling of storage errors.
-        return index.ok() ? std::move(index).value() : load();
+        if (!*indexes) {
+            if (!HasIndex<T>(*row_group_, i)) {
+                return nullptr;
+            }
+            auto load_reader =
+                [&]() -> Result<std::shared_ptr<::parquet::RowGroupPageIndexReader>> {
+                return reader_->RowGroup(row_group_index_);
+            };
+            auto result =
+                GetOrLoadIndexes<T>(cache_.get(), uri_, row_group_index_, *row_group_, load_reader);
+            if (!result.ok()) {
+                // Arrow has no Status channel here. Fall back to the requested leaf.
+                auto reader = reader_->RowGroup(row_group_index_);
+                return reader ? ReadIndex<T>(reader.get(), i) : nullptr;
+            }
+            *indexes = std::move(result).value();
+        }
+        return (**indexes)[i];
     }
 
     std::shared_ptr<Cache> cache_;
     std::string uri_;
-    std::shared_ptr<::parquet::RowGroupPageIndexReader> reader_;
+    std::shared_ptr<::parquet::PageIndexReader> reader_;
+    int32_t row_group_index_;
     std::unique_ptr<::parquet::RowGroupMetaData> row_group_;
+    std::shared_ptr<const RowGroupIndexes<::parquet::ColumnIndex>> column_indexes_;
+    std::shared_ptr<const RowGroupIndexes<::parquet::OffsetIndex>> offset_indexes_;
 };
 
 }  // namespace
@@ -150,14 +237,14 @@ Result<std::shared_ptr<::parquet::FileMetaData>> ParquetMetadataCache::GetOrLoad
         auto owner = std::make_shared<FooterWithPool>(FooterWithPool{pool, std::move(footer)});
         return std::shared_ptr<::parquet::FileMetaData>(owner, owner->footer.get());
     };
-    return GetOrLoad<::parquet::FileMetaData>(cache_.get(), uri_, {/*offset=*/-1, /*length=*/-1},
-                                              load_footer);
+    return GetOrLoad<::parquet::FileMetaData>(cache_.get(), uri_, /*row_group_index=*/-1,
+                                              MetadataKind::FOOTER, load_footer);
 }
 
-std::shared_ptr<::parquet::RowGroupPageIndexReader> ParquetMetadataCache::Wrap(
-    std::shared_ptr<::parquet::RowGroupPageIndexReader> reader,
+std::shared_ptr<::parquet::RowGroupPageIndexReader> ParquetMetadataCache::CreateRowGroupReader(
+    std::shared_ptr<::parquet::PageIndexReader> reader, int32_t row_group_index,
     std::unique_ptr<::parquet::RowGroupMetaData> row_group) const {
-    return std::make_shared<SharedIndexReader>(cache_, uri_, std::move(reader),
+    return std::make_shared<SharedIndexReader>(cache_, uri_, std::move(reader), row_group_index,
                                                std::move(row_group));
 }
 
@@ -189,39 +276,26 @@ Status ParquetMetadataCache::Preload(const CachedReaderBuilder::InputStreamSuppl
                            GetOrLoadFooter(load_footer, pool));
     for (int32_t rg = 0; rg < footer->num_row_groups(); ++rg) {
         auto row_group = footer->RowGroup(rg);
-        // Reuse Arrow's coalesced index buffers for all physical leaves in this group.
+        auto ranges =
+            ::parquet::PageIndexReader::DeterminePageIndexRangesInRowGroup(*row_group, {});
         std::shared_ptr<::parquet::RowGroupPageIndexReader> reader;
-        auto ensure_reader = [&]() -> Status {
+        auto load_reader = [&]() -> Result<std::shared_ptr<::parquet::RowGroupPageIndexReader>> {
             if (!reader) {
                 PAIMON_RETURN_NOT_OK(ensure_open(footer));
                 auto indexes = file->GetPageIndexReader();
                 if (indexes) {
                     reader = indexes->RowGroup(rg);
                 }
-                if (!reader) {
-                    return Status::Invalid("Missing Parquet page index reader");
-                }
             }
-            return Status::OK();
+            return reader;
         };
-        for (int32_t col = 0; col < row_group->num_columns(); ++col) {
-            auto chunk = row_group->ColumnChunk(col);
-            if (auto location = chunk->GetColumnIndexLocation()) {
-                auto load = [&]() -> Result<std::shared_ptr<::parquet::ColumnIndex>> {
-                    PAIMON_RETURN_NOT_OK(ensure_reader());
-                    return reader->GetColumnIndex(col);
-                };
-                PAIMON_RETURN_NOT_OK(
-                    GetOrLoad<::parquet::ColumnIndex>(cache_.get(), uri_, *location, load));
-            }
-            if (auto location = chunk->GetOffsetIndexLocation()) {
-                auto load = [&]() -> Result<std::shared_ptr<::parquet::OffsetIndex>> {
-                    PAIMON_RETURN_NOT_OK(ensure_reader());
-                    return reader->GetOffsetIndex(col);
-                };
-                PAIMON_RETURN_NOT_OK(
-                    GetOrLoad<::parquet::OffsetIndex>(cache_.get(), uri_, *location, load));
-            }
+        if (ranges.column_index) {
+            PAIMON_RETURN_NOT_OK(GetOrLoadIndexes<::parquet::ColumnIndex>(cache_.get(), uri_, rg,
+                                                                          *row_group, load_reader));
+        }
+        if (ranges.offset_index) {
+            PAIMON_RETURN_NOT_OK(GetOrLoadIndexes<::parquet::OffsetIndex>(cache_.get(), uri_, rg,
+                                                                          *row_group, load_reader));
         }
     }
     return Status::OK();
