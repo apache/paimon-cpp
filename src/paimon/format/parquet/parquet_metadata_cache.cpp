@@ -165,7 +165,7 @@ Result<std::shared_ptr<const RowGroupIndexes<T>>> GetOrLoadIndexes(
     return indexes;
 }
 
-// A read stage looks up each index type once, even when the group exceeds the LRU budget.
+// A read stage reuses each successfully loaded index group, even if it exceeds the LRU budget.
 // The shared cache owns only the parsed vectors, never Arrow's reader or its input buffers.
 class SharedIndexReader final : public ::parquet::RowGroupPageIndexReader {
  public:
@@ -179,16 +179,17 @@ class SharedIndexReader final : public ::parquet::RowGroupPageIndexReader {
           row_group_(std::move(row_group)) {}
 
     std::shared_ptr<::parquet::ColumnIndex> GetColumnIndex(int32_t i) override {
-        return Read(i, &column_indexes_);
+        return Read(i, &column_indexes_, &column_fallback_);
     }
 
     std::shared_ptr<::parquet::OffsetIndex> GetOffsetIndex(int32_t i) override {
-        return Read(i, &offset_indexes_);
+        return Read(i, &offset_indexes_, &offset_fallback_);
     }
 
  private:
     template <typename T>
-    std::shared_ptr<T> Read(int32_t i, std::shared_ptr<const RowGroupIndexes<T>>* indexes) {
+    std::shared_ptr<T> Read(int32_t i, std::shared_ptr<const RowGroupIndexes<T>>* indexes,
+                            std::shared_ptr<::parquet::RowGroupPageIndexReader>* fallback) {
         if (i < 0 || i >= row_group_->num_columns()) {
             return nullptr;
         }
@@ -196,18 +197,22 @@ class SharedIndexReader final : public ::parquet::RowGroupPageIndexReader {
             if (!HasIndex<T>(*row_group_, i)) {
                 return nullptr;
             }
+            // Retry the cache for each leaf, reusing Arrow's buffer for both loads and fallback.
             auto load_reader =
                 [&]() -> Result<std::shared_ptr<::parquet::RowGroupPageIndexReader>> {
-                return reader_->RowGroup(row_group_index_);
+                if (!*fallback) {
+                    *fallback = reader_->RowGroup(row_group_index_);
+                }
+                return *fallback;
             };
             auto result =
                 GetOrLoadIndexes<T>(cache_.get(), uri_, row_group_index_, *row_group_, load_reader);
             if (!result.ok()) {
-                // Arrow has no Status channel here. Fall back to the requested leaf.
-                auto reader = reader_->RowGroup(row_group_index_);
+                auto reader = load_reader().value_or(nullptr);
                 return reader ? ReadIndex<T>(reader.get(), i) : nullptr;
             }
             *indexes = std::move(result).value();
+            fallback->reset();
         }
         return (**indexes)[i];
     }
@@ -219,6 +224,8 @@ class SharedIndexReader final : public ::parquet::RowGroupPageIndexReader {
     std::unique_ptr<::parquet::RowGroupMetaData> row_group_;
     std::shared_ptr<const RowGroupIndexes<::parquet::ColumnIndex>> column_indexes_;
     std::shared_ptr<const RowGroupIndexes<::parquet::OffsetIndex>> offset_indexes_;
+    std::shared_ptr<::parquet::RowGroupPageIndexReader> column_fallback_;
+    std::shared_ptr<::parquet::RowGroupPageIndexReader> offset_fallback_;
 };
 
 }  // namespace

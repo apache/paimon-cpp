@@ -391,13 +391,29 @@ class TestRowGroupPageIndexReader : public ::parquet::RowGroupPageIndexReader {
         return column_index_;
     }
     std::shared_ptr<::parquet::OffsetIndex> GetOffsetIndex(int32_t) override {
+        offset_index_requested_ = true;
         return offset_index_;
     }
+
+    bool offset_index_requested_ = false;
 
  private:
     std::shared_ptr<TestColumnIndex> column_index_;
     std::shared_ptr<::parquet::OffsetIndex> offset_index_;
 };
+
+TEST_F(ColumnIndexFilterTest, MissingColumnIndexSkipsOffsetIndex) {
+    auto offset_index = page_index_reader_->RowGroup(0)->GetOffsetIndex(0);
+    ASSERT_TRUE(offset_index);
+    auto page_reader = std::make_shared<TestRowGroupPageIndexReader>(nullptr, offset_index);
+    auto predicate = PredicateBuilder::Equal(0, "val", FieldType::INT, Literal(int32_t{42}));
+    ASSERT_OK_AND_ASSIGN(auto ranges,
+                         ColumnIndexFilter::CalculateRowRanges(
+                             predicate, page_reader, column_name_to_index_,
+                             parquet_reader_->metadata()->schema(), row_group_row_count_));
+    ASSERT_EQ(row_group_row_count_, ranges.RowCount());
+    ASSERT_FALSE(page_reader->offset_index_requested_);
+}
 
 TEST_F(ColumnIndexFilterTest, GeospatialColumnsIgnoreBinaryPageBounds) {
     using ::parquet::LogicalType;

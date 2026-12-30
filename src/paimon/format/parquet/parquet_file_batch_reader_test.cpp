@@ -65,6 +65,7 @@
 #include "paimon/format/parquet/parquet_field_id_converter.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/format/parquet/parquet_format_writer.h"
+#include "paimon/format/parquet/parquet_metadata_cache.h"
 #include "paimon/format/parquet/parquet_reader_builder.h"
 #include "paimon/format/read_hints.h"
 #include "paimon/fs/file_system.h"
@@ -607,6 +608,91 @@ TEST_F(ParquetFileBatchReaderTest, BitmapReadsUseProjectedOrSharedRowGroupOffset
     ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 4, 0));
     ASSERT_NO_FATAL_FAILURE(check_projection(second.get(), 3, 0));
     ASSERT_EQ(2, cache->SupplierCallCount());
+}
+
+TEST_F(ParquetFileBatchReaderTest, PageIndexCacheFailureReusesBuffersAcrossColumns) {
+    class FailingCache final : public paimon::test::CountingRoutingCache {
+     public:
+        explicit FailingCache(bool fail_after_load)
+            : CountingRoutingCache(CacheKind::DATA_FILE_FOOTER, 1024 * 1024),
+              fail_after_load_(fail_after_load) {}
+
+        Result<std::shared_ptr<CacheValue>> Get(
+            const std::shared_ptr<CacheKey>& key,
+            std::function<Result<std::shared_ptr<CacheValue>>(const std::shared_ptr<CacheKey>&)>
+                supplier) override {
+            if (recovered) {
+                return CountingRoutingCache::Get(key, std::move(supplier));
+            }
+            ++failures;
+            if (fail_after_load_) {
+                auto result = supplier(key);
+                EXPECT_TRUE(result.ok());
+            }
+            return Status::IOError("Injected page index cache failure");
+        }
+
+        bool recovered = false;
+        int32_t failures = 0;
+
+     private:
+        const bool fail_after_load_;
+    };
+
+    WriteArray(file_path_, struct_array_, schema_, 1, false, 3, 1, /*enable_page_index=*/true,
+               /*unindexed_column=*/"f5");
+    auto reference = ::parquet::ParquetFileReader::OpenFile(file_path_);
+    auto page_indexes = reference->GetPageIndexReader();
+    ASSERT_TRUE(page_indexes);
+    auto expected = page_indexes->RowGroup(0);
+    ASSERT_TRUE(expected);
+    auto group = reference->metadata()->RowGroup(0);
+    auto ranges = ::parquet::PageIndexReader::DeterminePageIndexRangesInRowGroup(*group, {});
+    ASSERT_TRUE(ranges.column_index);
+    ASSERT_TRUE(ranges.offset_index);
+    const uint64_t expected_bytes = ranges.column_index->length + ranges.offset_index->length;
+
+    for (bool fail_after_load : {false, true}) {
+        SCOPED_TRACE(fail_after_load);
+        ASSERT_OK_AND_ASSIGN(auto input, fs_->Open(file_path_));
+        ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
+        auto stream = std::make_shared<ArrowInputStreamAdapter>(input, length, pool_);
+        auto file = ::parquet::ParquetFileReader::Open(stream);
+        auto failing_cache = std::make_shared<FailingCache>(fail_after_load);
+        ParquetMetadataCache cache(failing_cache, file_path_);
+        auto reader = cache.CreateRowGroupReader(file->GetPageIndexReader(), 0,
+                                                 file->metadata()->RowGroup(0));
+        const uint64_t before = stream->StorageReadBytes()->load();
+        for (int32_t col : {3, 7, 3}) {
+            auto column = reader->GetColumnIndex(col);
+            auto offset = reader->GetOffsetIndex(col);
+            ASSERT_TRUE(column);
+            ASSERT_TRUE(offset);
+            auto expected_column = expected->GetColumnIndex(col);
+            ASSERT_TRUE(expected_column);
+            ASSERT_EQ(expected_column->encoded_min_values(), column->encoded_min_values());
+            ASSERT_FALSE(offset->page_locations().empty());
+            ASSERT_EQ(group->ColumnChunk(col)->data_page_offset(),
+                      offset->page_locations().front().offset);
+        }
+        ASSERT_FALSE(reader->GetColumnIndex(4));
+        ASSERT_FALSE(reader->GetOffsetIndex(4));
+        ASSERT_EQ(6, failing_cache->failures);
+        ASSERT_EQ(expected_bytes, stream->StorageReadBytes()->load() - before);
+
+        // The same reader can populate the recovered cache without rereading either buffer.
+        failing_cache->recovered = true;
+        auto column = reader->GetColumnIndex(7);
+        auto offset = reader->GetOffsetIndex(7);
+        ASSERT_TRUE(column);
+        ASSERT_TRUE(offset);
+        ASSERT_EQ(2u, failing_cache->Size());
+        auto other = cache.CreateRowGroupReader(file->GetPageIndexReader(), 0,
+                                                file->metadata()->RowGroup(0));
+        ASSERT_EQ(column, other->GetColumnIndex(7));
+        ASSERT_EQ(offset, other->GetOffsetIndex(7));
+        ASSERT_EQ(expected_bytes, stream->StorageReadBytes()->load() - before);
+    }
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestPointReadReusesFooterAndPageIndexes) {
