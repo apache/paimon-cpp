@@ -141,6 +141,9 @@ class AbstractSplitRead : public SplitRead {
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         std::unique_ptr<FileBatchReader> file_reader) const;
 
+    Result<std::shared_ptr<Predicate>> CreatePushDownPredicate(
+        const std::shared_ptr<Predicate>& predicate) const;
+
     Result<std::unique_ptr<BatchReader>> ApplyPredicateFilterIfNeeded(
         std::unique_ptr<BatchReader>&& reader, const std::shared_ptr<Predicate>& predicate) const;
 

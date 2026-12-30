@@ -146,18 +146,24 @@ class PAIMON_EXPORT FileReadDescriptor final {
 
     const SimpleDataFileMeta& FileMeta() const;
     const std::string& FileFormat() const;
-    /// Returns the planned read schema derived from the writer schema without opening the file.
+    /// Returns the full schema used for predicate pushdown, derived from the writer schema
+    /// without opening the file. For primary-key tables it includes _SEQUENCE_NUMBER and
+    /// _VALUE_KIND before the table columns.
     /// Dynamic write options such as MAP shared shredding can change the physical layout.
     /// External readers should verify the layout when opening each file. If any layout is
     /// unsupported, fall back to TableRead for the entire split before emitting any rows.
+    Result<std::unique_ptr<::ArrowSchema>> GetFileSchema() const;
+    /// Returns the projected columns the external reader should materialize.
     Result<std::unique_ptr<::ArrowSchema>> GetFileReadSchema() const;
     /// FieldMapping()[i] gives the source of column i in SplitReadDescriptor::GetReadSchema().
     const std::vector<FieldReadInfo>& FieldMapping() const;
     /// Optional pruning predicate. LeafPredicate::FieldIndex() is the zero-based column
-    /// index in GetFileReadSchema(). The stable Paimon field ID is in the column's
-    /// paimon.id metadata. Apply the full residual after visibility and merging.
+    /// index in GetFileSchema(). Predicate columns may be absent from GetFileReadSchema().
+    /// The stable Paimon field ID is in the column's paimon.id metadata.
+    /// Apply the full residual after visibility and merging.
     const Predicate* GetPushDownPredicate() const;
     /// Evaluates the file index and deletion vector on demand.
+    /// File indexes can prune on columns outside GetFileReadSchema().
     /// May perform synchronous I/O to read an external file index or a deletion vector.
     Result<RowSelection> ReadRowSelection() const;
 

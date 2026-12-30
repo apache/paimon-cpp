@@ -20,6 +20,7 @@
 #include "paimon/core/utils/field_mapping.h"
 
 #include <cstddef>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -62,21 +63,50 @@ Result<std::shared_ptr<arrow::Schema>> FieldMapping::GetPartitionSchema(
 
 FieldMappingBuilder::FieldMappingBuilder(const std::vector<DataField>& read_fields,
                                          const std::vector<std::string>& partition_keys,
-                                         const std::shared_ptr<Predicate>& predicate)
-    : read_fields_(read_fields), partition_keys_(partition_keys), predicate_(predicate) {
-    read_id_to_target_idx_.reserve(read_fields_.size());
+                                         const std::shared_ptr<Predicate>& predicate,
+                                         const std::map<std::string, DataField>& predicate_fields)
+    : read_fields_(read_fields),
+      num_mapped_fields_(static_cast<int32_t>(read_fields.size())),
+      partition_keys_(partition_keys),
+      predicate_(predicate),
+      predicate_fields_(predicate_fields) {
+    field_id_to_target_idx_.reserve(read_fields_.size() + predicate_fields_.size());
     for (size_t i = 0; i < read_fields_.size(); ++i) {
-        read_id_to_target_idx_.emplace(read_fields_[i].Id(), static_cast<int32_t>(i));
+        field_id_to_target_idx_.emplace(read_fields_[i].Id(), static_cast<int32_t>(i));
+    }
+    // Match predicate-only fields after the read fields so they never enter the projection.
+    for (const auto& [name, field] : predicate_fields_) {
+        if (field_id_to_target_idx_.emplace(field.Id(), num_mapped_fields_).second) {
+            ++num_mapped_fields_;
+        }
     }
 }
 
 Result<std::unique_ptr<FieldMappingBuilder>> FieldMappingBuilder::Create(
+    const std::shared_ptr<arrow::Schema>& source_schema,
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::vector<std::string>& partition_keys, const std::shared_ptr<Predicate>& predicate) {
+    if (!source_schema || !read_schema) {
+        return Status::Invalid("FieldMappingBuilder requires non-null source and read schemas");
+    }
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> read_fields,
                            DataField::ConvertArrowSchemaToDataFields(read_schema));
+    std::map<std::string, DataField> predicate_fields;
+    if (predicate) {
+        std::set<std::string> names;
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &names));
+        for (const auto& name : names) {
+            auto field = source_schema->GetFieldByName(name);
+            if (!field) {
+                return Status::Invalid("invalid predicate, cannot find field ", name);
+            }
+            PAIMON_ASSIGN_OR_RAISE(DataField predicate_field,
+                                   DataField::ConvertArrowFieldToDataField(field));
+            predicate_fields.emplace(name, std::move(predicate_field));
+        }
+    }
     return std::unique_ptr<FieldMappingBuilder>(
-        new FieldMappingBuilder(read_fields, partition_keys, predicate));
+        new FieldMappingBuilder(read_fields, partition_keys, predicate, predicate_fields));
 }
 
 Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
@@ -94,8 +124,8 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMapping(
 
 Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWithPrefixFields(
     const std::vector<DataField>& prefix_fields, const std::vector<DataField>& data_fields) const {
-    std::vector<const DataField*> matched_data_fields(read_fields_.size(), nullptr);
-    std::vector<int32_t> matched_data_indices(read_fields_.size(), -1);
+    std::vector<const DataField*> matched_data_fields(num_mapped_fields_, nullptr);
+    std::vector<int32_t> matched_data_indices(num_mapped_fields_, -1);
     std::vector<bool> projected_in_exist(read_fields_.size(), false);
     ExistFieldInfo exist_field_info;
     exist_field_info.exist_read_schema.reserve(read_fields_.size());
@@ -103,14 +133,17 @@ Result<std::unique_ptr<FieldMapping>> FieldMappingBuilder::CreateFieldMappingWit
     exist_field_info.idx_in_target_read_schema.reserve(read_fields_.size());
 
     auto process_data_field = [&](const DataField& data_field, int32_t logical_idx) -> Status {
-        auto iter = read_id_to_target_idx_.find(data_field.Id());
-        if (iter == read_id_to_target_idx_.end()) {
+        auto iter = field_id_to_target_idx_.find(data_field.Id());
+        if (iter == field_id_to_target_idx_.end()) {
             return Status::OK();
         }
         const int32_t target_idx = iter->second;
         if (matched_data_fields[target_idx] == nullptr) {
             matched_data_fields[target_idx] = &data_field;
             matched_data_indices[target_idx] = logical_idx;
+        }
+        if (static_cast<size_t>(target_idx) >= read_fields_.size()) {
+            return Status::OK();
         }
         const DataField& read_field = read_fields_[target_idx];
 
@@ -277,11 +310,11 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
     if (!predicate_) {
         return predicate_;
     }
-    std::vector<const DataField*> matched_data_fields(read_fields_.size(), nullptr);
-    std::vector<int32_t> matched_data_indices(read_fields_.size(), -1);
+    std::vector<const DataField*> matched_data_fields(num_mapped_fields_, nullptr);
+    std::vector<int32_t> matched_data_indices(num_mapped_fields_, -1);
     for (size_t i = 0; i < data_fields.size(); ++i) {
-        auto iter = read_id_to_target_idx_.find(data_fields[i].Id());
-        if (iter != read_id_to_target_idx_.end() && matched_data_fields[iter->second] == nullptr) {
+        auto iter = field_id_to_target_idx_.find(data_fields[i].Id());
+        if (iter != field_id_to_target_idx_.end() && matched_data_fields[iter->second] == nullptr) {
             matched_data_fields[iter->second] = &data_fields[i];
             matched_data_indices[iter->second] = static_cast<int32_t>(i);
         }
@@ -295,7 +328,6 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
     if (!predicate_) {
         return predicate_;
     }
-    // Predicate fields must belong to read_fields_, so only matched read fields need to be indexed.
     std::map<int32_t, std::pair<int32_t, DataField>> field_id_to_data_fields;
     for (size_t i = 0; i < matched_data_fields.size(); ++i) {
         if (matched_data_fields[i] != nullptr) {
@@ -304,19 +336,14 @@ Result<std::shared_ptr<Predicate>> FieldMappingBuilder::CreateDataFilters(
                 std::make_pair(matched_data_indices[i], *matched_data_fields[i]));
         }
     }
-    // table schema mapping: name -> read field
-    std::map<std::string, DataField> field_name_to_read_fields;
-    for (const auto& read_field : read_fields_) {
-        field_name_to_read_fields.emplace(read_field.Name(), read_field);
-    }
     // reconstruct predicate (e.g., modify field idx, cast literal)
     auto split_predicates = PredicateUtils::SplitAnd(predicate_);
     std::vector<std::shared_ptr<Predicate>> converted_predicates;
     converted_predicates.reserve(split_predicates.size());
     for (const auto& predicate : split_predicates) {
         PAIMON_ASSIGN_OR_RAISE(std::optional<std::shared_ptr<Predicate>> converted,
-                               ReconstructPredicateWithDataFields(
-                                   predicate, field_name_to_read_fields, field_id_to_data_fields));
+                               ReconstructPredicateWithDataFields(predicate, predicate_fields_,
+                                                                  field_id_to_data_fields));
         if (converted != std::nullopt) {
             converted_predicates.push_back(converted.value());
         }
