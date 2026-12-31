@@ -94,6 +94,7 @@ Result<InternalRow::FieldGetterFunc> InternalRow::CreateFieldGetter(
             };
             break;
         }
+        case arrow::Type::type::LARGE_BINARY:
         case arrow::Type::type::BINARY: {
             field_getter = [field_idx, use_view](const InternalRow& row) -> VariantType {
                 if (use_view) {

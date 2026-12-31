@@ -117,7 +117,8 @@ class ChangelogBatchReader : public BatchReader {
                 output_arrays.push_back(sequence_array);
             }
 
-            for (const auto& field : output_schema_->fields()) {
+            auto output_fields = output_schema_->fields();
+            for (auto& field : output_fields) {
                 if (field->name() == SpecialFields::RowKind().Name() ||
                     field->name() == SpecialFields::SequenceNumber().Name()) {
                     continue;
@@ -129,12 +130,15 @@ class ChangelogBatchReader : public BatchReader {
                 PAIMON_ASSIGN_OR_RAISE(array, converter_->ConvertDataColumn(
                                                   array, row_group_lengths, arrow_pool_.get()));
                 PAIMON_ASSIGN_OR_RAISE(array, CopyToStablePool(array));
+                if (!field->type()->Equals(*array->type())) {
+                    field = field->WithType(array->type());
+                }
                 output_arrays.push_back(array);
             }
 
             PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
                 std::shared_ptr<arrow::StructArray> output_array,
-                arrow::StructArray::Make(output_arrays, output_schema_->field_names()));
+                arrow::StructArray::Make(output_arrays, output_fields));
             auto output_c_array = std::make_unique<ArrowArray>();
             auto output_c_schema = std::make_unique<ArrowSchema>();
             PAIMON_RETURN_NOT_OK_FROM_ARROW(

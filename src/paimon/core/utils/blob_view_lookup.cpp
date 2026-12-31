@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <future>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,17 +34,74 @@
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
+#include "paimon/common/utils/scope_guard.h"
+#include "paimon/core/core_options.h"
 #include "paimon/defs.h"
 #include "paimon/executor.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/read_context.h"
+#include "paimon/reader/batch_reader.h"
 #include "paimon/scan_context.h"
 #include "paimon/table/source/table_read.h"
 #include "paimon/table/source/table_scan.h"
 #include "paimon/utils/special_field_ids.h"
 
 namespace paimon {
+namespace {
+
+Result<std::unordered_set<BlobViewStruct>> ExtractBlobViewStructs(
+    std::unique_ptr<BatchReader> reader, const std::vector<std::string>& view_fields) {
+    if (reader == nullptr) {
+        return Status::Invalid("invalid reader in ExtractBlobViewStructs, reader is nullptr");
+    }
+    ScopeGuard close_reader([&reader]() { reader->Close(); });
+    std::unordered_set<BlobViewStruct> blob_view_structs;
+    while (true) {
+        PAIMON_ASSIGN_OR_RAISE(BatchReader::ReadBatch batch, reader->NextBatch());
+        if (BatchReader::IsEofBatch(batch)) {
+            break;
+        }
+        auto& [c_array, c_schema] = batch;
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> arrow_array,
+                                          arrow::ImportArray(c_array.get(), c_schema.get()));
+        if (!arrow_array || arrow_array->type_id() != arrow::Type::STRUCT) {
+            return Status::Invalid(
+                "invalid array in ExtractBlobViewStructs, batch array is not a StructArray.");
+        }
+        auto struct_array = checked_pointer_cast<arrow::StructArray>(arrow_array);
+
+        // A PK prescan may also return columns required by a filter.
+        for (const auto& name : view_fields) {
+            auto field_array = struct_array->GetFieldByName(name);
+            if (!field_array || field_array->type_id() != arrow::Type::LARGE_BINARY) {
+                return Status::Invalid(
+                    fmt::format("Expected blob view column {} to be a LargeBinaryArray.", name));
+            }
+            auto binary_array = checked_pointer_cast<arrow::LargeBinaryArray>(field_array);
+            for (int64_t row = 0; row < binary_array->length(); ++row) {
+                if (binary_array->IsNull(row)) {
+                    continue;
+                }
+                std::string_view bytes = binary_array->GetView(row);
+                PAIMON_ASSIGN_OR_RAISE(
+                    bool is_view, BlobViewStruct::IsBlobViewStruct(bytes.data(), bytes.size()));
+                if (!is_view) {
+                    return Status::Invalid(
+                        "blob-view-field requires blob field value to be a serialized "
+                        "BlobViewStruct.");
+                }
+                PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BlobViewStruct> view_struct,
+                                       BlobViewStruct::Deserialize(bytes.data(), bytes.size()));
+                blob_view_structs.emplace(std::move(*view_struct));
+            }
+        }
+    }
+    return blob_view_structs;
+}
+
+}  // namespace
+
 BlobViewLookup::TableReadPlan::TableReadPlan(const BlobViewStruct& view_struct)
     : identifier_(view_struct.GetIdentifier()) {
     references_by_field_id_.insert(view_struct.FieldId());
@@ -87,10 +145,26 @@ std::vector<Range> BlobViewLookup::TableReadPlan::GetSortedDistinctRanges() cons
     return ranges;
 }
 
+std::shared_ptr<arrow::Schema> BlobViewLookup::GetBlobViewSchema(
+    const CoreOptions& options, const std::shared_ptr<arrow::Schema>& read_schema) {
+    if (!options.BlobViewResolveEnabled()) {
+        return nullptr;
+    }
+    arrow::FieldVector fields;
+    for (const auto& name : options.GetBlobViewFields()) {
+        if (auto field = read_schema->GetFieldByName(name)) {
+            fields.push_back(std::move(field));
+        }
+    }
+    return fields.empty() ? nullptr : arrow::schema(std::move(fields));
+}
+
 Result<BlobViewResolver> BlobViewLookup::CreateResolver(
-    const std::unordered_set<BlobViewStruct>& view_structs,
+    std::unique_ptr<BatchReader> prescan_reader, const std::vector<std::string>& view_fields,
     const std::shared_ptr<CatalogContext>& catalog_context, const std::shared_ptr<MemoryPool>& pool,
     const std::shared_ptr<Executor>& executor) {
+    PAIMON_ASSIGN_OR_RAISE(std::unordered_set<BlobViewStruct> view_structs,
+                           ExtractBlobViewStructs(std::move(prescan_reader), view_fields));
     PAIMON_ASSIGN_OR_RAISE(DescriptorMapping mapping,
                            PreloadDescriptors(view_structs, catalog_context, pool, executor));
     return BlobViewResolver([cached = std::move(mapping)](const BlobViewStruct& view_struct)

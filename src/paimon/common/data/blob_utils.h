@@ -85,7 +85,7 @@ class PAIMON_EXPORT BlobUtils {
     static bool IsArrayBlobField(const std::shared_ptr<arrow::Field>& field);
     /// Returns whether the field is a top-level MAP whose values are BLOBs.
     static bool IsMapBlobField(const std::shared_ptr<arrow::Field>& field);
-    /// Returns whether the field is stored in a standalone blob file.
+    /// Returns whether the logical field is BLOB, ARRAY<BLOB> or MAP<..., BLOB>.
     static bool IsAnyBlobField(const std::shared_ptr<arrow::Field>& field);
     /// Returns whether an ARRAY<BLOB> row is the internal fallback sentinel.
     static bool IsArrayBlobPlaceholder(const arrow::ListArray& array, int64_t row);
@@ -108,13 +108,18 @@ class PAIMON_EXPORT BlobUtils {
                                            const std::set<std::string>& field_names,
                                            const std::string& config_label);
 
-    /// Converts inline blob DataFields from large_binary to binary type.
+    /// Request binary for inline BLOB leaves while retaining their BLOB metadata.
     /// Inline blob fields use large_binary in the table schema (because they are BLOB type),
     /// but are stored as binary in data files. This conversion aligns the field type with
     /// the actual on-disk storage format for correct reading.
+    /// Fields read from standalone blob files keep their logical large_binary type.
     static std::vector<DataField> ConvertBlobInlineDataFields(
         const std::vector<DataField>& data_fields,
         const std::vector<std::string>& blob_inline_fields);
+
+ private:
+    static std::shared_ptr<arrow::Field> ToInlineBlobFileField(
+        const std::shared_ptr<arrow::Field>& field);
 };
 
 }  // namespace paimon

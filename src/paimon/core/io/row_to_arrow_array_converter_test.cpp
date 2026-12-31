@@ -70,10 +70,16 @@ TEST(RowToArrowArrayConverterTest, AppendStringWithoutView) {
     ASSERT_EQ(strings->GetString(3), embedded_null);
 }
 
-TEST(RowToArrowArrayConverterTest, AppendBinaryWithoutView) {
+template <typename BinaryType>
+class RowToArrowBinaryTest : public ::testing::Test {};
+
+using BinaryTypes = ::testing::Types<arrow::BinaryType, arrow::LargeBinaryType>;
+TYPED_TEST_SUITE(RowToArrowBinaryTest, BinaryTypes);
+
+TYPED_TEST(RowToArrowBinaryTest, AppendBinaryWithoutView) {
     auto pool = GetDefaultPool();
     auto arrow_pool = GetArrowPool(pool);
-    arrow::BinaryBuilder builder(arrow_pool.get());
+    typename arrow::TypeTraits<TypeParam>::BuilderType builder(arrow_pool.get());
     int32_t reserve_count = 0;
     ASSERT_OK_AND_ASSIGN(auto append, RowToArrowArrayConverterTestAccess::AppendField(
                                           /*use_view=*/false, &builder, &reserve_count));
@@ -87,7 +93,8 @@ TEST(RowToArrowArrayConverterTest, AppendBinaryWithoutView) {
 
     std::shared_ptr<arrow::Array> result;
     ASSERT_TRUE(builder.Finish(&result).ok());
-    auto binaries = std::dynamic_pointer_cast<arrow::BinaryArray>(result);
+    auto binaries =
+        std::dynamic_pointer_cast<typename arrow::TypeTraits<TypeParam>::ArrayType>(result);
     ASSERT_TRUE(binaries);
     ASSERT_EQ(binaries->length(), 4);
     ASSERT_EQ(binaries->null_count(), 1);

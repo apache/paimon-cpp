@@ -54,11 +54,8 @@ class DictArrayConverter {
                 arrow::FieldVector fields;
                 fields.reserve(new_children.size());
                 for (size_t i = 0; i < new_children.size(); i++) {
-                    // Note: For test consistency, intentionally left nullable unspecified, as ORC
-                    // discard nullable information, making it impossible to align.
-                    // Moreover, this detail is currently not important for users.
-                    fields.push_back(arrow::field(struct_array->type()->field(i)->name(),
-                                                  new_children[i]->type()));
+                    fields.push_back(
+                        NullableField(struct_array->type()->field(i), new_children[i]->type()));
                 }
 
                 return std::make_shared<arrow::StructArray>(arrow::struct_(fields),
@@ -70,9 +67,10 @@ class DictArrayConverter {
                 PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> value_array,
                                        ConvertDictArray(list_array->values(), pool));
                 return std::make_shared<arrow::ListArray>(
-                    arrow::list(value_array->type()), list_array->length(),
-                    list_array->value_offsets(), value_array, list_array->null_bitmap(),
-                    list_array->null_count(), list_array->offset());
+                    arrow::list(
+                        NullableField(list_array->list_type()->value_field(), value_array->type())),
+                    list_array->length(), list_array->value_offsets(), value_array,
+                    list_array->null_bitmap(), list_array->null_count(), list_array->offset());
             }
             case arrow::Type::type::MAP: {
                 auto map_array = checked_pointer_cast<arrow::MapArray>(array);
@@ -81,8 +79,11 @@ class DictArrayConverter {
                 PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> item_array,
                                        ConvertDictArray(map_array->items(), pool));
                 auto map_type = checked_pointer_cast<arrow::MapType>(map_array->type());
+                auto entries =
+                    arrow::struct_({map_type->key_field()->WithType(key_array->type()),
+                                    NullableField(map_type->item_field(), item_array->type())});
                 auto new_map_type = std::make_shared<arrow::MapType>(
-                    key_array->type(), item_array->type(), map_type->keys_sorted());
+                    map_type->value_field()->WithType(entries), map_type->keys_sorted());
                 return std::make_shared<arrow::MapArray>(
                     new_map_type, map_array->length(), map_array->value_offsets(), key_array,
                     item_array, map_array->null_bitmap(), map_array->null_count(),
@@ -94,6 +95,15 @@ class DictArrayConverter {
                 return array;
             }
         }
+    }
+
+ private:
+    // Note: For test consistency, intentionally left nullable unspecified, as ORC
+    // discard nullable information, making it impossible to align.
+    // Moreover, this detail is currently not important for users.
+    static std::shared_ptr<arrow::Field> NullableField(
+        const std::shared_ptr<arrow::Field>& field, const std::shared_ptr<arrow::DataType>& type) {
+        return arrow::field(field->name(), type, /*nullable=*/true, field->metadata());
     }
 };
 }  // namespace paimon::test

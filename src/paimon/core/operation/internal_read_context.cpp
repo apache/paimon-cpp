@@ -203,7 +203,8 @@ Result<std::shared_ptr<arrow::Field>> InternalReadContext::AlignReadFieldWithTab
         PAIMON_ASSIGN_OR_RAISE(
             std::shared_ptr<arrow::Field> rebased_item_field,
             AlignReadFieldWithTableFieldIds(read_map->item_field(), table_map->item_field()));
-        auto rebased_type = arrow::map(rebased_key_field->type(), rebased_item_field);
+        auto rebased_type = std::make_shared<arrow::MapType>(rebased_key_field, rebased_item_field,
+                                                             table_map->keys_sorted());
         auto aligned_field = table_field->WithType(rebased_type);
         return DataField::MergeFieldMetadataByWhitelist(aligned_field, read_field,
                                                         kReadMetadataWhitelist);

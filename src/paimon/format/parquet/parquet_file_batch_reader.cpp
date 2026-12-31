@@ -98,6 +98,11 @@ bool HasSameNestedProjectionShape(const std::shared_ptr<arrow::DataType>& read_t
                    (file_timestamp.unit() == arrow::TimeUnit::MILLI &&
                     read_timestamp.unit() == arrow::TimeUnit::SECOND);
         }
+        // ARROW:schema may restore a BLOB with 64-bit offsets.
+        if (read_type->id() == arrow::Type::BINARY &&
+            file_type->id() == arrow::Type::LARGE_BINARY) {
+            return true;
+        }
         return read_type->Equals(file_type);
     }
     if (read_type->id() != file_type->id()) {

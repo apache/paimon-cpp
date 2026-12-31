@@ -1,0 +1,22 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "id",
+    "type" : "INT"
+  }, {
+    "id" : 1,
+    "name" : "img",
+    "type" : "BLOB"
+  } ],
+  "highestFieldId" : 1,
+  "partitionKeys" : [ ],
+  "primaryKeys" : [ ],
+  "options" : {
+    "data-evolution.enabled" : "true",
+    "file.format" : "parquet",
+    "row-tracking.enabled" : "true"
+  },
+  "timeMillis" : 1798096245764
+}

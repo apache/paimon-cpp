@@ -428,29 +428,31 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
         // load schema to get data schema
         PAIMON_ASSIGN_OR_RAISE(data_schema, schema_manager_->ReadSchema(file_meta->schema_id));
     }
-    std::unique_ptr<FieldMapping> field_mapping;
+    std::vector<DataField> file_fields;
+    std::vector<std::string> blob_inline_fields;
     if (!data_schema->PrimaryKeys().empty()) {
-        // for pk table, add special fields to file schema when field mapping
-        std::vector<DataField> file_fields = {SpecialFields::SequenceNumber(),
-                                              SpecialFields::ValueKind()};
-        file_fields.insert(file_fields.end(), data_schema->Fields().begin(),
-                           data_schema->Fields().end());
-        PAIMON_ASSIGN_OR_RAISE(field_mapping,
-                               field_mapping_builder->CreateFieldMapping(file_fields));
-    } else {
-        PAIMON_ASSIGN_OR_RAISE(
-            std::vector<DataField> projected_data_fields,
-            ProjectFieldsForRowTrackingAndDataEvolution(data_schema, file_meta->write_cols));
-        // Inline storage follows the schema that wrote the file, including after schema evolution.
-        PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> blob_inline_fields,
-                               CoreOptions::ResolveBlobInlineFields(data_schema->Options()));
-        if (!blob_inline_fields.empty()) {
-            projected_data_fields =
-                BlobUtils::ConvertBlobInlineDataFields(projected_data_fields, blob_inline_fields);
+        // PK files store references inline for every BLOB, including array elements and map values.
+        file_fields.reserve(data_schema->Fields().size() + 2);
+        file_fields.push_back(SpecialFields::SequenceNumber());
+        file_fields.push_back(SpecialFields::ValueKind());
+        for (const auto& field : data_schema->Fields()) {
+            file_fields.push_back(field);
+            if (BlobUtils::IsAnyBlobField(field.ArrowField())) {
+                blob_inline_fields.push_back(field.Name());
+            }
         }
-        PAIMON_ASSIGN_OR_RAISE(field_mapping,
-                               field_mapping_builder->CreateFieldMapping(projected_data_fields));
+    } else {
+        PAIMON_ASSIGN_OR_RAISE(file_fields, ProjectFieldsForRowTrackingAndDataEvolution(
+                                                data_schema, file_meta->write_cols));
+        // Inline storage follows the schema that wrote the file, including after schema evolution.
+        PAIMON_ASSIGN_OR_RAISE(blob_inline_fields,
+                               CoreOptions::ResolveBlobInlineFields(data_schema->Options()));
     }
+    if (!blob_inline_fields.empty()) {
+        file_fields = BlobUtils::ConvertBlobInlineDataFields(file_fields, blob_inline_fields);
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMapping> field_mapping,
+                           field_mapping_builder->CreateFieldMapping(file_fields));
 
     auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
         field_mapping->non_partition_info.non_partition_data_schema);

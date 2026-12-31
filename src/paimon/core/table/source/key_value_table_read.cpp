@@ -27,6 +27,7 @@
 
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"
+#include "paimon/common/reader/blob_view_resolving_batch_reader.h"
 #include "paimon/common/reader/concat_batch_reader.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
@@ -50,6 +51,7 @@
 #include "paimon/core/table/source/realtime_split.h"
 #include "paimon/core/table/source/table_read_utils.h"
 #include "paimon/core/table/source/topk_batch_reader.h"
+#include "paimon/core/utils/blob_view_lookup.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/core/utils/primary_key_table_utils.h"
 #include "paimon/predicate/predicate_utils.h"
@@ -271,19 +273,55 @@ Result<std::unique_ptr<BatchReader>> KeyValueTableRead::CreateReader(
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<KeyValueTableRead> owned_read,
         Create(path_factory_, context_, force_keep_delete_, memory_pool_, executor_));
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader,
-                           TableReadUtils::CreateLazyReader(
-                               splits,
-                               [owned_read](const std::shared_ptr<Split>& split) {
-                                   return owned_read->CreateDiskReader(split);
-                               },
-                               [owned_read](const std::shared_ptr<RealtimeSplit>& split,
-                                            const RealtimePartitionBucketView& view) {
-                                   return owned_read->CreateRealtimeReader(split, view);
-                               },
-                               *context_));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<BatchReader> reader,
+        TableReadUtils::CreateLazyReader(
+            splits,
+            [owned_read](const std::shared_ptr<Split>& split) {
+                return owned_read->CreateSplitReader(
+                    [&](KeyValueTableRead& read) { return read.CreateDiskReader(split); });
+            },
+            [owned_read](const std::shared_ptr<RealtimeSplit>& split,
+                         const RealtimePartitionBucketView& view) {
+                return owned_read->CreateSplitReader([&](KeyValueTableRead& read) {
+                    return read.CreateRealtimeReader(split, view);
+                });
+            },
+            *context_));
     reader = TopKBatchReader::ApplyTopkReaderIfNeeded(std::move(reader), *context_);
     return ProjectionBatchReader::ApplyOutputProjectionIfNeeded(std::move(reader), *context_);
+}
+
+Result<std::unique_ptr<BatchReader>> KeyValueTableRead::CreateSplitReader(
+    const std::function<Result<std::unique_ptr<BatchReader>>(KeyValueTableRead&)>& open_reader) {
+    auto view_schema = BlobViewLookup::GetBlobViewSchema(
+        context_->GetCoreOptions(), context_->GetReadSchemaPlan()->GetOutputSchema());
+    if (!view_schema) {
+        return open_reader(*this);
+    }
+
+    // Use the same split dispatch for both passes so overwritten MOR values and rows
+    // removed by deletion vectors never contribute references to the lookup.
+    auto prescan_context = context_;
+    if (!context_->EnablePredicateFilter() && !context_->EnablePreciseFileIndexEvaluate() &&
+        !context_->HasVectorOrFullTextSearch()) {
+        PAIMON_ASSIGN_OR_RAISE(prescan_context,
+                               InternalReadContext::CreateWithSchema(context_, view_schema));
+    }
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<KeyValueTableRead> prescan_read,
+        Create(path_factory_, prescan_context, force_keep_delete_, memory_pool_, executor_));
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> prescan_reader, open_reader(*prescan_read));
+    auto view_fields = view_schema->field_names();
+    PAIMON_ASSIGN_OR_RAISE(
+        BlobViewResolver resolver,
+        BlobViewLookup::CreateResolver(std::move(prescan_reader), view_fields,
+                                       context_->CreateDependencyCatalogContext(), memory_pool_,
+                                       executor_));
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader, open_reader(*this));
+    return std::make_unique<BlobViewResolvingBatchReader>(std::move(reader), std::move(view_fields),
+                                                          std::move(resolver),
+                                                          context_->GetArrowMemoryPool());
 }
 
 Result<std::unique_ptr<BatchReader>> KeyValueTableRead::CreateRealtimeReader(

@@ -24,19 +24,14 @@
 #include <map>
 #include <set>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
-#include "arrow/array/array_base.h"
-#include "arrow/array/array_binary.h"
-#include "arrow/array/array_nested.h"
 #include "arrow/c/bridge.h"
 #include "paimon/common/data/blob_defs.h"
 #include "paimon/common/data/blob_utils.h"
-#include "paimon/common/data/blob_view_struct.h"
 #include "paimon/common/file_index/bitmap/apply_bitmap_index_batch_reader.h"
 #include "paimon/common/reader/blob_fallback_batch_reader.h"
 #include "paimon/common/reader/blob_view_resolving_batch_reader.h"
@@ -46,7 +41,6 @@
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
-#include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/range_helper.h"
 #include "paimon/common/utils/vector_store_utils.h"
@@ -199,18 +193,6 @@ bool DataEvolutionSplitRead::HasIndexScoreField(const std::shared_ptr<arrow::Sch
     return read_schema->GetFieldIndex(SpecialFields::IndexScore().Name()) != -1;
 }
 
-std::vector<std::string> DataEvolutionSplitRead::HasBlobViewField(
-    const CoreOptions& options, const std::shared_ptr<arrow::Schema>& read_schema) {
-    std::vector<std::string> read_blob_view_fields;
-    std::vector<std::string> blob_view_fields = options.GetBlobViewFields();
-    for (const auto& blob : blob_view_fields) {
-        if (read_schema->GetFieldByName(blob)) {
-            read_blob_view_fields.push_back(blob);
-        }
-    }
-    return read_blob_view_fields;
-}
-
 Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
     const std::shared_ptr<Split>& split) {
     if (auto indexed_split = std::dynamic_pointer_cast<IndexedSplitImpl>(split)) {
@@ -266,54 +248,33 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
 Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::WrapWithBlobViewResolverIfNeeded(
     const std::shared_ptr<DataSplit>& data_split, std::unique_ptr<BatchReader>&& inner_reader,
     const std::optional<std::vector<Range>>& row_ranges) const {
-    if (!options_.BlobViewResolveEnabled()) {
-        // preserve serialized BlobViewStruct bytes, e.g. for forwarding blob view values to
-        // another blob-view table
-        return std::move(inner_reader);
-    }
-    std::vector<std::string> read_blob_view_fields = HasBlobViewField(options_, raw_read_schema_);
-    if (read_blob_view_fields.empty()) {
+    auto view_schema = BlobViewLookup::GetBlobViewSchema(options_, raw_read_schema_);
+    if (!view_schema) {
         return std::move(inner_reader);
     }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> pre_reader,
-                           CreateBlobViewReader(data_split, read_blob_view_fields, row_ranges));
-    PAIMON_ASSIGN_OR_RAISE(std::unordered_set<BlobViewStruct> blob_view_structs,
-                           ExtractBlobViewStructs(pre_reader.get()));
+                           CreateBlobViewReader(data_split, view_schema, row_ranges));
+    auto view_fields = view_schema->field_names();
     // use global thread number
     uint32_t cpu_count = std::thread::hardware_concurrency();
     uint32_t thread_num = cpu_count > 0 ? cpu_count : 1;
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Executor> executor, CreateDefaultExecutor(thread_num));
-    PAIMON_ASSIGN_OR_RAISE(
-        BlobViewResolver resolver,
-        BlobViewLookup::CreateResolver(
-            blob_view_structs, context_->CreateDependencyCatalogContext(), pool_, executor));
-    return std::make_unique<BlobViewResolvingBatchReader>(std::move(inner_reader),
-                                                          std::move(read_blob_view_fields),
-                                                          std::move(resolver), arrow_pool_);
+    PAIMON_ASSIGN_OR_RAISE(BlobViewResolver resolver,
+                           BlobViewLookup::CreateResolver(
+                               std::move(pre_reader), view_fields,
+                               context_->CreateDependencyCatalogContext(), pool_, executor));
+    return std::make_unique<BlobViewResolvingBatchReader>(
+        std::move(inner_reader), std::move(view_fields), std::move(resolver), arrow_pool_);
 }
 
 Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobViewReader(
     const std::shared_ptr<DataSplit>& data_split,
-    const std::vector<std::string>& read_blob_view_fields,
+    const std::shared_ptr<arrow::Schema>& blob_view_schema,
     const std::optional<std::vector<Range>>& row_ranges) const {
     auto split_impl = dynamic_cast<DataSplitImpl*>(data_split.get());
     if (split_impl == nullptr) {
         return Status::Invalid("unexpected error, split cast to impl failed");
     }
-    assert(raw_read_schema_->num_fields() > 0);
-
-    arrow::FieldVector blob_view_arrow_fields;
-    blob_view_arrow_fields.reserve(read_blob_view_fields.size());
-    for (const auto& field_name : read_blob_view_fields) {
-        auto field = raw_read_schema_->GetFieldByName(field_name);
-        if (field == nullptr) {
-            return Status::Invalid(
-                fmt::format("Blob view field {} not found in read schema.", field_name));
-        }
-        blob_view_arrow_fields.push_back(std::move(field));
-    }
-    auto blob_view_schema = arrow::schema(std::move(blob_view_arrow_fields));
-
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<DataFilePathFactory> data_file_path_factory,
         path_factory_->CreateDataFilePathFactory(split_impl->Partition(), split_impl->Bucket()));
@@ -353,55 +314,6 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateBlobViewReade
         }
     }
     return std::make_unique<ConcatBatchReader>(std::move(batch_readers), arrow_pool_);
-}
-
-Result<std::unordered_set<BlobViewStruct>> DataEvolutionSplitRead::ExtractBlobViewStructs(
-    BatchReader* reader) {
-    if (reader == nullptr) {
-        return Status::Invalid("invalid reader in ExtractBlobViewStructs, reader is nullptr");
-    }
-    std::unordered_set<BlobViewStruct> blob_view_structs;
-    while (true) {
-        PAIMON_ASSIGN_OR_RAISE(BatchReader::ReadBatch batch, reader->NextBatch());
-        if (BatchReader::IsEofBatch(batch)) {
-            break;
-        }
-        auto& [c_array, c_schema] = batch;
-        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> arrow_array,
-                                          arrow::ImportArray(c_array.get(), c_schema.get()));
-        if (!arrow_array || arrow_array->type_id() != arrow::Type::STRUCT) {
-            return Status::Invalid(
-                "invalid array in ExtractBlobViewStructs, batch array is not a StructArray.");
-        }
-        auto struct_array = checked_pointer_cast<arrow::StructArray>(arrow_array);
-
-        for (int32_t field_idx = 0; field_idx < struct_array->num_fields(); ++field_idx) {
-            auto field_array = struct_array->field(field_idx);
-            if (!field_array || field_array->type_id() != arrow::Type::LARGE_BINARY) {
-                return Status::Invalid(
-                    "invalid array in ExtractBlobViewStructs, blob view column is not a "
-                    "LargeBinaryArray.");
-            }
-            auto binary_array = checked_pointer_cast<arrow::LargeBinaryArray>(field_array);
-            for (int64_t row = 0; row < binary_array->length(); ++row) {
-                if (binary_array->IsNull(row)) {
-                    continue;
-                }
-                std::string_view bytes = binary_array->GetView(row);
-                PAIMON_ASSIGN_OR_RAISE(
-                    bool is_view, BlobViewStruct::IsBlobViewStruct(bytes.data(), bytes.size()));
-                if (!is_view) {
-                    return Status::Invalid(
-                        "blob-view-field requires blob field value to be a serialized "
-                        "BlobViewStruct.");
-                }
-                PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BlobViewStruct> view_struct,
-                                       BlobViewStruct::Deserialize(bytes.data(), bytes.size()));
-                blob_view_structs.insert(*view_struct);
-            }
-        }
-    }
-    return blob_view_structs;
 }
 
 Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(

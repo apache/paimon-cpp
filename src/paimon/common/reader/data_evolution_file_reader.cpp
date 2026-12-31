@@ -111,6 +111,7 @@ Result<BatchReader::ReadBatchWithBitmap> DataEvolutionFileReader::NextBatchWithB
         array_for_each_reader.push_back(struct_array);
     }
     int32_t read_field_count = read_schema_->num_fields();
+    auto target_fields = read_schema_->fields();
     arrow::ArrayVector target_sub_array_vec;
     target_sub_array_vec.reserve(read_field_count);
     for (int32_t i = 0; i < read_field_count; i++) {
@@ -150,11 +151,15 @@ Result<BatchReader::ReadBatchWithBitmap> DataEvolutionFileReader::NextBatchWithB
         const auto& sub_array = array_for_each_reader[reader_offsets_[i]];
         assert(sub_array->num_fields() > field_offsets_[i]);
         // Each file is already aligned to its read schema by its FieldMappingReader.
-        target_sub_array_vec.push_back(sub_array->field(field_offsets_[i]));
+        auto column = sub_array->field(field_offsets_[i]);
+        if (!target_fields[i]->type()->Equals(*column->type())) {
+            target_fields[i] = target_fields[i]->WithType(column->type());
+        }
+        target_sub_array_vec.push_back(std::move(column));
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
         std::shared_ptr<arrow::Array> target_array,
-        arrow::StructArray::Make(target_sub_array_vec, read_schema_->field_names()));
+        arrow::StructArray::Make(target_sub_array_vec, target_fields));
     std::unique_ptr<ArrowArray> target_c_arrow_array = std::make_unique<ArrowArray>();
     std::unique_ptr<ArrowSchema> target_c_schema = std::make_unique<ArrowSchema>();
     PAIMON_RETURN_NOT_OK_FROM_ARROW(

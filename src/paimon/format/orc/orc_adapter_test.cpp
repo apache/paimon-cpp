@@ -515,9 +515,13 @@ TEST_F(OrcAdapterTest, TestDeepCopyStringExceedsOffsetLimit) {
 TEST_P(OrcAdapterTest, TestComplexTypeShallowCopyWithBlob) {
     // when disable_dict, meet condition1 in MakeOrcBackedBinaryBuilder, use shallow copy with valid
     // blob
+    auto item =
+        arrow::field("item", arrow::int32(), true, arrow::key_value_metadata({"source"}, {"item"}));
+    auto value = arrow::field("value", arrow::int64(), true,
+                              arrow::key_value_metadata({"source"}, {"value"}));
     arrow::FieldVector fields = {
-        arrow::field("f0", arrow::list(arrow::int32())),
-        arrow::field("f1", arrow::map(arrow::utf8(), arrow::int64())),
+        arrow::field("f0", arrow::list(item)),
+        arrow::field("f1", arrow::map(arrow::utf8(), value)),
         arrow::field("f2",
                      arrow::struct_({field("sub1", arrow::int64()), field("sub2", arrow::float64()),
                                      field("sub3", arrow::boolean())})),
@@ -542,6 +546,7 @@ TEST_P(OrcAdapterTest, TestComplexTypeShallowCopyWithBlob) {
         OrcAdapter::AppendBatch(arrow_type, read_batch.get(), arrow::default_memory_pool()));
     ASSERT_TRUE(target_array->Equals(src_array));
     ASSERT_TRUE(src_array->Equals(target_array));
+    ASSERT_TRUE(target_array->type()->Equals(*arrow_type, /*check_metadata=*/true));
 }
 
 TEST_P(OrcAdapterTest, TestAppendBatchWithBinary) {

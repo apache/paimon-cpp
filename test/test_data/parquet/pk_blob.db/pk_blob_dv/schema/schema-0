@@ -1,0 +1,53 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "id",
+    "type" : "INT NOT NULL"
+  }, {
+    "id" : 1,
+    "name" : "name",
+    "type" : "STRING"
+  }, {
+    "id" : 2,
+    "name" : "b0",
+    "type" : "BLOB"
+  }, {
+    "id" : 3,
+    "name" : "b1",
+    "type" : "BLOB"
+  }, {
+    "id" : 4,
+    "name" : "b2",
+    "type" : "BLOB"
+  }, {
+    "id" : 5,
+    "name" : "b3",
+    "type" : {
+      "type" : "ARRAY",
+      "element" : "BLOB"
+    }
+  }, {
+    "id" : 6,
+    "name" : "b4",
+    "type" : {
+      "type" : "MAP",
+      "key" : "STRING",
+      "value" : "BLOB"
+    }
+  } ],
+  "highestFieldId" : 6,
+  "partitionKeys" : [ ],
+  "primaryKeys" : [ "id" ],
+  "options" : {
+    "bucket" : "1",
+    "compaction.small-file-ratio" : "0",
+    "blob-view-field" : "b2",
+    "changelog-producer" : "none",
+    "file.format" : "parquet",
+    "blob-descriptor-field" : "b1",
+    "deletion-vectors.enabled" : "true"
+  },
+  "timeMillis" : 1798096247806
+}

@@ -1109,12 +1109,8 @@ Result<std::shared_ptr<arrow::Array>> BlobFileBatchReader::BuildMapBlobArray(
         ++payload_index;
     }
 
-    std::shared_ptr<arrow::MapArray> built_map_array;
-    PAIMON_RETURN_NOT_OK_FROM_ARROW(map_builder.Finish(&built_map_array));
-    auto map_array = std::make_shared<arrow::MapArray>(
-        map_type, built_map_array->length(), built_map_array->value_offsets(),
-        built_map_array->keys(), built_map_array->items(), built_map_array->null_bitmap(),
-        built_map_array->null_count(), built_map_array->offset());
+    std::shared_ptr<arrow::MapArray> map_array;
+    PAIMON_RETURN_NOT_OK_FROM_ARROW(map_builder.Finish(&map_array));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> struct_array,
                                       arrow::StructArray::Make({map_array}, {map_field}));
     return struct_array;

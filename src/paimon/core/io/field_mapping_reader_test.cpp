@@ -199,6 +199,15 @@ class FieldMappingReaderTest : public ::testing::Test {
             << result_array->ToString() << expected_chunk_array->ToString();
     }
 
+    void CheckSchemaWithMetadata(const arrow::ChunkedArray& result,
+                                        const arrow::Schema& expected) {
+        auto expected_type = arrow::struct_(expected.fields());
+        for (const auto& chunk : result.chunks()) {
+            ASSERT_TRUE(chunk->type()->Equals(*expected_type, /*check_metadata=*/true))
+                << chunk->type()->ToString(/*show_metadata=*/true);
+        }
+    }
+
  private:
     std::shared_ptr<MemoryPool> pool_ = GetDefaultPool();
     std::vector<DataField> data_fields_ = {DataField(0, arrow::field("f0", arrow::utf8())),
@@ -903,6 +912,72 @@ TEST_F(FieldMappingReaderTest, TestReadInlineBlobAlreadyRestoredAsLargeBinary) {
     ASSERT_TRUE(result->type()->Equals(expected->type()))
         << result->type()->ToString() << " vs " << expected->type()->ToString();
     ASSERT_TRUE(result->Equals(expected)) << result->ToString() << " vs " << expected->ToString();
+}
+
+TEST_F(FieldMappingReaderTest, TestPreserveFieldMetadataDuringMapping) {
+    auto meta = arrow::key_value_metadata({"tag"}, {"read"});
+    // Casting f3 from double to string forces the reader to rebuild the struct.
+    auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
+        {DataField(1, arrow::field("f1", arrow::int32(), meta)),
+         DataField(0, arrow::field("renamed", arrow::utf8(), meta)),
+         DataField(4, BlobUtils::ToArrowField("added", /*nullable=*/true)),
+         DataField(3, arrow::field("f3", arrow::utf8(), meta))});
+    ASSERT_OK_AND_ASSIGN(auto builder,
+                         FieldMappingBuilder::Create(read_schema, partition_keys_, nullptr));
+    ASSERT_OK_AND_ASSIGN(auto mapping, builder->CreateFieldMapping(data_fields_));
+    auto file = arrow::StructArray::Make(
+                    {f0_, f3_}, {data_fields_[0].ArrowField(), data_fields_[3].ArrowField()})
+                    .ValueOrDie();
+    auto mock = std::make_unique<MockFileBatchReader>(file, file->type(), /*read_batch_size=*/2);
+    ASSERT_OK_AND_ASSIGN(
+        auto reader, FieldMappingReader::Create(
+                         read_schema->num_fields(), std::move(mock), partition_, std::move(mapping),
+                         /*skip_map_selected_keys_filter_field_ids=*/{}, GetArrowPool(pool_)));
+    ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_TRUE(result);
+    CheckSchemaWithMetadata(*result, *read_schema);
+}
+
+TEST_F(FieldMappingReaderTest, TestInlineBlobPhysicalTypes) {
+    std::vector<DataField> fields = {
+        DataField(0, BlobUtils::ToArrowField("image", /*nullable=*/true)),
+        DataField(1, arrow::field("images",
+                                  arrow::list(BlobUtils::ToArrowField("item", /*nullable=*/true)))),
+        DataField(
+            2, arrow::field("by_id", arrow::map(arrow::int32(), BlobUtils::ToArrowField(
+                                                                    "value", /*nullable=*/true)))),
+        DataField(3, arrow::field("bytes", arrow::binary()))};
+    auto logical = DataField::ConvertDataFieldsToArrowSchema(fields);
+    auto physical =
+        arrow::struct_({arrow::field("image", arrow::binary()),
+                        arrow::field("images", arrow::list(arrow::binary())),
+                        arrow::field("by_id", arrow::map(arrow::int32(), arrow::binary())),
+                        arrow::field("bytes", arrow::binary())});
+    std::string json = R"([["ref", ["a", null], [[1, "b"], [2, null]], "bytes"],
+                            [null, [], [], null], [null, null, null, null]])";
+    auto expected =
+        arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(logical->fields()), json)
+            .ValueOrDie();
+    auto binary = arrow::ipc::internal::json::ArrayFromJSON(physical, json).ValueOrDie();
+
+    ASSERT_OK_AND_ASSIGN(auto builder, FieldMappingBuilder::Create(logical, {}, nullptr));
+    auto file_fields = BlobUtils::ConvertBlobInlineDataFields(fields, {"image", "images", "by_id"});
+    for (const auto& array : {binary, expected}) {
+        ASSERT_OK_AND_ASSIGN(auto mapping, builder->CreateFieldMapping(file_fields));
+        auto requested = DataField::ConvertDataFieldsToArrowSchema(
+            mapping->non_partition_info.non_partition_data_schema);
+        ASSERT_TRUE(arrow::struct_(requested->fields())->Equals(physical));
+        auto mock = std::make_unique<MockFileBatchReader>(array, physical, /*read_batch_size=*/2);
+        ASSERT_OK_AND_ASSIGN(
+            auto reader, FieldMappingReader::Create(logical->num_fields(), std::move(mock),
+                                                    BinaryRow::EmptyRow(), std::move(mapping),
+                                                    /*skip_map_selected_keys_filter_field_ids=*/{},
+                                                    GetArrowPool(pool_)));
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(result);
+        CheckSchemaWithMetadata(*result, *logical);
+        ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected))) << result->ToString();
+    }
 }
 
 TEST_F(FieldMappingReaderTest, TestReadWithSchemaEvolutionRenameCombinedCast) {

@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "arrow/type_fwd.h"
 #include "paimon/catalog/identifier.h"
 #include "paimon/common/catalog/catalog_context.h"
 #include "paimon/common/data/blob_view_struct.h"
@@ -37,6 +38,7 @@
 namespace paimon {
 
 class BatchReader;
+class CoreOptions;
 
 /// Provide a function for converting {@link BlobViewStruct}s to {@link BlobDescriptor}s by scanning
 /// the upstream tables in row-range chunks.
@@ -49,8 +51,13 @@ class BlobViewLookup {
     BlobViewLookup() = delete;
     ~BlobViewLookup() = delete;
 
+    /// Returns the projected view columns, or nullptr when no resolution is needed.
+    static std::shared_ptr<arrow::Schema> GetBlobViewSchema(
+        const CoreOptions& options, const std::shared_ptr<arrow::Schema>& read_schema);
+
+    /// Consume and close the split prescan, then preload its distinct references.
     static Result<BlobViewResolver> CreateResolver(
-        const std::unordered_set<BlobViewStruct>& view_structs,
+        std::unique_ptr<BatchReader> prescan_reader, const std::vector<std::string>& view_fields,
         const std::shared_ptr<CatalogContext>& catalog_context,
         const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<Executor>& executor);
 

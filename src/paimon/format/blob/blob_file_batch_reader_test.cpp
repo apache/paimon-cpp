@@ -328,9 +328,11 @@ TEST_P(BlobFileBatchReaderTest, TestMapBlob) {
     ASSERT_OK(reader->SetReadSchema(&c_schema, nullptr, std::nullopt));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> chunked_array,
                          paimon::test::ReadResultCollector::CollectResult(std::move(reader)));
-    std::shared_ptr<arrow::Array> combined_array =
-        arrow::Concatenate(chunked_array->chunks()).ValueOrDie();
-
+    ASSERT_TRUE(chunked_array);
+    for (const auto& chunk : chunked_array->chunks()) {
+        ASSERT_TRUE(chunk->type()->field(0)->Equals(*map_field, /*check_metadata=*/true));
+    }
+    auto combined_array = arrow::Concatenate(chunked_array->chunks()).ValueOrDie();
     auto struct_array = std::dynamic_pointer_cast<arrow::StructArray>(combined_array);
     ASSERT_TRUE(struct_array);
     auto map_array = std::dynamic_pointer_cast<arrow::MapArray>(struct_array->field(0));

@@ -480,7 +480,7 @@ TEST_F(DataEvolutionSplitReadTest, TestEmptyBlobReaders) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<DataSplitImpl> split,
                          split_builder.RawConvertible(false).Build());
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> view_reader,
-                         split_read.CreateBlobViewReader(split, {"b0"}, std::nullopt));
+                         split_read.CreateBlobViewReader(split, blob_schema, std::nullopt));
     ASSERT_OK_AND_ASSIGN(result, ReadResultCollector::CollectResult(std::move(view_reader)));
     ASSERT_FALSE(result);
 }

@@ -33,6 +33,7 @@
 #include "arrow/c/abi.h"
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
+#include "paimon/common/data/blob_utils.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -371,6 +372,36 @@ TEST_P(KeyValueProjectionReaderTest, TestComplexType) {
     std::shared_ptr<arrow::Schema> expected_sort_schema = arrow::schema(target_type->fields());
     CheckResult(src_array, target_type, target_to_src_mapping, key_schema, value_schema, expected,
                 expected_sort_schema, /*expected_reserve_count=*/9);
+}
+
+TEST_P(KeyValueProjectionReaderTest, PreservesNestedBlobMetadata) {
+    auto key = arrow::field("key", arrow::int32());
+    auto list =
+        arrow::field("images", arrow::list(BlobUtils::ToArrowField("item", /*nullable=*/true)));
+    auto value = BlobUtils::ToArrowField("value", /*nullable=*/true);
+    auto map = arrow::field("by_key", arrow::map(arrow::utf8(), value));
+    auto source = arrow::struct_({arrow::field("_SEQUENCE_NUMBER", arrow::int64()),
+                                  arrow::field("_VALUE_KIND", arrow::int8()), key, list, map});
+    auto rows = arrow::ipc::internal::json::ArrayFromJSON(source, R"([
+        [0, 0, 1, ["a", null], [["x", "b"], ["y", null]]],
+        [0, 0, 2, [], []],
+        [0, 0, 3, null, null]
+    ])")
+                    .ValueOrDie();
+
+    auto target = arrow::schema({map, list});
+    auto reader =
+        GenerateProjectionReader(rows, target, {2, 1}, arrow::schema({key}),
+                                 arrow::schema({key, list, map}), /*batch_size=*/1, GetParam());
+    ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader)));
+    ASSERT_TRUE(result);
+    ASSERT_EQ(3, result->length());
+    ASSERT_TRUE(result->ValidateFull().ok());
+    auto expected = arrow::struct_(target->fields());
+    for (const auto& chunk : result->chunks()) {
+        ASSERT_TRUE(chunk->type()->Equals(*expected, /*check_metadata=*/true))
+            << chunk->type()->ToString(/*show_metadata=*/true);
+    }
 }
 
 TEST_P(KeyValueProjectionReaderTest, TestNestedType) {

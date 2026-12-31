@@ -117,7 +117,8 @@ arrow::Result<std::shared_ptr<Field>> ParquetFieldIdConverter::ProcessField(
                               ProcessField(map_type->key_field(), convert_type));
         ARROW_ASSIGN_OR_RAISE(auto new_item_field,
                               ProcessField(map_type->item_field(), convert_type));
-        auto new_type = arrow::map(new_key_field->type(), new_item_field);
+        auto new_type = std::make_shared<arrow::MapType>(new_key_field, new_item_field,
+                                                         map_type->keys_sorted());
         return field->WithType(new_type)->WithMergedMetadata(updated_metadata);
     }
 
