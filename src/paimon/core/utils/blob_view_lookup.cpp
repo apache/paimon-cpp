@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <future>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -161,10 +162,12 @@ std::shared_ptr<arrow::Schema> BlobViewLookup::GetBlobViewSchema(
 
 Result<BlobViewResolver> BlobViewLookup::CreateResolver(
     std::unique_ptr<BatchReader> prescan_reader, const std::vector<std::string>& view_fields,
-    const std::shared_ptr<CatalogContext>& catalog_context, const std::shared_ptr<MemoryPool>& pool,
-    const std::shared_ptr<Executor>& executor) {
+    const std::shared_ptr<CatalogContext>& catalog_context,
+    const std::shared_ptr<MemoryPool>& pool) {
     PAIMON_ASSIGN_OR_RAISE(std::unordered_set<BlobViewStruct> view_structs,
                            ExtractBlobViewStructs(std::move(prescan_reader), view_fields));
+    uint32_t thread_num = std::max(1u, std::thread::hardware_concurrency());
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Executor> executor, CreateDefaultExecutor(thread_num));
     PAIMON_ASSIGN_OR_RAISE(DescriptorMapping mapping,
                            PreloadDescriptors(view_structs, catalog_context, pool, executor));
     return BlobViewResolver([cached = std::move(mapping)](const BlobViewStruct& view_struct)

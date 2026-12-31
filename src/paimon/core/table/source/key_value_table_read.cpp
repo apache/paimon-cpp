@@ -316,8 +316,7 @@ Result<std::unique_ptr<BatchReader>> KeyValueTableRead::CreateSplitReader(
     PAIMON_ASSIGN_OR_RAISE(
         BlobViewResolver resolver,
         BlobViewLookup::CreateResolver(std::move(prescan_reader), view_fields,
-                                       context_->CreateDependencyCatalogContext(), memory_pool_,
-                                       executor_));
+                                       context_->CreateDependencyCatalogContext(), memory_pool_));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> reader, open_reader(*this));
     return std::make_unique<BlobViewResolvingBatchReader>(std::move(reader), std::move(view_fields),
                                                           std::move(resolver),

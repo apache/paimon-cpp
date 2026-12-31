@@ -24,7 +24,6 @@
 #include <map>
 #include <set>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -259,14 +258,10 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::WrapWithBlobViewRes
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> pre_reader,
                            CreateBlobViewReader(data_split, view_schema, row_ranges));
     auto view_fields = view_schema->field_names();
-    // use global thread number
-    uint32_t cpu_count = std::thread::hardware_concurrency();
-    uint32_t thread_num = cpu_count > 0 ? cpu_count : 1;
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Executor> executor, CreateDefaultExecutor(thread_num));
-    PAIMON_ASSIGN_OR_RAISE(BlobViewResolver resolver,
-                           BlobViewLookup::CreateResolver(
-                               std::move(pre_reader), view_fields,
-                               context_->CreateDependencyCatalogContext(), pool_, executor));
+    PAIMON_ASSIGN_OR_RAISE(
+        BlobViewResolver resolver,
+        BlobViewLookup::CreateResolver(std::move(pre_reader), view_fields,
+                                       context_->CreateDependencyCatalogContext(), pool_));
     return std::make_unique<BlobViewResolvingBatchReader>(
         std::move(inner_reader), std::move(view_fields), std::move(resolver), arrow_pool_);
 }

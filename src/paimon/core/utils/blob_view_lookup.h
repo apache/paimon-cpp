@@ -59,7 +59,7 @@ class BlobViewLookup {
     static Result<BlobViewResolver> CreateResolver(
         std::unique_ptr<BatchReader> prescan_reader, const std::vector<std::string>& view_fields,
         const std::shared_ptr<CatalogContext>& catalog_context,
-        const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<Executor>& executor);
+        const std::shared_ptr<MemoryPool>& pool);
 
  private:
     class TableReadPlan {
