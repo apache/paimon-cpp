@@ -103,7 +103,7 @@ Status PrimaryKeyTableUtils::CompleteSequenceFields(const TableSchema& table_sch
         PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::ParseSequenceGroupFields(
             options, &value_field_to_seq_group_field, &seq_group_key_set));
         PAIMON_RETURN_NOT_OK(PartialUpdateMergeFunction::CompleteSequenceGroupFields(
-            table_schema, value_field_to_seq_group_field, read_fields));
+            table_schema, options, value_field_to_seq_group_field, read_fields));
     }
     return Status::OK();
 }

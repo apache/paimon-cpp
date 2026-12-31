@@ -192,8 +192,16 @@ Result<std::vector<DataField>> DescribeFileColumns(
                             "column of that name would be read from is undecided",
                             file_path, file_field->name()));
         }
-        if (read_file_columns.count(file_field->name()) > 0 &&
-            !FileTypeMatchesTableType(file_field->type(), iter->second->Type(), format)) {
+        if (!FileTypeMatchesTableType(file_field->type(), iter->second->Type(), format)) {
+            if (read_file_columns.count(file_field->name()) == 0) {
+                // Incompatible file statistics cannot prune an unprojected predicate column.
+                // Partition values still come from the directory.
+                if (std::find(partition_keys.begin(), partition_keys.end(), file_field->name()) !=
+                    partition_keys.end()) {
+                    file_fields.push_back(*iter->second);
+                }
+                continue;
+            }
             return Status::Invalid(fmt::format(
                 "{} stores the column '{}' as {}, but the table declares it as {}: a format table "
                 "reads a column as it declares it, having no schema history to convert through",
@@ -406,6 +414,8 @@ Result<std::unique_ptr<FormatTableRead>> FormatTableRead::CreateInternal(
     }
     if (enable_predicate_filter) {
         impl->filter_predicate = predicate;
+    } else {
+        required_fields.clear();
     }
     PAIMON_ASSIGN_OR_RAISE(
         impl->schema_plan,
@@ -441,7 +451,8 @@ Result<std::unique_ptr<FormatTableRead>> FormatTableRead::CreateInternal(
     // The builder also hands the file reader only the conjuncts naming columns the file holds.
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(impl->schema_plan->GetReadSchema(), partition_keys, predicate));
+        FieldMappingBuilder::Create(impl->schema_plan->GetSourceSchema(),
+                                    impl->schema_plan->GetReadSchema(), partition_keys, predicate));
     impl->field_mapping_builder = std::move(field_mapping_builder);
 
     PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options,

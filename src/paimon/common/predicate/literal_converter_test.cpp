@@ -30,6 +30,7 @@
 #include "arrow/ipc/json_simple.h"
 #include "gtest/gtest.h"
 #include "paimon/common/data/binary_row.h"
+#include "paimon/common/data/binary_row_writer.h"
 #include "paimon/common/data/data_define.h"
 #include "paimon/common/utils/decimal_utils.h"
 #include "paimon/data/decimal.h"
@@ -710,6 +711,103 @@ TEST_F(LiteralConverterTest, TestLiteralsToArrayUnsupportedType) {
     ASSERT_NOK_WITH_MSG(LiteralConverter::ConvertLiteralsToArray(FieldType::UNKNOWN, {},
                                                                  arrow::default_memory_pool()),
                         "Not support converting literals of UNKNOWN");
+}
+
+TEST_F(LiteralConverterTest, TestWriteLiteralToRowRoundTrip) {
+    auto pool = GetDefaultPool();
+    auto check_round_trip = [&](const std::shared_ptr<arrow::DataType>& arrow_type,
+                                FieldType field_type, const std::vector<Literal>& literals) {
+        auto schema = arrow::schema({arrow::field("f0", arrow_type)});
+        for (const auto& literal : literals) {
+            BinaryRow row(1);
+            BinaryRowWriter writer(&row, /*initial_size=*/128, pool.get());
+            writer.Reset();
+            ASSERT_OK(
+                LiteralConverter::WriteLiteralToRow(0, literal, field_type, arrow_type, &writer));
+            writer.Complete();
+
+            ASSERT_OK_AND_ASSIGN(Literal actual, LiteralConverter::ConvertLiteralsFromRow(
+                                                     schema, row, /*field_idx=*/0, field_type));
+            ASSERT_EQ(actual, literal);
+        }
+    };
+
+    check_round_trip(arrow::boolean(), FieldType::BOOLEAN,
+                     {Literal(true), Literal(false), Literal(FieldType::BOOLEAN)});
+    check_round_trip(arrow::int8(), FieldType::TINYINT,
+                     {Literal(static_cast<int8_t>(-12)), Literal(FieldType::TINYINT)});
+    check_round_trip(arrow::int16(), FieldType::SMALLINT,
+                     {Literal(static_cast<int16_t>(1234)), Literal(FieldType::SMALLINT)});
+    check_round_trip(arrow::int32(), FieldType::INT,
+                     {Literal(static_cast<int32_t>(-42)), Literal(FieldType::INT)});
+    check_round_trip(arrow::int64(), FieldType::BIGINT,
+                     {Literal(static_cast<int64_t>(123456789012LL)), Literal(FieldType::BIGINT)});
+    check_round_trip(
+        arrow::date32(), FieldType::DATE,
+        {Literal(FieldType::DATE, -5), Literal(FieldType::DATE, 19000), Literal(FieldType::DATE)});
+    check_round_trip(arrow::time32(arrow::TimeUnit::MILLI), FieldType::TIME,
+                     {Literal(FieldType::TIME, 45296123), Literal(FieldType::TIME)});
+    check_round_trip(arrow::float32(), FieldType::FLOAT,
+                     {Literal(1.25f), Literal(-0.0f),
+                      Literal(std::numeric_limits<float>::quiet_NaN()), Literal(FieldType::FLOAT)});
+    check_round_trip(
+        arrow::float64(), FieldType::DOUBLE,
+        {Literal(-123.5), Literal(std::numeric_limits<double>::infinity()),
+         Literal(std::numeric_limits<double>::quiet_NaN()), Literal(FieldType::DOUBLE)});
+    const std::string long_str = "long_string_exceeding_7_bytes";
+    check_round_trip(
+        arrow::utf8(), FieldType::STRING,
+        {Literal(FieldType::STRING, "", 0), Literal(FieldType::STRING, "short", 5),
+         Literal(FieldType::STRING, long_str.data(), long_str.size()), Literal(FieldType::STRING)});
+    const std::string bin_bytes("\x00\xff\x80\x01\x02\x03\x04\x05", 8);
+    check_round_trip(arrow::binary(), FieldType::BINARY,
+                     {Literal(FieldType::BINARY, "\x00\x01", 2),
+                      Literal(FieldType::BINARY, bin_bytes.data(), bin_bytes.size()),
+                      Literal(FieldType::BINARY)});
+    // Compact (precision <= 3) and non-compact (precision > 3) timestamps, including nulls.
+    check_round_trip(
+        arrow::timestamp(arrow::TimeUnit::MILLI), FieldType::TIMESTAMP,
+        {Literal(Timestamp::FromEpochMillis(1700000000000LL)), Literal(FieldType::TIMESTAMP)});
+    check_round_trip(arrow::timestamp(arrow::TimeUnit::MICRO), FieldType::TIMESTAMP,
+                     {Literal(Timestamp(1700000000000LL, 123000)), Literal(FieldType::TIMESTAMP)});
+    check_round_trip(arrow::timestamp(arrow::TimeUnit::NANO), FieldType::TIMESTAMP,
+                     {Literal(Timestamp(1700000000000LL, 123456)), Literal(FieldType::TIMESTAMP)});
+    // Compact (precision <= 18) and non-compact (precision > 18) decimals, including nulls.
+    check_round_trip(
+        arrow::decimal128(10, 2), FieldType::DECIMAL,
+        {Literal(Decimal::FromUnscaledLong(12345LL, 10, 2)), Literal(FieldType::DECIMAL)});
+    check_round_trip(
+        arrow::decimal128(21, 3), FieldType::DECIMAL,
+        {Literal(Decimal(21, 3, DecimalUtils::StrToInt128("-123456789987654321234").value())),
+         Literal(FieldType::DECIMAL)});
+}
+
+TEST_F(LiteralConverterTest, TestWriteLiteralToRowErrors) {
+    auto pool = GetDefaultPool();
+    BinaryRow row(1);
+    BinaryRowWriter writer(&row, /*initial_size=*/64, pool.get());
+    writer.Reset();
+
+    ASSERT_NOK_WITH_MSG(
+        LiteralConverter::WriteLiteralToRow(0, Literal(1), FieldType::INT, arrow::int32(), nullptr),
+        "BinaryRowWriter must not be null");
+    ASSERT_NOK_WITH_MSG(LiteralConverter::WriteLiteralToRow(0, Literal(1), FieldType::ARRAY,
+                                                            arrow::list(arrow::int32()), &writer),
+                        "unsupported field type");
+    ASSERT_NOK_WITH_MSG(LiteralConverter::WriteLiteralToRow(0, Literal(1), FieldType::STRING,
+                                                            arrow::utf8(), &writer),
+                        "does not match field type");
+    ASSERT_NOK_WITH_MSG(
+        LiteralConverter::WriteLiteralToRow(0, Literal(Timestamp(1000, 0)), FieldType::TIMESTAMP,
+                                            arrow::int64(), &writer),
+        "invalid arrow type");
+    ASSERT_NOK_WITH_MSG(LiteralConverter::WriteLiteralToRow(0, Literal(Decimal(10, 2, 100)),
+                                                            FieldType::DECIMAL, nullptr, &writer),
+                        "invalid arrow type");
+    ASSERT_NOK_WITH_MSG(
+        LiteralConverter::WriteLiteralToRow(0, Literal(Decimal(10, 1, 20)), FieldType::DECIMAL,
+                                            arrow::decimal128(10, 2), &writer),
+        "precision/scale");
 }
 
 }  // namespace paimon::test

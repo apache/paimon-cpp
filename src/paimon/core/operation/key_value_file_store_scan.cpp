@@ -27,12 +27,11 @@
 
 #include "fmt/format.h"
 #include "paimon/common/data/binary_array.h"
-#include "paimon/common/data/binary_row.h"
 #include "paimon/common/predicate/predicate_filter.h"
-#include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/data_file_meta.h"
+#include "paimon/core/operation/key_tuple_filter.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/stats/simple_stats.h"
@@ -54,6 +53,8 @@ class MemoryPool;
 class ScanFilter;
 class SnapshotManager;
 
+KeyValueFileStoreScan::~KeyValueFileStoreScan() = default;
+
 Result<std::unique_ptr<KeyValueFileStoreScan>> KeyValueFileStoreScan::Create(
     const std::shared_ptr<SnapshotManager>& snapshot_manager,
     const std::shared_ptr<SchemaManager>& schema_manager,
@@ -69,6 +70,8 @@ Result<std::unique_ptr<KeyValueFileStoreScan>> KeyValueFileStoreScan::Create(
     PAIMON_RETURN_NOT_OK(
         scan->SplitAndSetFilter(table_schema->PartitionKeys(), arrow_schema, scan_filters));
     PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_pk, table_schema->TrimmedPrimaryKeys());
+    PAIMON_ASSIGN_OR_RAISE(scan->trimmed_primary_key_schema_,
+                           table_schema->TrimmedPrimaryKeySchema());
     PAIMON_RETURN_NOT_OK(scan->SplitAndSetKeyValueFilter(trimmed_pk));
 
     return scan;
@@ -85,8 +88,16 @@ Result<bool> KeyValueFileStoreScan::FilterByStats(const ManifestEntry& entry) co
 
     if (key_filter_ != nullptr) {
         const auto& stats = entry.File()->key_stats;
-        return key_filter_->Test(schema_, entry.File()->row_count, stats.MinValues(),
-                                 stats.MaxValues(), stats.NullCounts());
+        PAIMON_ASSIGN_OR_RAISE(
+            bool key_stats_match,
+            key_filter_->Test(trimmed_primary_key_schema_, entry.File()->row_count,
+                              stats.MinValues(), stats.MaxValues(), stats.NullCounts()));
+        if (!key_stats_match) {
+            return false;
+        }
+        if (key_tuple_filter_ != nullptr && !key_tuple_filter_->Test(entry)) {
+            return false;
+        }
     }
     return true;
 }
@@ -95,6 +106,13 @@ Result<std::vector<ManifestEntry>> KeyValueFileStoreScan::FilterWholeBucketBySta
     std::vector<ManifestEntry>&& entries) const {
     return NoOverlapping(entries) ? FilterWholeBucketPerFile(std::move(entries))
                                   : FilterWholeBucketAllFiles(std::move(entries));
+}
+
+KeyValueFileStoreScan* KeyValueFileStoreScan::WithKeyFilter(
+    const std::shared_ptr<PredicateFilter>& predicate) {
+    key_filter_ = predicate;
+    key_tuple_filter_.reset();
+    return this;
 }
 
 Status KeyValueFileStoreScan::SplitAndSetKeyValueFilter(
@@ -120,6 +138,9 @@ Status KeyValueFileStoreScan::SplitAndSetKeyValueFilter(
             return Status::Invalid("invalid key predicate, cannot cast to PredicateFilter");
         }
         WithKeyFilter(key_filter);
+        PAIMON_ASSIGN_OR_RAISE(
+            key_tuple_filter_,
+            KeyTupleFilter::Create(key_predicate, table_schema_, trimmed_pk, pool_));
     }
 
     // Only set value filtering when there are predicates on non-primary-key fields.

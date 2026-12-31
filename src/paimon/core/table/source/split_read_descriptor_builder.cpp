@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <tuple>
@@ -40,7 +41,6 @@
 #include "paimon/common/utils/arrow/vector_utils.h"
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/common/utils/internal_row_utils.h"
-#include "paimon/common/utils/object_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/io/data_file_path_factory.h"
@@ -154,10 +154,10 @@ Result<std::vector<Section>> BuildSections(
 
 // A projection depends on the writer schema, the effective read schema and predicate pushdown.
 struct Projection {
+    std::shared_ptr<arrow::Schema> file_schema;
     std::shared_ptr<arrow::Schema> file_read_schema;
     std::vector<FieldReadInfo> field_mapping;
     std::shared_ptr<Predicate> push_down_predicate;
-    std::shared_ptr<arrow::Schema> write_schema;
     std::shared_ptr<Predicate> file_index_predicate;
     std::shared_ptr<const OptionsMap> file_index_options;
 };
@@ -528,11 +528,13 @@ Result<std::unique_ptr<Projection>> SplitReadDescriptorBuilder::Impl::CreateProj
 
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-        FieldMappingBuilder::Create(read_schema, table_schema_.PartitionKeys(), read_predicate));
+        FieldMappingBuilder::Create(read_context_->GetReadSchemaPlan()->GetSourceSchema(),
+                                    read_schema, table_schema_.PartitionKeys(), read_predicate));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMapping> field_mapping,
                            field_mapping_builder->CreateFieldMapping(file_schema));
     auto projection = BuildFieldProjection(*field_mapping, read_schema->num_fields());
     if (projection) {
+        projection->file_schema = std::move(file_schema);
         PAIMON_RETURN_NOT_OK(BuildProjectionPredicates(
             write_schema, field_mapping->non_partition_info.non_partition_filter,
             projection.get()));
@@ -569,29 +571,31 @@ Result<std::shared_ptr<arrow::Schema>> SplitReadDescriptorBuilder::Impl::BuildMe
 Status SplitReadDescriptorBuilder::Impl::BuildProjectionPredicates(
     const TableSchema& write_schema, const std::shared_ptr<Predicate>& non_partition_filter,
     Projection* projection) const {
-    // FieldMapping rewrites names and literals for historical schemas. Rebase the
-    // predicate a second time from the full writer schema to the projected file columns.
-    PAIMON_ASSIGN_OR_RAISE(
-        projection->push_down_predicate,
-        PredicateUtils::CreatePickedFieldFilter(
-            non_partition_filter,
-            ObjectUtils::CreateIdentifierToIndexMap(projection->file_read_schema->field_names())));
-    if (projection->push_down_predicate && options_.FileIndexReadEnabled()) {
-        auto field_name_mapping = FieldMappingBuilder::CreateFieldNameMapping(
-            table_schema_.Fields(), write_schema.Fields());
-        PAIMON_ASSIGN_OR_RAISE(
-            OptionsMap file_index_options,
-            FileIndexOptions::RewriteFieldNames(options_.ToMap(), field_name_mapping));
-        projection->file_index_options =
-            std::make_shared<const OptionsMap>(std::move(file_index_options));
-        projection->write_schema = write_schema.LogicalArrowSchema();
-        // File indexes use the writer's column order, without the merge system columns.
+    // FieldMapping already binds the predicate to the full file schema, including renamed fields.
+    projection->push_down_predicate = non_partition_filter;
+    if (!non_partition_filter || !options_.FileIndexReadEnabled()) {
+        return Status::OK();
+    }
+    if (write_schema.PrimaryKeys().empty()) {
+        projection->file_index_predicate = non_partition_filter;
+    } else {
+        // Primary-key files store these columns, but file indexes cannot cover them.
+        static const std::set<std::string> kSystemFields = {SpecialFields::SequenceNumber().Name(),
+                                                            SpecialFields::ValueKind().Name()};
         PAIMON_ASSIGN_OR_RAISE(
             projection->file_index_predicate,
-            PredicateUtils::CreatePickedFieldFilter(
-                non_partition_filter,
-                ObjectUtils::CreateIdentifierToIndexMap(projection->write_schema->field_names())));
+            PredicateUtils::ExcludePredicateWithFields(non_partition_filter, kSystemFields));
+        if (!projection->file_index_predicate) {
+            return Status::OK();
+        }
     }
+    auto field_name_mapping =
+        FieldMappingBuilder::CreateFieldNameMapping(table_schema_.Fields(), write_schema.Fields());
+    PAIMON_ASSIGN_OR_RAISE(
+        OptionsMap file_index_options,
+        FileIndexOptions::RewriteFieldNames(options_.ToMap(), field_name_mapping));
+    projection->file_index_options =
+        std::make_shared<const OptionsMap>(std::move(file_index_options));
     return Status::OK();
 }
 
@@ -616,6 +620,7 @@ SplitReadDescriptorBuilder::Impl::BuildFileDescriptor(
     auto file_descriptor = std::make_unique<FileReadDescriptor::Impl>(
         data_file->ToSimpleDataFileMeta(data_file_path_factory->Parent()));
     file_descriptor->file_format = std::move(file_format);
+    file_descriptor->file_schema = projection->file_schema;
     file_descriptor->file_read_schema = projection->file_read_schema;
     file_descriptor->field_mapping = projection->field_mapping;
     file_descriptor->push_down_predicate = projection->push_down_predicate;
@@ -625,7 +630,6 @@ SplitReadDescriptorBuilder::Impl::BuildFileDescriptor(
     if (projection->file_index_predicate) {
         file_descriptor->file_index_predicate = projection->file_index_predicate;
         file_descriptor->file_index_options = projection->file_index_options;
-        file_descriptor->write_schema = projection->write_schema;
         file_descriptor->data_file_path_factory = data_file_path_factory;
         file_descriptor->data_file = data_file;
     }

@@ -37,6 +37,7 @@ class Schema;
 namespace paimon {
 class CoreOptions;
 class Executor;
+class KeyTupleFilter;
 class ManifestFile;
 class ManifestList;
 class MemoryPool;
@@ -59,6 +60,8 @@ class KeyValueFileStoreScan : public FileStoreScan {
         const std::shared_ptr<arrow::Schema>& arrow_schema,
         const std::shared_ptr<ScanFilter>& scan_filters, const CoreOptions& core_options,
         const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool);
+
+    ~KeyValueFileStoreScan() override;
 
     FileStoreScan* EnableValueFilter() override {
         value_filter_force_enabled_ = true;
@@ -85,10 +88,7 @@ class KeyValueFileStoreScan : public FileStoreScan {
         std::vector<ManifestEntry>&& entries) const override;
 
  private:
-    KeyValueFileStoreScan* WithKeyFilter(const std::shared_ptr<PredicateFilter>& predicate) {
-        key_filter_ = predicate;
-        return this;
-    }
+    KeyValueFileStoreScan* WithKeyFilter(const std::shared_ptr<PredicateFilter>& predicate);
 
     KeyValueFileStoreScan* WithValueFilter(const std::shared_ptr<PredicateFilter>& predicate) {
         value_filter_ = predicate;
@@ -125,5 +125,7 @@ class KeyValueFileStoreScan : public FileStoreScan {
     std::shared_ptr<PredicateFilter> key_filter_;
     std::shared_ptr<PredicateFilter> value_filter_;
     std::shared_ptr<SimpleStatsEvolutions> evolutions_;
+    std::shared_ptr<arrow::Schema> trimmed_primary_key_schema_;
+    std::unique_ptr<KeyTupleFilter> key_tuple_filter_;
 };
 }  // namespace paimon

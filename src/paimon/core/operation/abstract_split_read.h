@@ -141,11 +141,20 @@ class AbstractSplitRead : public SplitRead {
         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
         std::unique_ptr<FileBatchReader> file_reader) const;
 
+    Result<std::shared_ptr<Predicate>> CreatePushDownPredicate(
+        const std::shared_ptr<Predicate>& predicate) const;
+
     Result<std::unique_ptr<BatchReader>> ApplyPredicateFilterIfNeeded(
         std::unique_ptr<BatchReader>&& reader, const std::shared_ptr<Predicate>& predicate) const;
 
  protected:
-    // return nullptr if file is skipped by index or dv
+    /// Applies file-index and deletion-vector filtering to `file_reader`, returning nullptr if
+    /// the file is completely skipped.
+    ///
+    /// @param data_schema Full logical schema of the data file; may be `nullptr` when file-index
+    ///                    evaluation is skipped (e.g., when there is no predicate, file-index read
+    ///                    is disabled, or `!HasFileIndex(file)`). Overrides must guard
+    ///                    `data_schema != nullptr` before using it.
     virtual Result<std::unique_ptr<FileBatchReader>> ApplyIndexAndDvReaderIfNeeded(
         std::unique_ptr<FileBatchReader>&& file_reader, const std::shared_ptr<DataFileMeta>& file,
         const std::shared_ptr<arrow::Schema>& data_schema,
@@ -159,6 +168,9 @@ class AbstractSplitRead : public SplitRead {
         std::unique_ptr<FileBatchReader>&& file_reader,
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::shared_ptr<Predicate>& predicate, std::optional<RoaringBitmap32> selection);
+
+    /// Returns true if `file_meta` carries an embedded file index or a `.index` sidecar file.
+    static bool HasFileIndex(const std::shared_ptr<DataFileMeta>& file_meta);
 
     // 1. project write cols to data schema
     // 2. add partition fields (if write cols not contain)
