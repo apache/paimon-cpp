@@ -58,7 +58,7 @@ class PartialUpdateMergeFunction : public MergeFunction {
         std::set<std::string>* seq_group_key_set);
 
     static Status CompleteSequenceGroupFields(
-        const TableSchema& table_schema,
+        const TableSchema& table_schema, const CoreOptions& options,
         const std::map<std::string, std::vector<std::string>>& value_field_to_seq_group_field,
         std::vector<DataField>* value_fields);
 

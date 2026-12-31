@@ -62,6 +62,28 @@ TEST(CoreOptionsTest, TestPrimaryKeyIndexOptions) {
     ASSERT_NOK(CoreOptions::FromMap({{Options::PK_CLUSTERING_OVERRIDE, "invalid"}}));
 }
 
+TEST(CoreOptionsTest, TestBatchScanSkipLevel0) {
+    ASSERT_OK_AND_ASSIGN(CoreOptions defaults, CoreOptions::FromMap({}));
+    ASSERT_FALSE(defaults.DeletionVectorsMergeOnRead());
+    ASSERT_FALSE(defaults.BatchScanSkipLevel0());
+
+    ASSERT_OK_AND_ASSIGN(CoreOptions dv,
+                         CoreOptions::FromMap({{Options::DELETION_VECTORS_ENABLED, "true"}}));
+    ASSERT_TRUE(dv.BatchScanSkipLevel0());
+    ASSERT_OK_AND_ASSIGN(CoreOptions mor,
+                         CoreOptions::FromMap({{Options::DELETION_VECTORS_ENABLED, "true"},
+                                               {Options::DELETION_VECTORS_MERGE_ON_READ, "true"}}));
+    ASSERT_TRUE(mor.DeletionVectorsMergeOnRead());
+    ASSERT_FALSE(mor.BatchScanSkipLevel0());
+
+    // Without deletion vectors the merge engine alone determines L0 visibility.
+    ASSERT_OK_AND_ASSIGN(CoreOptions first_row,
+                         CoreOptions::FromMap({{Options::MERGE_ENGINE, "first-row"},
+                                               {Options::DELETION_VECTORS_MERGE_ON_READ, "true"}}));
+    ASSERT_TRUE(first_row.BatchScanSkipLevel0());
+    ASSERT_NOK(CoreOptions::FromMap({{Options::DELETION_VECTORS_MERGE_ON_READ, "invalid"}}));
+}
+
 TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap({}));
     std::shared_ptr<FileFormat> manifest_format = core_options.GetManifestFormat();
@@ -135,6 +157,7 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_FALSE(expire_config.CleanEmptyDirectories());
     ASSERT_EQ(1 * 3600 * 1000L, expire_config.GetSnapshotTimeRetainMs());
     ASSERT_EQ(std::vector<std::string>(), core_options.GetSequenceField());
+    ASSERT_EQ(SortOrder::ASCENDING, core_options.GetSequenceFieldSortOrder());
     ASSERT_TRUE(core_options.SequenceFieldSortOrderIsAscending());
     ASSERT_EQ(MergeEngine::DEDUPLICATE, core_options.GetMergeEngine());
     ASSERT_EQ(SortEngine::LOSER_TREE, core_options.GetSortEngine());
@@ -201,6 +224,7 @@ TEST(CoreOptionsTest, TestDefaultValue) {
     ASSERT_FALSE(core_options.DataEvolutionEnabled());
     ASSERT_FALSE(core_options.DataEvolutionNestedFieldEnabled());
     ASSERT_FALSE(core_options.DataEvolutionWriteColsOptimizationEnabled());
+    ASSERT_TRUE(core_options.DataEvolutionMergedReadStatsPushdownEnabled());
     ASSERT_TRUE(core_options.GetBlobFields().empty());
     ASSERT_TRUE(core_options.GetBlobDescriptorFields().empty());
     ASSERT_TRUE(core_options.GetBlobViewFields().empty());
@@ -342,6 +366,7 @@ TEST(CoreOptionsTest, TestFromMap) {
         {Options::DATA_EVOLUTION_ENABLED, "true"},
         {Options::DATA_EVOLUTION_NESTED_FIELD_ENABLED, "true"},
         {Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, "true"},
+        {Options::DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED, "false"},
         {Options::BLOB_FIELD, "blob1,blob2"},
         {Options::BLOB_DESCRIPTOR_FIELD, "blob3,blob4"},
         {Options::BLOB_AS_DESCRIPTOR, "true"},
@@ -460,6 +485,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_EQ(2 * 3600 * 1000L, expire_config.GetSnapshotTimeRetainMs());
     ASSERT_TRUE(expire_config.CleanEmptyDirectories());
     ASSERT_EQ(std::vector<std::string>({"f1", "f2", "f3"}), core_options.GetSequenceField());
+    ASSERT_EQ(SortOrder::DESCENDING, core_options.GetSequenceFieldSortOrder());
     ASSERT_FALSE(core_options.SequenceFieldSortOrderIsAscending());
     ASSERT_EQ(MergeEngine::PARTIAL_UPDATE, core_options.GetMergeEngine());
     ASSERT_EQ(SortEngine::MIN_HEAP, core_options.GetSortEngine());
@@ -528,6 +554,7 @@ TEST(CoreOptionsTest, TestFromMap) {
     ASSERT_TRUE(core_options.DataEvolutionEnabled());
     ASSERT_TRUE(core_options.DataEvolutionNestedFieldEnabled());
     ASSERT_TRUE(core_options.DataEvolutionWriteColsOptimizationEnabled());
+    ASSERT_FALSE(core_options.DataEvolutionMergedReadStatsPushdownEnabled());
     ASSERT_EQ(core_options.GetBlobFields(), std::vector<std::string>({"blob1", "blob2"}));
     ASSERT_EQ(core_options.GetBlobDescriptorFields(), std::vector<std::string>({"blob3", "blob4"}));
     ASSERT_FALSE(core_options.BlobSplitByFileSize());
@@ -1183,6 +1210,7 @@ TEST(CoreOptionsTest, TestNormalizeValueInCoreOption) {
     ASSERT_EQ(MergeEngine::FIRST_ROW, core_options.GetMergeEngine());
     ASSERT_EQ(SortEngine::MIN_HEAP, core_options.GetSortEngine());
     ASSERT_EQ(LookupCompactMode::GENTLE, core_options.GetLookupCompactMode());
+    ASSERT_EQ(SortOrder::ASCENDING, core_options.GetSequenceFieldSortOrder());
     ASSERT_TRUE(core_options.SequenceFieldSortOrderIsAscending());
     ASSERT_EQ(BucketFunctionType::MOD, core_options.GetBucketFunctionType());
 }

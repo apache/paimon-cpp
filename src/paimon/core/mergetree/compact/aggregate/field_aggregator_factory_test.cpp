@@ -24,6 +24,7 @@
 #include "arrow/api.h"
 #include "arrow/type_fwd.h"
 #include "gtest/gtest.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -163,6 +164,23 @@ TEST(FieldAggregatorFactoryTest, CreatesJavaCompatibleAggregators) {
                              FieldAggregatorFactory::CreateFieldAggregator(
                                  "f", arrow::binary(), name, options, GetDefaultPool()));
         ASSERT_EQ(name, aggregator->GetName());
+    }
+
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("geom"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("geog"));
+    for (const auto& field : {geom, geog}) {
+        for (const char* name : {"min", "max", "hll_sketch", "theta_sketch"}) {
+            ASSERT_NOK_WITH_MSG(FieldAggregatorFactory::CreateFieldAggregator(field, name, options,
+                                                                              GetDefaultPool()),
+                                "is not supported for GEOMETRY/GEOGRAPHY");
+        }
+        for (const char* name :
+             {"last_value", "last_non_null_value", "first_value", "first_non_null_value"}) {
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldAggregator> aggregator,
+                                 FieldAggregatorFactory::CreateFieldAggregator(field, name, options,
+                                                                               GetDefaultPool()));
+            ASSERT_EQ(name, aggregator->GetName());
+        }
     }
 }
 

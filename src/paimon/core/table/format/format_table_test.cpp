@@ -51,9 +51,11 @@
 #include "paimon/core/table/format/format_table_read.h"
 #include "paimon/core/table/format/format_table_scan.h"
 #include "paimon/core/table/format/format_table_write.h"
+#include "paimon/data/decimal.h"
 #include "paimon/defs.h"
 #include "paimon/file_store_commit.h"
 #include "paimon/file_store_write.h"
+#include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/full_text_search.h"
@@ -2039,6 +2041,31 @@ TEST(FormatTableTest, TestAFileWhoseColumnTypeIsNotTheTablesIsRefused) {
         ASSERT_EQ(checked_pointer_cast<arrow::Int32Array>(projected_record->column(1))->Value(0),
                   1);
         projected_reader->Close();
+
+        // The file stores 12.34. Its statistics cannot be used for the table's DECIMAL(10, 3).
+        std::shared_ptr<Predicate> amount_gt_100 = PredicateBuilder::GreaterThan(
+            1, "amount", FieldType::DECIMAL, Literal(Decimal(10, 3, 100000)));
+        for (bool enable_filter : {false, true}) {
+            ASSERT_OK_AND_ASSIGN(
+                std::unique_ptr<FormatTableRead> read_id,
+                FormatTableRead::TEST_Create(table, std::vector<std::string>{"id"}, nullptr,
+                                             amount_gt_100, enable_filter));
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> id_reader,
+                                 read_id->CreateReader(plan->Splits()));
+            if (enable_filter) {
+                // Exact filtering requires reading the incompatible column.
+                ASSERT_NOK_WITH_MSG(id_reader->NextBatch(), "stores the column 'amount' as");
+            } else {
+                ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch result, id_reader->NextBatch());
+                ASSERT_FALSE(BatchReader::IsEofBatch(result));
+                ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::RecordBatch> rows, ImportBatch(result));
+                ASSERT_EQ(rows->schema()->field_names(),
+                          (std::vector<std::string>{"_VALUE_KIND", "id"}));
+                ASSERT_EQ(rows->num_rows(), 1);
+                ASSERT_EQ(checked_pointer_cast<arrow::Int32Array>(rows->column(1))->Value(0), 1);
+            }
+            id_reader->Close();
+        }
     }
 }
 
@@ -2107,7 +2134,8 @@ TEST(FormatTableTest, TestAPartitionColumnStoredInTheFileNeedNotMatchTheTable) {
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<FormatTable> table,
                              CreateTable(dir->GetFileSystem(), read_path, {"dt"},
                                          {{Options::FILE_FORMAT, file_format}}));
-        const std::string partition_dir = PathUtil::JoinPath(read_path, "dt=20240101");
+        // Use a different value from the INT stored in the file.
+        const std::string partition_dir = PathUtil::JoinPath(read_path, "dt=20240102");
         ASSERT_OK(dir->GetFileSystem()->Mkdirs(partition_dir));
         std::error_code copied;
         std::filesystem::copy_file(
@@ -2122,7 +2150,20 @@ TEST(FormatTableTest, TestAPartitionColumnStoredInTheFileNeedNotMatchTheTable) {
         ASSERT_EQ(plan->Splits().size(), 1u);
         // The directory decides the value, so it comes back as the `STRING` the table declares.
         ASSERT_OK_AND_ASSIGN(std::vector<std::string> rows, ReadAll(table, plan->Splits()));
-        ASSERT_EQ(rows, (std::vector<std::string>{"1|alice|20240101"}));
+        ASSERT_EQ(rows, (std::vector<std::string>{"1|alice|20240102"}));
+
+        for (const std::string dt : {"20240101", "20240102"}) {
+            std::shared_ptr<Predicate> dt_equal = PredicateBuilder::Equal(
+                2, "dt", FieldType::STRING, Literal(FieldType::STRING, dt.data(), dt.size()));
+            ASSERT_OK_AND_ASSIGN(std::vector<std::string> filtered,
+                                 ReadAll(table, plan->Splits(), dt_equal,
+                                         /*enable_predicate_filter=*/true));
+            if (dt == "20240102") {
+                ASSERT_EQ(filtered, rows);
+            } else {
+                ASSERT_TRUE(filtered.empty());
+            }
+        }
     }
 }
 
@@ -5042,6 +5083,26 @@ TEST(FormatTableTest, TestPredicateMayNameUnprojectedTableColumns) {
     ASSERT_EQ(names->GetString(0), "bob");
     ASSERT_EQ(names->GetString(1), "carol");
     reader->Close();
+
+    // With row filtering disabled, Parquet can still prune the group using the unprojected id.
+    std::shared_ptr<Predicate> id_gt_3 =
+        PredicateBuilder::GreaterThan(0, "id", FieldType::INT, Literal(3));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FormatTableRead> pruned,
+                         FormatTableRead::TEST_Create(table, projection, nullptr, id_gt_3,
+                                                      /*enable_predicate_filter=*/false));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> pruned_reader,
+                         pruned->CreateReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch pruned_batch, pruned_reader->NextBatch());
+    ASSERT_TRUE(BatchReader::IsEofBatch(pruned_batch));
+    auto metrics = pruned_reader->GetReaderMetrics();
+    ASSERT_OK_AND_ASSIGN(uint64_t total,
+                         metrics->GetCounter(parquet::ParquetMetrics::READ_ROW_GROUPS_TOTAL));
+    ASSERT_OK_AND_ASSIGN(
+        uint64_t selected,
+        metrics->GetCounter(parquet::ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+    ASSERT_EQ(1u, total);
+    ASSERT_EQ(0u, selected);
+    pruned_reader->Close();
 }
 
 TEST(FormatTableTest, TestAPartitionValueIsReadIntoItsColumnTypeBeforeItNamesADirectory) {

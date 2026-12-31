@@ -47,6 +47,7 @@
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/predicate/full_text_match.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/result.h"
@@ -712,6 +713,37 @@ TEST_P(ScanInteTest, TestScanAppendWithSnapshot3WithRowCountLimit) {
     std::vector<std::shared_ptr<DataSplitImpl>> expected_data_splits = {expected_data_split1,
                                                                         expected_data_split3};
     CheckResult(expected_data_splits, result_data_splits);
+}
+
+TEST_P(ScanInteTest, TestFullTextMatchWithLimit) {
+    std::string path = GetDataDir() + "orc/append_09.db/append_09";
+    ASSERT_OK_AND_ASSIGN(
+        auto match, PredicateBuilder::FullTextMatch(0, FieldType::STRING,
+                                                    std::make_shared<FullTextMatch>("f0", "Bob")));
+    auto partition = PredicateBuilder::Equal(1, "f1", FieldType::INT, Literal(10));
+    auto name =
+        PredicateBuilder::Equal(0, "f0", FieldType::STRING, Literal(FieldType::STRING, "Bob", 3));
+    ASSERT_OK_AND_ASSIGN(auto disjunction, PredicateBuilder::Or({match, partition}));
+    ASSERT_OK_AND_ASSIGN(auto conjunction, PredicateBuilder::And({match, partition}));
+    ASSERT_OK_AND_ASSIGN(auto same_field, PredicateBuilder::And({match, name}));
+    ASSERT_OK_AND_ASSIGN(auto mixed_or, PredicateBuilder::Or({match, name}));
+    ASSERT_OK_AND_ASSIGN(auto nested, PredicateBuilder::And({partition, mixed_or}));
+
+    // Snapshot 1 has two buckets in partition 10 and one in partition 20. A match can
+    // come from a later split even when the first split already contains one row.
+    auto check = [&](const std::shared_ptr<Predicate>& predicate, size_t expected_splits) {
+        ScanContextBuilder builder(path);
+        builder.AddOption(Options::SCAN_SNAPSHOT_ID, "1").SetPredicate(predicate).SetLimit(1);
+        ASSERT_OK_AND_ASSIGN(auto context, FinishScanContext(builder));
+        ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+        ASSERT_EQ(expected_splits, plan->Splits().size());
+    };
+    check(match, 3);
+    check(disjunction, 3);
+    check(conjunction, 2);
+    check(same_field, 1);
+    check(nested, 2);
 }
 
 TEST_P(ScanInteTest, TestScanAppendWithSnapshot3WithBucketFilter) {

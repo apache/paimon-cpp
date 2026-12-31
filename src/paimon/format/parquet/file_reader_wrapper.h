@@ -107,6 +107,10 @@ class FileReaderWrapper {
         return all_row_group_ranges_;
     }
 
+    const std::vector<int32_t>& GetTargetColumnIndices() const {
+        return target_column_indices_;
+    }
+
     /// Get the Arrow schema of the file.
     Result<std::shared_ptr<arrow::Schema>> GetSchema() const;
 

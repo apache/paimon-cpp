@@ -24,6 +24,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -31,7 +33,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@
 #include "gtest/gtest.h"
 #include "paimon/common/factories/io_hook.h"
 #include "paimon/common/predicate/predicate_filter.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -62,6 +64,7 @@
 #include "paimon/format/reader_builder.h"
 #include "paimon/format/vortex/vortex_defs.h"
 #include "paimon/format/vortex/vortex_file_batch_reader.h"
+#include "paimon/format/vortex/vortex_format_writer.h"
 #include "paimon/format/vortex/vortex_io_callbacks.h"
 #include "paimon/format/writer_builder.h"
 #include "paimon/fs/file_system.h"
@@ -321,6 +324,8 @@ class VortexFileFormatTest : public ::testing::Test {
     }
 
  protected:
+    void CheckUnfinishedWriterReleasesBatchesAndOutput();
+
     std::shared_ptr<FileFormat> format_;
     std::shared_ptr<LocalFileSystem> file_system_;
     std::unique_ptr<paimon::test::UniqueTestDirectory> directory_;
@@ -333,8 +338,9 @@ namespace {
 // Record callback I/O without serializing the underlying reads.
 class ReadAtTrackingInputStream : public InputStream {
  public:
-    explicit ReadAtTrackingInputStream(std::shared_ptr<InputStream> input)
-        : input_(std::move(input)) {}
+    explicit ReadAtTrackingInputStream(std::shared_ptr<InputStream> input,
+                                       std::function<void()> on_close = {})
+        : input_(std::move(input)), on_close_(std::move(on_close)) {}
 
     Status Seek(int64_t offset, SeekOrigin origin) override {
         return input_->Seek(offset, origin);
@@ -361,7 +367,11 @@ class ReadAtTrackingInputStream : public InputStream {
         return input_->Length();
     }
     Status Close() override {
-        return input_->Close();
+        Status status = input_->Close();
+        if (on_close_) {
+            on_close_();
+        }
+        return status;
     }
     void ClearReadAtRanges() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -379,6 +389,7 @@ class ReadAtTrackingInputStream : public InputStream {
     }
 
     std::shared_ptr<InputStream> input_;
+    std::function<void()> on_close_;
     mutable std::mutex mutex_;
     std::vector<std::pair<int64_t, int64_t>> read_at_ranges_;
 };
@@ -390,8 +401,9 @@ class BlockingOutputStream : public OutputStream {
         return Status::OK();
     }
     Result<int64_t> Write(const char* buffer, int64_t size) override {
-        ++writes_;
         std::unique_lock<std::mutex> lock(mutex_);
+        ++writes_;
+        cv_.notify_all();
         cv_.wait(lock, [this] { return released_; });
         return size;
     }
@@ -403,6 +415,11 @@ class BlockingOutputStream : public OutputStream {
     }
     Result<std::string> GetUri() const override {
         return std::string("blocking://test");
+    }
+
+    bool WaitForWrite() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return writes_ != 0; });
     }
 
     void Release() {
@@ -425,36 +442,81 @@ class BlockingOutputStream : public OutputStream {
 
 }  // namespace
 
-// An aborting writer must not close the stream under a running write callback, and a callback
-// arriving after the abort must not reach the stream at all.
-TEST(VortexOutputContextTest, AbortWaitsForTheInFlightWriteCallback) {
+TEST_F(VortexFileFormatTest, AbortWaitsForTheInFlightWriteCallback) {
     auto stream = std::make_shared<BlockingOutputStream>();
-    auto context = std::make_shared<VortexOutputContext>(stream);
-    auto holder = std::make_unique<std::shared_ptr<VortexOutputContext>>(context);
-    const std::string payload = "data";
-    const auto* bytes = reinterpret_cast<const uint8_t*>(payload.data());
-    int32_t in_flight_result = -1;
-    std::thread in_flight([&] {
-        in_flight_result = VortexOutputContext::Write(holder.get(), bytes, payload.size());
+    const auto schema = arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false)});
+    VortexWriteOptions options;
+    options.edition = kDefaultVortexWriteEdition;
+    options.worker_threads = 2;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VortexFormatWriter> writer,
+                         VortexFormatWriter::Create(stream, schema, options, arrow_pool_));
+    ScopeGuard unblock([&] { stream->Release(); });
+    ASSERT_TRUE(stream->WaitForWrite());
+    std::promise<void> started;
+    auto abort = std::async(std::launch::async, [writer = std::move(writer), &started]() mutable {
+        started.set_value();
+        writer.reset();
     });
-    while (stream->writes() == 0) {
-        std::this_thread::yield();
-    }
-    context->MarkAborted();
-    std::atomic<bool> wait_returned{false};
-    std::thread waiting([&] {
-        context->WaitForIdleCallbacks();
-        wait_returned = true;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    EXPECT_FALSE(wait_returned.load());
+    started.get_future().wait();
+    EXPECT_EQ(abort.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
     stream->Release();
-    in_flight.join();
-    waiting.join();
-    EXPECT_TRUE(wait_returned.load());
-    EXPECT_EQ(in_flight_result, 0);
-    EXPECT_EQ(VortexOutputContext::Write(holder.get(), bytes, payload.size()), -1);
+    unblock.Release();
+    abort.get();
     EXPECT_EQ(stream->writes(), 1);
+}
+
+TEST_F(VortexFileFormatTest, UnfinishedWriterReleasesBatchesAndOutputBeforeReturning) {
+    // Re-exec so the zero-worker case cannot reuse threads started by another test.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            CheckUnfinishedWriterReleasesBatchesAndOutput();
+            directory_.reset();
+            std::exit(HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+void VortexFileFormatTest::CheckUnfinishedWriterReleasesBatchesAndOutput() {
+    ASSERT_EQ(0u, vx_runtime_worker_count());
+    constexpr int32_t kBatches = 8;
+    constexpr int32_t kRowsPerBatch = 4096;
+    const auto schema = arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false)});
+    for (uint32_t workers : {0, 2}) {
+        SCOPED_TRACE(workers);
+        auto released = std::make_shared<std::atomic<int32_t>>(0);
+        const std::string path =
+            PathUtil::JoinPath(directory_->Str(), fmt::format("abort-{}", workers));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> output,
+                             file_system_->Create(path, /*overwrite=*/false));
+        std::weak_ptr<OutputStream> output_ref(output);
+        VortexWriteOptions options;
+        options.edition = kDefaultVortexWriteEdition;
+        options.worker_threads = workers;
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<VortexFormatWriter> writer,
+                             VortexFormatWriter::Create(output, schema, options, arrow_pool_));
+        ASSERT_EQ(workers, vx_runtime_worker_count());
+        for (int32_t batch = 0; batch < kBatches; ++batch) {
+            arrow::Int64Builder builder;
+            ASSERT_TRUE(builder.Reserve(kRowsPerBatch).ok());
+            for (int32_t row = 0; row < kRowsPerBatch; ++row) {
+                builder.UnsafeAppend((row + int64_t{1}) * (row + 31) + batch);
+            }
+            auto values = builder.Finish();
+            ASSERT_TRUE(values.ok()) << values.status().ToString();
+            auto rows = arrow::StructArray::Make({*values}, schema->fields());
+            ASSERT_TRUE(rows.ok()) << rows.status().ToString();
+            ::ArrowArray exported{};
+            ASSERT_TRUE(arrow::ExportArray(**rows, &exported).ok());
+            const std::shared_ptr<void> lifetime(nullptr, [released](void*) { ++*released; });
+            ASSERT_OK(AddArrowArrayLifetime(&exported, nullptr, lifetime));
+            ASSERT_OK(writer->AddBatch(&exported));
+        }
+        output.reset();
+        writer.reset();
+        EXPECT_EQ(released->load(), kBatches);
+        EXPECT_TRUE(output_ref.expired());
+    }
 }
 
 // MAP hits `unimplemented!` in Vortex, whose panic would abort across the FFI boundary.
@@ -669,6 +731,9 @@ TEST_F(VortexFileFormatTest, WriteThenRead) {
 }
 
 TEST_F(VortexFileFormatTest, WritersAndReadersShareRuntimeWorkersInSameProcess) {
+    // Clear the shared worker count so earlier tests cannot mask the writer growing the pool.
+    vx_runtime_set_worker_threads(0);
+    ASSERT_EQ(0u, vx_runtime_worker_count());
     const auto schema = ReaderTestSchema();
     const std::shared_ptr<arrow::Array> data =
         arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(schema->fields()),
@@ -2058,6 +2123,39 @@ TEST_F(VortexFileFormatTest, MembershipMaximumIsReaderLocalAndAppliesWithProject
     ASSERT_EQ(rows, (std::vector<uint64_t>{1}));
 }
 
+TEST_F(VortexFileFormatTest, FilterPushdownOnBinaryColumn) {
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append("").ok());
+    ASSERT_TRUE(builder.Append("a").ok());
+    ASSERT_TRUE(builder.Append("a\0\x7f", 3).ok());
+    ASSERT_TRUE(builder.Append("a\0\xff", 3).ok());
+    ASSERT_TRUE(builder.Append("\xff", 1).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    const auto schema = arrow::schema({arrow::field("value", arrow::binary())});
+    const auto data =
+        arrow::StructArray::Make({builder.Finish().ValueOrDie()}, schema->fields()).ValueOrDie();
+    const auto path = PathUtil::JoinPath(directory_->Str(), "binary-predicates.vortex");
+    ASSERT_OK(WriteFile(path, schema, data, /*batch_size=*/6));
+
+    auto check = [&](const std::shared_ptr<Predicate>& predicate,
+                     const std::vector<uint64_t>& expected) {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
+                             CreatePredicateReader(path, schema, predicate, /*max_values=*/""));
+        AssertNativeAndResidualRows(std::move(reader), predicate, data, expected, expected);
+    };
+    constexpr FieldType kType = FieldType::BINARY;
+    const Literal value(kType, "a\0\xff", 3);
+    check(PredicateBuilder::Equal(0, "value", kType, value), {3});
+    check(PredicateBuilder::NotEqual(0, "value", kType, value), {0, 1, 2, 4});
+    check(PredicateBuilder::LessThan(0, "value", kType, value), {0, 1, 2});
+    check(PredicateBuilder::LessOrEqual(0, "value", kType, value), {0, 1, 2, 3});
+    check(PredicateBuilder::GreaterThan(0, "value", kType, value), {4});
+    check(PredicateBuilder::GreaterOrEqual(0, "value", kType, value), {3, 4});
+    const std::vector<Literal> literals = {Literal(kType, "", 0), value};
+    check(PredicateBuilder::In(0, "value", kType, literals), {0, 3});
+    check(PredicateBuilder::NotIn(0, "value", kType, literals), {1, 2, 4});
+}
+
 TEST_F(VortexFileFormatTest, FilterPushdownOnDateColumn) {
     constexpr int64_t kRows = 10;
     arrow::Date32Builder date_builder;
@@ -2141,7 +2239,10 @@ TEST_F(VortexFileFormatTest, ReaderWithoutReadSchemaReturnsFullDataAndChecksRowI
 
 TEST_F(VortexFileFormatTest, NativeWorkerPoolKeepsLargestRequest) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
-    size_t expected_workers = vx_runtime_worker_count();
+    // The fixture writer can start workers, so reset the shared count before opening readers.
+    vx_runtime_set_worker_threads(0);
+    ASSERT_EQ(0u, vx_runtime_worker_count());
+    size_t expected_workers = 0;
     for (uint32_t workers : {0u, 6u, 2u}) {
         SCOPED_TRACE(workers);
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader,
@@ -2574,7 +2675,14 @@ TEST_F(VortexFileFormatTest, SelectionAndFilterPreserveFileColumnNamedRowIdx) {
 
 TEST_F(VortexFileFormatTest, ClosedReaderRejectsReadAndReconfiguration) {
     ASSERT_OK_AND_ASSIGN(std::string path, WriteReaderTestFile());
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, CreateReader(path));
+    auto closes = std::make_shared<std::atomic<int32_t>>(0);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, file_system_->Open(path));
+    auto tracked =
+        std::make_shared<ReadAtTrackingInputStream>(std::move(input), [closes] { ++*closes; });
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReaderBuilder> builder, format_->CreateReaderBuilder(1));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder->Build(tracked));
+    const std::weak_ptr<InputStream> weak_input = tracked;
+    tracked.reset();
     ASSERT_OK(ConfigureReader(reader.get(), ReaderTestSchema()));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> batch, ReadNextBatch(reader.get()));
     ASSERT_NE(batch, nullptr);
@@ -2583,6 +2691,9 @@ TEST_F(VortexFileFormatTest, ClosedReaderRejectsReadAndReconfiguration) {
     ASSERT_FALSE(stream_reader.expired());
     reader->Close();
     ASSERT_TRUE(stream_reader.expired());
+    ASSERT_TRUE(weak_input.expired());
+    ASSERT_EQ(closes->load(), 1);
+    ASSERT_TRUE(batch->ValidateFull().ok());
     ASSERT_NOK_WITH_MSG(ConfigureReader(reader.get(), ReaderTestSchema()),
                         "Vortex reader is closed");
     ASSERT_NOK_WITH_MSG(reader->NextBatch(), "Vortex reader is closed");
@@ -2609,6 +2720,18 @@ TEST_F(VortexFileFormatTest, EmptyFileAndZeroMatchFilterReturnEof) {
     ASSERT_OK_AND_ASSIGN(batch, ReadNextBatch(reader.get()));
     ASSERT_EQ(batch, nullptr);
     ASSERT_NOK_WITH_MSG(reader->GetPreviousBatchFileRowId(0), "no Vortex batch has been read yet");
+}
+
+TEST_F(VortexFileFormatTest, RejectsGeospatialSchema) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("g"));
+    auto schema = arrow::schema({geom});
+    ::ArrowSchema c_schema = {};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateWriterBuilder(&c_schema, 1024),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    ASSERT_NOK_WITH_MSG(format_->CreateStatsExtractor(&c_schema),
+                        "GEOMETRY/GEOGRAPHY only supports parquet");
 }
 
 }  // namespace paimon::vortex::test

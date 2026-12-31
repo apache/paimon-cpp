@@ -153,11 +153,16 @@ class IndexReaderUtils {
     template <typename Reader, typename Bitmap>
     static Result<std::shared_ptr<ScoredIndexResult<Bitmap>>> Search(
         const std::shared_ptr<Reader>& reader, const std::shared_ptr<VectorSearch>& vector_search,
-        const std::shared_ptr<FullTextSearch>& full_text_search, const Bitmap& candidates) {
+        const std::shared_ptr<FullTextSearch>& full_text_search, const Bitmap& candidates,
+        int64_t range_size) {
+        // Candidates are a subset of the reader's file or real-time offset range.
+        bool full_range = candidates.Cardinality() == range_size;
         if (vector_search) {
-            return reader->VisitVectorSearch(RewriteVectorSearch(vector_search, candidates));
+            return reader->VisitVectorSearch(
+                full_range ? vector_search : RewriteVectorSearch(vector_search, candidates));
         }
-        return reader->VisitFullTextSearch(RewriteFullTextSearch(full_text_search, candidates));
+        return reader->VisitFullTextSearch(
+            full_range ? full_text_search : RewriteFullTextSearch(full_text_search, candidates));
     }
 
  private:

@@ -36,7 +36,6 @@
 
 namespace paimon {
 
-class BinaryRowWriter;
 class BucketFunction;
 class MemoryPool;
 class Predicate;
@@ -96,11 +95,6 @@ class BucketSelectConverter {
     static std::optional<std::map<std::string, Literal>> ExtractEqualLiterals(
         const std::shared_ptr<Predicate>& predicate,
         const std::vector<std::string>& bucket_key_names);
-
-    /// Write a Literal value to a BinaryRowWriter at the given position.
-    static Status WriteLiteralToRow(int32_t pos, const Literal& literal, FieldType field_type,
-                                    const std::shared_ptr<arrow::DataType>& arrow_type,
-                                    BinaryRowWriter* writer);
 
     /// Create the appropriate BucketFunction for the given type.
     static Result<std::unique_ptr<BucketFunction>> CreateBucketFunction(

@@ -60,6 +60,7 @@ class AuditLogBatchConverter : public ChangelogBatchConverter {
  public:
     Result<std::shared_ptr<arrow::Array>> ConvertDataColumn(
         const std::shared_ptr<arrow::Array>& array,
+        const std::shared_ptr<arrow::Field>& /*output_field*/,
         const std::vector<int32_t>& /*row_group_lengths*/,
         arrow::MemoryPool* /*pool*/) const override {
         return array;
@@ -111,14 +112,15 @@ class ChangelogBatchReader : public BatchReader {
                                    BuildRowKindArray(struct_array, row_group_lengths));
 
             arrow::ArrayVector output_arrays = {row_kind_array};
+            arrow::FieldVector output_fields = {output_schema_->field(0)};
             if (include_sequence_number_) {
                 PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> sequence_array,
                                        BuildSequenceNumberArray(struct_array, row_group_lengths));
                 output_arrays.push_back(sequence_array);
+                output_fields.push_back(output_schema_->field(1));
             }
 
-            auto output_fields = output_schema_->fields();
-            for (auto& field : output_fields) {
+            for (const auto& field : output_schema_->fields()) {
                 if (field->name() == SpecialFields::RowKind().Name() ||
                     field->name() == SpecialFields::SequenceNumber().Name()) {
                     continue;
@@ -127,13 +129,12 @@ class ChangelogBatchReader : public BatchReader {
                 if (!array) {
                     return Status::Invalid("cannot find ", field->name(), " in changelog batch");
                 }
-                PAIMON_ASSIGN_OR_RAISE(array, converter_->ConvertDataColumn(
-                                                  array, row_group_lengths, arrow_pool_.get()));
+                PAIMON_ASSIGN_OR_RAISE(
+                    array, converter_->ConvertDataColumn(array, field, row_group_lengths,
+                                                         arrow_pool_.get()));
                 PAIMON_ASSIGN_OR_RAISE(array, CopyToStablePool(array));
-                if (!field->type()->Equals(*array->type())) {
-                    field = field->WithType(array->type());
-                }
                 output_arrays.push_back(array);
+                output_fields.push_back(field->WithType(array->type()));
             }
 
             PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(

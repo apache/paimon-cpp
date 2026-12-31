@@ -36,6 +36,7 @@
 #include "paimon/common/predicate/predicate_validator.h"
 #include "paimon/common/table/special_fields.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -46,6 +47,7 @@
 #include "paimon/core/realtime/realtime_utils.h"
 #include "paimon/core/schema/arrow_schema_validator.h"
 #include "paimon/core/schema/schema_manager.h"
+#include "paimon/core/schema/schema_validation.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/nested_projection_utils.h"
 #include "paimon/predicate/compound_predicate.h"
@@ -138,6 +140,8 @@ Result<std::shared_ptr<arrow::Field>> InternalReadContext::AlignReadFieldWithTab
         PAIMON_RETURN_NOT_OK(
             NestedProjectionUtils::ValidateMapSharedShreddingAccessField(read_field).status());
         auto read_struct = checked_pointer_cast<arrow::StructType>(read_field->type());
+        PAIMON_RETURN_NOT_OK(
+            GeospatialType::ValidateEvolution(*table_map->item_field(), *read_struct->field(0)));
         const auto& selected_value_type = read_struct->field(0)->type();
         if (!selected_value_type->Equals(table_map->item_type())) {
             return Status::Invalid(fmt::format(
@@ -204,12 +208,13 @@ Result<std::shared_ptr<arrow::Field>> InternalReadContext::AlignReadFieldWithTab
             std::shared_ptr<arrow::Field> rebased_item_field,
             AlignReadFieldWithTableFieldIds(read_map->item_field(), table_map->item_field()));
         auto rebased_type = std::make_shared<arrow::MapType>(rebased_key_field, rebased_item_field,
-                                                             table_map->keys_sorted());
+                                                             read_map->keys_sorted());
         auto aligned_field = table_field->WithType(rebased_type);
         return DataField::MergeFieldMetadataByWhitelist(aligned_field, read_field,
                                                         kReadMetadataWhitelist);
     }
 
+    PAIMON_RETURN_NOT_OK(GeospatialType::ValidateEvolution(*table_field, *read_field));
     if (!read_field->type()->Equals(table_field->type())) {
         return Status::Invalid(fmt::format(
             "Read schema field '{}' type {} does not match table field type {}", read_field->name(),
@@ -283,12 +288,12 @@ std::optional<DataField> InternalReadContext::TryResolveSpecialFieldByName(
 Result<std::shared_ptr<ReadSchemaPlan>> InternalReadContext::CreateReadSchemaPlan(
     const std::shared_ptr<arrow::Schema>& source_schema,
     const std::shared_ptr<arrow::Schema>& output_schema,
-    const std::shared_ptr<Predicate>& predicate) {
-    // TODO(lisizhuo.lsz): In non-precise reads without row filtering, avoid materializing fields
-    // used only for predicate pushdown.
+    const std::shared_ptr<ReadContext>& context) {
     std::set<std::string> required_names;
-    if (predicate) {
-        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(predicate, &required_names));
+    if (context->GetPredicate() &&
+        (context->EnablePredicateFilter() || context->EnablePreciseFileIndexEvaluate() ||
+         context->EnableLateMaterializing())) {
+        PAIMON_RETURN_NOT_OK(PredicateUtils::GetAllNames(context->GetPredicate(), &required_names));
     }
     return ReadSchemaPlan::Create(source_schema, output_schema, required_names);
 }
@@ -436,9 +441,8 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateFromCore
         PAIMON_RETURN_NOT_OK(PredicateValidator::ValidatePredicateWithSchema(
             *source_schema, context->GetPredicate()));
     }
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<ReadSchemaPlan> schema_plan,
-        CreateReadSchemaPlan(source_schema, read_schema, context->GetPredicate()));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadSchemaPlan> schema_plan,
+                           CreateReadSchemaPlan(source_schema, read_schema, context));
     if (!context->GetMemoryPool()) {
         return Status::Invalid("memory pool is null");
     }
@@ -541,9 +545,9 @@ Result<std::shared_ptr<InternalReadContext>> InternalReadContext::CreateWithSche
     }
     // Create a new InternalReadContext sharing all properties except read_schema.
     // The new read_schema is the minimal column set for COUNT(*).
-    PAIMON_ASSIGN_OR_RAISE(
-        std::shared_ptr<ReadSchemaPlan> schema_plan,
-        CreateReadSchemaPlan(original->GetReadSchema(), new_read_schema, original->GetPredicate()));
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ReadSchemaPlan> schema_plan,
+                           CreateReadSchemaPlan(original->GetReadSchemaPlan()->GetSourceSchema(),
+                                                new_read_schema, original->read_context_));
     auto result = std::shared_ptr<InternalReadContext>(
         new InternalReadContext(original->read_context_, original->table_schema_,
                                 std::move(schema_plan), original->options_, original->arrow_pool_));
@@ -558,6 +562,11 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateForTable
     const std::map<std::string, std::string>& fs_scheme_map) {
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<InternalReadContext> result,
                            CreateFromCoreOptions(context, schema, std::move(options)));
+    const auto& core_options = result->GetCoreOptions();
+    if (result->GetRealtimeContext() && !core_options.RealtimeEnabled()) {
+        return Status::Invalid("real-time read requires realtime.enabled=true");
+    }
+    PAIMON_RETURN_NOT_OK(SchemaValidation::ValidateRealtime(*schema, core_options));
     result->path_ = root_path;
     result->fs_scheme_map_ = fs_scheme_map;
     return result;

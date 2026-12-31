@@ -36,7 +36,6 @@
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/options/expire_config.h"
 #include "paimon/core/options/lookup_strategy.h"
-#include "paimon/core/options/sort_order.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/defs.h"
 #include "paimon/format/file_format.h"
@@ -496,6 +495,7 @@ struct CoreOptions::Impl {
     bool write_only = false;
     bool bucket_append_ordered = true;
     bool deletion_vectors_enabled = false;
+    bool deletion_vectors_merge_on_read = false;
     bool pk_clustering_override = false;
     bool deletion_vectors_bitmap64 = false;
     bool force_lookup = false;
@@ -516,6 +516,7 @@ struct CoreOptions::Impl {
     bool data_evolution_enabled = false;
     bool data_evolution_nested_field_enabled = false;
     bool data_evolution_write_cols_optimization_enabled = false;
+    bool data_evolution_merged_read_stats_pushdown_enabled = true;
     bool variant_infer_shredding_schema = false;
     bool blob_view_resolve_enabled = true;
     bool blob_as_descriptor = false;
@@ -639,6 +640,9 @@ struct CoreOptions::Impl {
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED,
                                &data_evolution_write_cols_optimization_enabled));
+        PAIMON_RETURN_NOT_OK(
+            parser.Parse<bool>(Options::DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED,
+                               &data_evolution_merged_read_stats_pushdown_enabled));
         // Parse bucket-function - bucket function type, default "DEFAULT"
         PAIMON_RETURN_NOT_OK(parser.ParseBucketFunctionType(&bucket_function_type));
         // Parse blob-field - column names to store as blob type, comma separated
@@ -864,6 +868,8 @@ struct CoreOptions::Impl {
         // Parse deletion-vectors.enabled - whether to enable deletion vectors mode, default false
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::DELETION_VECTORS_ENABLED, &deletion_vectors_enabled));
+        PAIMON_RETURN_NOT_OK(parser.Parse<bool>(Options::DELETION_VECTORS_MERGE_ON_READ,
+                                                &deletion_vectors_merge_on_read));
         PAIMON_RETURN_NOT_OK(
             parser.Parse<bool>(Options::PK_CLUSTERING_OVERRIDE, &pk_clustering_override));
         // Parse deletion-vector.index-file.target-size - target size of dv index file, default 2MB
@@ -1578,8 +1584,12 @@ const std::vector<std::string>& CoreOptions::GetSequenceField() const {
     return impl_->sequence_field;
 }
 
+SortOrder CoreOptions::GetSequenceFieldSortOrder() const {
+    return impl_->sequence_field_sort_order;
+}
+
 bool CoreOptions::SequenceFieldSortOrderIsAscending() const {
-    return impl_->sequence_field_sort_order == SortOrder::ASCENDING;
+    return GetSequenceFieldSortOrder() == SortOrder::ASCENDING;
 }
 
 MergeEngine CoreOptions::GetMergeEngine() const {
@@ -1802,6 +1812,15 @@ bool CoreOptions::DeletionVectorsEnabled() const {
     return impl_->deletion_vectors_enabled;
 }
 
+bool CoreOptions::DeletionVectorsMergeOnRead() const {
+    return impl_->deletion_vectors_merge_on_read;
+}
+
+bool CoreOptions::BatchScanSkipLevel0() const {
+    return DeletionVectorsEnabled() ? !DeletionVectorsMergeOnRead()
+                                    : GetMergeEngine() == MergeEngine::FIRST_ROW;
+}
+
 bool CoreOptions::PkClusteringOverrideEnabled() const {
     return impl_->pk_clustering_override;
 }
@@ -1885,9 +1904,13 @@ bool CoreOptions::CompactionForceUpLevel0() const {
 }
 
 std::map<std::string, std::string> CoreOptions::GetFieldsSequenceGroups() const {
-    auto raw_options = impl_->raw_options;
+    return ParseFieldsSequenceGroups(impl_->raw_options);
+}
+
+std::map<std::string, std::string> CoreOptions::ParseFieldsSequenceGroups(
+    const std::map<std::string, std::string>& options) {
     std::map<std::string, std::string> sequence_groups;
-    for (const auto& [key, value] : raw_options) {
+    for (const auto& [key, value] : options) {
         if (StringUtils::StartsWith(key, Options::FIELDS_PREFIX, /*start_pos=*/0) &&
             StringUtils::EndsWith(key, Options::SEQUENCE_GROUP)) {
             std::string seq_fields_str =
@@ -2040,6 +2063,10 @@ bool CoreOptions::DataEvolutionNestedFieldEnabled() const {
 
 bool CoreOptions::DataEvolutionWriteColsOptimizationEnabled() const {
     return impl_->data_evolution_write_cols_optimization_enabled;
+}
+
+bool CoreOptions::DataEvolutionMergedReadStatsPushdownEnabled() const {
+    return impl_->data_evolution_merged_read_stats_pushdown_enabled;
 }
 
 bool CoreOptions::LegacyPartitionNameEnabled() const {

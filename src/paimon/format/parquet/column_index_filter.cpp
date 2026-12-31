@@ -25,6 +25,7 @@
 #include <set>
 
 #include "fmt/format.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/fields_comparator.h"
 #include "paimon/data/decimal.h"
 #include "paimon/format/parquet/floating_point_predicate_utils.h"
@@ -93,6 +94,16 @@ Result<RowRanges> ColumnIndexFilter::VisitLeafPredicate(
     }
 
     int32_t column_index = it->second;
+    const auto* column = schema && column_index >= 0 && column_index < schema->num_columns()
+                             ? schema->Column(column_index)
+                             : nullptr;
+    bool geospatial = GeospatialType::IsGeospatial(field_type) ||
+                      (column && (column->logical_type()->is_geometry() ||
+                                  column->logical_type()->is_geography()));
+    if (geospatial && function_type != Function::Type::IS_NULL &&
+        function_type != Function::Type::IS_NOT_NULL) {
+        return RowRanges::CreateSingle(row_group_row_count);
+    }
     auto column_index_ptr = rg_page_index_reader->GetColumnIndex(column_index);
     auto offset_index_ptr = rg_page_index_reader->GetOffsetIndex(column_index);
 
@@ -106,8 +117,8 @@ Result<RowRanges> ColumnIndexFilter::VisitLeafPredicate(
     // FIXED_LEN_BYTE_ARRAY (precision 7-9) is indistinguishable from an INT32 one by
     // length alone, yet is big-endian rather than little-endian.
     ::parquet::Type::type physical_type = ::parquet::Type::UNDEFINED;
-    if (schema && column_index < schema->num_columns()) {
-        physical_type = schema->Column(column_index)->physical_type();
+    if (column) {
+        physical_type = column->physical_type();
     }
 
     if (function_type != Function::Type::IS_NULL && function_type != Function::Type::IS_NOT_NULL &&

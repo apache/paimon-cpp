@@ -24,11 +24,11 @@
 #include <vector>
 
 #include "paimon/core/core_options.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/table/bucket_mode.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/table/source/plan_impl.h"
 #include "paimon/core/table/source/snapshot/snapshot_reader.h"
+#include "paimon/options/merge_engine.h"
 #include "paimon/status.h"
 
 namespace paimon {
@@ -46,18 +46,17 @@ DataTableBatchScan::DataTableBatchScan(bool pk_table, const CoreOptions& core_op
         snapshot_reader_->WithLevelFilter(
             [top_level](int32_t level) -> bool { return level == top_level; });
         snapshot_reader_->EnableValueFilter();
-    } else if (realtime_pk_scan && core_options.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE) {
-        snapshot_reader_->EnableValueFilterForLevels([](int32_t) -> bool { return false; });
-    } else if (pk_table && (core_options.DeletionVectorsEnabled() ||
-                            core_options.GetMergeEngine() == MergeEngine::FIRST_ROW)) {
-        if (realtime_pk_scan) {
+    } else if (realtime_pk_scan) {
+        // Committed L0 records must remain visible after they leave the in-memory view.
+        if (core_options.GetMergeEngine() == MergeEngine::PARTIAL_UPDATE) {
+            snapshot_reader_->EnableValueFilterForLevels([](int32_t) -> bool { return false; });
+        } else if (core_options.DeletionVectorsEnabled()) {
             snapshot_reader_->EnableValueFilterForLevels(
                 [](int32_t level) -> bool { return level > 0; });
-        } else {
-            auto level_filter = [](int32_t level) -> bool { return level > 0; };
-            snapshot_reader_->WithLevelFilter(level_filter);
-            snapshot_reader_->EnableValueFilter();
         }
+    } else if (pk_table && core_options.BatchScanSkipLevel0()) {
+        snapshot_reader_->WithLevelFilter([](int32_t level) -> bool { return level > 0; });
+        snapshot_reader_->EnableValueFilter();
     }
     if (core_options.GetBucket() == BucketModeDefine::POSTPONE_BUCKET) {
         snapshot_reader_->OnlyReadRealBuckets();

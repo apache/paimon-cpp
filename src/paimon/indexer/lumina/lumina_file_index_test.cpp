@@ -91,8 +91,7 @@ TEST(LuminaFileIndexTest, RoundTripUsesFileLocalRowPositions) {
         {"distance.metric", "l2"},
         {"encoding.type", "rawf32"},
     };
-    std::shared_ptr<MemoryPool> pool = GetDefaultPool();
-    std::shared_ptr<arrow::StructArray> batch = CreateVectors();
+    std::shared_ptr<MemoryPool> pool = GetMemoryPool();
     std::shared_ptr<arrow::Schema> schema =
         arrow::schema({arrow::field("embedding", arrow::list(arrow::float32()))});
     LuminaFileIndexer indexer(options);
@@ -101,9 +100,28 @@ TEST(LuminaFileIndexTest, RoundTripUsesFileLocalRowPositions) {
     ASSERT_TRUE(arrow::ExportSchema(*schema, &writer_schema).ok());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<FileIndexWriter> writer,
                          indexer.CreateWriter(&writer_schema, pool));
-    ::ArrowArray c_batch;
-    ASSERT_TRUE(arrow::ExportArray(*batch, &c_batch).ok());
-    ASSERT_OK(writer->AddBatch(&c_batch));
+    // The three null rows still count toward file-local positions in the next batch.
+    ::ArrowArray null_batch;
+    ASSERT_TRUE(arrow::ExportArray(*CreateAllNullVectors(), &null_batch).ok());
+    ASSERT_OK(writer->AddBatch(&null_batch));
+
+    std::weak_ptr<arrow::Buffer> unindexed_buffer;
+    {
+        // Reproduce the data writer's full-batch import followed by a single-column projection.
+        auto batch = CreateTaggedVectors();
+        unindexed_buffer = checked_pointer_cast<arrow::StringArray>(batch->field(1))->value_data();
+        ::ArrowArray full;
+        ASSERT_TRUE(arrow::ExportArray(*batch, &full).ok());
+        auto imported = checked_pointer_cast<arrow::StructArray>(
+            arrow::ImportArray(&full, batch->type()).ValueOrDie());
+        auto projected =
+            arrow::StructArray::Make({imported->field(0)}, schema->fields()).ValueOrDie();
+        ::ArrowArray c_batch;
+        ASSERT_TRUE(arrow::ExportArray(*projected, &c_batch).ok());
+        ASSERT_OK(writer->AddBatch(&c_batch));
+    }
+    ASSERT_TRUE(unindexed_buffer.expired());
+    ASSERT_GT(pool->CurrentUsage(), 0);
     ASSERT_OK_AND_ASSIGN(PAIMON_UNIQUE_PTR<Bytes> artifact, writer->SerializedBytes());
     ASSERT_TRUE(artifact);
 
@@ -124,14 +142,14 @@ TEST(LuminaFileIndexTest, RoundTripUsesFileLocalRowPositions) {
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<ScoredFileIndexResult> result,
                          reader->VisitVectorSearch(search));
     EXPECT_TRUE(result->IsExact());
-    EXPECT_EQ(RoaringBitmap32::From({2}), result->GetRowPositions());
+    EXPECT_EQ(RoaringBitmap32::From({5}), result->GetRowPositions());
     ASSERT_EQ(1, result->GetScores().size());
     EXPECT_FLOAT_EQ(0.0f, result->GetScores()[0]);
 
     std::shared_ptr<VectorSearch> filtered_search =
-        search->ReplacePreFilter([](int64_t file_row) { return file_row == 0; });
+        search->ReplacePreFilter([](int64_t file_row) { return file_row == 3; });
     ASSERT_OK_AND_ASSIGN(result, reader->VisitVectorSearch(filtered_search));
-    EXPECT_EQ(RoaringBitmap32::From({0}), result->GetRowPositions());
+    EXPECT_EQ(RoaringBitmap32::From({3}), result->GetRowPositions());
     ASSERT_EQ(1, result->GetScores().size());
     EXPECT_FLOAT_EQ(4.0f, result->GetScores()[0]);
 

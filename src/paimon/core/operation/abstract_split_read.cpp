@@ -35,6 +35,7 @@
 #include "paimon/common/data/shredding/map_shared_shredding_read_plan_factory.h"
 #include "paimon/common/data/shredding/map_shared_shredding_utils.h"
 #include "paimon/common/data/shredding/shredding_file_reader.h"
+#include "paimon/common/data/variant/variant_access_utils.h"
 #include "paimon/common/data/variant/variant_shredding_read_plan_factory.h"
 #include "paimon/common/data/variant/variant_type_utils.h"
 #include "paimon/common/executor/future.h"
@@ -51,6 +52,7 @@
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/object_utils.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/deletionvectors/apply_deletion_vector_batch_reader.h"
 #include "paimon/core/deletionvectors/bitmap64_deletion_vector.h"
 #include "paimon/core/deletionvectors/bitmap_deletion_vector.h"
@@ -81,6 +83,56 @@ class Executor;
 class FileStorePathFactory;
 class MemoryPool;
 class Predicate;
+
+namespace {
+
+bool FieldMayNeedShredding(const std::shared_ptr<arrow::Field>& field) {
+    if (!field || !field->type()) {
+        return false;
+    }
+    if (field->type()->id() == arrow::Type::MAP ||
+        NestedProjectionUtils::IsMapSharedShreddingAccessField(field) ||
+        VariantTypeUtils::IsVariantField(field) ||
+        VariantAccessUtils::IsVariantAccessType(field->type())) {
+        return true;
+    }
+    for (const auto& child : field->type()->fields()) {
+        if (FieldMayNeedShredding(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MayNeedShredding(const std::shared_ptr<arrow::Schema>& read_schema) {
+    if (!read_schema) {
+        return false;
+    }
+    for (const auto& field : read_schema->fields()) {
+        if (FieldMayNeedShredding(field)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool AbstractSplitRead::HasFileIndex(const std::shared_ptr<DataFileMeta>& file_meta) {
+    if (!file_meta) {
+        return false;
+    }
+    if (file_meta->embedded_index != nullptr) {
+        return true;
+    }
+    for (const auto& extra_file : file_meta->extra_files) {
+        if (extra_file &&
+            StringUtils::EndsWith(extra_file.value(), DataFilePathFactory::INDEX_PATH_SUFFIX)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 AbstractSplitRead::AbstractSplitRead(const std::shared_ptr<FileStorePathFactory>& path_factory,
                                      const std::shared_ptr<InternalReadContext>& context,
@@ -148,6 +200,18 @@ AbstractSplitRead::CreateRawFileReadersWithMeta(
         data_file_path_factory, extra_format_options, attach_blob_context);
 }
 
+Result<std::shared_ptr<Predicate>> AbstractSplitRead::CreatePushDownPredicate(
+    const std::shared_ptr<Predicate>& predicate) const {
+    if (!predicate || !options_.RowTrackingEnabled()) {
+        return predicate;
+    }
+    // Row tracking fills missing or null values from file metadata. Primary-key tables store
+    // _SEQUENCE_NUMBER directly and never enable row tracking.
+    static const std::set<std::string> kRowTrackingFields = {
+        SpecialFields::RowId().Name(), SpecialFields::SequenceNumber().Name()};
+    return PredicateUtils::ExcludePredicateWithFields(predicate, kRowTrackingFields);
+}
+
 Result<std::vector<AbstractSplitRead::RawFileReaderWithMeta>>
 AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
     const BinaryRow& partition, const std::vector<std::shared_ptr<DataFileMeta>>& data_files,
@@ -173,9 +237,12 @@ AbstractSplitRead::CreateRawFileReadersWithMetaImpl(
                                        row_ranges, data_file_path_factory, extra_format_options));
             return RawFileReaderWithMeta{file, std::move(reader)};
         }
-        PAIMON_ASSIGN_OR_RAISE(
-            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-            FieldMappingBuilder::Create(read_schema, context_->GetPartitionKeys(), predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> push_down_predicate,
+                               CreatePushDownPredicate(predicate));
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+                               FieldMappingBuilder::Create(
+                                   context_->GetReadSchemaPlan()->GetSourceSchema(), read_schema,
+                                   context_->GetPartitionKeys(), push_down_predicate));
         return CreateRawFileReader(partition, file, field_mapping_builder.get(), dv_factory,
                                    row_ranges, data_file_path_factory, extra_format_options,
                                    attach_blob_context);
@@ -242,7 +309,8 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ApplyIndexAndDvReade
             "vectors in existing data files");
     }
     std::shared_ptr<FileIndexResult> file_index_result;
-    if (predicate && options_.FileIndexReadEnabled() &&
+    if (predicate && options_.FileIndexReadEnabled() && data_schema != nullptr &&
+        HasFileIndex(file) &&
         dynamic_cast<Bitmap64DeletionVector*>(deletion_vector.get()) == nullptr) {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileIndexEvaluator> evaluator,
@@ -338,16 +406,15 @@ Result<AbstractSplitRead::RawFileReaderWithMeta> AbstractSplitRead::CreateRawFil
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
     const std::map<std::string, std::string>& extra_format_options,
     bool attach_blob_context) const {
-    auto data_file_path = data_file_path_factory->ToPath(file);
     PAIMON_ASSIGN_OR_RAISE(std::string data_file_identifier, file->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
                            PrepareReaderBuilder(data_file_identifier, extra_format_options));
     auto blob_context = attach_blob_context ? std::make_shared<BlobReadContext>() : nullptr;
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> reader,
-                           CreateFieldMappingReader(
-                               data_file_path, file, partition, std::move(reader_builder),
-                               field_mapping_builder, dv_factory, row_ranges,
-                               data_file_path_factory, /*exact_selection=*/nullptr, blob_context));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FileBatchReader> reader,
+        CreateFieldMappingReader(std::move(reader_builder), file, partition, field_mapping_builder,
+                                 dv_factory, row_ranges, data_file_path_factory,
+                                 /*exact_selection=*/nullptr, blob_context));
     return RawFileReaderWithMeta{file, std::move(reader), std::move(blob_context)};
 }
 
@@ -414,9 +481,36 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReade
                                        options_.GetFileSystem(), executor_, pool_, arrow_pool_);
 }
 
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::OpenRowGroupFilterReader(
+    const std::shared_ptr<DataFileMeta>& file,
+    const DataFilePathFactory& data_file_path_factory) const {
+    PAIMON_ASSIGN_OR_RAISE(std::string format_identifier, file->FileFormat());
+    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
+                           PrepareReaderBuilder(format_identifier, /*extra_format_options=*/{}));
+    if (!dynamic_cast<RowGroupFilterReaderBuilder*>(reader_builder.get())) {
+        return std::unique_ptr<FileBatchReader>();
+    }
+    return CreateFileBatchReader(format_identifier, data_file_path_factory.ToPath(file),
+                                 file->file_size, std::move(reader_builder));
+}
+
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::ConfigureOpenedFileReader(
+    const BinaryRow& partition, const std::shared_ptr<DataFileMeta>& file,
+    const std::shared_ptr<arrow::Schema>& read_schema, DeletionVector::Factory dv_factory,
+    const std::optional<std::vector<Range>>& row_ranges,
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+    std::unique_ptr<FileBatchReader> file_reader) const {
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+        FieldMappingBuilder::Create(context_->GetReadSchemaPlan()->GetSourceSchema(), read_schema,
+                                    context_->GetPartitionKeys(), /*predicate=*/nullptr));
+    return CreateFieldMappingReader(
+        std::move(file_reader), file, partition, field_mapping_builder.get(), dv_factory,
+        row_ranges, data_file_path_factory, /*exact_selection=*/nullptr, /*blob_context=*/nullptr);
+}
+
 Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappingReader(
-    const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
-    const BinaryRow& partition, std::unique_ptr<ReaderBuilder> reader_builder,
+    ReaderSource source, const std::shared_ptr<DataFileMeta>& file_meta, const BinaryRow& partition,
     const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
     const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
@@ -428,31 +522,40 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
         // load schema to get data schema
         PAIMON_ASSIGN_OR_RAISE(data_schema, schema_manager_->ReadSchema(file_meta->schema_id));
     }
-    std::vector<DataField> file_fields;
-    std::vector<std::string> blob_inline_fields;
+    std::unique_ptr<FieldMapping> field_mapping;
     if (!data_schema->PrimaryKeys().empty()) {
-        // PK files store references inline for every BLOB, including array elements and map values.
-        file_fields.reserve(data_schema->Fields().size() + 2);
-        file_fields.push_back(SpecialFields::SequenceNumber());
-        file_fields.push_back(SpecialFields::ValueKind());
-        for (const auto& field : data_schema->Fields()) {
-            file_fields.push_back(field);
+        const std::vector<DataField> prefix_fields = {SpecialFields::SequenceNumber(),
+                                                      SpecialFields::ValueKind()};
+        // PK files store every BLOB reference inline, including array elements and map values.
+        // Keep the original fields for tables without BLOBs to avoid copying wide schemas.
+        const auto& fields = data_schema->Fields();
+        std::vector<std::string> blob_inline_fields;
+        for (const auto& field : fields) {
             if (BlobUtils::IsAnyBlobField(field.ArrowField())) {
                 blob_inline_fields.push_back(field.Name());
             }
         }
+        std::vector<DataField> file_fields;
+        if (!blob_inline_fields.empty()) {
+            file_fields = BlobUtils::ConvertBlobInlineDataFields(fields, blob_inline_fields);
+        }
+        PAIMON_ASSIGN_OR_RAISE(
+            field_mapping, field_mapping_builder->CreateFieldMappingWithPrefixFields(
+                               prefix_fields, blob_inline_fields.empty() ? fields : file_fields));
     } else {
-        PAIMON_ASSIGN_OR_RAISE(file_fields, ProjectFieldsForRowTrackingAndDataEvolution(
-                                                data_schema, file_meta->write_cols));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::vector<DataField> projected_data_fields,
+            ProjectFieldsForRowTrackingAndDataEvolution(data_schema, file_meta->write_cols));
         // Inline storage follows the schema that wrote the file, including after schema evolution.
-        PAIMON_ASSIGN_OR_RAISE(blob_inline_fields,
+        PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> blob_inline_fields,
                                CoreOptions::ResolveBlobInlineFields(data_schema->Options()));
+        if (!blob_inline_fields.empty()) {
+            projected_data_fields =
+                BlobUtils::ConvertBlobInlineDataFields(projected_data_fields, blob_inline_fields);
+        }
+        PAIMON_ASSIGN_OR_RAISE(field_mapping,
+                               field_mapping_builder->CreateFieldMapping(projected_data_fields));
     }
-    if (!blob_inline_fields.empty()) {
-        file_fields = BlobUtils::ConvertBlobInlineDataFields(file_fields, blob_inline_fields);
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMapping> field_mapping,
-                           field_mapping_builder->CreateFieldMapping(file_fields));
 
     auto read_schema = DataField::ConvertDataFieldsToArrowSchema(
         field_mapping->non_partition_info.non_partition_data_schema);
@@ -479,22 +582,30 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
             }
         }
     }
-    if (blob_context) {
-        auto* builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
-        if (!builder) {
-            return Status::Invalid("Blob read context requires a context-aware reader builder.");
+    std::unique_ptr<FileBatchReader> file_reader;
+    if (auto* opened = std::get_if<std::unique_ptr<FileBatchReader>>(&source)) {
+        file_reader = std::move(*opened);
+    } else {
+        auto& reader_builder = std::get<std::unique_ptr<ReaderBuilder>>(source);
+        if (blob_context) {
+            auto* builder = dynamic_cast<BlobReadContextAwareBuilder*>(reader_builder.get());
+            if (!builder) {
+                return Status::Invalid(
+                    "Blob read context requires a context-aware reader builder.");
+            }
+            builder->SetBlobReadContext(blob_context);
         }
-        builder->SetBlobReadContext(blob_context);
-    }
-    PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileBatchReader> file_reader,
-                           CreateFileBatchReader(file_format_identifier, data_file_path,
-                                                 file_meta->file_size, std::move(reader_builder)));
-    if (is_video) {
-        PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
-        if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
-            return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
-                                               data_file_path, file_meta->row_count, actual));
+        auto data_file_path = data_file_path_factory->ToPath(file_meta);
+        PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
+        PAIMON_ASSIGN_OR_RAISE(
+            file_reader, CreateFileBatchReader(file_format_identifier, data_file_path,
+                                               file_meta->file_size, std::move(reader_builder)));
+        if (is_video) {
+            PAIMON_ASSIGN_OR_RAISE(uint64_t actual, file_reader->GetNumberOfRows());
+            if (file_meta->row_count < 0 || actual != static_cast<uint64_t>(file_meta->row_count)) {
+                return Status::Invalid(fmt::format("{}: manifest row count {}, video row count {}",
+                                                   data_file_path, file_meta->row_count, actual));
+            }
         }
     }
     if (VectorFileBatchReader::ContainsVector(read_schema)) {
@@ -527,9 +638,10 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
             final_reader,
             ApplyBitmapSelection(std::move(file_reader), read_schema, predicate, *exact_selection));
     } else {
-        auto all_data_schema = data_schema->LogicalArrowSchema();
+        std::shared_ptr<arrow::Schema> all_data_schema;
         std::map<std::string, std::string> file_index_options;
-        if (predicate && options_.FileIndexReadEnabled()) {
+        if (predicate && options_.FileIndexReadEnabled() && HasFileIndex(file_meta)) {
+            all_data_schema = data_schema->LogicalArrowSchema();
             auto field_name_mapping = FieldMappingBuilder::CreateFieldNameMapping(
                 context_->GetTableSchema()->Fields(), data_schema->Fields());
             PAIMON_ASSIGN_OR_RAISE(file_index_options, FileIndexOptions::RewriteFieldNames(
@@ -554,6 +666,9 @@ Result<std::pair<std::unique_ptr<FileBatchReader>, std::set<int32_t>>>
 AbstractSplitRead::ApplyShreddingReaderIfNeeded(
     std::unique_ptr<FileBatchReader>&& file_reader,
     const std::shared_ptr<arrow::Schema>& read_schema) const {
+    if (!MayNeedShredding(read_schema)) {
+        return std::make_pair(std::move(file_reader), std::set<int32_t>());
+    }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<::ArrowSchema> file_schema,
                            file_reader->GetFileSchema());
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> file_arrow_schema,

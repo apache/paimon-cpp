@@ -1,0 +1,47 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "id",
+    "type" : "INT"
+  }, {
+    "id" : 1,
+    "name" : "geom",
+    "type" : "GEOMETRY(EPSG:3857)"
+  }, {
+    "id" : 2,
+    "name" : "geog",
+    "type" : "GEOGRAPHY(OGC:CRS84, karney)"
+  }, {
+    "id" : 3,
+    "name" : "geometries",
+    "type" : {
+      "type" : "ARRAY",
+      "element" : "GEOMETRY(OGC:CRS84)"
+    }
+  }, {
+    "id" : 4,
+    "name" : "nested",
+    "type" : {
+      "type" : "ROW",
+      "fields" : [ {
+        "id" : 5,
+        "name" : "a",
+        "type" : "GEOMETRY(EPSG:4326)"
+      }, {
+        "id" : 6,
+        "name" : "b",
+        "type" : "GEOGRAPHY(EPSG:4326, vincenty)"
+      } ]
+    }
+  } ],
+  "highestFieldId" : 6,
+  "partitionKeys" : [ ],
+  "primaryKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "file.format" : "parquet"
+  },
+  "timeMillis" : 1797942136736
+}

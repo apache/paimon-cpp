@@ -35,6 +35,7 @@
 #include "paimon/memory/bytes.h"
 #include "paimon/memory/memory_segment.h"
 #include "paimon/predicate/full_text_match.h"
+#include "paimon/testing/mock/mock_search_file_index.h"
 #include "paimon/testing/utils/binary_row_generator.h"
 #include "paimon/testing/utils/testharness.h"
 
@@ -156,13 +157,61 @@ TEST_F(FileStoreScanTest, TestFullTextMatchDoesNotEnterPartitionOrStatsFilters) 
         ASSERT_OK_AND_ASSIGN(
             std::shared_ptr<TableSchema> table_schema,
             TableSchema::Create(/*schema_id=*/0, schema_, partition_keys, /*primary_keys=*/{}, {}));
-        auto result = AppendOnlyFileStoreScan::Create(
-            /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr, /*manifest_list=*/nullptr,
-            /*manifest_file=*/nullptr, table_schema, schema_, filters, options,
-            CreateDefaultExecutor(), GetDefaultPool());
-        ASSERT_NOK_WITH_MSG(result, "FullTextMatch predicate execution is not implemented yet");
-        ASSERT_TRUE(result.status().IsNotImplemented());
+        ASSERT_OK_AND_ASSIGN(auto scan,
+                             AppendOnlyFileStoreScan::Create(
+                                 /*snapshot_manager=*/nullptr, /*schema_manager=*/nullptr,
+                                 /*manifest_list=*/nullptr, /*manifest_file=*/nullptr, table_schema,
+                                 table_schema->LogicalArrowSchema(), filters, options,
+                                 CreateDefaultExecutor(), GetDefaultPool()));
+        ASSERT_FALSE(scan->GetPartitionPredicate());
+        ASSERT_FALSE(scan->GetNonPartitionPredicate());
+        ASSERT_TRUE(scan->HasNonPartitionFilter());
     }
+}
+
+TEST_F(FileStoreScanTest, TestFullTextMatchOnlyUsesIndependentScalarIndexes) {
+    auto pool = GetDefaultPool();
+    auto schema =
+        arrow::schema({arrow::field("body", arrow::binary()), arrow::field("id", arrow::int32())});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> table,
+                         TableSchema::Create(0, schema, {}, {}, {}));
+    ASSERT_OK_AND_ASSIGN(auto options, CoreOptions::FromMap({}));
+    ASSERT_OK_AND_ASSIGN(
+        auto match, PredicateBuilder::FullTextMatch(
+                        0, FieldType::BINARY, std::make_shared<FullTextMatch>("body", "apple")));
+    auto id = PredicateBuilder::Equal(1, "id", FieldType::INT, Literal(1));
+    ASSERT_OK_AND_ASSIGN(auto conjunction, PredicateBuilder::And({match, id}));
+    ASSERT_OK_AND_ASSIGN(auto disjunction, PredicateBuilder::Or({match, id}));
+
+    // No statistics are available, so only an embedded scalar index can prune this file.
+    ASSERT_OK_AND_ASSIGN(
+        auto file,
+        DataFileMeta::ForAppend("data.orc", 100, 2, SimpleStats::EmptyStats(), 0, 1, 0,
+                                std::nullopt, /*value_stats_cols=*/std::vector<std::string>{},
+                                std::nullopt, std::nullopt, std::nullopt));
+    ManifestEntry entry(FileKind::Add(), BinaryRow::EmptyRow(), 0, 1, file);
+    auto check = [&](const std::shared_ptr<Predicate>& predicate, bool expected_keep) {
+        auto filters = std::make_shared<ScanFilter>(
+            predicate, std::vector<std::map<std::string, std::string>>{}, std::nullopt);
+        ASSERT_OK_AND_ASSIGN(
+            auto scan, AppendOnlyFileStoreScan::Create(nullptr, nullptr, nullptr, nullptr, table,
+                                                       table->LogicalArrowSchema(), filters,
+                                                       options, CreateDefaultExecutor(), pool));
+        ASSERT_OK_AND_ASSIGN(bool keep, scan->FilterByStats(entry));
+        ASSERT_EQ(expected_keep, keep);
+    };
+
+    // Even a full-text index with no matches must be left to the reader.
+    FileIndexFormat::ColumnIndexes indexes;
+    indexes["body"][MockSearchFileIndex::FULL_TEXT_IDENTIFIER] = nullptr;
+    ASSERT_OK_AND_ASSIGN(file->embedded_index, MockSearchFileIndex::Serialize(indexes, pool));
+    check(match, true);
+    check(conjunction, true);
+
+    indexes["id"]["bitmap"] = nullptr;
+    ASSERT_OK_AND_ASSIGN(file->embedded_index, MockSearchFileIndex::Serialize(indexes, pool));
+    check(conjunction, false);
+    check(disjunction, true);
 }
 
 TEST_F(FileStoreScanTest, TestFilterManifestByRowRanges) {

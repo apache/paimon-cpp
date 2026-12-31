@@ -34,6 +34,7 @@
 #include "paimon/format/parquet/column_index_filter.h"
 #include "paimon/format/parquet/page_filtered_row_group_reader.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
+#include "paimon/format/parquet/parquet_schema_util.h"
 #include "paimon/macros.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "parquet/arrow/reader.h"
@@ -181,6 +182,11 @@ Result<std::shared_ptr<arrow::Schema>> FileReaderWrapper::GetSchema() const {
     try {
         std::shared_ptr<arrow::Schema> file_schema;
         PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_->GetSchema(&file_schema));
+        if (auto* parquet_reader = file_reader_->parquet_reader()) {
+            if (const auto& metadata = parquet_reader->metadata()) {
+                return RestoreGeospatialMetadata(file_schema, *metadata->schema());
+            }
+        }
         return file_schema;
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::GetSchema")

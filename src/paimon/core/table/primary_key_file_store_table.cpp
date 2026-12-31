@@ -45,7 +45,6 @@
 #include "paimon/core/operation/file_store_scan.h"
 #include "paimon/core/operation/key_value_file_store_scan.h"
 #include "paimon/core/operation/key_value_file_store_write.h"
-#include "paimon/core/options/merge_engine.h"
 #include "paimon/core/postpone/postpone_bucket_file_store_write.h"
 #include "paimon/core/realtime/realtime_schema_layout.h"
 #include "paimon/core/schema/schema_manager.h"
@@ -57,6 +56,7 @@
 #include "paimon/core/table/source/split_generator.h"
 #include "paimon/core/utils/primary_key_table_utils.h"
 #include "paimon/core/utils/snapshot_manager.h"
+#include "paimon/options/merge_engine.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
 #include "paimon/write_context.h"
@@ -135,9 +135,9 @@ Result<std::unique_ptr<FileStoreWrite>> PrimaryKeyFileStoreTable::CreateWrite(
                            schema->TrimmedPrimaryKeys());
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
                            schema->GetFields(trimmed_primary_keys));
-    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FieldsComparator> key_comparator,
-                           FieldsComparator::Create(trimmed_primary_key_fields,
-                                                    options.SequenceFieldSortOrderIsAscending()));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::shared_ptr<FieldsComparator> key_comparator,
+        FieldsComparator::Create(trimmed_primary_key_fields, /*is_ascending_order=*/true));
     auto primary_keys = schema->PrimaryKeys();
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<MergeFunction> merge_function,
                            PrimaryKeyTableUtils::CreateMergeFunction(arrow_schema, primary_keys,

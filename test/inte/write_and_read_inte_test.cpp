@@ -23,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -39,6 +40,7 @@
 #include "paimon/common/data/shredding/map_shared_shredding_utils.h"
 #include "paimon/common/reader/reader_utils.h"
 #include "paimon/common/types/data_type.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/path_util.h"
@@ -78,6 +80,14 @@
 #include "rapidjson/writer.h"
 
 namespace paimon::test {
+namespace {
+
+constexpr std::string_view kPoint12Wkb(
+    "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40", 21);
+constexpr std::string_view kPoint34Wkb(
+    "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x40\x00\x00\x00\x00\x00\x00\x10\x40", 21);
+
+}  // namespace
 
 // This is a sdk end-to-end test demo that supports write, commit, scan, and read operations.
 class WriteAndReadInteTest
@@ -461,6 +471,564 @@ TEST_P(WriteAndReadInteTest, TestOrcDictionaryStringExceedsOffsetLimit) {
         rows_read += strings->length();
     }
     ASSERT_EQ(rows_read, kRowCount);
+}
+
+TEST_P(WriteAndReadInteTest, TestGeospatialProjectionRenameAndNullPredicates) {
+    auto [file_format, file_system] = GetParam();
+    if (file_format != "parquet") {
+        GTEST_SKIP();
+    }
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("shape", "EPSG:3857"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("pos", "EPSG:4326", "karney"));
+    ASSERT_OK_AND_ASSIGN(auto a_field, GeospatialType::GeometryField("a", "EPSG:3857"));
+    ASSERT_OK_AND_ASSIGN(auto b_field, GeospatialType::GeometryField("b", "EPSG:3857"));
+    auto nested = arrow::field("nested", arrow::struct_({a_field, b_field}));
+    auto fields = arrow::FieldVector{arrow::field("id", arrow::int32()), geom, geog, nested};
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, file_format},
+                                                  {Options::FILE_SYSTEM, file_system},
+                                                  {Options::BUCKET, "-1"}};
+    if (file_system == "jindo") {
+        options = AddOptionsForJindo(options);
+    }
+    ASSERT_OK_AND_ASSIGN(
+        auto helper, TestHelper::Create(test_dir_, arrow::schema(fields), {}, {}, options, false));
+
+    arrow::Int32Builder id_builder;
+    arrow::BinaryBuilder shape_builder;
+    arrow::BinaryBuilder pos_builder;
+    arrow::BinaryBuilder a_builder;
+    arrow::BinaryBuilder b_builder;
+    ASSERT_TRUE(id_builder.AppendValues({0, 1}).ok());
+    ASSERT_TRUE(shape_builder.Append(kPoint12Wkb).ok());
+    ASSERT_TRUE(shape_builder.AppendNull().ok());
+    ASSERT_TRUE(pos_builder.Append(kPoint34Wkb).ok());
+    ASSERT_TRUE(pos_builder.Append(kPoint12Wkb).ok());
+    ASSERT_TRUE(a_builder.Append(kPoint12Wkb).ok());
+    ASSERT_TRUE(a_builder.AppendNull().ok());
+    ASSERT_TRUE(b_builder.Append(kPoint34Wkb).ok());
+    ASSERT_TRUE(b_builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> id_arr, shape_arr, pos_arr, a_arr, b_arr;
+    ASSERT_TRUE(id_builder.Finish(&id_arr).ok());
+    ASSERT_TRUE(shape_builder.Finish(&shape_arr).ok());
+    ASSERT_TRUE(pos_builder.Finish(&pos_arr).ok());
+    ASSERT_TRUE(a_builder.Finish(&a_arr).ok());
+    ASSERT_TRUE(b_builder.Finish(&b_arr).ok());
+    auto nested_arr = arrow::StructArray::Make({a_arr, b_arr}, {a_field, b_field}).ValueOrDie();
+    auto struct_arr =
+        arrow::StructArray::Make({id_arr, shape_arr, pos_arr, nested_arr}, fields).ValueOrDie();
+    ::ArrowArray c_array;
+    ASSERT_TRUE(arrow::ExportArray(*struct_arr, &c_array).ok());
+    RecordBatchBuilder batch_builder(&c_array);
+    ASSERT_OK_AND_ASSIGN(auto batch, batch_builder.SetBucket(0).Finish());
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), 0, std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto splits,
+                         helper->NewScan(StartupMode::LatestFull(), std::nullopt, false));
+    const auto path = PathUtil::JoinPath(test_dir_, "foo.db/bar");
+
+    for (bool is_null : {false, true}) {
+        auto predicate = is_null ? PredicateBuilder::IsNull(1, "shape", FieldType::GEOMETRY)
+                                 : PredicateBuilder::IsNotNull(1, "shape", FieldType::GEOMETRY);
+        ReadContextBuilder builder(path);
+        builder.SetOptions(options)
+            .SetReadFieldNames({"nested", "shape", "pos", "id"})
+            .SetPredicate(predicate)
+            .EnablePredicateFilter(true);
+        ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(splits));
+        ASSERT_OK_AND_ASSIGN(auto result,
+                             ReadResultCollector::CollectResult(std::move(reader), true));
+        ASSERT_EQ(result->length(), 1);
+        ASSERT_EQ(result->num_chunks(), 1);
+        auto row = checked_pointer_cast<arrow::StructArray>(result->chunk(0));
+        ASSERT_EQ(row->num_fields(), 5);
+        ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*row->type()->field(1), *nested));
+        ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*row->type()->field(2), *geom));
+        ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*row->type()->field(3), *geog));
+        ASSERT_EQ(checked_pointer_cast<arrow::Int32Array>(row->field(4))->Value(0),
+                  is_null ? 1 : 0);
+        auto nested_out = checked_pointer_cast<arrow::StructArray>(row->field(1));
+        ASSERT_EQ(row->field(2)->IsNull(0), is_null);
+        ASSERT_EQ(nested_out->field(0)->IsNull(0), is_null);
+        ASSERT_EQ(nested_out->field(1)->IsNull(0), is_null);
+        if (!is_null) {
+            ASSERT_EQ(checked_pointer_cast<arrow::BinaryArray>(row->field(2))->GetView(0),
+                      kPoint12Wkb);
+            ASSERT_EQ(checked_pointer_cast<arrow::BinaryArray>(nested_out->field(0))->GetView(0),
+                      kPoint12Wkb);
+            ASSERT_EQ(checked_pointer_cast<arrow::BinaryArray>(nested_out->field(1))->GetView(0),
+                      kPoint34Wkb);
+        }
+        ASSERT_EQ(checked_pointer_cast<arrow::BinaryArray>(row->field(3))->GetView(0),
+                  is_null ? kPoint12Wkb : kPoint34Wkb);
+
+        ReadContextBuilder non_projected_builder(path);
+        non_projected_builder.SetOptions(options)
+            .SetReadFieldNames({"id"})
+            .SetPredicate(predicate)
+            .EnablePredicateFilter(true);
+        ASSERT_OK_AND_ASSIGN(auto np_context, non_projected_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto np_read, TableRead::Create(std::move(np_context)));
+        ASSERT_OK_AND_ASSIGN(auto np_reader, np_read->CreateReader(splits));
+        ASSERT_OK_AND_ASSIGN(auto np_result,
+                             ReadResultCollector::CollectResult(std::move(np_reader), true));
+        ASSERT_EQ(np_result->length(), 1);
+        auto np_row = checked_pointer_cast<arrow::StructArray>(np_result->chunk(0));
+        ASSERT_EQ(np_row->num_fields(), 2);
+        ASSERT_EQ(checked_pointer_cast<arrow::Int32Array>(np_row->field(1))->Value(0),
+                  is_null ? 1 : 0);
+    }
+
+    auto reordered_nested = arrow::field("nested", arrow::struct_({b_field, a_field}));
+    auto nested_read_schema = arrow::schema({arrow::field("id", arrow::int32()), reordered_nested});
+    auto c_nested_schema = std::make_unique<ArrowSchema>();
+    ASSERT_TRUE(arrow::ExportSchema(*nested_read_schema, c_nested_schema.get()).ok());
+    ReadContextBuilder nested_read_builder(path);
+    nested_read_builder.SetOptions(options).SetReadSchema(std::move(c_nested_schema));
+    ASSERT_OK_AND_ASSIGN(auto nested_ctx, nested_read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto nested_read, TableRead::Create(std::move(nested_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto nested_reader, nested_read->CreateReader(splits));
+    ASSERT_OK_AND_ASSIGN(auto nested_result,
+                         ReadResultCollector::CollectResult(std::move(nested_reader), true));
+    ASSERT_EQ(nested_result->length(), 2);
+    auto nested_chunk = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(nested_result->chunks()).ValueOrDie());
+    auto out_nested =
+        checked_pointer_cast<arrow::StructArray>(nested_chunk->GetFieldByName("nested"));
+    ASSERT_EQ(out_nested->num_fields(), 2);
+    ASSERT_EQ(out_nested->type()->field(0)->name(), "b");
+    ASSERT_EQ(out_nested->type()->field(1)->name(), "a");
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*out_nested->type()->field(0), *b_field));
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*out_nested->type()->field(1), *a_field));
+    auto out_b = checked_pointer_cast<arrow::BinaryArray>(out_nested->field(0));
+    auto out_a = checked_pointer_cast<arrow::BinaryArray>(out_nested->field(1));
+    ASSERT_EQ(out_b->GetView(0), kPoint34Wkb);
+    ASSERT_EQ(out_a->GetView(0), kPoint12Wkb);
+    ASSERT_TRUE(out_b->IsNull(1));
+    ASSERT_TRUE(out_a->IsNull(1));
+
+    SchemaManager schema_manager(dir_->GetFileSystem(), path);
+    ASSERT_OK_AND_ASSIGN(auto latest_schema, schema_manager.Latest());
+    ASSERT_TRUE(latest_schema.has_value());
+    std::vector<DataField> renamed_fields = latest_schema.value()->Fields();
+    auto geom_v1 = geom->WithName("renamed_shape");
+    auto geog_v1 = geog->WithName("renamed_pos");
+    renamed_fields[1] = DataField(renamed_fields[1].Id(),
+                                  renamed_fields[1].ArrowField()->WithName("renamed_shape"));
+    renamed_fields[2] =
+        DataField(renamed_fields[2].Id(), renamed_fields[2].ArrowField()->WithName("renamed_pos"));
+    ASSERT_OK(WriteNextSchema(renamed_fields, latest_schema.value()->HighestFieldId(), options));
+    helper.reset();
+    ASSERT_OK_AND_ASSIGN(helper, TestHelper::Create(path, options, false));
+    ASSERT_OK_AND_ASSIGN(auto renamed_splits,
+                         helper->NewScan(StartupMode::LatestFull(), std::nullopt, false));
+    ReadContextBuilder rename_read_builder(path);
+    rename_read_builder.SetOptions(options).SetReadFieldNames(
+        {"id", "renamed_shape", "renamed_pos"});
+    ASSERT_OK_AND_ASSIGN(auto rename_ctx, rename_read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto rename_read, TableRead::Create(std::move(rename_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto rename_reader, rename_read->CreateReader(renamed_splits));
+    ASSERT_OK_AND_ASSIGN(auto rename_result,
+                         ReadResultCollector::CollectResult(std::move(rename_reader), true));
+    ASSERT_EQ(rename_result->length(), 2);
+    auto rename_chunk = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(rename_result->chunks()).ValueOrDie());
+    auto out_geom_field = rename_chunk->struct_type()->GetFieldByName("renamed_shape");
+    auto out_geog_field = rename_chunk->struct_type()->GetFieldByName("renamed_pos");
+    ASSERT_TRUE(out_geom_field);
+    ASSERT_TRUE(out_geog_field);
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*out_geom_field, *geom_v1));
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*out_geog_field, *geog_v1));
+    auto out_geom =
+        checked_pointer_cast<arrow::BinaryArray>(rename_chunk->GetFieldByName("renamed_shape"));
+    auto out_geog =
+        checked_pointer_cast<arrow::BinaryArray>(rename_chunk->GetFieldByName("renamed_pos"));
+    ASSERT_EQ(out_geom->GetView(0), kPoint12Wkb);
+    ASSERT_TRUE(out_geom->IsNull(1));
+    ASSERT_EQ(out_geog->GetView(0), kPoint34Wkb);
+    ASSERT_EQ(out_geog->GetView(1), kPoint12Wkb);
+
+    options[Options::FILE_FORMAT_PER_LEVEL] = "0:parquet,1:orc";
+    ReadContextBuilder builder(path);
+    builder.SetOptions(options);
+    ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
+    ASSERT_NOK_WITH_MSG(TableRead::Create(std::move(context)), "GEOMETRY/GEOGRAPHY");
+}
+
+TEST_P(WriteAndReadInteTest, TestGeospatialPrimaryKeyTableAndSystemTables) {
+    auto [file_format, file_system] = GetParam();
+    if (file_format != "parquet") {
+        GTEST_SKIP();
+    }
+
+    ASSERT_OK_AND_ASSIGN(auto geog,
+                         GeospatialType::GeographyField("position", "EPSG:4326", "karney"));
+    auto fields = arrow::FieldVector{arrow::field("pk", arrow::int32(), false), geog};
+    std::map<std::string, std::string> options = {{Options::FILE_FORMAT, file_format},
+                                                  {Options::FILE_SYSTEM, file_system},
+                                                  {Options::BUCKET, "1"}};
+    if (file_system == "jindo") {
+        options = AddOptionsForJindo(options);
+    }
+    ASSERT_OK_AND_ASSIGN(auto helper, TestHelper::Create(test_dir_, arrow::schema(fields), {},
+                                                         {"pk"}, options, true));
+
+    auto make_batch = [&](const std::vector<int32_t>& pks,
+                          const std::vector<std::optional<std::string_view>>& values,
+                          const std::vector<RecordBatch::RowKind>& row_kinds)
+        -> Result<std::unique_ptr<RecordBatch>> {
+        arrow::Int32Builder pk_builder;
+        arrow::BinaryBuilder geog_builder;
+        for (size_t i = 0; i < pks.size(); ++i) {
+            PAIMON_RETURN_NOT_OK_FROM_ARROW(pk_builder.Append(pks[i]));
+            if (values[i]) {
+                PAIMON_RETURN_NOT_OK_FROM_ARROW(geog_builder.Append(*values[i]));
+            } else {
+                PAIMON_RETURN_NOT_OK_FROM_ARROW(geog_builder.AppendNull());
+            }
+        }
+        std::shared_ptr<arrow::Array> pk_array;
+        std::shared_ptr<arrow::Array> geog_array;
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(pk_builder.Finish(&pk_array));
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(geog_builder.Finish(&geog_array));
+        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> struct_array,
+                                          arrow::StructArray::Make({pk_array, geog_array}, fields));
+        ::ArrowArray c_array;
+        PAIMON_RETURN_NOT_OK_FROM_ARROW(arrow::ExportArray(*struct_array, &c_array));
+        RecordBatchBuilder batch_builder(&c_array);
+        return batch_builder.SetBucket(0).SetRowKinds(row_kinds).Finish();
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto batch0,
+                         make_batch({1, 2, 3}, {kPoint12Wkb, kPoint34Wkb, std::nullopt}, {}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch0), 0, std::nullopt));
+
+    ASSERT_OK_AND_ASSIGN(auto batch1,
+                         make_batch({1, 2}, {kPoint34Wkb, kPoint34Wkb},
+                                    {RecordBatch::RowKind::INSERT, RecordBatch::RowKind::DELETE}));
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch1), 1, std::nullopt));
+
+    const auto path = PathUtil::JoinPath(test_dir_, "foo.db/bar");
+    ASSERT_OK_AND_ASSIGN(auto splits,
+                         helper->NewScan(StartupMode::LatestFull(), std::nullopt, false));
+    ReadContextBuilder read_builder(path);
+    read_builder.SetOptions(options);
+    ASSERT_OK_AND_ASSIGN(auto read_ctx, read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(splits));
+    ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader), true));
+    ASSERT_EQ(result->length(), 2);
+    auto combined =
+        checked_pointer_cast<arrow::StructArray>(arrow::Concatenate(result->chunks()).ValueOrDie());
+    auto pos_field = combined->struct_type()->GetFieldByName("position");
+    ASSERT_TRUE(pos_field);
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*pos_field, *geog));
+    auto pk_col = checked_pointer_cast<arrow::Int32Array>(combined->GetFieldByName("pk"));
+    auto pos_col = checked_pointer_cast<arrow::BinaryArray>(combined->GetFieldByName("position"));
+    ASSERT_EQ(pk_col->Value(0), 1);
+    ASSERT_FALSE(pos_col->IsNull(0));
+    ASSERT_EQ(pos_col->GetView(0), kPoint34Wkb);
+    ASSERT_EQ(pk_col->Value(1), 3);
+    ASSERT_TRUE(pos_col->IsNull(1));
+
+    for (const std::string suffix : {"$audit_log", "$binlog"}) {
+        SCOPED_TRACE(suffix);
+        std::string sys_path = path + suffix;
+        ScanContextBuilder sys_scan_builder(sys_path);
+        sys_scan_builder.SetOptions(options);
+        ASSERT_OK_AND_ASSIGN(auto sys_scan_ctx, sys_scan_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto sys_scan, TableScan::Create(std::move(sys_scan_ctx)));
+        ASSERT_OK_AND_ASSIGN(auto sys_plan, sys_scan->CreatePlan());
+
+        ReadContextBuilder sys_read_builder(sys_path);
+        sys_read_builder.SetOptions(options);
+        ASSERT_OK_AND_ASSIGN(auto sys_read_ctx, sys_read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto sys_read, TableRead::Create(std::move(sys_read_ctx)));
+        ASSERT_OK_AND_ASSIGN(auto sys_reader, sys_read->CreateReader(sys_plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(auto sys_result,
+                             ReadResultCollector::CollectResult(std::move(sys_reader), true));
+        ASSERT_EQ(sys_result->length(), 3);
+        auto sys_chunk = checked_pointer_cast<arrow::StructArray>(
+            arrow::Concatenate(sys_result->chunks()).ValueOrDie());
+        auto sys_rowkind =
+            checked_pointer_cast<arrow::StringArray>(sys_chunk->GetFieldByName("rowkind"));
+        ASSERT_EQ(sys_rowkind->GetView(0), "+I");
+        ASSERT_EQ(sys_rowkind->GetView(1), "-D");
+        ASSERT_EQ(sys_rowkind->GetView(2), "+I");
+        auto sys_pos_field = sys_chunk->struct_type()->GetFieldByName("position");
+        ASSERT_TRUE(sys_pos_field);
+        if (suffix == "$audit_log") {
+            ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*sys_pos_field, *geog));
+            auto sys_pos =
+                checked_pointer_cast<arrow::BinaryArray>(sys_chunk->GetFieldByName("position"));
+            ASSERT_EQ(sys_pos->GetView(0), kPoint34Wkb);
+            ASSERT_EQ(sys_pos->GetView(1), kPoint34Wkb);
+            ASSERT_TRUE(sys_pos->IsNull(2));
+        } else {
+            ASSERT_EQ(sys_pos_field->type()->id(), arrow::Type::LIST);
+            auto list_type = checked_pointer_cast<arrow::ListType>(sys_pos_field->type());
+            ASSERT_TRUE(
+                GeospatialType::HasSameGeospatialMetadata(*list_type->value_field(), *geog));
+            auto list_col =
+                checked_pointer_cast<arrow::ListArray>(sys_chunk->GetFieldByName("position"));
+            auto values = checked_pointer_cast<arrow::BinaryArray>(list_col->values());
+            ASSERT_EQ(list_col->value_length(0), 1);
+            ASSERT_EQ(values->GetView(list_col->value_offset(0)), kPoint34Wkb);
+            ASSERT_EQ(list_col->value_length(1), 1);
+            ASSERT_EQ(values->GetView(list_col->value_offset(1)), kPoint34Wkb);
+            ASSERT_EQ(list_col->value_length(2), 1);
+            ASSERT_TRUE(values->IsNull(list_col->value_offset(2)));
+        }
+    }
+}
+
+TEST_P(WriteAndReadInteTest, TestGeospatialMapSharedShreddingSelectedKeys) {
+    auto [file_format, file_system] = GetParam();
+    if (file_format != "parquet") {
+        GTEST_SKIP();
+    }
+
+    ASSERT_OK_AND_ASSIGN(auto geog_value,
+                         GeospatialType::GeographyField("value", "EPSG:4326", "karney"));
+    auto map_type =
+        std::make_shared<arrow::MapType>(arrow::field("key", arrow::utf8(), false), geog_value);
+    auto map_field = arrow::field("locations", map_type);
+    arrow::FieldVector fields = {arrow::field("id", arrow::int32()), map_field};
+    std::map<std::string, std::string> options = {
+        {Options::FILE_FORMAT, file_format},
+        {Options::FILE_SYSTEM, file_system},
+        {Options::BUCKET, "-1"},
+        {"fields.locations.map.storage-layout", "shared-shredding"},
+        {"fields.locations.map.shared-shredding.max-columns", "1"},
+    };
+    if (file_system == "jindo") {
+        options = AddOptionsForJindo(options);
+    }
+    ASSERT_OK_AND_ASSIGN(
+        auto helper, TestHelper::Create(test_dir_, arrow::schema(fields), {}, {}, options, false));
+
+    arrow::Int32Builder id_builder;
+    ASSERT_TRUE(id_builder.AppendValues({1, 2, 3}).ok());
+    std::shared_ptr<arrow::Array> id_array;
+    ASSERT_TRUE(id_builder.Finish(&id_array).ok());
+
+    arrow::StringBuilder key_builder;
+    arrow::BinaryBuilder val_builder;
+    arrow::Int32Builder offsets_builder;
+    ASSERT_TRUE(offsets_builder.Append(0).ok());
+    ASSERT_TRUE(key_builder.Append("home").ok());
+    ASSERT_TRUE(val_builder.Append(kPoint12Wkb).ok());
+    ASSERT_TRUE(key_builder.Append("work").ok());
+    ASSERT_TRUE(val_builder.Append(kPoint34Wkb).ok());
+    ASSERT_TRUE(offsets_builder.Append(2).ok());
+    ASSERT_TRUE(key_builder.Append("home").ok());
+    ASSERT_TRUE(val_builder.Append(kPoint34Wkb).ok());
+    ASSERT_TRUE(offsets_builder.Append(3).ok());
+    ASSERT_TRUE(offsets_builder.Append(3).ok());
+
+    std::shared_ptr<arrow::Array> keys_array;
+    std::shared_ptr<arrow::Array> vals_array;
+    std::shared_ptr<arrow::Array> offsets_array;
+    ASSERT_TRUE(key_builder.Finish(&keys_array).ok());
+    ASSERT_TRUE(val_builder.Finish(&vals_array).ok());
+    ASSERT_TRUE(offsets_builder.Finish(&offsets_array).ok());
+    arrow::BooleanBuilder validity_builder;
+    ASSERT_TRUE(validity_builder.AppendValues(std::vector<uint8_t>{1, 1, 0}).ok());
+    std::shared_ptr<arrow::Array> validity_array;
+    ASSERT_TRUE(validity_builder.Finish(&validity_array).ok());
+    auto map_array = std::make_shared<arrow::MapArray>(
+        map_type, 3, offsets_array->data()->buffers[1], keys_array, vals_array,
+        validity_array->data()->buffers[1], 1);
+    auto struct_array = arrow::StructArray::Make({id_array, map_array}, fields).ValueOrDie();
+    ::ArrowArray c_array;
+    ASSERT_TRUE(arrow::ExportArray(*struct_array, &c_array).ok());
+    RecordBatchBuilder batch_builder(&c_array);
+    ASSERT_OK_AND_ASSIGN(auto batch, batch_builder.SetBucket(0).Finish());
+    ASSERT_OK(helper->WriteAndCommit(std::move(batch), 0, std::nullopt));
+
+    const auto path = PathUtil::JoinPath(test_dir_, "foo.db/bar");
+    ASSERT_OK_AND_ASSIGN(auto splits,
+                         helper->NewScan(StartupMode::LatestFull(), std::nullopt, false));
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Field> access_field,
+                         BuildMapSharedShreddingAccessField(map_field, {"work", "home"}));
+    auto read_schema = arrow::schema({arrow::field("id", arrow::int32()), access_field});
+    auto c_read_schema = std::make_unique<ArrowSchema>();
+    ASSERT_TRUE(arrow::ExportSchema(*read_schema, c_read_schema.get()).ok());
+    ReadContextBuilder access_read_builder(path);
+    access_read_builder.SetOptions(options).SetReadSchema(std::move(c_read_schema));
+    ASSERT_OK_AND_ASSIGN(auto access_ctx, access_read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto access_read, TableRead::Create(std::move(access_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto access_reader, access_read->CreateReader(splits));
+    ASSERT_OK_AND_ASSIGN(auto access_result,
+                         ReadResultCollector::CollectResult(std::move(access_reader), true));
+    auto access_chunk = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(access_result->chunks()).ValueOrDie());
+    auto loc_struct =
+        checked_pointer_cast<arrow::StructArray>(access_chunk->GetFieldByName("locations"));
+    ASSERT_EQ(loc_struct->num_fields(), 2);
+    ASSERT_EQ(loc_struct->type()->field(0)->name(), "work");
+    ASSERT_EQ(loc_struct->type()->field(1)->name(), "home");
+    ASSERT_TRUE(
+        GeospatialType::HasSameGeospatialMetadata(*loc_struct->type()->field(0), *geog_value));
+    ASSERT_TRUE(
+        GeospatialType::HasSameGeospatialMetadata(*loc_struct->type()->field(1), *geog_value));
+    auto work_col = checked_pointer_cast<arrow::BinaryArray>(loc_struct->field(0));
+    auto home_col = checked_pointer_cast<arrow::BinaryArray>(loc_struct->field(1));
+    ASSERT_EQ(work_col->GetView(0), kPoint34Wkb);
+    ASSERT_EQ(home_col->GetView(0), kPoint12Wkb);
+    ASSERT_TRUE(work_col->IsNull(1));
+    ASSERT_EQ(home_col->GetView(1), kPoint34Wkb);
+    ASSERT_TRUE(loc_struct->IsNull(2));
+
+    auto selected_meta = arrow::KeyValueMetadata::Make({DataField::MAP_SELECTED_KEYS}, {"work"});
+    auto selected_map_schema =
+        arrow::schema({arrow::field("id", arrow::int32()), map_field->WithMetadata(selected_meta)});
+    auto c_selected_schema = std::make_unique<ArrowSchema>();
+    ASSERT_TRUE(arrow::ExportSchema(*selected_map_schema, c_selected_schema.get()).ok());
+    ReadContextBuilder map_read_builder(path);
+    map_read_builder.SetOptions(options).SetReadSchema(std::move(c_selected_schema));
+    ASSERT_OK_AND_ASSIGN(auto map_ctx, map_read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto map_read, TableRead::Create(std::move(map_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto map_reader, map_read->CreateReader(splits));
+    ASSERT_OK_AND_ASSIGN(auto map_result,
+                         ReadResultCollector::CollectResult(std::move(map_reader), true));
+    auto map_chunk = checked_pointer_cast<arrow::StructArray>(
+        arrow::Concatenate(map_result->chunks()).ValueOrDie());
+    auto out_map_field = map_chunk->struct_type()->GetFieldByName("locations");
+    ASSERT_TRUE(out_map_field);
+    ASSERT_EQ(out_map_field->type()->id(), arrow::Type::MAP);
+    auto out_map_type = checked_pointer_cast<arrow::MapType>(out_map_field->type());
+    ASSERT_TRUE(
+        GeospatialType::HasSameGeospatialMetadata(*out_map_type->item_field(), *geog_value));
+    auto out_map = checked_pointer_cast<arrow::MapArray>(map_chunk->GetFieldByName("locations"));
+    ASSERT_EQ(out_map->value_length(0), 1);
+    auto out_keys = checked_pointer_cast<arrow::StringArray>(out_map->keys());
+    auto out_vals = checked_pointer_cast<arrow::BinaryArray>(out_map->items());
+    ASSERT_EQ(out_keys->GetView(out_map->value_offset(0)), "work");
+    ASSERT_EQ(out_vals->GetView(out_map->value_offset(0)), kPoint34Wkb);
+    ASSERT_EQ(out_map->value_length(1), 0);
+    ASSERT_TRUE(out_map->IsNull(2));
+}
+
+TEST_P(WriteAndReadInteTest, TestGeospatialReadJavaTable) {
+    auto [file_format, file_system] = GetParam();
+    if (file_format != "parquet" || file_system != "local") {
+        GTEST_SKIP();
+    }
+
+    const std::string table_path =
+        GetDataDir() + "/parquet/append_geospatial_java.db/append_geospatial_java";
+    std::map<std::string, std::string> options = {{Options::FILE_SYSTEM, "local"}};
+
+    ScanContextBuilder scan_builder(table_path);
+    scan_builder.SetOptions(options);
+    ASSERT_OK_AND_ASSIGN(auto scan_ctx, scan_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto table_scan, TableScan::Create(std::move(scan_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto plan, table_scan->CreatePlan());
+    ASSERT_FALSE(plan->Splits().empty());
+
+    ReadContextBuilder read_builder(table_path);
+    read_builder.SetOptions(options);
+    ASSERT_OK_AND_ASSIGN(auto read_ctx, read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_ctx)));
+    ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(std::move(reader), true));
+    ASSERT_EQ(result->length(), 3);
+
+    ASSERT_OK_AND_ASSIGN(auto expected_geom, GeospatialType::GeometryField("geom", "EPSG:3857"));
+    ASSERT_OK_AND_ASSIGN(auto expected_geog,
+                         GeospatialType::GeographyField("geog", "OGC:CRS84", "karney"));
+    ASSERT_OK_AND_ASSIGN(auto expected_elem, GeospatialType::GeometryField("item", "OGC:CRS84"));
+    ASSERT_OK_AND_ASSIGN(auto expected_a, GeospatialType::GeometryField("a", "EPSG:4326"));
+    ASSERT_OK_AND_ASSIGN(auto expected_b,
+                         GeospatialType::GeographyField("b", "EPSG:4326", "vincenty"));
+
+    auto chunk =
+        checked_pointer_cast<arrow::StructArray>(arrow::Concatenate(result->chunks()).ValueOrDie());
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(
+        *chunk->struct_type()->GetFieldByName("geom"), *expected_geom));
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(
+        *chunk->struct_type()->GetFieldByName("geog"), *expected_geog));
+    auto list_field = chunk->struct_type()->GetFieldByName("geometries");
+    ASSERT_TRUE(list_field);
+    ASSERT_EQ(list_field->type()->id(), arrow::Type::LIST);
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(
+        *checked_pointer_cast<arrow::ListType>(list_field->type())->value_field(), *expected_elem));
+    auto nested_field = chunk->struct_type()->GetFieldByName("nested");
+    ASSERT_TRUE(nested_field);
+    auto nested_struct_type = checked_pointer_cast<arrow::StructType>(nested_field->type());
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*nested_struct_type->GetFieldByName("a"),
+                                                          *expected_a));
+    ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*nested_struct_type->GetFieldByName("b"),
+                                                          *expected_b));
+
+    auto id_col = checked_pointer_cast<arrow::Int32Array>(chunk->GetFieldByName("id"));
+    auto geom_col = checked_pointer_cast<arrow::BinaryArray>(chunk->GetFieldByName("geom"));
+    auto geog_col = checked_pointer_cast<arrow::BinaryArray>(chunk->GetFieldByName("geog"));
+    auto list_col = checked_pointer_cast<arrow::ListArray>(chunk->GetFieldByName("geometries"));
+    auto list_vals = checked_pointer_cast<arrow::BinaryArray>(list_col->values());
+    auto nested_col = checked_pointer_cast<arrow::StructArray>(chunk->GetFieldByName("nested"));
+    auto nested_a = checked_pointer_cast<arrow::BinaryArray>(nested_col->GetFieldByName("a"));
+    auto nested_b = checked_pointer_cast<arrow::BinaryArray>(nested_col->GetFieldByName("b"));
+
+    ASSERT_EQ(id_col->Value(0), 1);
+    ASSERT_EQ(geom_col->GetView(0), kPoint12Wkb);
+    ASSERT_EQ(geog_col->GetView(0), kPoint34Wkb);
+    ASSERT_EQ(list_col->value_length(0), 3);
+    int64_t off0 = list_col->value_offset(0);
+    ASSERT_EQ(list_vals->GetView(off0), kPoint12Wkb);
+    ASSERT_TRUE(list_vals->IsNull(off0 + 1));
+    ASSERT_EQ(list_vals->GetView(off0 + 2), kPoint34Wkb);
+    ASSERT_FALSE(nested_col->IsNull(0));
+    ASSERT_EQ(nested_a->GetView(0), kPoint12Wkb);
+    ASSERT_EQ(nested_b->GetView(0), kPoint34Wkb);
+
+    ASSERT_EQ(id_col->Value(1), 2);
+    ASSERT_TRUE(geom_col->IsNull(1));
+    ASSERT_EQ(geog_col->GetView(1), kPoint12Wkb);
+    ASSERT_FALSE(list_col->IsNull(1));
+    ASSERT_EQ(list_col->value_length(1), 0);
+    ASSERT_FALSE(nested_col->IsNull(1));
+    ASSERT_TRUE(nested_a->IsNull(1));
+    ASSERT_EQ(nested_b->GetView(1), kPoint12Wkb);
+
+    ASSERT_EQ(id_col->Value(2), 3);
+    ASSERT_EQ(geom_col->GetView(2), kPoint34Wkb);
+    ASSERT_TRUE(geog_col->IsNull(2));
+    ASSERT_TRUE(list_col->IsNull(2));
+    ASSERT_TRUE(nested_col->IsNull(2));
+
+    for (bool is_null : {true, false}) {
+        auto predicate = is_null ? PredicateBuilder::IsNull(1, "geom", FieldType::GEOMETRY)
+                                 : PredicateBuilder::IsNotNull(1, "geom", FieldType::GEOMETRY);
+        ReadContextBuilder pred_read_builder(table_path);
+        pred_read_builder.SetOptions(options)
+            .SetReadFieldNames({"id", "geom"})
+            .SetPredicate(predicate)
+            .EnablePredicateFilter(true);
+        ASSERT_OK_AND_ASSIGN(auto pred_ctx, pred_read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto pred_read, TableRead::Create(std::move(pred_ctx)));
+        ASSERT_OK_AND_ASSIGN(auto pred_reader, pred_read->CreateReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(auto pred_result,
+                             ReadResultCollector::CollectResult(std::move(pred_reader), true));
+        auto pred_chunk = checked_pointer_cast<arrow::StructArray>(
+            arrow::Concatenate(pred_result->chunks()).ValueOrDie());
+        auto pred_id = checked_pointer_cast<arrow::Int32Array>(pred_chunk->GetFieldByName("id"));
+        auto pred_geom =
+            checked_pointer_cast<arrow::BinaryArray>(pred_chunk->GetFieldByName("geom"));
+        if (is_null) {
+            ASSERT_EQ(pred_result->length(), 1);
+            ASSERT_EQ(pred_id->Value(0), 2);
+            ASSERT_TRUE(pred_geom->IsNull(0));
+        } else {
+            ASSERT_EQ(pred_result->length(), 2);
+            ASSERT_EQ(pred_id->Value(0), 1);
+            ASSERT_EQ(pred_geom->GetView(0), kPoint12Wkb);
+            ASSERT_EQ(pred_id->Value(1), 3);
+            ASSERT_EQ(pred_geom->GetView(1), kPoint34Wkb);
+        }
+    }
 }
 
 TEST_P(WriteAndReadInteTest, TestAppendReadWithNestedPredicateAcrossBatches) {

@@ -95,6 +95,11 @@ After compaction, if the last output file is still smaller than the compaction
 file-size threshold, it is placed back into the compaction queue for future
 merging.
 
+If a compaction output is compacted again before the next ``PrepareCommit()``, the
+writer removes the intermediate file from the pending commit and deletes it together
+with its extra files. Files returned by a previous ``PrepareCommit()`` remain
+available to the committer.
+
 The compaction file-size threshold is not a separate option. It is derived from
 ``target-file-size`` as ``target-file-size / 10 * 7``, that is 70% of the target
 size, so that a file already close to the target is not compacted twice.

@@ -215,9 +215,11 @@ class PreciseFileIndexReadTest : public ::testing::Test {
         auto path_factory = std::make_shared<DataFilePathFactory>();
         PAIMON_RETURN_NOT_OK(path_factory->Init(bucket_path, "orc", "data-", nullptr));
         const auto& context = split_read->context_;
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-                               FieldMappingBuilder::Create(context->GetReadSchema(),
-                                                           context->GetPartitionKeys(), nullptr));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+            FieldMappingBuilder::Create(context->GetReadSchemaPlan()->GetSourceSchema(),
+                                        context->GetReadSchema(), context->GetPartitionKeys(),
+                                        /*predicate=*/nullptr));
         const BinaryRow partition = BinaryRowGenerator::GenerateRow({10, 0}, pool_.get());
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<PreciseFileIndexRead> precise_read,
@@ -301,6 +303,46 @@ class PreciseFileIndexReadTest : public ::testing::Test {
     std::shared_ptr<MockSearchFileIndex::Statistics> statistics_ =
         std::make_shared<MockSearchFileIndex::Statistics>();
 };
+
+TEST_F(PreciseFileIndexReadTest, SearchSkipsRedundantCandidateFilters) {
+    struct RecordingReader final : FileIndexReader {
+        Result<std::shared_ptr<ScoredFileIndexResult>> VisitVectorSearch(
+            const std::shared_ptr<VectorSearch>& search) override {
+            pre_filter = search->pre_filter;
+            return ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/true);
+        }
+        Result<std::shared_ptr<ScoredFileIndexResult>> VisitFullTextSearch(
+            const std::shared_ptr<FullTextSearch>& search) override {
+            include_row_ids = search->include_row_ids;
+            return ScoredFileIndexResult::Create(RoaringBitmap32(), {}, /*is_exact=*/true);
+        }
+        VectorSearch::PreFilter pre_filter;
+        std::optional<RoaringBitmap64> include_row_ids;
+    };
+    auto reader = std::make_shared<RecordingReader>();
+    auto rows = RoaringBitmap32::From({0, 1});
+    auto vector = std::make_shared<VectorSearch>("f3", 1, std::vector<float>{1.0f}, nullptr,
+                                                 nullptr, VectorSearch::DistanceType::EUCLIDEAN,
+                                                 std::map<std::string, std::string>{});
+    ASSERT_OK(IndexReaderUtils::Search(reader, vector, nullptr, rows, 2));
+    ASSERT_FALSE(reader->pre_filter);
+    vector->pre_filter = [](int64_t row) { return row != 1; };
+    ASSERT_OK(IndexReaderUtils::Search(reader, vector, nullptr, rows, 3));
+    ASSERT_TRUE(reader->pre_filter);
+    ASSERT_TRUE(reader->pre_filter(0));
+    ASSERT_FALSE(reader->pre_filter(1));
+    ASSERT_FALSE(reader->pre_filter(2));
+
+    auto text = std::make_shared<FullTextSearch>("f0", "all", 1);
+    ASSERT_OK(IndexReaderUtils::Search(reader, nullptr, text, rows, 2));
+    ASSERT_FALSE(reader->include_row_ids);
+    ASSERT_OK(IndexReaderUtils::Search(reader, nullptr, text, rows, 3));
+    ASSERT_EQ(reader->include_row_ids, RoaringBitmap64::From({0, 1}));
+    text->include_row_ids = RoaringBitmap64::From({1, 2});
+    ASSERT_OK(IndexReaderUtils::Search(reader, nullptr, text, rows, 3));
+    ASSERT_EQ(reader->include_row_ids, RoaringBitmap64::From({1}));
+    ASSERT_EQ(text->include_row_ids, RoaringBitmap64::From({1, 2}));
+}
 
 TEST_F(PreciseFileIndexReadTest, FullTextMatchPushesDownCandidates) {
     auto reader = std::make_shared<MockSearchFileIndexReader>(

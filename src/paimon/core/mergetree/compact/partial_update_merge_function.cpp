@@ -81,7 +81,7 @@ Status PartialUpdateMergeFunction::ParseSequenceGroupFields(
 }
 
 Status PartialUpdateMergeFunction::CompleteSequenceGroupFields(
-    const TableSchema& table_schema,
+    const TableSchema& table_schema, const CoreOptions& options,
     const std::map<std::string, std::vector<std::string>>& value_field_to_seq_group_field,
     std::vector<DataField>* value_fields) {
     if (value_field_to_seq_group_field.empty()) {
@@ -94,22 +94,26 @@ Status PartialUpdateMergeFunction::CompleteSequenceGroupFields(
     }
 
     std::vector<DataField> extra_sequence_fields;
-    for (const auto& field : *value_fields) {
-        auto iter = value_field_to_seq_group_field.find(field.Name());
+    auto complete_group = [&](const std::string& field_name) -> Status {
+        auto iter = value_field_to_seq_group_field.find(field_name);
         if (iter == value_field_to_seq_group_field.end()) {
-            continue;
+            return Status::OK();
         }
-        const auto& seq_group_fields = iter->second;
-        for (const auto& seq_field : seq_group_fields) {
-            auto iter_seq = value_field_names.find(seq_field);
-            if (iter_seq == value_field_names.end()) {
-                // complete sequence group field
+        for (const auto& seq_field : iter->second) {
+            if (value_field_names.insert(seq_field).second) {
                 PAIMON_ASSIGN_OR_RAISE(DataField extra_sequence_field,
                                        table_schema.GetField(seq_field));
                 extra_sequence_fields.emplace_back(extra_sequence_field);
-                value_field_names.insert(seq_field);
             }
         }
+        return Status::OK();
+    };
+    for (const auto& field : *value_fields) {
+        PAIMON_RETURN_NOT_OK(complete_group(field.Name()));
+    }
+    // These groups determine whether the whole row exists, even for an empty projection.
+    for (const auto& field : options.GetPartialUpdateRemoveRecordOnSequenceGroup()) {
+        PAIMON_RETURN_NOT_OK(complete_group(field));
     }
     if (!extra_sequence_fields.empty()) {
         value_fields->insert(value_fields->end(), extra_sequence_fields.begin(),
@@ -229,18 +233,17 @@ PartialUpdateMergeFunction::CreateFieldAggregators(
     std::map<int32_t, std::shared_ptr<FieldAggregator>> aggregators;
     std::optional<std::string> default_agg_func = options.GetFieldsDefaultFunc();
     for (int32_t i = 0; i < value_schema->num_fields(); i++) {
-        const auto& field_name = value_schema->field(i)->name();
-        const auto& field_type = value_schema->field(i)->type();
+        const auto& field = value_schema->field(i);
+        const auto& field_name = field->name();
         if (seq_group_key_set.find(field_name) != seq_group_key_set.end()) {
             // no agg for sequence fields
             continue;
         }
         auto primary_key_iter = std::find(primary_keys.begin(), primary_keys.end(), field_name);
         if (primary_key_iter != primary_keys.end()) {
-            PAIMON_ASSIGN_OR_RAISE(
-                std::unique_ptr<FieldAggregator> agg,
-                FieldAggregatorFactory::CreateFieldAggregator(
-                    field_name, field_type, FieldPrimaryKeyAgg::NAME, options, pool));
+            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldAggregator> agg,
+                                   FieldAggregatorFactory::CreateFieldAggregator(
+                                       field, FieldPrimaryKeyAgg::NAME, options, pool));
             aggregators[i] = std::move(agg);
             continue;
         }
@@ -260,7 +263,7 @@ PartialUpdateMergeFunction::CreateFieldAggregators(
             }
             PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldAggregator> agg,
                                    FieldAggregatorFactory::CreateFieldAggregator(
-                                       field_name, field_type, str_agg.value(), options, pool));
+                                       field, str_agg.value(), options, pool));
             aggregators[i] = std::move(agg);
         }
     }

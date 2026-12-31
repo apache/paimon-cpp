@@ -419,8 +419,9 @@ class PkCompactionInteTest : public ::testing::Test {
     void ScanAndVerify(const std::string& table_path, const arrow::FieldVector& fields,
                        const std::map<std::pair<std::string, int32_t>, std::string>&
                            expected_data_per_partition_bucket,
+                       std::map<std::string, std::string> options = {},
                        const std::shared_ptr<Predicate>& predicate = nullptr) {
-        std::map<std::string, std::string> options = {{Options::FILE_SYSTEM, "local"}};
+        options.emplace(Options::FILE_SYSTEM, "local");
         ASSERT_OK_AND_ASSIGN(auto helper,
                              TestHelper::Create(table_path, options, /*is_streaming_mode=*/false));
         ScanContextBuilder scan_context_builder(table_path);
@@ -820,7 +821,38 @@ TEST_P(PkCompactionFormatDvInteTest, TestKeyValueTableDvCompactionWithMapSharedS
 [0, 8, [["o", 110]], ")" + padding + R"("]
 ])";
     // clang-format on
-    ScanAndVerify(table_path, fields, expected_predicate_data, predicate);
+    ScanAndVerify(table_path, fields, expected_predicate_data, /*options=*/{}, predicate);
+}
+
+TEST_P(PkCompactionDvInteTest, TestDeletionVectorsMergeOnRead) {
+    arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                 arrow::field("v", arrow::int32())};
+    CreateTable(fields, /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                {{Options::FILE_FORMAT, "parquet"},
+                 {Options::FILE_SYSTEM, "local"},
+                 {Options::BUCKET, "1"},
+                 {Options::DELETION_VECTORS_ENABLED, "true"},
+                 {Options::DELETION_VECTORS_MERGE_ON_READ, "true"},
+                 {Options::DELETION_VECTOR_BITMAP64, GetParam() ? "true" : "false"}});
+    const auto path = TablePath();
+    const auto type = arrow::struct_(fields);
+    int64_t commit_id = 0;
+    for (const auto* json : {"[[1,10],[2,20]]", "[[1,11],[3,30]]"}) {
+        auto rows = arrow::ipc::internal::json::ArrayFromJSON(type, json).ValueOrDie();
+        ASSERT_OK(WriteAndCommit(path, {}, 0, rows, commit_id++));
+    }
+
+    const std::map<std::pair<std::string, int32_t>, std::string> expected = {
+        {{"", 0}, "[[0,1,11],[0,2,20],[0,3,30]]"}};
+    const std::map<std::string, std::string> disable_mor = {
+        {Options::DELETION_VECTORS_MERGE_ON_READ, "false"}};
+    // The query override hides both L0 runs without changing the table default.
+    ScanAndVerify(path, fields, {}, disable_mor);
+    ScanAndVerify(path, fields, expected);
+    ASSERT_OK_AND_ASSIGN([[maybe_unused]] auto messages,
+                         CompactAndCommit(path, {}, 0, /*full_compaction=*/true, commit_id++));
+    ScanAndVerify(path, fields, expected, disable_mor);
+    ScanAndVerify(path, fields, expected);
 }
 
 // Test: deduplicate merge engine with deletion vectors enabled.
@@ -1381,6 +1413,20 @@ TEST_P(PkCompactionDvInteTest, AggMinWithPkInMiddle) {
         ASSERT_OK(WriteAndCommit(table_path, {}, 0, array, commit_id++));
     }
 
+    // Reading the overlapping L0 runs should give the same rows as a full compaction.
+    std::map<std::pair<std::string, int32_t>, std::string> merged_data;
+    // clang-format off
+    merged_data[std::make_pair("", 0)] = R"([
+[0, 150, "Carol", 1, 1.5, ")" + padding + R"("],
+[0, 500, "Eve",   2, 5.5, ")" + padding + R"("],
+[0, 50,  "Alice", 3, 0.5, ")" + padding + R"("],
+[0, 400, "Dave",  4, 4.5, ")" + padding + R"("],
+[0, 200, "Bob",   5, 2.5, ")" + padding + R"("]
+])";
+    // clang-format on
+    ScanAndVerify(table_path, fields, merged_data,
+                  {{Options::DELETION_VECTORS_MERGE_ON_READ, "true"}});
+
     // Step 5: Non-full compact → two level-0 files merge, lookup against max-level produces DV.
     ASSERT_OK_AND_ASSIGN(
         auto dv_compact_msgs,
@@ -1411,19 +1457,7 @@ TEST_P(PkCompactionDvInteTest, AggMinWithPkInMiddle) {
         CompactAndCommit(table_path, {}, 0, /*full_compaction=*/true, commit_id++));
 
     // Step 9: ScanAndVerify after full compact.
-    {
-        std::map<std::pair<std::string, int32_t>, std::string> expected_data;
-        // clang-format off
-        expected_data[std::make_pair("", 0)] = R"([
-[0, 150, "Carol", 1, 1.5, ")" + padding + R"("],
-[0, 500, "Eve",   2, 5.5, ")" + padding + R"("],
-[0, 50,  "Alice", 3, 0.5, ")" + padding + R"("],
-[0, 400, "Dave",  4, 4.5, ")" + padding + R"("],
-[0, 200, "Bob",   5, 2.5, ")" + padding + R"("]
-])";
-        // clang-format on
-        ScanAndVerify(table_path, fields, expected_data);
-    }
+    ScanAndVerify(table_path, fields, merged_data);
 }
 
 // Test: deduplicate merge engine with multiple sequence fields whose declaration
@@ -1507,6 +1541,20 @@ TEST_P(PkCompactionDvInteTest, DeduplicateWithSequenceFieldAndPkInMiddle) {
         ASSERT_OK(WriteAndCommit(table_path, {}, 0, array, commit_id++));
     }
 
+    // Reading the overlapping L0 runs should give the same rows as a full compaction.
+    std::map<std::pair<std::string, int32_t>, std::string> merged_data;
+    // clang-format off
+    merged_data[std::make_pair("", 0)] = R"([
+[0, 110, "Alice", 3, 10, 25, 1.1, "a1"],
+[0, 200, "Bob",   5, 30, 10, 2.5, ")" + padding + R"("],
+[0, 300, "Carol", 1, 20, 30, 3.5, ")" + padding + R"("],
+[0, 400, "Dave",  4, 40, 40, 4.5, ")" + padding + R"("],
+[0, 500, "Eve",   2, 50, 50, 5.5, ")" + padding + R"("]
+])";
+    // clang-format on
+    ScanAndVerify(table_path, fields, merged_data,
+                  {{Options::DELETION_VECTORS_MERGE_ON_READ, "true"}});
+
     // Step 5: Non-full compact → two level-0 files merge, lookup against max-level produces DV.
     ASSERT_OK_AND_ASSIGN(
         auto dv_compact_msgs,
@@ -1539,19 +1587,7 @@ TEST_P(PkCompactionDvInteTest, DeduplicateWithSequenceFieldAndPkInMiddle) {
         CompactAndCommit(table_path, {}, 0, /*full_compaction=*/true, commit_id++));
 
     // Step 9: ScanAndVerify after full compact (globally sorted by PK: f1 asc, f2 asc).
-    {
-        std::map<std::pair<std::string, int32_t>, std::string> expected_data;
-        // clang-format off
-        expected_data[std::make_pair("", 0)] = R"([
-[0, 110, "Alice", 3, 10, 25, 1.1, "a1"],
-[0, 200, "Bob",   5, 30, 10, 2.5, ")" + padding + R"("],
-[0, 300, "Carol", 1, 20, 30, 3.5, ")" + padding + R"("],
-[0, 400, "Dave",  4, 40, 40, 4.5, ")" + padding + R"("],
-[0, 500, "Eve",   2, 50, 50, 5.5, ")" + padding + R"("]
-])";
-        // clang-format on
-        ScanAndVerify(table_path, fields, expected_data);
-    }
+    ScanAndVerify(table_path, fields, merged_data);
 }
 
 // Test: deduplicate merge engine with nested types (list, struct, map),
@@ -2473,6 +2509,70 @@ TEST_F(PkCompactionInteTest, TestFirstRowNoDV) {
     }
 }
 
+TEST_F(PkCompactionInteTest, TestPartialUpdateSequenceGroupDeleteWithProjection) {
+    arrow::FieldVector fields = {
+        arrow::field("id", arrow::int32()), arrow::field("v1", arrow::int32()),
+        arrow::field("seq1", arrow::int32()), arrow::field("v2", arrow::int32()),
+        arrow::field("seq2", arrow::int32())};
+    CreateTable(fields, /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                {{Options::FILE_FORMAT, "parquet"},
+                 {Options::FILE_SYSTEM, "local"},
+                 {Options::BUCKET, "1"},
+                 {Options::MERGE_ENGINE, "partial-update"},
+                 {"fields.seq1.sequence-group", "v1"},
+                 {"fields.seq2.sequence-group", "v2"},
+                 {Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "seq2"}});
+    const auto path = TablePath();
+    const auto type = arrow::struct_(fields);
+    // Keep the two groups and the delete in separate L0 files so reads must merge them.
+    int64_t commit_id = 0;
+    for (const auto* json :
+         {"[[1,10,1,null,null],[2,20,1,null,null]]", "[[1,null,null,100,1],[2,null,null,200,1]]"}) {
+        auto rows = arrow::ipc::internal::json::ArrayFromJSON(type, json).ValueOrDie();
+        ASSERT_OK(WriteAndCommit(path, {}, 0, rows, commit_id++));
+    }
+    auto deleted =
+        arrow::ipc::internal::json::ArrayFromJSON(type, "[[1,null,null,null,2]]").ValueOrDie();
+    ASSERT_OK(WriteAndCommit(path, {}, 0, deleted, commit_id++, {RecordBatch::RowKind::DELETE}));
+
+    ScanContextBuilder scan_builder(path);
+    ASSERT_OK_AND_ASSIGN(auto scan_context, scan_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto scan, TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(auto plan, scan->CreatePlan());
+    ASSERT_EQ(plan->Splits().size(), 1u);
+    auto split = std::dynamic_pointer_cast<DataSplitImpl>(plan->Splits().front());
+    ASSERT_TRUE(split);
+    ASSERT_EQ(split->DataFiles().size(), 3u);
+
+    auto check_read = [&](const std::vector<std::string>& projection, const std::string& json) {
+        ReadContextBuilder builder(path);
+        builder.SetReadFieldNames(projection);
+        ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(plan->Splits()));
+        ASSERT_OK_AND_ASSIGN(auto rows, ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(rows);
+        arrow::FieldVector expected_fields = {arrow::field("_VALUE_KIND", arrow::int8())};
+        for (const auto& name : projection) {
+            expected_fields.push_back(arrow::field(name, arrow::int32()));
+        }
+        auto expected =
+            arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(expected_fields), json)
+                .ValueOrDie();
+        ASSERT_TRUE(arrow::ChunkedArray(expected).Equals(*rows)) << rows->ToString();
+    };
+    check_read({"id", "v1", "seq1", "v2", "seq2"}, "[[0,2,20,1,200,1]]");
+    check_read({"id"}, "[[0,2]]");
+    check_read({"v1"}, "[[0,20]]");
+
+    ReadContextBuilder read_builder(path);
+    ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+    ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(read_context)));
+    ASSERT_OK_AND_ASSIGN(auto counter, read->CreateCountReader(plan->Splits()));
+    ASSERT_OK_AND_ASSIGN(int64_t count, counter->CountRows());
+    ASSERT_EQ(count, 1);
+}
+
 TEST_P(PkCompactionDvInteTest, TestPartialUpdateWithDV) {
     // f2 and f3 are nullable value fields; PartialUpdate keeps the latest non-null value
     // per field. f4 is a large padding field to inflate the initial file size so that
@@ -2545,6 +2645,20 @@ TEST_P(PkCompactionDvInteTest, TestPartialUpdateWithDV) {
         ASSERT_OK(WriteAndCommit(table_path, {{"f1", "10"}}, 0, array, commit_id++));
     }
 
+    // Reading the overlapping L0 runs should give the same rows as a full compaction.
+    std::map<std::pair<std::string, int32_t>, std::string> merged_data;
+    // clang-format off
+    merged_data[std::make_pair("f1=10/", 0)] = R"([
+        [0, "Alice", 10, 99,   1.0, "u1"],
+        [0, "Bob",   10, 88,   22.0, "u3"],
+        [0, "Carol", 10, 30,   33.0, "u4"],
+        [0, "Dave",  10, 40,   4.0, ")" + padding + R"("],
+        [0, "Eve",   10, 50,   5.0, ")" + padding + R"("]
+    ])";
+    // clang-format on
+    ScanAndVerify(table_path, fields, merged_data,
+                  {{Options::DELETION_VECTORS_MERGE_ON_READ, "true"}});
+
     // Step 5: Non-full compact → ForcePickL0 picks both L0 files, merges them to an
     // intermediate level. Lookup against L5 produces DV marking old rows for overlapping
     // keys (Alice, Bob, Carol).
@@ -2587,21 +2701,7 @@ TEST_P(PkCompactionDvInteTest, TestPartialUpdateWithDV) {
     }
 
     // Step 8: ScanAndVerify after full compact (globally sorted after merge).
-    {
-        std::map<std::pair<std::string, int32_t>, std::string> expected_data;
-        // clang-format off
-        expected_data[std::make_pair("f1=10/", 0)] = R"([
-            [0, "Alice", 10, 99,   1.0, "u1"],
-            [0, "Bob",   10, 88,   22.0, "u3"],
-            [0, "Carol", 10, 30,   33.0, "u4"],
-            [0, "Dave",  10, 40,   4.0, ")" + padding +
-                                                     R"("],
-            [0, "Eve",   10, 50,   5.0, ")" + padding +
-                                                     R"("]
-        ])";
-        // clang-format on
-        ScanAndVerify(table_path, fields, expected_data);
-    }
+    ScanAndVerify(table_path, fields, merged_data);
 }
 
 TEST_P(PkCompactionDvInteTest, TestDeduplicateWithDvInAllLevels) {

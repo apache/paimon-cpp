@@ -36,6 +36,7 @@
 #include "arrow/ipc/json_simple.h"
 #include "arrow/status.h"
 #include "arrow/type.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "paimon/append/append_file_compaction.h"
 #include "paimon/catalog/catalog.h"
@@ -59,6 +60,7 @@
 #include "paimon/core/realtime/realtime_schema_layout.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/sink/commit_message_impl.h"
+#include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/file_store_commit.h"
 #include "paimon/file_store_write.h"
@@ -1488,6 +1490,156 @@ TEST_F(AppendOnlyFileStoreWriteTest, TestForceBufferSpillWithFailedSwitch) {
     }
     ASSERT_TRUE(switch_failed);
     ASSERT_TRUE(run_complete);
+}
+
+TEST_F(AppendOnlyFileStoreWriteTest, TestRepeatedCompaction) {
+    for (bool prepare_commit_between_compactions : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "prepare_commit_between_compactions="
+                                          << prepare_commit_between_compactions);
+        auto dir = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir);
+        auto schema = arrow::schema(
+            {arrow::field("id", arrow::int32()), arrow::field("name", arrow::utf8())});
+        std::map<std::string, std::string> options = {
+            {Options::BUCKET, "1"},
+            {Options::BUCKET_KEY, "id"},
+            {Options::FILE_FORMAT, "parquet"},
+            {Options::COMPACTION_MIN_FILE_NUM, "3"},
+            {Options::TARGET_FILE_SIZE, "1mb"},
+            {"file-index.bloom-filter.columns", "id"},
+            {Options::FILE_INDEX_IN_MANIFEST_THRESHOLD, "0b"}};
+        CreateTable(dir->Str(), schema, options);
+        const std::string path = PathUtil::JoinPath(dir->Str(), "foo.db/bar");
+
+        auto write_only_options = options;
+        write_only_options[Options::WRITE_ONLY] = "true";
+        std::vector<std::shared_ptr<DataFileMeta>> committed_inputs;
+        for (int32_t i = 0; i < 3; ++i) {
+            std::string json = fmt::format(R"([[{}, "r{}"]])", i + 1, i + 1);
+            auto msgs = WriteAndPrepare(path, schema, write_only_options, json, i);
+            committed_inputs.push_back(OnlyNewFile(msgs));
+            Commit(path, write_only_options, msgs);
+        }
+
+        WriteContextBuilder builder(path, commit_user_);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<WriteContext> write_context,
+                             builder.SetOptions(options).WithStreamingMode(true).Finish());
+        ASSERT_OK_AND_ASSIGN(auto file_store_write,
+                             FileStoreWrite::Create(std::move(write_context)));
+
+        ASSERT_OK(file_store_write->Compact({}, /*bucket=*/0, /*full_compaction=*/false));
+        std::vector<std::shared_ptr<CommitMessage>> first_msgs;
+        std::shared_ptr<DataFileMeta> intermediate;
+        if (prepare_commit_between_compactions) {
+            ASSERT_OK_AND_ASSIGN(
+                first_msgs,
+                file_store_write->PrepareCommit(/*wait_compaction=*/true, /*commit_identifier=*/3));
+            ASSERT_EQ(first_msgs.size(), 1);
+            auto first_impl = std::dynamic_pointer_cast<CommitMessageImpl>(first_msgs[0]);
+            ASSERT_NE(first_impl, nullptr);
+            ASSERT_EQ(first_impl->GetCompactIncrement().CompactBefore().size(), 3);
+            ASSERT_EQ(first_impl->GetCompactIncrement().CompactAfter().size(), 1);
+            intermediate = first_impl->GetCompactIncrement().CompactAfter()[0];
+            ASSERT_EQ(intermediate->extra_files.size(), 1);
+        }
+
+        ASSERT_OK(file_store_write->Write(MakeBatch(schema, R"([[4, "r4"]])")));
+        ASSERT_OK(file_store_write->Compact({}, /*bucket=*/0, /*full_compaction=*/false));
+        ASSERT_OK(file_store_write->Write(MakeBatch(schema, R"([[5, "r5"]])")));
+        ASSERT_OK(file_store_write->Compact({}, /*bucket=*/0, /*full_compaction=*/false));
+
+        ASSERT_OK_AND_ASSIGN(auto last_msgs,
+                             file_store_write->PrepareCommit(
+                                 /*wait_compaction=*/true,
+                                 /*commit_identifier=*/prepare_commit_between_compactions ? 4 : 3));
+        ASSERT_OK(file_store_write->Close());
+
+        ASSERT_EQ(last_msgs.size(), 1);
+        auto last_impl = std::dynamic_pointer_cast<CommitMessageImpl>(last_msgs[0]);
+        ASSERT_NE(last_impl, nullptr);
+        const auto& new_files = last_impl->GetNewFilesIncrement().NewFiles();
+        const auto& compact_before = last_impl->GetCompactIncrement().CompactBefore();
+        const auto& compact_after = last_impl->GetCompactIncrement().CompactAfter();
+        ASSERT_EQ(new_files.size(), 2);
+        ASSERT_EQ(compact_after.size(), 1);
+        ASSERT_EQ(compact_after[0]->row_count, 5);
+        ASSERT_EQ(compact_after[0]->extra_files.size(), 1);
+
+        std::set<std::string> expected_before;
+        if (prepare_commit_between_compactions) {
+            expected_before.insert(intermediate->file_name);
+        } else {
+            for (const auto& file : committed_inputs) {
+                expected_before.insert(file->file_name);
+            }
+        }
+        for (const auto& file : new_files) {
+            expected_before.insert(file->file_name);
+        }
+        std::set<std::string> actual_before;
+        for (const auto& file : compact_before) {
+            actual_before.insert(file->file_name);
+        }
+        ASSERT_EQ(compact_before.size(), expected_before.size());
+        ASSERT_EQ(actual_before, expected_before);
+        ASSERT_EQ(actual_before.count(compact_after[0]->file_name), 0);
+
+        std::vector<std::string> expected_bucket_files;
+        auto add_expected_files = [&](const std::shared_ptr<DataFileMeta>& file) {
+            expected_bucket_files.push_back(PathUtil::JoinPath("bucket-0", file->file_name));
+            for (const auto& extra_file : file->extra_files) {
+                ASSERT_TRUE(extra_file.has_value());
+                expected_bucket_files.push_back(PathUtil::JoinPath("bucket-0", *extra_file));
+            }
+        };
+        for (const auto& file : committed_inputs) {
+            add_expected_files(file);
+        }
+        if (prepare_commit_between_compactions) {
+            add_expected_files(intermediate);
+        }
+        for (const auto& file : new_files) {
+            add_expected_files(file);
+        }
+        add_expected_files(compact_after[0]);
+        std::sort(expected_bucket_files.begin(), expected_bucket_files.end());
+        ASSERT_EQ(ListBucketFiles(path), expected_bucket_files);
+
+        if (prepare_commit_between_compactions) {
+            Commit(path, options, first_msgs);
+        }
+        Commit(path, options, last_msgs);
+
+        ASSERT_OK_AND_ASSIGN(auto helper,
+                             TestHelper::Create(path, options, /*is_streaming_mode=*/false));
+        ASSERT_OK_AND_ASSIGN(auto splits, helper->NewScan(StartupMode::LatestFull(),
+                                                          /*snapshot_id=*/std::nullopt,
+                                                          /*is_streaming=*/false));
+        ASSERT_EQ(splits.size(), 1);
+        auto data_split = std::dynamic_pointer_cast<DataSplitImpl>(splits[0]);
+        ASSERT_NE(data_split, nullptr);
+        ASSERT_EQ(data_split->DataFiles().size(), 1);
+        ASSERT_EQ(data_split->DataFiles()[0]->file_name, compact_after[0]->file_name);
+        if (prepare_commit_between_compactions) {
+            ASSERT_NE(data_split->DataFiles()[0]->file_name, intermediate->file_name);
+        }
+
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                             helper->ReadResult(splits));
+        std::vector<std::pair<int32_t, std::string>> rows;
+        for (const auto& chunk : result->chunks()) {
+            auto row_array = checked_pointer_cast<arrow::StructArray>(chunk);
+            auto id_array = checked_pointer_cast<arrow::Int32Array>(row_array->field(1));
+            auto name_array = checked_pointer_cast<arrow::StringArray>(row_array->field(2));
+            for (int64_t i = 0; i < id_array->length(); ++i) {
+                rows.emplace_back(id_array->Value(i), name_array->GetString(i));
+            }
+        }
+        std::sort(rows.begin(), rows.end());
+        ASSERT_EQ(rows, (std::vector<std::pair<int32_t, std::string>>{
+                            {1, "r1"}, {2, "r2"}, {3, "r3"}, {4, "r4"}, {5, "r5"}}));
+        ASSERT_OK(helper->write_->Close());
+    }
 }
 
 }  // namespace paimon::test

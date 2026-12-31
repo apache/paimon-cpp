@@ -294,10 +294,14 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
     if (!scalar_reader->filtered_reader) {
         PAIMON_ASSIGN_OR_RAISE(arrow::FieldVector fields,
                                PredicateNormalizer::GetPredicateFields(predicate, read_schema_));
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> push_down_predicate,
+                               split_read_.CreatePushDownPredicate(predicate));
+        const auto& context = split_read_.context_;
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
-            FieldMappingBuilder::Create(arrow::schema(std::move(fields)),
-                                        split_read_.context_->GetPartitionKeys(), predicate));
+            FieldMappingBuilder::Create(context->GetReadSchemaPlan()->GetSourceSchema(),
+                                        arrow::schema(std::move(fields)),
+                                        context->GetPartitionKeys(), push_down_predicate));
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMappingReader> reader,
                                CreateSelectedFileReader(input, field_mapping_builder.get()));
         if (!reader) {
@@ -305,10 +309,9 @@ Result<RoaringBitmap32> PreciseFileIndexRead::ScanScalar(
                 fmt::format("Null reader for scalar scan of file '{}'", file_->file_name));
         }
         scalar_reader->file_reader = reader.get();
-        PAIMON_ASSIGN_OR_RAISE(
-            scalar_reader->filtered_reader,
-            PredicateBatchReader::Create(std::move(reader), predicate,
-                                         split_read_.context_->GetArrowMemoryPool()));
+        PAIMON_ASSIGN_OR_RAISE(scalar_reader->filtered_reader,
+                               PredicateBatchReader::Create(std::move(reader), predicate,
+                                                            context->GetArrowMemoryPool()));
     } else {
         PAIMON_RETURN_NOT_OK(scalar_reader->file_reader->ResetSelection(input));
     }
@@ -433,9 +436,9 @@ Result<std::unique_ptr<FieldMappingReader>> PreciseFileIndexRead::CreateSelected
     PAIMON_ASSIGN_OR_RAISE(std::string format, file_->FileFormat());
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> builder,
                            split_read_.PrepareReaderBuilder(format, extra_format_options_));
-    return split_read_.CreateFieldMappingReader(path_factory_->ToPath(file_), file_, partition_,
-                                                std::move(builder), field_mapping_builder, nullptr,
-                                                std::nullopt, path_factory_, &selection);
+    return split_read_.CreateFieldMappingReader(
+        std::move(builder), file_, partition_, field_mapping_builder, nullptr, std::nullopt,
+        path_factory_, &selection, /*blob_context=*/nullptr);
 }
 
 Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
@@ -462,9 +465,10 @@ Result<std::unique_ptr<FileBatchReader>> PreciseFileIndexRead::CreateReader(
         auto evaluator = CreateEvaluator(/*scalar_readers=*/nullptr);
         PAIMON_ASSIGN_OR_RAISE(evaluated, evaluator.Evaluate(predicate_, candidates));
         if (root_search_reader_ && !evaluated.rows.IsEmpty()) {
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<ScoredFileIndexResult> scored,
-                                   IndexReaderUtils::Search(root_search_reader_, vector_search_,
-                                                            full_text_search_, evaluated.rows));
+            PAIMON_ASSIGN_OR_RAISE(
+                std::shared_ptr<ScoredFileIndexResult> scored,
+                IndexReaderUtils::Search(root_search_reader_, vector_search_, full_text_search_,
+                                         evaluated.rows, file_->row_count));
             PAIMON_RETURN_NOT_OK(IndexResultUtils::ApplySearchResult(
                 *root_search_field_name_, std::move(scored), &evaluated.rows, &evaluated.scores));
         }

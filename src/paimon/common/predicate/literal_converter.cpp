@@ -19,6 +19,7 @@
 #include "paimon/common/predicate/literal_converter.h"
 
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include "arrow/array/array_base.h"
@@ -36,11 +37,13 @@
 #include "arrow/util/decimal.h"
 #include "arrow/util/int_util_overflow.h"
 #include "fmt/format.h"
+#include "paimon/common/data/binary_row_writer.h"
 #include "paimon/common/data/binary_string.h"
 #include "paimon/common/data/internal_row.h"
 #include "paimon/common/utils/arrow/status_utils.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/date_time_utils.h"
+#include "paimon/common/utils/decimal_utils.h"
 #include "paimon/common/utils/field_type_utils.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/data/decimal.h"
@@ -146,7 +149,9 @@ Result<Literal> LiteralConverter::ConvertLiteralsFromRow(
             std::string field = row.GetString(field_idx).ToString();
             return Literal(type, field.data(), field.size());
         }
-        case FieldType::BINARY: {
+        case FieldType::BINARY:
+        case FieldType::GEOMETRY:
+        case FieldType::GEOGRAPHY: {
             auto field = row.GetBinary(field_idx);
             return Literal(type, field->data(), field->size());
         }
@@ -186,6 +191,125 @@ Result<Literal> LiteralConverter::ConvertLiteralsFromRow(
         default:
             return Status::Invalid(fmt::format("Convert literal from row not valid for {}",
                                                FieldTypeUtils::FieldTypeToString(type)));
+    }
+}
+
+Status LiteralConverter::WriteLiteralToRow(int32_t pos, const Literal& literal,
+                                           FieldType field_type,
+                                           const std::shared_ptr<arrow::DataType>& arrow_type,
+                                           BinaryRowWriter* writer) {
+    if (!writer) {
+        return Status::Invalid("BinaryRowWriter must not be null");
+    }
+    // Validate field_type before checking literal type so unsupported field types report clearly.
+    switch (field_type) {
+        case FieldType::BOOLEAN:
+        case FieldType::TINYINT:
+        case FieldType::SMALLINT:
+        case FieldType::INT:
+        case FieldType::DATE:
+        case FieldType::TIME:
+        case FieldType::BIGINT:
+        case FieldType::FLOAT:
+        case FieldType::DOUBLE:
+        case FieldType::STRING:
+        case FieldType::BINARY:
+        case FieldType::TIMESTAMP:
+        case FieldType::DECIMAL:
+            break;
+        default:
+            return Status::Invalid(
+                fmt::format("unsupported field type {} for writing literal to row",
+                            FieldTypeUtils::FieldTypeToString(field_type)));
+    }
+    if (literal.GetType() != field_type) {
+        return Status::Invalid(fmt::format("literal type {} does not match field type {}",
+                                           FieldTypeUtils::FieldTypeToString(literal.GetType()),
+                                           FieldTypeUtils::FieldTypeToString(field_type)));
+    }
+    if (literal.IsNull() && field_type != FieldType::TIMESTAMP &&
+        field_type != FieldType::DECIMAL) {
+        writer->SetNullAt(pos);
+        return Status::OK();
+    }
+    switch (field_type) {
+        case FieldType::BOOLEAN:
+            writer->WriteBoolean(pos, literal.GetValue<bool>());
+            return Status::OK();
+        case FieldType::TINYINT:
+            writer->WriteByte(pos, literal.GetValue<int8_t>());
+            return Status::OK();
+        case FieldType::SMALLINT:
+            writer->WriteShort(pos, literal.GetValue<int16_t>());
+            return Status::OK();
+        case FieldType::INT:
+        case FieldType::DATE:
+        case FieldType::TIME:
+            writer->WriteInt(pos, literal.GetValue<int32_t>());
+            return Status::OK();
+        case FieldType::BIGINT:
+            writer->WriteLong(pos, literal.GetValue<int64_t>());
+            return Status::OK();
+        case FieldType::FLOAT:
+            writer->WriteFloat(pos, literal.GetValue<float>());
+            return Status::OK();
+        case FieldType::DOUBLE:
+            writer->WriteDouble(pos, literal.GetValue<double>());
+            return Status::OK();
+        case FieldType::STRING:
+        case FieldType::BINARY: {
+            auto value = literal.GetValue<std::string>();
+            writer->WriteStringView(pos, std::string_view{value});
+            return Status::OK();
+        }
+        case FieldType::TIMESTAMP: {
+            if (!arrow_type || arrow_type->id() != arrow::Type::TIMESTAMP) {
+                return Status::Invalid(fmt::format("invalid arrow type {} for TIMESTAMP literal",
+                                                   arrow_type ? arrow_type->ToString() : "null"));
+            }
+            auto timestamp_type = checked_pointer_cast<arrow::TimestampType>(arrow_type);
+            int32_t precision = DateTimeUtils::GetPrecisionFromType(timestamp_type);
+            if (literal.IsNull()) {
+                if (!Timestamp::IsCompact(precision)) {
+                    writer->WriteTimestamp(pos, std::nullopt, precision);
+                } else {
+                    writer->SetNullAt(pos);
+                }
+            } else {
+                writer->WriteTimestamp(pos, literal.GetValue<Timestamp>(), precision);
+            }
+            return Status::OK();
+        }
+        case FieldType::DECIMAL: {
+            if (!arrow_type) {
+                return Status::Invalid("invalid arrow type null for DECIMAL literal");
+            }
+            PAIMON_RETURN_NOT_OK(DecimalUtils::CheckDecimalType(*arrow_type));
+            const auto* decimal_type = checked_cast<const arrow::Decimal128Type*>(arrow_type.get());
+            int32_t precision = decimal_type->precision();
+            int32_t scale = decimal_type->scale();
+            if (literal.IsNull()) {
+                if (!Decimal::IsCompact(precision)) {
+                    writer->WriteDecimal(pos, std::nullopt, precision);
+                } else {
+                    writer->SetNullAt(pos);
+                }
+            } else {
+                auto dec = literal.GetValue<Decimal>();
+                if (dec.Precision() != precision || dec.Scale() != scale) {
+                    return Status::Invalid(fmt::format(
+                        "decimal literal precision/scale ({}, {}) does not match target arrow "
+                        "type {}",
+                        dec.Precision(), dec.Scale(), arrow_type->ToString()));
+                }
+                writer->WriteDecimal(pos, dec, precision);
+            }
+            return Status::OK();
+        }
+        default:
+            return Status::Invalid(
+                fmt::format("unsupported field type {} for writing literal to row",
+                            FieldTypeUtils::FieldTypeToString(field_type)));
     }
 }
 

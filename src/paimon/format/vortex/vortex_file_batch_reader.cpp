@@ -30,6 +30,7 @@
 #include "fmt/format.h"
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
 #include "paimon/common/utils/arrow/status_utils.h"
@@ -142,9 +143,10 @@ Result<uint64_t> VortexFileBatchReader::RowPositionState::GetPhysicalRowId(
 VortexFileBatchReader::VortexFileBatchReader(
     const std::shared_ptr<InputStream>& input, int32_t batch_size, uint32_t prefetch_workers,
     std::shared_ptr<VortexInputContext> input_context, VxSessionPtr session,
-    VxDataSourcePtr data_source, VxScanPtr scan, const std::shared_ptr<arrow::Schema>& file_schema,
-    uint64_t total_rows, const VortexPredicateOptions& predicate_options,
-    const std::shared_ptr<MemoryPool>& pool, const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
+    VxDataSourceHandle data_source, VxScanPtr scan,
+    const std::shared_ptr<arrow::Schema>& file_schema, uint64_t total_rows,
+    const VortexPredicateOptions& predicate_options, const std::shared_ptr<MemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& arrow_pool)
     : input_(input),
       batch_size_(batch_size),
       prefetch_workers_(prefetch_workers),
@@ -175,9 +177,9 @@ Result<std::unique_ptr<VortexFileBatchReader>> VortexFileBatchReader::Create(
 
     VxSessionPtr session(vx_paimon_read_session_new());
     vx_error* error = nullptr;
-    VxDataSourcePtr data_source(vx_data_source_new_callback_with_coalesce(
+    VxDataSourceHandle data_source = OpenVxCallbackDataSource(
         session.get(), VortexInputContext::MakeCallbacks(input_context), length,
-        coalesce_options.max_gap, coalesce_options.max_size, &error));
+        coalesce_options.max_gap, coalesce_options.max_size, &error);
     PAIMON_RETURN_NOT_OK(VortexCallbackError("open Vortex callback data source", error,
                                              input_context->GetCallbackStatus()));
 
@@ -373,6 +375,7 @@ Status VortexFileBatchReader::SetReadSchema(
     // Leave the active scan and its row mapping unchanged if validation or import fails.
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> imported_read_schema,
                                       arrow::ImportSchema(read_schema));
+    PAIMON_RETURN_NOT_OK(GeospatialType::ValidateFileFormat(*imported_read_schema, "vortex"));
     PAIMON_RETURN_NOT_OK(
         ArrowSchemaValidator::ValidateNoRedundantFields(imported_read_schema->fields()));
     PAIMON_RETURN_NOT_OK(ValidateReadFieldReferences(
