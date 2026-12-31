@@ -58,23 +58,46 @@ std::shared_ptr<arrow::Field> NestedProjectionUtils::FindFieldByName(
     return nullptr;
 }
 
-Result<int32_t> NestedProjectionUtils::GetPaimonFieldId(
-    const std::shared_ptr<arrow::Field>& field) {
+namespace {
+
+std::optional<int32_t> TryGetPaimonFieldId(const std::shared_ptr<arrow::Field>& field,
+                                           Status* error_status = nullptr) {
     if (!field->HasMetadata() || !field->metadata()) {
-        return Status::Invalid(fmt::format(
-            "GetPaimonFieldId failed, do not exist metadata in field {}", field->name()));
+        if (error_status != nullptr) {
+            *error_status = Status::Invalid(fmt::format(
+                "GetPaimonFieldId failed, do not exist metadata in field {}", field->name()));
+        }
+        return std::nullopt;
     }
     int32_t field_id_idx = field->metadata()->FindKey(DataField::FIELD_ID);
     if (field_id_idx < 0) {
-        return Status::Invalid(
-            fmt::format("GetPaimonFieldId failed, cannot find field_id in metadata in field {}",
-                        field->name()));
+        if (error_status != nullptr) {
+            *error_status = Status::Invalid(
+                fmt::format("GetPaimonFieldId failed, cannot find field_id in metadata in field {}",
+                            field->name()));
+        }
+        return std::nullopt;
     }
     const std::string& field_id_str = field->metadata()->value(field_id_idx);
     std::optional<int32_t> field_id = StringUtils::StringToValue<int32_t>(field_id_str);
-    if (!field_id) {
-        return Status::Invalid(fmt::format(
-            "GetPaimonFieldId failed, cannot find convert field_id {} to int32", field_id_str));
+    if (!field_id.has_value()) {
+        if (error_status != nullptr) {
+            *error_status = Status::Invalid(fmt::format(
+                "GetPaimonFieldId failed, cannot find convert field_id {} to int32", field_id_str));
+        }
+        return std::nullopt;
+    }
+    return field_id;
+}
+
+}  // namespace
+
+Result<int32_t> NestedProjectionUtils::GetPaimonFieldId(
+    const std::shared_ptr<arrow::Field>& field) {
+    Status error_status;
+    std::optional<int32_t> field_id = TryGetPaimonFieldId(field, &error_status);
+    if (!field_id.has_value()) {
+        return error_status;
     }
     return field_id.value();
 }
@@ -173,17 +196,6 @@ Result<bool> NestedProjectionUtils::HasNestedSubfieldProjectionType(
 }
 
 namespace {
-
-std::optional<int32_t> TryGetPaimonFieldId(const std::shared_ptr<arrow::Field>& field) {
-    if (!field->HasMetadata() || !field->metadata()) {
-        return std::nullopt;
-    }
-    int32_t field_id_idx = field->metadata()->FindKey(DataField::FIELD_ID);
-    if (field_id_idx < 0) {
-        return std::nullopt;
-    }
-    return StringUtils::StringToValue<int32_t>(field->metadata()->value(field_id_idx));
-}
 
 // Structural equality that also compares paimon field IDs on STRUCT children, so a
 // drop+add of a same-name/same-type field (new ID) is not treated as a no-op.
