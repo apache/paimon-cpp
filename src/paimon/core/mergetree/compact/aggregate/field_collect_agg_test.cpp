@@ -143,7 +143,7 @@ TEST(FieldCollectAggTest, HashPathHandlesNullsAndStringContent) {
     ASSERT_EQ(1, int_array->GetInt(1));
     ASSERT_EQ(2, int_array->GetInt(2));
 
-    for (const auto& element_type : {arrow::utf8(), arrow::binary()}) {
+    for (const auto& element_type : {arrow::utf8(), arrow::binary(), arrow::large_binary()}) {
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<FieldCollectAgg> string_agg,
                              MakeDistinctAgg(element_type));
         std::vector<std::string> left(100, "same-content");

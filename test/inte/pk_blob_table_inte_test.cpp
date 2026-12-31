@@ -36,6 +36,7 @@
 #include "paimon/data/blob.h"
 #include "paimon/data/blob_descriptor.h"
 #include "paimon/defs.h"
+#include "paimon/file_store_write.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/bytes.h"
 #include "paimon/memory/memory_pool.h"
@@ -48,6 +49,7 @@
 #include "paimon/table/source/table_scan.h"
 #include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/write_context.h"
 
 namespace paimon::test {
 
@@ -231,6 +233,30 @@ TEST_P(PkBlobTableInteTest, TestReadBlobTableFromJava) {
             ASSERT_OK_AND_ASSIGN(auto result, ReadTable(options));
             CheckResult(result, resolve_view);
         }
+    }
+
+    if (!WithDv()) {
+        // Merge both versions of id 1. The map replaces "key", while collect keeps the old list.
+        std::map<std::string, std::string> options = {
+            {Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE, "false"},
+            {Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "id"},
+            {"fields.id.sequence-group", "b3,b4"},
+            {"fields.b3.aggregate-function", "collect"},
+            {"fields.b3.distinct", "true"},
+            {"fields.b4.aggregate-function", "merge_map"},
+            {"fields.b4.ignore-retract", "true"},
+            {Options::BLOB_VIEW_RESOLVE_ENABLED, "false"}};
+        ASSERT_OK_AND_ASSIGN(auto result, ReadTable(options));
+        CheckResult(result, /*resolve_view=*/false);
+    }
+}
+
+TEST_P(PkBlobTableInteTest, TestRejectManagedBlobWriteAndCompaction) {
+    for (const auto* write_only : {"true", "false"}) {
+        WriteContextBuilder builder(table_path_, "commit_user");
+        builder.AddOption(Options::WRITE_ONLY, write_only);
+        ASSERT_OK_AND_ASSIGN(auto context, builder.Finish());
+        ASSERT_NOK_WITH_MSG(FileStoreWrite::Create(std::move(context)), "managed BLOB field 'b0'");
     }
 }
 

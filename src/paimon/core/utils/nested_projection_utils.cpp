@@ -974,7 +974,7 @@ Result<std::shared_ptr<arrow::Array>> NestedProjectionUtils::AlignArrayToReadTyp
             // PK ARRAY<BLOB> and MAP<K, BLOB> values may still have 32-bit file offsets.
             auto source_type = NormalizeLeafRepresentation(array->type());
             bool binary_to_blob = source_type->id() == arrow::Type::BINARY &&
-                                        read_type->id() == arrow::Type::LARGE_BINARY;
+                                  read_type->id() == arrow::Type::LARGE_BINARY;
             if (!binary_to_blob && !source_type->Equals(*NormalizeLeafRepresentation(read_type))) {
                 return Status::Invalid(
                     fmt::format("AlignArrayToReadType unsupported leaf type change: data {} vs "
