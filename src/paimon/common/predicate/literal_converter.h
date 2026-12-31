@@ -32,14 +32,17 @@
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/result.h"
+#include "paimon/status.h"
 #include "paimon/visibility.h"
 namespace arrow {
 class Array;
+class DataType;
 class Schema;
 class StringArray;
 }  // namespace arrow
 
 namespace paimon {
+class BinaryRowWriter;
 class InternalRow;
 enum class FieldType;
 /// Utils for convert `Literal`.
@@ -81,6 +84,21 @@ class PAIMON_EXPORT LiteralConverter {
     static Result<Literal> ConvertLiteralsFromRow(const std::shared_ptr<arrow::Schema>& schema,
                                                   const InternalRow& row, int32_t field_idx,
                                                   const FieldType& type);
+
+    /// Writes a single `Literal` into a `BinaryRowWriter` at column position `pos`.
+    ///
+    /// @param pos The column index in the target `BinaryRow`.
+    /// @param literal The literal value to write (may be null).
+    /// @param field_type The logical field type of column `pos`.
+    /// @param arrow_type The Arrow data type of column `pos` (required for `TIMESTAMP` and
+    ///                   `DECIMAL` precision/scale metadata).
+    /// @param writer The target `BinaryRowWriter`, must not be null.
+    /// @return `Status::OK()` on success, or `Status::Invalid` if `writer` is null, `field_type`
+    ///         is unsupported, `literal.GetType()` does not match `field_type`, or `arrow_type` /
+    ///         decimal precision and scale do not match.
+    static Status WriteLiteralToRow(int32_t pos, const Literal& literal, FieldType field_type,
+                                    const std::shared_ptr<arrow::DataType>& arrow_type,
+                                    BinaryRowWriter* writer);
 
  private:
     template <class DataType>

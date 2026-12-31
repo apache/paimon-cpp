@@ -390,9 +390,9 @@ Status ConflictDetection::CheckKeyRange(const std::vector<ManifestEntry>& merged
 
     PAIMON_ASSIGN_OR_RAISE(std::vector<DataField> trimmed_primary_key_fields,
                            table_schema_->TrimmedPrimaryKeyFields());
-    PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldsComparator> key_comparator,
-                           FieldsComparator::Create(trimmed_primary_key_fields,
-                                                    options_.SequenceFieldSortOrderIsAscending()));
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FieldsComparator> key_comparator,
+        FieldsComparator::Create(trimmed_primary_key_fields, /*is_ascending_order=*/true));
 
     // (Partition, bucket, level) -> entries whose key ranges are checked together.
     std::unordered_map<std::tuple<BinaryRow, int32_t, int32_t>, std::vector<ManifestEntry>> levels;

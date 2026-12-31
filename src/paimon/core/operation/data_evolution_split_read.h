@@ -177,13 +177,6 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const std::optional<std::vector<Range>>& row_ranges,
         const std::shared_ptr<arrow::Schema>& read_schema) const;
 
-    /// Keeps top-level conjuncts whose fields all belong to `read_schema`, excluding conjuncts
-    /// over system fields. The returned predicate is for pushdown only; the original predicate is
-    /// still evaluated as a residual filter when requested by the read context.
-    static Result<std::shared_ptr<Predicate>> CreatePushDownPredicate(
-        const std::shared_ptr<Predicate>& predicate,
-        const std::shared_ptr<arrow::Schema>& read_schema);
-
     using OpenedFileReaders =
         std::unordered_map<const DataFileMeta*, Result<std::unique_ptr<FileBatchReader>>>;
 

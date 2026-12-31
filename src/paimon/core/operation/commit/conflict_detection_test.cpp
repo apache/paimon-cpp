@@ -1127,4 +1127,41 @@ TEST_F(ConflictDetectionTest, TestConflictMessageTruncatesLargeEntryList) {
         "not fully displayed");
 }
 
+TEST_F(ConflictDetectionTest, TestCheckLsmKeyRangeConflictWithDescendingSequenceOrder) {
+    auto fields = {arrow::field("f0", arrow::int32(), /*nullable=*/false),
+                   arrow::field("f1", arrow::int32(), /*nullable=*/false),
+                   arrow::field("f2", arrow::int32())};
+    std::map<std::string, std::string> options = {
+        {Options::BUCKET, "4"}, {Options::SEQUENCE_FIELD_SORT_ORDER, "descending"}};
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> table_schema,
+        TableSchema::Create(/*schema_id=*/0, arrow::schema(fields), /*partition_keys=*/{"f1"},
+                            /*primary_keys=*/{"f1", "f0"}, options));
+    ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap(options));
+    ConflictDetection detection(table_schema, core_options, /*snapshot_manager=*/nullptr,
+                                /*manifest_list=*/nullptr, /*manifest_file=*/nullptr,
+                                /*commit_scanner=*/nullptr, "test_user", "test_table",
+                                CreatePathFactory({"f1"}));
+
+    const BinaryRow partition = CreateIntRow(10);
+    // Overlapping ascending key ranges [1, 3] and [3, 5] at level 1 must still conflict.
+    {
+        std::vector<ManifestEntry> base_entries = {CreateManifestEntry(
+            "base", partition, FileKind::Add(), CreateIntRow(1), CreateIntRow(3), /*level=*/1)};
+        std::vector<ManifestEntry> changes = {CreateManifestEntry(
+            "delta", partition, FileKind::Add(), CreateIntRow(3), CreateIntRow(5), /*level=*/1)};
+        ASSERT_NOK_WITH_MSG(
+            CheckConflicts(detection, base_entries, changes, Snapshot::CommitKind::Append()),
+            "LSM conflicts detected");
+    }
+    // Disjoint ascending key ranges [1, 3] and [4, 5] at level 1 do not conflict.
+    {
+        std::vector<ManifestEntry> base_entries = {CreateManifestEntry(
+            "base", partition, FileKind::Add(), CreateIntRow(1), CreateIntRow(3), /*level=*/1)};
+        std::vector<ManifestEntry> changes = {CreateManifestEntry(
+            "delta", partition, FileKind::Add(), CreateIntRow(4), CreateIntRow(5), /*level=*/1)};
+        ASSERT_OK(CheckConflicts(detection, base_entries, changes, Snapshot::CommitKind::Append()));
+    }
+}
+
 }  // namespace paimon::test

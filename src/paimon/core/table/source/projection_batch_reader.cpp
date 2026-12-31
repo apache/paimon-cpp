@@ -33,12 +33,16 @@ namespace paimon {
 std::unique_ptr<BatchReader> ProjectionBatchReader::ApplyOutputProjectionIfNeeded(
     std::unique_ptr<BatchReader> reader, const InternalReadContext& context) {
     const auto& plan = context.GetReadSchemaPlan();
+    const auto& output_schema = plan->GetOutputSchema();
+    bool needs_row_kind_reordering =
+        output_schema->GetFieldIndex(SpecialFields::ValueKind().Name()) > 0;
     // Root searches can add an implicit score even when the plan has no extra predicate fields.
-    if (!plan->NeedsProjection() && !context.HasVectorOrFullTextSearch()) {
+    if (!plan->NeedsProjection() && !context.HasVectorOrFullTextSearch() &&
+        !needs_row_kind_reordering) {
         return reader;
     }
-    return std::make_unique<ProjectionBatchReader>(
-        std::move(reader), plan->GetOutputSchema()->field_names(), context.GetArrowMemoryPool());
+    return std::make_unique<ProjectionBatchReader>(std::move(reader), output_schema->field_names(),
+                                                   context.GetArrowMemoryPool());
 }
 
 Result<BatchReader::ReadBatch> ProjectionBatchReader::NextBatch() {

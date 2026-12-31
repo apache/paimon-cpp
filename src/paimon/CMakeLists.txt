@@ -429,6 +429,7 @@ set(PAIMON_CORE_SRCS
     core/operation/file_store_scan.cpp
     core/operation/file_store_write.cpp
     core/operation/internal_read_context.cpp
+    core/operation/key_tuple_filter.cpp
     core/operation/key_value_file_store_scan.cpp
     core/operation/key_value_file_store_write.cpp
     core/operation/manifest_file_merger.cpp
@@ -1083,6 +1084,7 @@ if(PAIMON_BUILD_TESTS)
                     core/operation/file_store_commit_impl_test.cpp
                     core/operation/file_store_commit_test.cpp
                     core/operation/append_only_file_store_scan_test.cpp
+                    core/operation/key_tuple_filter_test.cpp
                     core/operation/key_value_file_store_scan_test.cpp
                     core/operation/file_store_scan_test.cpp
                     core/operation/file_system_write_restore_test.cpp

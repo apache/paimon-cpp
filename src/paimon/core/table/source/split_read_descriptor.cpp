@@ -143,6 +143,10 @@ const std::string& FileReadDescriptor::FileFormat() const {
     return impl_->file_format;
 }
 
+Result<std::unique_ptr<::ArrowSchema>> FileReadDescriptor::GetFileSchema() const {
+    return ExportReadSchema(*impl_->file_schema);
+}
+
 Result<std::unique_ptr<::ArrowSchema>> FileReadDescriptor::GetFileReadSchema() const {
     return ExportReadSchema(*impl_->file_read_schema);
 }
@@ -170,7 +174,7 @@ Result<RowSelection> FileReadDescriptor::ReadRowSelection() const {
     if (file.file_index_predicate) {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileIndexEvaluator> evaluator,
-            FileIndexEvaluator::Create(file.write_schema, *file.file_index_options,
+            FileIndexEvaluator::Create(file.file_schema, *file.file_index_options,
                                        file.data_file_path_factory, file.data_file, file.fs,
                                        /*cache=*/nullptr, file.pool));
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<FileIndexResult> result,

@@ -60,6 +60,7 @@ struct FileReadDescriptor::Impl {
 
     SimpleDataFileMeta meta;
     std::string file_format;
+    std::shared_ptr<arrow::Schema> file_schema;
     std::shared_ptr<arrow::Schema> file_read_schema;
     std::vector<FieldReadInfo> field_mapping;
     std::shared_ptr<Predicate> push_down_predicate;
@@ -69,7 +70,6 @@ struct FileReadDescriptor::Impl {
     std::optional<DeletionFile> deletion_file;
     std::shared_ptr<DataFileMeta> data_file;
     std::shared_ptr<DataFilePathFactory> data_file_path_factory;
-    std::shared_ptr<arrow::Schema> write_schema;
     std::shared_ptr<Predicate> file_index_predicate;
     std::shared_ptr<const std::map<std::string, std::string>> file_index_options;
 };

@@ -349,28 +349,45 @@ TEST_F(SplitReadDescriptorTest, MapRenamedReorderedAndMissingFieldsById) {
 
 TEST_F(SplitReadDescriptorTest, RenamedPredicateAndMissingColumn) {
     ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap_alter_table"));
+    auto predicate =
+        PredicateBuilder::Equal(1, "f4", FieldType::STRING, Literal(FieldType::STRING, "Alice", 5));
     bool saw_old = false;
     bool saw_new = false;
     for (const auto& split : splits_) {
         ReadContextBuilder builder(path_);
-        builder.SetReadFieldNames({"f3", "f4"})
-            .EnablePredicateFilter(true)
-            .SetPredicate(PredicateBuilder::Equal(1, "f4", FieldType::STRING,
-                                                  Literal(FieldType::STRING, "Alice", 5)));
+        builder.SetReadFieldNames({"f3", "f4"}).EnablePredicateFilter(true).SetPredicate(predicate);
         ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split, &builder));
         ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
-        for (const auto& file : descriptor.Files()) {
+        // Both projections use the same predicate and bitmap, even when f4 was named f0.
+        ReadContextBuilder unprojected(path_);
+        unprojected.SetReadFieldNames({"f3"}).SetPredicate(predicate);
+        ASSERT_OK_AND_ASSIGN(auto pruned, Describe(split, &unprojected));
+        ASSERT_EQ(ReadType::RAW_FILE, pruned.GetReadType());
+        ASSERT_EQ(descriptor.Files().size(), pruned.Files().size());
+        for (size_t i = 0; i < descriptor.Files().size(); ++i) {
+            const auto& file = descriptor.Files()[i];
+            const auto& projected_file = pruned.Files()[i];
+            ASSERT_EQ(file.FileMeta().file_name, projected_file.FileMeta().file_name);
+            ASSERT_OK_AND_ASSIGN(auto projected, ImportSchema(projected_file.GetFileReadSchema()));
+            ASSERT_EQ(std::vector<std::string>({"f3"}), projected->field_names());
             const auto* leaf = dynamic_cast<const LeafPredicate*>(file.GetPushDownPredicate());
             ASSERT_NE(nullptr, leaf);
-            ASSERT_EQ(0, leaf->FieldIndex());
+            ASSERT_NE(nullptr, projected_file.GetPushDownPredicate());
+            ASSERT_EQ(*leaf, *projected_file.GetPushDownPredicate());
+            ASSERT_OK_AND_ASSIGN(auto schema, ImportSchema(projected_file.GetFileSchema()));
+            ASSERT_EQ(schema->GetFieldIndex(leaf->FieldName()), leaf->FieldIndex());
             if (file.FileMeta().schema_id == 0) {
                 saw_old = true;
                 ASSERT_EQ("f0", leaf->FieldName());
+                ASSERT_EQ(0, leaf->FieldIndex());
                 CheckSelection(file, Selection::INCLUDE, {0, 7});
+                CheckSelection(projected_file, Selection::INCLUDE, {0, 7});
             } else {
                 saw_new = true;
                 ASSERT_EQ("f4", leaf->FieldName());
+                ASSERT_EQ(1, leaf->FieldIndex());
                 CheckSelection(file, Selection::INCLUDE, {0});
+                CheckSelection(projected_file, Selection::INCLUDE, {0});
             }
         }
 
@@ -607,7 +624,7 @@ TEST_F(SplitReadDescriptorTest, SectionsAndPredicatePushDown) {
         for (size_t i = 0; i < descriptor.Files().size(); ++i) {
             const auto& file = descriptor.Files()[i];
             ASSERT_EQ(split->DataFiles()[i]->file_name, file.FileMeta().file_name);
-            ASSERT_OK_AND_ASSIGN(auto schema, ImportSchema(file.GetFileReadSchema()));
+            ASSERT_OK_AND_ASSIGN(auto schema, ImportSchema(file.GetFileSchema()));
             auto expected = PredicateBuilder::GreaterThan(schema->GetFieldIndex("k0"), "k0",
                                                           FieldType::INT, Literal(2));
             if (i == d_index) {
@@ -635,30 +652,76 @@ TEST_F(SplitReadDescriptorTest, EmbeddedAndExternalBitmap) {
         const auto& split = splits_.front();
         ASSERT_EQ(1u, split->DataFiles().size());
         ASSERT_EQ(table == "append_with_bitmap", split->DataFiles()[0]->embedded_index != nullptr);
-        for (bool enabled : {false, true}) {
-            auto fs = std::make_shared<CountingReaderFileSystem>(".index");
-            ReadContextBuilder builder(path_);
-            builder.WithFileSystem(fs)
-                .SetReadFieldNames({"f3"})
-                .SetPredicate(PredicateBuilder::Equal(2, "f2", FieldType::INT, Literal(1)))
-                .AddOption(Options::FILE_INDEX_READ_ENABLED, enabled ? "true" : "false");
-            ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split, &builder));
-            ASSERT_EQ(0u, fs->counts->opens.load());
-            ASSERT_EQ(1u, descriptor.Files().size());
-            const auto& file = descriptor.Files()[0];
-            ASSERT_OK_AND_ASSIGN(auto logical, ImportSchema(descriptor.GetReadSchema()));
-            ASSERT_EQ(std::vector<std::string>({"f3", "f2"}), logical->field_names());
-            const auto* leaf = dynamic_cast<const LeafPredicate*>(file.GetPushDownPredicate());
-            ASSERT_NE(nullptr, leaf);
-            // f2 is column 2 in the writer schema but column 0 in the projected file.
-            ASSERT_EQ(0, leaf->FieldIndex());
-            if (enabled) {
-                CheckSelection(file, Selection::INCLUDE, {0, 1, 4, 5});
-            } else {
-                CheckSelection(file, Selection::ALL, {});
+        for (bool filter : {false, true}) {
+            for (bool enabled : {false, true}) {
+                auto fs = std::make_shared<CountingReaderFileSystem>(".index");
+                ReadContextBuilder builder(path_);
+                builder.WithFileSystem(fs)
+                    .SetReadFieldNames({"f3"})
+                    .SetPredicate(PredicateBuilder::Equal(77, "f2", FieldType::INT, Literal(1)))
+                    .EnablePredicateFilter(filter)
+                    .AddOption(Options::FILE_INDEX_READ_ENABLED, enabled ? "true" : "false");
+                ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(split, &builder));
+                ASSERT_EQ(0u, fs->counts->opens.load());
+                ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
+                ASSERT_EQ(1u, descriptor.Files().size());
+                const auto& file = descriptor.Files()[0];
+                ASSERT_OK_AND_ASSIGN(auto schema, ImportSchema(file.GetFileSchema()));
+                ASSERT_EQ(std::vector<std::string>({"f0", "f1", "f2", "f3"}),
+                          schema->field_names());
+                ASSERT_NE(nullptr, file.GetPushDownPredicate());
+                ASSERT_EQ(*PredicateBuilder::Equal(2, "f2", FieldType::INT, Literal(1)),
+                          *file.GetPushDownPredicate());
+                ASSERT_OK_AND_ASSIGN(auto logical, ImportSchema(descriptor.GetReadSchema()));
+                ASSERT_OK_AND_ASSIGN(auto physical, ImportSchema(file.GetFileReadSchema()));
+                if (filter) {
+                    ASSERT_EQ(std::vector<std::string>({"f3", "f2"}), logical->field_names());
+                    ASSERT_EQ(std::vector<std::string>({"f2", "f3"}), physical->field_names());
+                    CheckMapping(file, {{Source::FILE, 1}, {Source::FILE, 0}});
+                } else {
+                    ASSERT_EQ(std::vector<std::string>({"f3"}), logical->field_names());
+                    ASSERT_EQ(std::vector<std::string>({"f3"}), physical->field_names());
+                    CheckMapping(file, {{Source::FILE, 0}});
+                }
+                // The index can select rows on f2 even when the external reader only reads f3.
+                if (enabled) {
+                    CheckSelection(file, Selection::INCLUDE, {0, 1, 4, 5});
+                } else {
+                    CheckSelection(file, Selection::ALL, {});
+                }
+                ASSERT_EQ(enabled && table == "append_with_bitmap_no_embedding",
+                          fs->counts->opens.load() > 0);
             }
-            ASSERT_EQ(enabled && table == "append_with_bitmap_no_embedding",
-                      fs->counts->opens.load() > 0);
+        }
+    }
+}
+
+TEST_F(SplitReadDescriptorTest, PartiallyProjectedPredicate) {
+    ASSERT_NO_FATAL_FAILURE(LoadTable("append_with_bitmap"));
+    auto f1 = PredicateBuilder::Equal(1, "f1", FieldType::INT, Literal(20));
+    auto f2 = PredicateBuilder::Equal(2, "f2", FieldType::INT, Literal(1));
+    for (bool use_or : {false, true}) {
+        SCOPED_TRACE(use_or);
+        ASSERT_OK_AND_ASSIGN(auto predicate, use_or ? PredicateBuilder::Or({f1, f2})
+                                                    : PredicateBuilder::And({f1, f2}));
+        ReadContextBuilder builder(path_);
+        builder.SetReadFieldNames({"f3", "f2"}).SetPredicate(predicate);
+        ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(splits_.front(), &builder));
+        ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
+        ASSERT_EQ(1u, descriptor.Files().size());
+        const auto& file = descriptor.Files().front();
+        ASSERT_OK_AND_ASSIGN(auto logical, ImportSchema(descriptor.GetReadSchema()));
+        ASSERT_EQ(std::vector<std::string>({"f3", "f2"}), logical->field_names());
+        ASSERT_OK_AND_ASSIGN(auto physical, ImportSchema(file.GetFileReadSchema()));
+        ASSERT_EQ(std::vector<std::string>({"f2", "f3"}), physical->field_names());
+        CheckMapping(file, {{Source::FILE, 1}, {Source::FILE, 0}});
+        // Both columns exist in the file, so the format can prune with the entire AND or OR.
+        ASSERT_NE(nullptr, file.GetPushDownPredicate());
+        ASSERT_EQ(*predicate, *file.GetPushDownPredicate());
+        if (use_or) {
+            CheckSelection(file, Selection::INCLUDE, {0, 1, 4, 5, 6, 7});
+        } else {
+            CheckSelection(file, Selection::INCLUDE, {4});
         }
     }
 }
@@ -702,6 +765,69 @@ TEST_F(SplitReadDescriptorTest, BitmapAndDeletionVector) {
     ASSERT_OK_AND_ASSIGN(auto deleted, Describe(split, &lucy));
     ASSERT_EQ(split->DataFiles().size(), deleted.Files().size());
     CheckSelection(deleted.Files()[masked_index], Selection::NONE, {});
+}
+
+TEST_F(SplitReadDescriptorTest, SequenceNumberAloneSkipsFileIndex) {
+    size_t masked_index = 0;
+    ASSERT_NO_FATAL_FAILURE(LoadBitmapDvTable(&masked_index));
+    auto fs = std::make_shared<CountingReaderFileSystem>(".parquet.index");
+    ReadContextBuilder builder(path_);
+    builder.WithFileSystem(fs)
+        .AddOption(Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED, "true")
+        .SetReadFieldNames({"f3"})
+        .SetPredicate(PredicateBuilder::IsNotNull(5, "_SEQUENCE_NUMBER", FieldType::BIGINT));
+    ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(splits_.front(), &builder));
+    ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
+    ASSERT_LT(masked_index, descriptor.Files().size());
+    const auto& file = descriptor.Files()[masked_index];
+    ASSERT_NE(nullptr, file.GetPushDownPredicate());
+    ASSERT_EQ(*PredicateBuilder::IsNotNull(0, "_SEQUENCE_NUMBER", FieldType::BIGINT),
+              *file.GetPushDownPredicate());
+    CheckSelection(file, Selection::EXCLUDE, {0, 4});
+    ASSERT_EQ(0u, fs->counts->opens.load());
+}
+
+TEST_F(SplitReadDescriptorTest, UnprojectedSequenceNumberAndIndexedColumn) {
+    size_t masked_index = 0;
+    ASSERT_NO_FATAL_FAILURE(LoadBitmapDvTable(&masked_index));
+    for (bool use_or : {false, true}) {
+        SCOPED_TRACE(use_or);
+        auto make_predicate = [use_or](int32_t sequence_idx, int32_t name_idx) {
+            auto sequence = PredicateBuilder::GreaterThan(sequence_idx, "_SEQUENCE_NUMBER",
+                                                          FieldType::BIGINT, Literal(int64_t{1}));
+            auto alice = PredicateBuilder::Equal(name_idx, "f0", FieldType::STRING,
+                                                 Literal(FieldType::STRING, "Alice", 5));
+            return use_or ? PredicateBuilder::Or({sequence, alice})
+                          : PredicateBuilder::And({sequence, alice});
+        };
+        ASSERT_OK_AND_ASSIGN(auto predicate, make_predicate(5, 1));
+        auto fs = std::make_shared<CountingReaderFileSystem>(".parquet.index");
+        ReadContextBuilder builder(path_);
+        builder.WithFileSystem(fs)
+            .AddOption(Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED, "true")
+            .SetReadFieldNames({"f3"})
+            .SetPredicate(predicate);
+        ASSERT_OK_AND_ASSIGN(auto descriptor, Describe(splits_.front(), &builder));
+        ASSERT_EQ(ReadType::RAW_FILE, descriptor.GetReadType());
+        ASSERT_LT(masked_index, descriptor.Files().size());
+        const auto& file = descriptor.Files()[masked_index];
+        ASSERT_OK_AND_ASSIGN(auto projected, ImportSchema(file.GetFileReadSchema()));
+        ASSERT_EQ(std::vector<std::string>({"f3"}), projected->field_names());
+        ASSERT_OK_AND_ASSIGN(auto schema, ImportSchema(file.GetFileSchema()));
+        ASSERT_EQ(0, schema->GetFieldIndex("_SEQUENCE_NUMBER"));
+        ASSERT_EQ(3, schema->GetFieldIndex("f0"));
+        ASSERT_OK_AND_ASSIGN(auto expected, make_predicate(0, 3));
+        ASSERT_NE(nullptr, file.GetPushDownPredicate());
+        ASSERT_EQ(*expected, *file.GetPushDownPredicate());
+        // The file index has no sequence column. Only AND can use the f0 bitmap before the DV.
+        if (use_or) {
+            CheckSelection(file, Selection::EXCLUDE, {0, 4});
+            ASSERT_EQ(0u, fs->counts->opens.load());
+        } else {
+            CheckSelection(file, Selection::INCLUDE, {7});
+            ASSERT_GT(fs->counts->opens.load(), 0u);
+        }
+    }
 }
 
 TEST_F(SplitReadDescriptorTest, LazySelectionAfterReleasingBuilderAndSplit) {
@@ -758,11 +884,12 @@ TEST_F(SplitReadDescriptorTest, ReuseBuilderAcrossRawMergeAndFallback) {
                              .WithDataDeletionFiles({raw->DeletionFiles()[masked_index]})
                              .Build());
     ReadContextBuilder builder(path_);
-    builder.SetReadFieldNames({"f0"});
+    builder.SetReadFieldNames({"f0"}).SetPredicate(
+        PredicateBuilder::GreaterThan(0, "key", FieldType::INT, Literal(2)));
     ASSERT_OK_AND_ASSIGN(auto descriptor_builder, CreateBuilder(&builder));
     capabilities_.accepted_engine = MergeEngine::DEDUPLICATE;
     capabilities_.supports_lookup_merge = true;
-    // The same writer schema and predicate policy require different physical columns.
+    // The merge needs the key in its projection. Both paths can push down the same predicate.
     for (int i = 0; i < 2; ++i) {
         ASSERT_OK_AND_ASSIGN(auto direct, descriptor_builder->Build(raw, capabilities_));
         ASSERT_EQ(ReadType::RAW_FILE, direct.GetReadType());
@@ -771,6 +898,10 @@ TEST_F(SplitReadDescriptorTest, ReuseBuilderAcrossRawMergeAndFallback) {
                              ImportSchema(direct.Files()[masked_index].GetFileReadSchema()));
         ASSERT_EQ(std::vector<std::string>({"f0"}), raw_schema->field_names());
         CheckMapping(direct.Files()[masked_index], {{Source::FILE, 0}});
+        const auto* key_filter = direct.Files()[masked_index].GetPushDownPredicate();
+        ASSERT_NE(nullptr, key_filter);
+        ASSERT_EQ(*PredicateBuilder::GreaterThan(2, "key", FieldType::INT, Literal(2)),
+                  *key_filter);
 
         CheckFallback(descriptor_builder->Build(merge, FileReaderCapabilities{}));
         ASSERT_OK_AND_ASSIGN(auto merged, descriptor_builder->Build(merge, capabilities_));
@@ -782,6 +913,8 @@ TEST_F(SplitReadDescriptorTest, ReuseBuilderAcrossRawMergeAndFallback) {
                   merge_schema->field_names());
         CheckMapping(merged.Files()[0],
                      {{Source::FILE, 3}, {Source::FILE, 2}, {Source::FILE, 0}, {Source::FILE, 1}});
+        ASSERT_NE(nullptr, merged.Files()[0].GetPushDownPredicate());
+        ASSERT_EQ(*key_filter, *merged.Files()[0].GetPushDownPredicate());
     }
 }
 
