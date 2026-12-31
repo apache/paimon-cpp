@@ -656,7 +656,7 @@ TEST_F(ParquetFileBatchReaderTest, PageIndexCacheFailureReusesBuffersAcrossColum
         SCOPED_TRACE(fail_after_load);
         ASSERT_OK_AND_ASSIGN(auto input, fs_->Open(file_path_));
         ASSERT_OK_AND_ASSIGN(int64_t length, input->Length());
-        auto stream = std::make_shared<ArrowInputStreamAdapter>(input, length, pool_);
+        auto stream = std::make_shared<ArrowInputStreamAdapter>(std::move(input), length, pool_);
         auto file = ::parquet::ParquetFileReader::Open(stream);
         auto failing_cache = std::make_shared<FailingCache>(fail_after_load);
         ParquetMetadataCache cache(failing_cache, file_path_);
