@@ -88,6 +88,12 @@ class PAIMON_EXPORT RoaringBitmap32 {
     /// @return the cardinality of bitmap, i.e., the number of unique value added
     int32_t Cardinality() const;
 
+    /// @return the smallest value in the bitmap, or std::nullopt if empty.
+    std::optional<int32_t> Min() const;
+
+    /// @return the largest value in the bitmap, or std::nullopt if empty.
+    std::optional<int32_t> Max() const;
+
     /// Computes the negation of the roaring bitmap within the half-open interval [min, max).
     /// Areas outside the interval are unchanged.
     void Flip(int32_t min, int32_t max);

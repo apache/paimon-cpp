@@ -105,10 +105,11 @@ Result<RowRanges> ColumnIndexFilter::VisitLeafPredicate(
         return RowRanges::CreateSingle(row_group_row_count);
     }
     auto column_index_ptr = rg_page_index_reader->GetColumnIndex(column_index);
+    if (!column_index_ptr) {
+        return RowRanges::CreateSingle(row_group_row_count);
+    }
     auto offset_index_ptr = rg_page_index_reader->GetOffsetIndex(column_index);
-
-    if (!column_index_ptr || !offset_index_ptr) {
-        // Column index or offset index not available, return all rows
+    if (!offset_index_ptr) {
         return RowRanges::CreateSingle(row_group_row_count);
     }
 

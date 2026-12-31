@@ -241,9 +241,9 @@ class FileReaderWrapperTest : public ::testing::Test {
         PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_builder.memory_pool(arrow_pool_.get())
                                             ->properties(arrow_reader_props)
                                             ->Build(&file_reader));
-        return FileReaderWrapper::Create(std::move(file_reader), wrapper_batch_size,
-                                         enable_offset_index_cache, prefetch_budget,
-                                         prefetch_row_groups, arrow_pool_);
+        return FileReaderWrapper::Create(
+            std::move(file_reader), wrapper_batch_size, enable_offset_index_cache, prefetch_budget,
+            prefetch_row_groups, /*metadata_cache=*/nullptr, arrow_pool_);
     }
 
     void PrepareParquetFile(const std::string& file_path, int32_t row_count,
@@ -310,6 +310,7 @@ TEST_F(FileReaderWrapperTest, NullFileReader) {
                                                   /*enable_offset_index_cache=*/false,
                                                   /*prefetch_budget=*/0,
                                                   /*prefetch_row_groups=*/0,
+                                                  /*metadata_cache=*/nullptr,
                                                   /*pool=*/arrow_pool_),
                         "file reader wrapper create failed. file reader is nullptr");
 }
@@ -329,6 +330,15 @@ TEST_F(FileReaderWrapperTest, PredicateReadsOnlyItsPageIndexesAndKeepsPayloadRea
     ASSERT_OK_AND_ASSIGN(auto all_ranges, reader->CalculateFilteredRowRanges(0, nullptr, {}));
     ASSERT_EQ((std::vector<RowRanges::Range>{{0, 999}}), all_ranges.GetRanges());
     ASSERT_EQ(bytes_before, tracking_input->GetPositionalReadBytes());
+
+    // Bitmap trimming can read a different projected column before predicate filtering.
+    auto projected = reader->GetRowGroupPageIndexReader(0, {0});
+    ASSERT_TRUE(projected);
+    ASSERT_TRUE(projected->GetOffsetIndex(0));
+    auto location = metadata->RowGroup(0)->ColumnChunk(0)->GetOffsetIndexLocation();
+    ASSERT_TRUE(location);
+    ASSERT_EQ(location->length, tracking_input->GetPositionalReadBytes() - bytes_before);
+    bytes_before = tracking_input->GetPositionalReadBytes();
 
     auto predicate = PredicateBuilder::Equal(1, "col2", FieldType::INT, Literal(25));
     ASSERT_OK_AND_ASSIGN(auto ranges, reader->CalculateFilteredRowRanges(
@@ -787,22 +797,21 @@ TEST_F(FileReaderWrapperTest, ReusesParsedOffsetIndexesWithinFileReader) {
     std::string file_path = PathUtil::JoinPath(dir_->Str(), "parsed-index.parquet");
     PrepareParquetFile(file_path, /*row_count=*/2000, /*enable_page_index=*/true);
     ASSERT_OK_AND_ASSIGN(auto uncached_reader, PrepareReaderWrapper(file_path));
-    auto uncached = uncached_reader->GetRowGroupPageIndexReader(0);
+    auto uncached = uncached_reader->GetRowGroupPageIndexReader(0, {0});
+    ASSERT_TRUE(uncached);
     auto first_uncached = uncached->GetOffsetIndex(0);
     ASSERT_NE(first_uncached, uncached->GetOffsetIndex(0));
     ASSERT_OK_AND_ASSIGN(auto reader, PrepareReaderWrapper(file_path, 0, true));
     std::weak_ptr<::parquet::OffsetIndex> released_index;
     {
-        auto first = reader->GetRowGroupPageIndexReader(0);
-        auto second = reader->GetRowGroupPageIndexReader(1);
+        auto first = reader->GetRowGroupPageIndexReader(0, {0, 1, 2});
+        auto second = reader->GetRowGroupPageIndexReader(1, {0, 1, 2});
         ASSERT_TRUE(first);
         ASSERT_TRUE(second);
         ASSERT_NE(first, second);
         for (int32_t col = 0; col < 3; ++col) {
             auto offset = first->GetOffsetIndex(col);
-            auto column = first->GetColumnIndex(col);
             ASSERT_TRUE(offset);
-            ASSERT_TRUE(column);
             ASSERT_EQ(offset, first->GetOffsetIndex(col));
             ASSERT_NE(offset, second->GetOffsetIndex(col));
             released_index = offset;

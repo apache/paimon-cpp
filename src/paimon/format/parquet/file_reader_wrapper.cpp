@@ -48,7 +48,7 @@ namespace paimon::parquet {
 namespace {
 
 // Planning and decoding repeatedly request the same offsets. Keep parsed indexes
-// with the row-group reader, not in the cross-reader byte cache.
+// with this reader when no shared metadata cache is configured.
 class CachedRowGroupPageIndexReader : public ::parquet::RowGroupPageIndexReader {
  public:
     explicit CachedRowGroupPageIndexReader(
@@ -132,6 +132,7 @@ Status ValidateReadRange(const ::arrow::io::ReadRange& range) {
 Result<std::unique_ptr<FileReaderWrapper>> FileReaderWrapper::Create(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader, int64_t batch_size,
     bool enable_offset_index_cache, int64_t prefetch_budget, int64_t prefetch_row_groups,
+    std::unique_ptr<ParquetMetadataCache> metadata_cache,
     std::shared_ptr<::arrow::MemoryPool> pool) {
     try {
         if (file_reader == nullptr) {
@@ -165,7 +166,7 @@ Result<std::unique_ptr<FileReaderWrapper>> FileReaderWrapper::Create(
         std::vector<int32_t> column_indices = arrow::internal::Iota(metadata->num_columns());
         auto file_reader_wrapper = std::unique_ptr<FileReaderWrapper>(new FileReaderWrapper(
             std::move(file_reader), std::move(all_row_group_ranges), num_rows, batch_size,
-            prefetch_budget, prefetch_row_groups, std::move(pool)));
+            prefetch_budget, prefetch_row_groups, std::move(metadata_cache), std::move(pool)));
         file_reader_wrapper->enable_offset_index_cache_ = enable_offset_index_cache;
         PAIMON_RETURN_NOT_OK(file_reader_wrapper->PrepareForReadingLazy(
             std::move(all_target_row_groups), std::move(column_indices)));
@@ -213,14 +214,15 @@ FileReaderWrapper::FileReaderWrapper(
     std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
     std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges, uint64_t num_rows,
     int64_t batch_size, int64_t prefetch_budget, int64_t prefetch_row_groups,
-    std::shared_ptr<::arrow::MemoryPool> pool)
+    std::unique_ptr<ParquetMetadataCache> metadata_cache, std::shared_ptr<::arrow::MemoryPool> pool)
     : file_reader_(std::move(file_reader)),
       all_row_group_ranges_(std::move(all_row_group_ranges)),
       pool_(std::move(pool)),
       batch_size_(batch_size),
       prefetch_budget_(prefetch_budget),
       max_prefetch_row_groups_(prefetch_row_groups),
-      num_rows_(num_rows) {}
+      num_rows_(num_rows),
+      metadata_cache_(std::move(metadata_cache)) {}
 
 void FileReaderWrapper::RetirePrefetchedRowGroupsBefore(uint64_t index) {
     while (!prefetched_row_groups_.empty() && prefetched_row_groups_.front().target_index < index) {
@@ -374,7 +376,15 @@ Result<std::shared_ptr<arrow::RecordBatch>> FileReaderWrapper::NextFullyMatched(
 }
 
 std::shared_ptr<::parquet::RowGroupPageIndexReader> FileReaderWrapper::GetRowGroupPageIndexReader(
-    int32_t row_group_index) {
+    int32_t row_group_index, const std::vector<int32_t>& column_indices) {
+    // Bitmap trimming can request indexes before PrepareForReadingLazy sets the new projection.
+    if (!metadata_cache_ && page_index_columns_ != column_indices) {
+        row_group_page_index_readers_.clear();
+        page_index_columns_ = column_indices;
+    }
+    if (column_indices.empty()) {
+        return nullptr;
+    }
     auto cached = row_group_page_index_readers_.find(row_group_index);
     if (cached != row_group_page_index_readers_.end()) {
         return cached->second;
@@ -383,10 +393,26 @@ std::shared_ptr<::parquet::RowGroupPageIndexReader> FileReaderWrapper::GetRowGro
     std::shared_ptr<::parquet::RowGroupPageIndexReader> row_group_page_index_reader;
     auto page_index_reader = GetPageIndexReader();
     if (page_index_reader) {
-        row_group_page_index_reader = page_index_reader->RowGroup(row_group_index);
-        if (row_group_page_index_reader && enable_offset_index_cache_) {
-            row_group_page_index_reader =
-                std::make_shared<CachedRowGroupPageIndexReader>(row_group_page_index_reader);
+        if (metadata_cache_) {
+            row_group_page_index_reader = metadata_cache_->CreateRowGroupReader(
+                std::move(page_index_reader), row_group_index,
+                file_reader_->parquet_reader()->metadata()->RowGroup(row_group_index));
+            // Avoid retaining entire groups after eviction unless local caching was requested.
+            if (!enable_offset_index_cache_) {
+                return row_group_page_index_reader;
+            }
+        } else {
+            // Arrow copies the range into the row-group reader. Clear the file-level hint
+            // before a predicate reader requests its own columns and index types.
+            const std::vector<int32_t> row_groups = {row_group_index};
+            ScopeGuard clear_hint([&]() { page_index_reader->WillNotNeed(row_groups); });
+            page_index_reader->WillNeed(row_groups, column_indices,
+                                        {/*column_index=*/false, /*offset_index=*/true});
+            row_group_page_index_reader = page_index_reader->RowGroup(row_group_index);
+            if (row_group_page_index_reader && enable_offset_index_cache_) {
+                row_group_page_index_reader =
+                    std::make_shared<CachedRowGroupPageIndexReader>(row_group_page_index_reader);
+            }
         }
     }
 
@@ -471,8 +497,8 @@ Result<std::vector<::arrow::io::ReadRange>> FileReaderWrapper::CollectRowGroupRa
         if (target.IsPartiallyMatched()) {
             // Page-filtered RGs: only matching page byte ranges.
             ranges = PageFilteredRowGroupReader::ComputePageRanges(
-                target, target_column_indices_, GetRowGroupPageIndexReader(rg_index),
-                parquet_reader);
+                target, target_column_indices_,
+                GetRowGroupPageIndexReader(rg_index, target_column_indices_), parquet_reader);
         } else {
             // Fully-matched RGs: entire column chunk ranges.
             auto rg_metadata = parquet_reader->metadata()->RowGroup(rg_index);
@@ -631,11 +657,11 @@ Status FileReaderWrapper::OpenCurrentRowGroup() {
     const int32_t row_group_index = target.GetRowGroupIndex();
     const int64_t max_chunk_size =
         batch_size_ > 0 ? batch_size_ : std::numeric_limits<int64_t>::max();
-    PAIMON_ASSIGN_OR_RAISE(
-        current_page_filtered_reader_,
-        PageFilteredRowGroupReader::ReadFilteredRowGroup(
-            target, target_column_indices_, max_chunk_size,
-            GetRowGroupPageIndexReader(row_group_index), pool_, file_reader_.get()));
+    PAIMON_ASSIGN_OR_RAISE(current_page_filtered_reader_,
+                           PageFilteredRowGroupReader::ReadFilteredRowGroup(
+                               target, target_column_indices_, max_chunk_size,
+                               GetRowGroupPageIndexReader(row_group_index, target_column_indices_),
+                               pool_, file_reader_.get()));
     current_row_group_opened_ = true;
     return Status::OK();
 }
@@ -702,6 +728,15 @@ Result<RowRanges> FileReaderWrapper::CalculateFilteredRowRanges(
         }
         if (predicate_columns.empty()) {
             return RowRanges::CreateSingle(row_count);
+        }
+
+        if (metadata_cache_) {
+            // A shared entry needs unrestricted access to every physical leaf of this type.
+            auto row_group =
+                metadata_cache_->CreateRowGroupReader(std::move(page_index_reader), row_group_index,
+                                                      meta_data->RowGroup(row_group_index));
+            return ColumnIndexFilter::CalculateRowRanges(predicate, row_group, column_name_to_index,
+                                                         meta_data->schema(), row_count);
         }
 
         // Arrow otherwise reads the column-index envelope of every column, including

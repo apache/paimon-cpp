@@ -351,9 +351,9 @@ class PageFilteredRowGroupReaderTest : public ::testing::Test {
         options[PARQUET_READ_ENABLE_PAGE_INDEX_FILTER] = "true";
         ASSERT_OK_AND_ASSIGN(auto batch_reader, ParquetFileBatchReader::Create(
                                                     std::move(in_stream), options, batch_size,
-                                                    /*file_metadata=*/nullptr,
-                                                    /*storage_read_bytes=*/nullptr, arrow_pool_,
-                                                    /*hints=*/std::nullopt));
+                                                    /*metadata_cache=*/nullptr,
+                                                    /*storage_read_bytes=*/nullptr,
+                                                    /*hints=*/std::nullopt, arrow_pool_));
         auto c_schema = std::make_unique<ArrowSchema>();
         ASSERT_TRUE(arrow::ExportSchema(*read_schema, c_schema.get()).ok());
         ASSERT_OK(batch_reader->SetReadSchema(c_schema.get(), predicate,
@@ -384,8 +384,8 @@ class PageFilteredRowGroupReaderTest : public ::testing::Test {
         ASSERT_OK_AND_ASSIGN(
             auto batch_reader,
             ParquetFileBatchReader::Create(std::move(in_stream), options, batch_size, nullptr,
-                                           /*storage_read_bytes=*/nullptr, arrow_pool_,
-                                           /*hints=*/std::nullopt));
+                                           /*storage_read_bytes=*/nullptr, /*hints=*/std::nullopt,
+                                           arrow_pool_));
         auto c_schema = std::make_unique<ArrowSchema>();
         ASSERT_TRUE(arrow::ExportSchema(*read_schema, c_schema.get()).ok());
         ASSERT_OK(batch_reader->SetReadSchema(c_schema.get(), predicate, bitmap));
@@ -2499,10 +2499,10 @@ TEST_F(PageFilteredRowGroupReaderTest, BitmapInvalidStrategyTest) {
     ASSERT_OK_AND_ASSIGN(int64_t length, in->Length());
     auto in_stream = std::make_shared<ArrowInputStreamAdapter>(in, length, arrow_pool_);
 
-    ASSERT_OK_AND_ASSIGN(auto batch_reader, ParquetFileBatchReader::Create(
-                                                std::move(in_stream), options, 1024, nullptr,
-                                                /*storage_read_bytes=*/nullptr, arrow_pool_,
-                                                /*hints=*/std::nullopt));
+    ASSERT_OK_AND_ASSIGN(auto batch_reader,
+                         ParquetFileBatchReader::Create(
+                             std::move(in_stream), options, 1024, nullptr,
+                             /*storage_read_bytes=*/nullptr, /*hints=*/std::nullopt, arrow_pool_));
 
     auto read_schema = arrow::schema({arrow::field("val", arrow::int32())});
     auto c_schema = std::make_unique<ArrowSchema>();
@@ -2942,7 +2942,7 @@ TEST_F(PageFilteredRowGroupReaderTest, NestedColumnsWithNullsMisalignedPagesMult
                 std::unique_ptr<ParquetFileBatchReader> reader,
                 ParquetFileBatchReader::Create(
                     std::move(stream), {{PARQUET_READ_ROW_RANGES_COALESCE_HOLE_SIZE_LIMIT, "0"}},
-                    kBatchSize, nullptr, nullptr, arrow_pool_, std::nullopt));
+                    kBatchSize, nullptr, nullptr, std::nullopt, arrow_pool_));
             ArrowSchema schema;
             ASSERT_TRUE(arrow::ExportSchema(*arrow::schema(data->type()->fields()), &schema).ok());
             ASSERT_OK(reader->SetReadSchema(&schema, nullptr, selection));

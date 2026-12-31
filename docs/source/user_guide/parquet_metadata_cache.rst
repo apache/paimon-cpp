@@ -21,25 +21,23 @@ Parquet Metadata Cache
 Overview
 --------
 
-Paimon C++ can cache serialized Parquet metadata footer bytes for Parquet data files.
-The cache is used by ``ParquetReaderBuilder`` before opening the Arrow Parquet
-reader. On a cache miss, Paimon C++ loads the Parquet file metadata, serializes
-it as a complete metadata footer, and stores those bytes in the public
-``Cache`` abstraction. On a cache hit, Paimon C++ parses the cached footer bytes into
-``parquet::FileMetaData`` and passes the metadata to the Parquet reader.
+Paimon C++ shares parsed Parquet metadata across readers of an immutable file.
+``Build()`` populates only the ``parquet::FileMetaData`` entry. A cache hit lets
+Arrow open the file with the existing object and skip reading and decoding the
+footer. Queries add ``parquet::ColumnIndex`` and ``parquet::OffsetIndex`` objects
+as needed for page filtering, bitmap trimming and projected reads.
 
-The cache stores serialized metadata footer bytes instead of caching a
-``parquet::FileMetaData`` instance. This keeps the cache value compact and
-similar to manifest cache values: the cache weight follows the actual cached
-bytes, while the Parquet library still owns metadata parsing and validation.
+Each row group has up to two entries. The first request for an offset index
+loads and parses the available offset indexes for all physical leaf columns in
+that row group. A request for a column index does the same for column indexes.
+Bitmap reads can therefore populate just the offsets. Predicate filtering can
+use both entries. Later queries can change columns and reuse the same entries.
 
-This optimization is useful when the same Parquet files are opened repeatedly
-in the same process, for example repeated ``get`` or ``scan`` requests over the
-same snapshot. On a cache hit, the read path avoids reading the Parquet footer
-bytes from the filesystem again. Paimon C++ still parses the cached footer bytes
-into ``parquet::FileMetaData`` for each reader open. ColumnIndex and OffsetIndex
-bytes also use ``CacheKind::DATA_FILE_FOOTER`` with their actual positions and
-lengths. Data pages and column chunks are not stored in this metadata cache.
+This bounds the number of entries per file to one plus twice the row group
+count. On wide tables, even a single-column query can incur the cost of parsing
+a whole row group's indexes of the requested type. Each reader owns its stream,
+read settings and page index readers. Data pages and dictionary values stay out
+of this cache.
 
 Configuration
 -------------
@@ -50,12 +48,41 @@ need it can provide a custom ``Cache`` implementation and inject it through
 receive the cache from the read context and create cache keys with
 ``CacheKind::DATA_FILE_FOOTER`` internally.
 
-The cache key represents the file footer and is created from the file URI with
-position ``-1`` and length ``-1``. Callers do not need to construct this key
-directly; they only need to route ``CacheKind::DATA_FILE_FOOTER`` entries to an
-appropriate cache backend.
+The footer key uses the file URI with position and length both set to ``-1``.
+For page indexes, the position is the zero-based row group number. The length
+identifies the index type, with ``-2`` for column indexes and ``-3`` for offset
+indexes. Each value holds an immutable vector indexed by physical leaf ordinal,
+with empty slots for missing indexes. Custom caches must preserve the type and
+lifetime of the parsed objects.
 
-Example:
+The cache estimates each entry's size in bytes. For the footer, it counts the encoded size and
+object overhead. For indexes, it counts the parsed arrays, vector headers and
+encoded bounds. Each estimate includes the key, URI copy and cache value wrapper.
+Readers can keep objects alive after eviction. The footer retains the memory
+pool of the reader or preload operation that parsed it until the last reference
+to the footer is released.
+
+For direct file access, call ``CachedReaderBuilder::WithCache()`` and then
+``PreloadCache(uri, input_supplier)`` to populate the footer and every available
+page index, including nested columns. Use the URI returned by the query
+stream's ``GetUri()``. A full hit skips the supplier. A partial or cold load
+uses one dedicated stream for all misses.
+
+.. code-block:: cpp
+
+   auto supplier = [fs](const std::string& uri)
+       -> paimon::Result<std::shared_ptr<paimon::InputStream>> {
+       PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<paimon::InputStream> input, fs->Open(uri));
+       return input;
+   };
+   PAIMON_RETURN_NOT_OK(builder->WithCache(cache)->PreloadCache(uri, supplier));
+
+Each entry is evicted independently. Preloading can succeed even if the cache
+cannot retain all entries. If loading fails, previously loaded entries remain
+eligible for reuse on retry.
+
+Routing a shared cache
+----------------------
 
 .. code-block:: cpp
 
@@ -110,16 +137,21 @@ one file reader. The option defaults to ``false``; it does not require
 ``WithCache()``. Enable it only after measuring the CPU/memory trade-off for the
 workload, especially when projecting many columns.
 
-These objects are not stored in the caller's shared ``Cache``. They are released
-with their owning row-group index reader; the existing limit of 1,024 retained
-row-group readers is a count limit, not a parsed-index byte budget. Restricted
-predicate index readers remain separate so their column hints do not restrict
-later projected-column reads.
+With a shared metadata cache, enabling the local cache retains references to
+the complete offset index vectors for up to 1,024 row groups, even after shared
+cache eviction.
+
+Without a shared cache, Arrow buffers the contiguous offset index range
+spanning the projected physical columns. Changing the projection discards
+these row-group readers. The optional local cache retains parsed offsets only
+for accessed columns. Predicate filtering uses separate readers restricted
+to the predicate columns.
 
 Parsed page locations require approximately
-``retained row groups x accessed columns x pages per column x sizeof(PageLocation)``
-bytes, plus vector/map/object overhead, in addition to serialized index buffers.
-For example, with a 24-byte ``PageLocation``, 1,024 retained row groups, 10 accessed
+``retained row groups x retained columns x pages per column x sizeof(PageLocation)``
+bytes, plus vector, map and object overhead. Without a shared cache, the reader
+also retains Arrow's serialized index buffers.
+For example, with a 24-byte ``PageLocation``, 1,024 retained row groups, 10 retained
 columns and 1,000 pages per column require about 234 MiB for page locations alone.
 There is no fixed byte upper bound; memory scales with the file's index sizes.
 
@@ -128,10 +160,8 @@ which reuse bytes rather than parsed objects. That block cache survives resets
 of the prefetch plan, but does not provide reuse across independent file-cache
 lifetimes. This optimization introduces no data-cache option or shared data cache.
 
-Filesystem or read-ahead byte caching does not replace this optimization: Arrow
-deserializes the cached index bytes again on every ``GetOffsetIndex`` call.
-With the option disabled, Paimon retains the existing byte-buffer reuse without
-retaining parsed OffsetIndex objects.
+With both parsed-index caches disabled, Arrow can reuse buffered bytes but
+decodes the index again on each ``GetOffsetIndex`` call.
 
 Future Optimizations
 --------------------
@@ -139,5 +169,3 @@ Future Optimizations
 - Add hit, miss, bypass, and eviction metrics for Parquet metadata cache.
 - Add single-flight loading for high-concurrency misses on the same Parquet
   file.
-- Evaluate sharing cached metadata footer bytes with page-index prefetch logic when
-  those read paths can use the same cache abstraction.

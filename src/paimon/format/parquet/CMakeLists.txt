@@ -21,6 +21,7 @@ set(PAIMON_PARQUET_FILE_FORMAT
     page_filtered_row_group_reader.cpp
     parquet_read_type_adapter.cpp
     parquet_file_batch_reader.cpp
+    parquet_metadata_cache.cpp
     parquet_file_format_factory.cpp
     parquet_format_writer.cpp
     parquet_schema_util.cpp

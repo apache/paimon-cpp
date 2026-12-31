@@ -46,6 +46,7 @@ using VxUniquePtr = std::unique_ptr<T, VxDeleter<T, FreeFn>>;
 // Owning RAII aliases for the Vortex C handles; each frees its handle on scope exit. The element
 // type matches the constness returned by the corresponding constructor function.
 using VxSessionPtr = VxUniquePtr<vx_session, vx_session_free>;
+using VxFileMetaPtr = VxUniquePtr<const vx_file_meta, vx_file_meta_free>;
 using VxScanPtr = VxUniquePtr<vx_scan, vx_scan_free>;
 using VxPartitionPtr = VxUniquePtr<vx_partition, vx_partition_free>;
 using VxDtypePtr = VxUniquePtr<const vx_dtype, vx_dtype_free>;
@@ -69,10 +70,13 @@ using VxDataSourceHandle = std::unique_ptr<const vx_data_source, VxCallbackDataS
 inline VxDataSourceHandle OpenVxCallbackDataSource(const vx_session* session,
                                                    vx_input_callbacks callbacks, uint64_t size,
                                                    uint64_t max_gap, uint64_t max_size,
-                                                   vx_error** error) {
+                                                   const vx_file_meta* meta, vx_error** error) {
     vx_callback_release* release = nullptr;
-    const vx_data_source* source = vx_data_source_new_callback_with_coalesce(
-        session, callbacks, size, max_gap, max_size, &release, error);
+    const vx_data_source* source =
+        meta ? vx_data_source_new_callback_with_meta(session, callbacks, size, max_gap, max_size,
+                                                     meta, &release, error)
+             : vx_data_source_new_callback_with_coalesce(session, callbacks, size, max_gap,
+                                                         max_size, &release, error);
     return VxDataSourceHandle(source, VxCallbackDataSourceDeleter{release});
 }
 

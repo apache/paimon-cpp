@@ -24,6 +24,7 @@
 //! Sink entry points are adapted from Vortex's `vortex-ffi/src/sink.rs`
 //! (SPDX-License-Identifier: Apache-2.0, Copyright the Vortex contributors).
 
+use std::collections::HashSet;
 use std::ffi::c_int;
 use std::ffi::c_void;
 use std::io;
@@ -60,6 +61,7 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::buffer::Alignment;
+use vortex::buffer::ByteBuffer;
 use vortex::buffer::ByteBufferMut;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
@@ -70,7 +72,9 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
+use vortex::file::Footer;
 use vortex::file::OpenOptionsSessionExt;
+use vortex::file::VortexFile;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
@@ -82,7 +86,12 @@ use vortex::io::VortexWrite;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Handle;
 use vortex::io::runtime::Task;
+use vortex::io::segments::SegmentFuture;
+use vortex::io::segments::SegmentId;
+use vortex::io::segments::SegmentSource;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::layouts::zoned::LegacyStats;
+use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::layout::scan::multi::MultiLayoutDataSource;
 use vortex_arrow::ArrowSessionExt;
@@ -257,13 +266,24 @@ impl VortexReadAt for CallbackReadAt {
     }
 }
 
-unsafe fn data_source_new_callback(
+fn input_target(callbacks: &vx_input_callbacks) -> (Arc<CallbackTarget>, oneshot::Receiver<()>) {
+    let (done, receiver) = oneshot::channel();
+    let target = Arc::new(CallbackTarget {
+        ctx: callbacks.ctx,
+        release_fn: callbacks.release_fn,
+        release_done: Some(done),
+    });
+    (target, receiver)
+}
+
+unsafe fn open_callback_file(
     session: *const vx_session,
     target: Arc<CallbackTarget>,
     read_at_fn: Option<vx_read_at_fn>,
     size: u64,
     coalesce_config: CoalesceConfig,
-) -> VortexResult<*const vx_data_source> {
+    footer: Option<&Footer>,
+) -> VortexResult<VortexFile> {
     let session = unsafe { vx_session_ref(session) }?;
     vortex_ensure!(
         coalesce_config.max_size > 0,
@@ -290,13 +310,168 @@ unsafe fn data_source_new_callback(
         coalesce_config,
     });
 
-    let file = ffi_runtime().block_on(async { session.open_options().open(reader).await })?;
-    Ok(vx_data_source::new(MultiLayoutDataSource::new_with_first(
-        file.layout_reader()?,
-        Vec::new(),
-        vec![Some(size)],
-        session,
-    )))
+    let mut options = session.open_options();
+    if let Some(footer) = footer {
+        options = options.with_footer(footer.clone()).with_file_size(size);
+    }
+    ffi_runtime().block_on(async { options.open(reader).await })
+}
+
+/// Uncompressed zone arrays can reference their input directly. Detach each statistics
+/// segment so a cached array cannot pin unrelated data from a coalesced read.
+struct ZoneSegmentSource(Arc<dyn SegmentSource>);
+
+impl SegmentSource for ZoneSegmentSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        let request = self.0.request(id);
+        async move {
+            let bytes = request.await?.try_into_host()?.await?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                bytes.as_slice(),
+                bytes.alignment(),
+            )))
+        }
+        .boxed()
+    }
+}
+
+/// Load the fixed layout tree and statistics tables. A dictionary's values and codes
+/// have layouts too, but only the zone statistics subtrees need segment reads.
+async fn preload_metadata(file: &VortexFile, size: u64) -> VortexResult<(Footer, i64)> {
+    let mut footer = file.footer().clone();
+    footer.preload_locations();
+    let mut stack = vec![(footer.layout().clone(), false)];
+    let mut zone_segments = HashSet::new();
+    let mut zoned = Vec::new();
+    while let Some((node, in_zone)) = stack.pop() {
+        if in_zone {
+            zone_segments.extend(node.segment_ids());
+        }
+        // An unknown aggregate disables the zone map. Its statistics schema cannot be read.
+        if node
+            .as_opt::<Zoned>()
+            .is_some_and(|layout| layout.zone_len() == 0)
+        {
+            if let Some(data) = node.slot(0)? {
+                stack.push((data, in_zone));
+            }
+            continue;
+        }
+        let has_zones = node.is::<Zoned>() || node.is::<LegacyStats>();
+        for (i, child) in node.children()?.into_iter().enumerate() {
+            stack.push((child, in_zone || (has_zones && i == 1)));
+        }
+        if has_zones {
+            zoned.push(node);
+        }
+    }
+
+    // Charge the serialized tail and distinct statistics segments, independent of I/O coalescing.
+    let mut bytes = footer
+        .segments_end()
+        .and_then(|end| size.checked_sub(end))
+        .ok_or_else(|| vortex_err!("Invalid Vortex segment bounds"))?;
+    for id in zone_segments {
+        let segment = footer
+            .segment_map()
+            .get(*id as usize)
+            .ok_or_else(|| vortex_err!("Invalid zone statistics segment {id}"))?;
+        bytes = bytes
+            .checked_add(u64::from(segment.length))
+            .ok_or_else(|| vortex_err!("Vortex metadata size overflow"))?;
+    }
+
+    let source: Arc<dyn SegmentSource> = Arc::new(ZoneSegmentSource(file.segment_source()));
+    futures::stream::iter(zoned.into_iter().map(Ok))
+        .try_for_each_concurrent(DEFAULT_CONCURRENCY, |node| {
+            let source = Arc::clone(&source);
+            async move {
+                if let Some(layout) = node.as_opt::<Zoned>() {
+                    layout.preload_zones(source, file.session()).await
+                } else {
+                    node.as_::<LegacyStats>()
+                        .preload_zones(source, file.session())
+                        .await
+                }
+            }
+        })
+        .await?;
+    Ok((footer, i64::try_from(bytes)?))
+}
+
+crate::box_wrapper!(Footer, vx_file_meta);
+
+/// Preload an immutable footer without retaining the callback source.
+///
+/// # Safety
+///
+/// The session and callbacks follow the same contract as `vx_data_source_new_callback_with_coalesce`.
+/// The two output pointers must be writable. Free the returned handle with `vx_file_meta_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_file_meta_new_callback(
+    session: *const vx_session,
+    callbacks: vx_input_callbacks,
+    size: u64,
+    max_gap: u64,
+    max_size: u64,
+    rows: *mut u64,
+    estimated_size_bytes: *mut i64,
+    err: *mut *mut vx_error,
+) -> *const vx_file_meta {
+    let (target, receiver) = input_target(&callbacks);
+    let meta = try_or(err, std::ptr::null(), || unsafe {
+        let file = open_callback_file(
+            session,
+            target,
+            callbacks.read_at_fn,
+            size,
+            CoalesceConfig::new(max_gap, max_size),
+            None,
+        )?;
+        let (footer, bytes) = ffi_runtime().block_on(preload_metadata(&file, size))?;
+        write(rows, footer.row_count());
+        write(estimated_size_bytes, bytes);
+        Ok(vx_file_meta::new(footer))
+    });
+    // The footer owns no source. Drain the temporary file's I/O driver before returning.
+    wait_for_release(receiver);
+    meta
+}
+
+/// # Safety
+///
+/// `meta` must be a live metadata handle. Free the result with `vx_dtype_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_file_meta_dtype(meta: *const vx_file_meta) -> *const vx_dtype {
+    vx_dtype::new(vx_file_meta::as_ref(meta).dtype().clone())
+}
+
+/// # Safety
+///
+/// Same contract as `vx_data_source_new_callback_with_coalesce`. The metadata must refer to
+/// this file and remain live for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_meta(
+    session: *const vx_session,
+    callbacks: vx_input_callbacks,
+    size: u64,
+    max_gap: u64,
+    max_size: u64,
+    meta: *const vx_file_meta,
+    release: *mut *mut vx_callback_release,
+    err: *mut *mut vx_error,
+) -> *const vx_data_source {
+    unsafe {
+        data_source_new_callback(
+            session,
+            callbacks,
+            size,
+            CoalesceConfig::new(max_gap, max_size),
+            Some(vx_file_meta::as_ref(meta)),
+            release,
+            err,
+        )
+    }
 }
 
 /// Create a data source that reads through host callbacks with explicit I/O coalescing.
@@ -323,20 +498,44 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_callback_with_coalesce(
     release: *mut *mut vx_callback_release,
     err: *mut *mut vx_error,
 ) -> *const vx_data_source {
-    let (done, receiver) = oneshot::channel();
-    let target = Arc::new(CallbackTarget {
-        ctx: callbacks.ctx,
-        release_fn: callbacks.release_fn,
-        release_done: Some(done),
-    });
-    let source = try_or(err, std::ptr::null(), || unsafe {
+    unsafe {
         data_source_new_callback(
+            session,
+            callbacks,
+            size,
+            CoalesceConfig::new(max_gap, max_size),
+            None,
+            release,
+            err,
+        )
+    }
+}
+
+unsafe fn data_source_new_callback(
+    session: *const vx_session,
+    callbacks: vx_input_callbacks,
+    size: u64,
+    coalesce_config: CoalesceConfig,
+    footer: Option<&Footer>,
+    release: *mut *mut vx_callback_release,
+    err: *mut *mut vx_error,
+) -> *const vx_data_source {
+    let (target, receiver) = input_target(&callbacks);
+    let source = try_or(err, std::ptr::null(), || unsafe {
+        let file = open_callback_file(
             session,
             target,
             callbacks.read_at_fn,
             size,
-            CoalesceConfig::new(max_gap, max_size),
-        )
+            coalesce_config,
+            footer,
+        )?;
+        Ok(vx_data_source::new(MultiLayoutDataSource::new_with_first(
+            file.layout_reader()?,
+            Vec::new(),
+            vec![Some(size)],
+            file.session(),
+        )))
     });
     let completion = if source.is_null() {
         wait_for_release(receiver);
@@ -358,7 +557,7 @@ fn wait_for_release(receiver: oneshot::Receiver<()>) {
 /// Consume the completion handle after all handles retaining the data source are freed.
 ///
 /// # Safety
-/// `release` must be an unconsumed handle returned by `vx_data_source_new_callback_with_coalesce`.
+/// `release` must be an unconsumed handle returned by a callback data source constructor.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn vx_callback_release_wait(release: *mut vx_callback_release) {
     let vx_callback_release(receiver) = *unsafe { Box::from_raw(release) };

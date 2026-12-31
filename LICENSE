@@ -440,6 +440,7 @@ This product includes code from Vortex.
   (adapted from vortex-ffi/src/sink.rs)
 * Upstream source patches in
   * cmake_modules/vortex.diff
+  * cmake_modules/vortex_metadata.diff
   * cmake_modules/vortex_pr_13227.diff
   * cmake_modules/vortex_pr_13228.diff
 

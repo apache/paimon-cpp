@@ -36,6 +36,7 @@
 #include "arrow/type.h"
 #include "arrow/type_fwd.h"
 #include "paimon/common/utils/arrow/status_utils.h"
+#include "paimon/format/parquet/parquet_metadata_cache.h"
 #include "paimon/format/parquet/row_ranges.h"
 #include "paimon/format/parquet/target_row_group.h"
 #include "paimon/result.h"
@@ -63,6 +64,7 @@ class FileReaderWrapper {
     static Result<std::unique_ptr<FileReaderWrapper>> Create(
         std::unique_ptr<::parquet::arrow::FileReader>&& reader, int64_t batch_size,
         bool enable_offset_index_cache, int64_t prefetch_budget, int64_t prefetch_row_groups,
+        std::unique_ptr<ParquetMetadataCache> metadata_cache,
         std::shared_ptr<arrow::MemoryPool> pool);
 
     /// Seek to the specified row number.
@@ -149,9 +151,9 @@ class FileReaderWrapper {
         int32_t row_group_index, const std::shared_ptr<Predicate>& predicate,
         const std::map<std::string, int32_t>& column_name_to_index);
 
-    /// Get or create the page index reader for a row group.
+    /// Get the offset index reader for the projected physical columns of a row group.
     std::shared_ptr<::parquet::RowGroupPageIndexReader> GetRowGroupPageIndexReader(
-        int32_t row_group_index);
+        int32_t row_group_index, const std::vector<int32_t>& column_indices);
 
     /// Compute the (offset, length) byte ranges required by the current target row groups
     /// and columns. Unlike the per-reader prefetch window, this covers row groups that
@@ -164,7 +166,9 @@ class FileReaderWrapper {
     FileReaderWrapper(std::unique_ptr<::parquet::arrow::FileReader>&& file_reader,
                       std::vector<std::pair<uint64_t, uint64_t>> all_row_group_ranges,
                       uint64_t num_rows, int64_t batch_size, int64_t prefetch_budget,
-                      int64_t prefetch_row_groups, std::shared_ptr<::arrow::MemoryPool> pool);
+                      int64_t prefetch_row_groups,
+                      std::unique_ptr<ParquetMetadataCache> metadata_cache,
+                      std::shared_ptr<::arrow::MemoryPool> pool);
 
     struct PrefetchPlan {
         std::vector<::arrow::io::ReadRange> ranges;
@@ -225,10 +229,11 @@ class FileReaderWrapper {
     uint64_t next_prefetch_row_group_idx_ = 0;
     std::optional<PrefetchPlan> pending_prefetch_plan_;
 
+    std::unique_ptr<ParquetMetadataCache> metadata_cache_;
     bool enable_offset_index_cache_ = false;
 
-    // Arrow caches the file-level PageIndexReader, but RowGroup() creates a new reader each time.
-    // Keep one reader per row group so its page-index buffers are shared by all read stages.
+    // Reuse Arrow's index buffers or locally cached offsets across read stages.
+    std::vector<int32_t> page_index_columns_;
     std::map<int32_t, std::shared_ptr<::parquet::RowGroupPageIndexReader>>
         row_group_page_index_readers_;
 };
