@@ -764,8 +764,9 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
         return src_row_groups;
     }
 
+    arrow::compute::ExecContext context(arrow_pool_.get());
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bind_expr,
-                                      expr.Bind(*pred_schema));
+                                      expr.Bind(*pred_schema, &context));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression simplified_expr,
                                       arrow::compute::SimplifyWithGuarantee(
                                           std::move(bind_expr), PredicateConverter::AlwaysTrue()));
@@ -818,7 +819,7 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
             continue;
         }
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::compute::Expression bound_stats,
-                                          rg_stats.Bind(*pred_schema));
+                                          rg_stats.Bind(*pred_schema, &context));
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
             arrow::compute::Expression simplified,
             arrow::compute::SimplifyWithGuarantee(simplified_expr, bound_stats));
