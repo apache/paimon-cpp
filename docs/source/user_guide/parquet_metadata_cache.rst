@@ -21,25 +21,40 @@ Parquet Metadata Cache
 Overview
 --------
 
-Paimon C++ can cache serialized Parquet metadata footer bytes for Parquet data files.
+Paimon C++ can cache parsed Parquet file footers for Parquet data files.
 The cache is used by ``ParquetReaderBuilder`` before opening the Arrow Parquet
-reader. On a cache miss, Paimon C++ loads the Parquet file metadata, serializes
-it as a complete metadata footer, and stores those bytes in the public
-``Cache`` abstraction. On a cache hit, Paimon C++ parses the cached footer bytes into
-``parquet::FileMetaData`` and passes the metadata to the Parquet reader.
+reader. On a cache miss, Paimon C++ parses the Parquet footer into an immutable
+``parquet::FileMetaData`` together with precomputed page-index byte ranges and
+stores the object in the public ``Cache`` abstraction via
+``ObjectCacheValue<CachedParquetFooter>``. On a cache hit, Paimon C++ reuses the
+parsed ``parquet::FileMetaData`` and precomputed page-index ranges directly
+without re-reading or re-deserializing the footer. Existing
+``MemorySegmentCacheValue`` entries stored under the same key remain supported
+via a parsing fallback path, which retains the previous footer deserialization
+and page-index range-scan cost on each open.
 
-The cache stores serialized metadata footer bytes instead of caching a
-``parquet::FileMetaData`` instance. This keeps the cache value compact and
-similar to manifest cache values: the cache weight follows the actual cached
-bytes, while the Parquet library still owns metadata parsing and validation.
+Because the cache retains parsed ``parquet::FileMetaData`` objects rather than
+raw serialized footer bytes, each cached footer entry charges a conservative
+memory estimate of
+``serialized_size + num_row_groups * num_columns * 768 + num_row_groups * 128 + num_columns * 256 + page_index_ranges.size() * 64``
+bytes (typically around 5 to 7x the serialized footer size on wide
+multi-row-group files, accounting for in-memory Thrift ``ColumnChunk``,
+``RowGroup``, and ``SchemaElement`` structs plus range-map nodes). Parsed footer
+entries are allocated via ``GetDefaultPool()`` so global cache entries do not
+pin caller-scoped memory pools, whereas ColumnIndex and OffsetIndex byte cache
+entries stored by ``ParquetInputStream`` still allocate from the reader's
+configured memory pool (``pool_``). Encrypted Parquet files carrying encryption
+metadata bypass footer caching and fall back to opening the file directly to
+avoid sharing mutable decryptor state across readers.
 
 This optimization is useful when the same Parquet files are opened repeatedly
 in the same process, for example repeated ``get`` or ``scan`` requests over the
-same snapshot. On a cache hit, the read path avoids reading the Parquet footer
-bytes from the filesystem again. Paimon C++ still parses the cached footer bytes
-into ``parquet::FileMetaData`` for each reader open. ColumnIndex and OffsetIndex
-bytes also use ``CacheKind::DATA_FILE_FOOTER`` with their actual positions and
-lengths. Data pages and column chunks are not stored in this metadata cache.
+same snapshot. On a cache hit, the read path avoids both reading the Parquet
+footer bytes from the filesystem and re-parsing the Thrift footer on each reader
+open; Arrow's reader-local ``RowGroup()`` and ``WillNeed()`` index planning
+remain separate per-reader operations. ColumnIndex and OffsetIndex bytes also
+use ``CacheKind::DATA_FILE_FOOTER`` with their actual positions and lengths.
+Data pages and column chunks are not stored in this metadata cache.
 
 Configuration
 -------------
@@ -139,5 +154,5 @@ Future Optimizations
 - Add hit, miss, bypass, and eviction metrics for Parquet metadata cache.
 - Add single-flight loading for high-concurrency misses on the same Parquet
   file.
-- Evaluate sharing cached metadata footer bytes with page-index prefetch logic when
+- Evaluate sharing cached Parquet metadata with page-index prefetch logic when
   those read paths can use the same cache abstraction.

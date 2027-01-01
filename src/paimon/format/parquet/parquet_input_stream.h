@@ -19,11 +19,13 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "paimon/cache/cache.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
@@ -61,29 +63,42 @@ class ParquetInputStream : public ArrowInputStreamAdapter {
           cache_(cache),
           file_uri_(file_uri) {}
 
-    // Called before the stream is published to the file reader. Only index
-    // ranges described by its footer are eligible; data pages remain uncached.
-    void SetPageIndexRanges(const ::parquet::FileMetaData& metadata) {
+    /// Computes the map of page-index byte ranges `(offset -> length)` described by `metadata`.
+    static std::shared_ptr<const std::map<int64_t, int64_t>> ComputePageIndexRanges(
+        const ::parquet::FileMetaData& metadata) {
+        auto index_ranges = std::make_shared<std::map<int64_t, int64_t>>();
         for (int32_t rg = 0; rg < metadata.num_row_groups(); ++rg) {
             auto ranges = ::parquet::PageIndexReader::DeterminePageIndexRangesInRowGroup(
                 *metadata.RowGroup(rg), {});
             for (const auto& range : {ranges.column_index, ranges.offset_index}) {
                 if (range.has_value()) {
-                    index_ranges_.emplace(range->offset, range->length);
+                    index_ranges->emplace(range->offset, range->length);
                 }
             }
         }
+        return index_ranges;
+    }
+
+    // Called before the stream is published to the file reader. Only index
+    // ranges described by its footer are eligible; data pages remain uncached.
+    void SetPageIndexRanges(const ::parquet::FileMetaData& metadata) {
+        index_ranges_ = ComputePageIndexRanges(metadata);
+    }
+
+    /// Installs precomputed page-index byte ranges so repeated opens skip scanning `metadata`.
+    void SetPageIndexRanges(std::shared_ptr<const std::map<int64_t, int64_t>> index_ranges) {
+        index_ranges_ = std::move(index_ranges);
     }
 
     using ArrowInputStreamAdapter::ReadAt;
 
     arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
-        if (!cache_ || file_uri_.empty() || nbytes <= 0 ||
-            nbytes > std::numeric_limits<int32_t>::max()) {
+        if (!cache_ || file_uri_.empty() || !index_ranges_ || index_ranges_->empty() ||
+            nbytes <= 0 || nbytes > std::numeric_limits<int32_t>::max()) {
             return ArrowInputStreamAdapter::ReadAt(position, nbytes, out);
         }
-        auto range = index_ranges_.upper_bound(position);
-        if (range == index_ranges_.begin()) {
+        auto range = index_ranges_->upper_bound(position);
+        if (range == index_ranges_->begin()) {
             return ArrowInputStreamAdapter::ReadAt(position, nbytes, out);
         }
         --range;
@@ -122,7 +137,7 @@ class ParquetInputStream : public ArrowInputStreamAdapter {
     std::shared_ptr<MemoryPool> pool_;
     std::shared_ptr<Cache> cache_;
     std::string file_uri_;
-    std::map<int64_t, int64_t> index_ranges_;
+    std::shared_ptr<const std::map<int64_t, int64_t>> index_ranges_;
 };
 
 }  // namespace paimon::parquet

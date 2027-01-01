@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -27,6 +28,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,7 @@
 #include "paimon/common/utils/date_time_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/read_ahead_cache.h"
+#include "paimon/common/utils/scope_guard.h"
 #include "paimon/defs.h"
 #include "paimon/format/parquet/parquet_field_id_converter.h"
 #include "paimon/format/parquet/parquet_format_defs.h"
@@ -81,6 +84,7 @@
 #include "paimon/utils/roaring_bitmap32.h"
 #include "parquet/arrow/reader.h"
 #include "parquet/file_reader.h"
+#include "parquet/file_writer.h"
 #include "parquet/metadata.h"
 #include "parquet/properties.h"
 
@@ -421,23 +425,34 @@ TEST_F(ParquetFileBatchReaderTest, TestPageIndexBytesSurviveReaderClose) {
     ASSERT_TRUE(cached_pool.expired());
 }
 
-TEST_F(ParquetFileBatchReaderTest, TestCachedFooterKeepsAllocatorAliveUntilEviction) {
+TEST_F(ParquetFileBatchReaderTest, TestCachedFooterDoesNotPinCallerPoolAndSurvivesEviction) {
     WriteArray(file_path_, struct_array_, schema_, /*write_batch_size=*/1,
                /*enable_dictionary=*/false, /*max_row_group_length=*/3);
     auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
                                                                       128 * 1024 * 1024);
-    std::weak_ptr<MemoryPool> cached_pool;
+    std::weak_ptr<MemoryPool> caller_pool;
     {
         std::shared_ptr<MemoryPool> query_pool = GetMemoryPool();
-        cached_pool = query_pool;
+        caller_pool = query_pool;
         ParquetReaderBuilder builder({}, 10);
         builder.WithMemoryPool(query_pool)->WithCache(cache);
         ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
-        ASSERT_OK_AND_ASSIGN(auto reader, builder.Build(input));
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
     }
-    ASSERT_FALSE(cached_pool.expired());
+    // CachedParquetFooter uses GetDefaultPool() so transient caller pools are not pinned in cache.
+    ASSERT_TRUE(caller_pool.expired());
+
+    // A reader opened from the cache keeps the footer alive via an aliasing shared_ptr even after
+    // the cache entry is evicted mid-read.
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input2, fs_->Open(file_path_));
+    ParquetReaderBuilder builder2({}, 10);
+    builder2.WithMemoryPool(GetMemoryPool())->WithCache(cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader2, builder2.Build(input2));
+    ASSERT_EQ(1, cache->SupplierCallCount());
     cache->InvalidateAll();
-    ASSERT_TRUE(cached_pool.expired());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                         paimon::test::ReadResultCollector::CollectResult(reader2.get()));
+    ASSERT_TRUE(result->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestOffsetIndexCacheOption) {
@@ -502,6 +517,577 @@ TEST_F(ParquetFileBatchReaderTest, TestPointReadReusesFooterAndPageIndexes) {
             ASSERT_GT(cache->GetCount(), cold_reads);
         }
     }
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheReusesParsedFooterAndFallback) {
+    WriteArray(file_path_, struct_array_, schema_, /*write_batch_size=*/1,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/3,
+               /*max_page_size=*/1);
+    auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
+                                                                      128 * 1024 * 1024);
+
+    // Cold open parses footer once and caches ObjectCacheValue<CachedParquetFooter>.
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input1, fs_->Open(file_path_));
+    ParquetReaderBuilder builder1({}, batch_size_);
+    builder1.WithMemoryPool(GetDefaultPool())->WithCache(cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader1, builder1.Build(input1));
+    ASSERT_OK_AND_ASSIGN(uint64_t cold_storage_bytes, reader1->GetReaderMetrics()->GetCounter(
+                                                          ParquetMetrics::READ_STORAGE_BYTES));
+    ASSERT_GT(cold_storage_bytes, 0u);
+    ASSERT_EQ(1, cache->GetCount());
+    ASSERT_EQ(1, cache->SupplierCallCount());
+
+    auto footer_key =
+        CacheKey::ForKind(file_path_, /*position=*/-1, /*length=*/-1, CacheKind::DATA_FILE_FOOTER);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CacheValue> cached_value,
+                         cache->Get(footer_key, [](const std::shared_ptr<CacheKey>&) {
+                             return Result<std::shared_ptr<CacheValue>>(
+                                 Status::Invalid("unexpected cache miss for footer"));
+                         }));
+    auto cached_footer = CacheValue::Get<CachedParquetFooter>(cached_value);
+    ASSERT_TRUE(cached_footer);
+    ASSERT_TRUE(cached_footer->file_metadata);
+    ASSERT_TRUE(cached_footer->page_index_ranges);
+    ASSERT_FALSE(cached_footer->page_index_ranges->empty());
+    const auto& footer_meta = *cached_footer->file_metadata;
+    const int64_t expected_memory_usage =
+        static_cast<int64_t>(footer_meta.size()) +
+        static_cast<int64_t>(footer_meta.num_row_groups()) *
+            static_cast<int64_t>(footer_meta.num_columns()) * 768 +
+        static_cast<int64_t>(footer_meta.num_row_groups()) * 128 +
+        static_cast<int64_t>(footer_meta.num_columns()) * 256 +
+        static_cast<int64_t>(cached_footer->page_index_ranges->size()) * 64;
+    ASSERT_EQ(expected_memory_usage, cached_value->GetMemoryUsage());
+
+    // Warm open reuses parsed FileMetaData + page_index_ranges with zero footer storage I/O.
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input2, fs_->Open(file_path_));
+    ParquetReaderBuilder builder2({}, batch_size_);
+    builder2.WithMemoryPool(GetDefaultPool())->WithCache(cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader2, builder2.Build(input2));
+    ASSERT_OK_AND_ASSIGN(uint64_t warm_storage_bytes, reader2->GetReaderMetrics()->GetCounter(
+                                                          ParquetMetrics::READ_STORAGE_BYTES));
+    ASSERT_EQ(0u, warm_storage_bytes);
+    ASSERT_EQ(1, cache->SupplierCallCount());
+
+    // Backward-compatible fallback: manually store a MemorySegmentCacheValue in DATA_FILE_FOOTER.
+    constexpr int64_t kParquetFooterSize = 8;
+    auto output_stream = arrow::io::BufferOutputStream::Create(
+                             cached_footer->file_metadata->size() + kParquetFooterSize, pool_.get())
+                             .ValueOrDie();
+    ::parquet::WriteFileMetaData(*cached_footer->file_metadata, output_stream.get());
+    auto footer_buffer = output_stream->Finish().ValueOrDie();
+    MemorySegment segment =
+        AllocateParquetCacheSegment(static_cast<int32_t>(footer_buffer->size()), GetDefaultPool());
+    std::memcpy(segment.MutableData(), footer_buffer->data(), footer_buffer->size());
+
+    auto legacy_cache = std::make_shared<paimon::test::CountingRoutingCache>(
+        CacheKind::DATA_FILE_FOOTER, 128 * 1024 * 1024);
+    ASSERT_OK(legacy_cache->Put(
+        footer_key, std::make_shared<MemorySegmentCacheValue>(segment, CacheCallback())));
+    std::weak_ptr<MemoryPool> fallback_pool_weak;
+    {
+        std::shared_ptr<MemoryPool> fallback_pool = GetMemoryPool();
+        fallback_pool_weak = fallback_pool;
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input3, fs_->Open(file_path_));
+        ParquetReaderBuilder builder3({}, batch_size_);
+        builder3.WithMemoryPool(fallback_pool)->WithCache(legacy_cache);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader3, builder3.Build(input3));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result3,
+                             paimon::test::ReadResultCollector::CollectResult(reader3.get()));
+        ASSERT_TRUE(result3->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+        ASSERT_GT(fallback_pool->MaxMemoryUsage(), 0u);
+    }
+    ASSERT_TRUE(fallback_pool_weak.expired());
+    ASSERT_EQ(0, legacy_cache->SupplierCallCount());
+
+    // Corrupted parquet footer must return Status (never throw out of Cache::Get) and not cache.
+    std::string corrupt_path = PathUtil::JoinPath(dir_->Str(), "corrupt.parquet");
+    ASSERT_OK(fs_->WriteFile(corrupt_path, "not a parquet file", /*overwrite=*/true));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> corrupt_input, fs_->Open(corrupt_path));
+    auto corrupt_cache = std::make_shared<paimon::test::CountingRoutingCache>(
+        CacheKind::DATA_FILE_FOOTER, 128 * 1024 * 1024);
+    ParquetReaderBuilder corrupt_builder({}, batch_size_);
+    corrupt_builder.WithMemoryPool(GetDefaultPool())->WithCache(corrupt_cache);
+    ASSERT_NOK(corrupt_builder.Build(corrupt_input));
+    ASSERT_EQ(0u, corrupt_cache->Size());
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheConcurrentReads) {
+    class FooterTrackingCache : public Cache {
+     public:
+        FooterTrackingCache(std::shared_ptr<Cache> inner, std::shared_ptr<CacheKey> footer_key)
+            : inner_(std::move(inner)), footer_key_(std::move(footer_key)) {}
+
+        Result<std::shared_ptr<CacheValue>> Get(
+            const std::shared_ptr<CacheKey>& key,
+            std::function<Result<std::shared_ptr<CacheValue>>(const std::shared_ptr<CacheKey>&)>
+                supplier) override {
+            const bool is_footer = key && key->Equals(*footer_key_);
+            if (is_footer) {
+                ++footer_gets_;
+            } else {
+                ++page_index_gets_;
+            }
+            return inner_->Get(
+                key,
+                [this, is_footer, supplier = std::move(supplier)](
+                    const std::shared_ptr<CacheKey>& k) -> Result<std::shared_ptr<CacheValue>> {
+                    if (is_footer) {
+                        ++footer_suppliers_;
+                    } else {
+                        ++page_index_suppliers_;
+                    }
+                    return supplier(k);
+                });
+        }
+
+        Status Put(const std::shared_ptr<CacheKey>& key,
+                   const std::shared_ptr<CacheValue>& value) override {
+            return inner_->Put(key, value);
+        }
+
+        void Invalidate(const std::shared_ptr<CacheKey>& key) override {
+            inner_->Invalidate(key);
+        }
+
+        void InvalidateAll() override {
+            inner_->InvalidateAll();
+        }
+
+        size_t Size() const override {
+            return inner_->Size();
+        }
+
+        int64_t FooterGets() const {
+            return footer_gets_.load();
+        }
+        int64_t FooterSuppliers() const {
+            return footer_suppliers_.load();
+        }
+        int64_t PageIndexGets() const {
+            return page_index_gets_.load();
+        }
+        int64_t PageIndexSuppliers() const {
+            return page_index_suppliers_.load();
+        }
+
+     private:
+        std::shared_ptr<Cache> inner_;
+        std::shared_ptr<CacheKey> footer_key_;
+        std::atomic<int64_t> footer_gets_{0};
+        std::atomic<int64_t> footer_suppliers_{0};
+        std::atomic<int64_t> page_index_gets_{0};
+        std::atomic<int64_t> page_index_suppliers_{0};
+    };
+
+    WriteArray(file_path_, struct_array_, schema_, /*write_batch_size=*/1,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/2,
+               /*max_page_size=*/1);
+    auto footer_key =
+        CacheKey::ForKind(file_path_, /*position=*/-1, /*length=*/-1, CacheKind::DATA_FILE_FOOTER);
+    auto backing = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
+                                                                        128 * 1024 * 1024);
+    auto cache = std::make_shared<FooterTrackingCache>(backing, footer_key);
+    auto projection = arrow::schema({schema_->GetFieldByName("f4"), schema_->GetFieldByName("f8")});
+    constexpr int32_t kNumThreads = 16;
+    constexpr int32_t kIterationsPerThread = 20;
+
+    auto run_concurrent_round = [&](int32_t iterations_per_thread) {
+        std::atomic<int32_t> ready_count{0};
+        std::promise<void> all_ready_promise;
+        std::future<void> all_ready_future = all_ready_promise.get_future();
+        std::promise<void> start_promise;
+        std::shared_future<void> start_future = start_promise.get_future().share();
+        std::atomic<int32_t> failures{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kNumThreads);
+        for (int32_t t = 0; t < kNumThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                if (ready_count.fetch_add(1, std::memory_order_acq_rel) + 1 == kNumThreads) {
+                    all_ready_promise.set_value();
+                }
+                start_future.wait();
+                for (int32_t iter = 0; iter < iterations_per_thread; ++iter) {
+                    int32_t row_idx = (t + iter) % 6;
+                    int32_t expected_f4 = 300001 + row_idx;
+                    std::string expected_f8 = fmt::format("s{}", 31 + row_idx);
+                    auto predicate =
+                        PredicateBuilder::Equal(0, "f4", FieldType::INT, Literal(expected_f4));
+                    auto input_result = fs_->Open(file_path_);
+                    if (!input_result.ok()) {
+                        ++failures;
+                        return;
+                    }
+                    std::shared_ptr<InputStream> input = std::move(input_result).value();
+                    ParquetReaderBuilder builder({{PARQUET_READ_ENABLE_PAGE_INDEX_FILTER, "true"}},
+                                                 4);
+                    builder.WithMemoryPool(GetMemoryPool())->WithCache(cache);
+                    auto reader_result = builder.Build(input);
+                    if (!reader_result.ok()) {
+                        ++failures;
+                        return;
+                    }
+                    ArrowSchema c_schema{};
+                    if (!arrow::ExportSchema(*projection, &c_schema).ok()) {
+                        ++failures;
+                        return;
+                    }
+                    ScopeGuard release_schema([&c_schema]() {
+                        if (c_schema.release != nullptr) {
+                            c_schema.release(&c_schema);
+                        }
+                    });
+                    if (!reader_result.value()
+                             ->SetReadSchema(&c_schema, predicate, std::nullopt)
+                             .ok()) {
+                        ++failures;
+                        return;
+                    }
+                    auto collect_result = paimon::test::ReadResultCollector::CollectResult(
+                        reader_result.value().get());
+                    if (!collect_result.ok() || !collect_result.value() ||
+                        collect_result.value()->length() != 1) {
+                        ++failures;
+                        return;
+                    }
+                    auto rows = std::dynamic_pointer_cast<arrow::StructArray>(
+                        collect_result.value()->chunk(0));
+                    if (!rows || rows->num_fields() != 2) {
+                        ++failures;
+                        return;
+                    }
+                    auto f4_col = std::dynamic_pointer_cast<arrow::Int32Array>(rows->field(0));
+                    auto f8_col = std::dynamic_pointer_cast<arrow::StringArray>(rows->field(1));
+                    if (!f4_col || !f8_col || f4_col->Value(0) != expected_f4 ||
+                        f8_col->GetString(0) != expected_f8) {
+                        ++failures;
+                        return;
+                    }
+                }
+            });
+        }
+        all_ready_future.wait();
+        start_promise.set_value();
+        for (auto& th : threads) {
+            th.join();
+        }
+        ASSERT_EQ(0, failures.load());
+    };
+
+    // Cold concurrent burst: without single-flight, at most kNumThreads concurrent cold misses
+    // can run the footer supplier across 320 opens.
+    run_concurrent_round(kIterationsPerThread);
+    const int64_t footer_gets_after_cold = cache->FooterGets();
+    const int64_t footer_suppliers_after_cold = cache->FooterSuppliers();
+    const int64_t page_index_gets_after_cold = cache->PageIndexGets();
+    const int64_t page_index_suppliers_after_cold = cache->PageIndexSuppliers();
+    ASSERT_EQ(kNumThreads * kIterationsPerThread, footer_gets_after_cold);
+    ASSERT_GE(footer_suppliers_after_cold, 1);
+    ASSERT_LE(footer_suppliers_after_cold, kNumThreads);
+    ASSERT_GT(page_index_gets_after_cold, 0);
+    ASSERT_GE(page_index_suppliers_after_cold, 1);
+
+    // Warm concurrent round: both parsed footer and page-index ranges must hit 100% (exact
+    // kNumThreads * kWarmIterationsPerThread footer gets and positive page-index gets with zero
+    // new supplier invocations).
+    constexpr int32_t kWarmIterationsPerThread = 5;
+    run_concurrent_round(kWarmIterationsPerThread);
+    ASSERT_EQ(footer_gets_after_cold + kNumThreads * kWarmIterationsPerThread, cache->FooterGets());
+    ASSERT_EQ(footer_suppliers_after_cold, cache->FooterSuppliers());
+    ASSERT_GT(cache->PageIndexGets(), page_index_gets_after_cold);
+    ASSERT_EQ(page_index_suppliers_after_cold, cache->PageIndexSuppliers());
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheEncryptedBypassFallback) {
+    class StatusReturningCache : public Cache {
+     public:
+        explicit StatusReturningCache(Status status) : status_(std::move(status)) {}
+
+        Result<std::shared_ptr<CacheValue>> Get(
+            const std::shared_ptr<CacheKey>&,
+            std::function<Result<std::shared_ptr<CacheValue>>(const std::shared_ptr<CacheKey>&)>)
+            override {
+            ++get_calls_;
+            return status_;
+        }
+
+        Status Put(const std::shared_ptr<CacheKey>&, const std::shared_ptr<CacheValue>&) override {
+            return Status::OK();
+        }
+
+        void Invalidate(const std::shared_ptr<CacheKey>&) override {}
+        void InvalidateAll() override {}
+        size_t Size() const override {
+            return 0;
+        }
+        int64_t GetCalls() const {
+            return get_calls_.load();
+        }
+
+     private:
+        Status status_;
+        std::atomic<int64_t> get_calls_{0};
+    };
+
+    class CapturingOverrideCache : public Cache {
+     public:
+        explicit CapturingOverrideCache(std::optional<Status> override_status)
+            : override_status_(std::move(override_status)) {}
+
+        Result<std::shared_ptr<CacheValue>> Get(
+            const std::shared_ptr<CacheKey>& key,
+            std::function<Result<std::shared_ptr<CacheValue>>(const std::shared_ptr<CacheKey>&)>
+                supplier) override {
+            ++get_calls_;
+            ++supplier_calls_;
+            Result<std::shared_ptr<CacheValue>> res = supplier(key);
+            last_supplier_status_ = res.status();
+            if (override_status_.has_value()) {
+                return *override_status_;
+            }
+            return res;
+        }
+
+        Status Put(const std::shared_ptr<CacheKey>&, const std::shared_ptr<CacheValue>&) override {
+            return Status::OK();
+        }
+
+        void Invalidate(const std::shared_ptr<CacheKey>&) override {}
+        void InvalidateAll() override {}
+        size_t Size() const override {
+            return 0;
+        }
+        int64_t GetCalls() const {
+            return get_calls_.load();
+        }
+        int64_t SupplierCalls() const {
+            return supplier_calls_.load();
+        }
+        const Status& LastSupplierStatus() const {
+            return last_supplier_status_;
+        }
+
+     private:
+        std::optional<Status> override_status_;
+        Status last_supplier_status_;
+        std::atomic<int64_t> get_calls_{0};
+        std::atomic<int64_t> supplier_calls_{0};
+    };
+
+    WriteArray(file_path_, struct_array_, schema_, /*write_batch_size=*/1,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/3);
+
+    // Patch a copy of the plaintext Parquet footer to set Thrift optional field 8
+    // (encryption_algorithm = AES_GCM_V1{}) so FileMetaData::is_encryption_algorithm_set() is true
+    // while keeping column chunks readable without decryption properties (plaintext footer mode).
+    std::string raw_bytes;
+    ASSERT_OK(fs_->ReadFile(file_path_, &raw_bytes));
+    ASSERT_GE(raw_bytes.size(), 12u);
+    ASSERT_EQ("PAR1", raw_bytes.substr(raw_bytes.size() - 4));
+    ASSERT_EQ('\x00', raw_bytes[raw_bytes.size() - 9]);
+    uint32_t footer_len = 0;
+    std::memcpy(&footer_len, raw_bytes.data() + raw_bytes.size() - 8, sizeof(footer_len));
+    // Thrift Compact Protocol: field 8 (long header 0x0C, zigzag(8)=0x10), nested field 1
+    // AES_GCM_V1 struct (0x1C), stop AesGcmV1 (0x00), stop EncryptionAlgorithm (0x00).
+    const std::string kEncryptionAlgoField("\x0c\x10\x1c\x00\x00", 5);
+    std::string patched_bytes = raw_bytes;
+    patched_bytes.insert(patched_bytes.size() - 9, kEncryptionAlgoField);
+    footer_len += static_cast<uint32_t>(kEncryptionAlgoField.size());
+    std::memcpy(patched_bytes.data() + patched_bytes.size() - 8, &footer_len, sizeof(footer_len));
+    std::string encrypted_meta_path =
+        PathUtil::JoinPath(dir_->Str(), "plaintext_footer_encrypted_meta.parquet");
+    ASSERT_OK(fs_->WriteFile(encrypted_meta_path, patched_bytes, /*overwrite=*/true));
+
+    // (a) Leader supplier triggers encrypted-footer bypass (populating uncached_encrypted_footer),
+    // but cache_->Get returns an unrelated IOError: Build() must propagate the IOError.
+    auto io_error_cache = std::make_shared<CapturingOverrideCache>(
+        Status::IOError("simulated cache backend failure"));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> encrypted_input1,
+                         fs_->Open(encrypted_meta_path));
+    ParquetReaderBuilder builder_io_error({}, batch_size_);
+    builder_io_error.WithMemoryPool(GetDefaultPool())->WithCache(io_error_cache);
+    Result<std::unique_ptr<FileBatchReader>> io_error_result =
+        builder_io_error.Build(encrypted_input1);
+    ASSERT_NOK_WITH_MSG(io_error_result, "simulated cache backend failure");
+    ASSERT_TRUE(io_error_result.status().IsIOError());
+    ASSERT_EQ(1, io_error_cache->GetCalls());
+    ASSERT_EQ(1, io_error_cache->SupplierCalls());
+    const Status& captured_bypass_status = io_error_cache->LastSupplierStatus();
+    ASSERT_TRUE(captured_bypass_status.IsNotImplemented());
+    ASSERT_NE(nullptr, captured_bypass_status.detail());
+
+    // (b) Waiter receives an unrelated NotImplemented whose message matches the bypass text
+    // WITHOUT EncryptedFooterBypassDetail: Build() must propagate NotImplemented.
+    auto spoofed_msg_cache = std::make_shared<StatusReturningCache>(
+        Status::NotImplemented("encrypted parquet footer bypasses metadata cache"));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> plain_input1, fs_->Open(file_path_));
+    ParquetReaderBuilder builder_spoofed({}, batch_size_);
+    builder_spoofed.WithMemoryPool(GetDefaultPool())->WithCache(spoofed_msg_cache);
+    Result<std::unique_ptr<FileBatchReader>> spoofed_result = builder_spoofed.Build(plain_input1);
+    ASSERT_NOK_WITH_MSG(spoofed_result, "encrypted parquet footer bypasses metadata cache");
+    ASSERT_TRUE(spoofed_result.status().IsNotImplemented());
+    ASSERT_EQ(1, spoofed_msg_cache->GetCalls());
+
+    // (c1) Legitimate encrypted-footer bypass on the leader path returns uncached metadata without
+    // storing in cache and reads cleanly.
+    auto leader_cache = std::make_shared<paimon::test::CountingRoutingCache>(
+        CacheKind::DATA_FILE_FOOTER, 128 * 1024 * 1024);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> encrypted_input2,
+                         fs_->Open(encrypted_meta_path));
+    ParquetReaderBuilder builder_leader({}, batch_size_);
+    builder_leader.WithMemoryPool(GetDefaultPool())->WithCache(leader_cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> leader_reader,
+                         builder_leader.Build(encrypted_input2));
+    ASSERT_EQ(1, leader_cache->GetCount());
+    ASSERT_EQ(1, leader_cache->SupplierCallCount());
+    ASSERT_EQ(0u, leader_cache->Size());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> leader_result,
+                         paimon::test::ReadResultCollector::CollectResult(leader_reader.get()));
+    ASSERT_TRUE(leader_result->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+
+    // (c2) Legitimate EncryptedFooterBypassDetail on a coalesced waiter (supplier not called)
+    // falls back cleanly to an uncached open and reads all rows.
+    auto waiter_bypass_cache = std::make_shared<StatusReturningCache>(captured_bypass_status);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> plain_input2, fs_->Open(file_path_));
+    ParquetReaderBuilder builder_waiter({}, batch_size_);
+    builder_waiter.WithMemoryPool(GetDefaultPool())->WithCache(waiter_bypass_cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> waiter_reader,
+                         builder_waiter.Build(plain_input2));
+    ASSERT_EQ(1, waiter_bypass_cache->GetCalls());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> waiter_result,
+                         paimon::test::ReadResultCollector::CollectResult(waiter_reader.get()));
+    ASSERT_TRUE(waiter_result->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+
+    // (c3) Matching by StatusDetail::type_id() succeeds even for a distinct StatusDetail subclass
+    // (simulating a DSO boundary where RTTI dynamic_pointer_cast could fail).
+    class ForeignBypassDetail final : public StatusDetail {
+     public:
+        const char* type_id() const override {
+            return "parquet-encrypted-footer-bypass";
+        }
+        std::string ToString() const override {
+            return "foreign bypass detail";
+        }
+    };
+    auto foreign_detail_cache = std::make_shared<StatusReturningCache>(
+        Status::NotImplemented("bypass").WithDetail(std::make_shared<ForeignBypassDetail>()));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> plain_input3, fs_->Open(file_path_));
+    ParquetReaderBuilder builder_foreign({}, batch_size_);
+    builder_foreign.WithMemoryPool(GetDefaultPool())->WithCache(foreign_detail_cache);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> foreign_reader,
+                         builder_foreign.Build(plain_input3));
+    ASSERT_EQ(1, foreign_detail_cache->GetCalls());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> foreign_result,
+                         paimon::test::ReadResultCollector::CollectResult(foreign_reader.get()));
+    ASSERT_TRUE(foreign_result->Equals(std::make_shared<arrow::ChunkedArray>(struct_array_)));
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestParquetMetadataCacheWideSchemaReuse) {
+    constexpr int32_t kNumCols = 256;
+    constexpr int32_t kNumRowGroups = 4;
+    constexpr int32_t kRowsPerRowGroup = 2;
+    constexpr int32_t kNumRows = kNumRowGroups * kRowsPerRowGroup;
+    constexpr int32_t kIters = 2;
+
+    arrow::FieldVector fields;
+    fields.reserve(kNumCols);
+    arrow::ArrayVector columns;
+    columns.reserve(kNumCols);
+    arrow::Int64Builder int_builder;
+    ASSERT_TRUE(int_builder.Reserve(kNumRows).ok());
+    for (int32_t r = 0; r < kNumRows; ++r) {
+        int_builder.UnsafeAppend(r);
+    }
+    std::shared_ptr<arrow::Array> col_array = int_builder.Finish().ValueOrDie();
+    for (int32_t c = 0; c < kNumCols; ++c) {
+        fields.push_back(arrow::field(fmt::format("c{}", c), arrow::int64()));
+        columns.push_back(col_array);
+    }
+    std::shared_ptr<arrow::Schema> wide_schema = arrow::schema(fields);
+    std::shared_ptr<arrow::StructArray> wide_array =
+        arrow::StructArray::Make(columns, fields).ValueOrDie();
+
+    std::string wide_path = PathUtil::JoinPath(dir_->Str(), "wide_256.parquet");
+    WriteArray(wide_path, wide_array, wide_schema, /*write_batch_size=*/kRowsPerRowGroup,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/kRowsPerRowGroup);
+
+    auto footer_key =
+        CacheKey::ForKind(wide_path, /*position=*/-1, /*length=*/-1, CacheKind::DATA_FILE_FOOTER);
+
+    // Cold open populates ObjectCacheValue<CachedParquetFooter> with full wide-schema metadata.
+    auto parsed_cache = std::make_shared<paimon::test::CountingRoutingCache>(
+        CacheKind::DATA_FILE_FOOTER, 128 * 1024 * 1024);
+    {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> cold_input, fs_->Open(wide_path));
+        ParquetReaderBuilder cold_builder({}, batch_size_);
+        cold_builder.WithMemoryPool(GetDefaultPool())->WithCache(parsed_cache);
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> cold_reader,
+                             cold_builder.Build(cold_input));
+        ASSERT_EQ(1, parsed_cache->SupplierCallCount());
+    }
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<CacheValue> cached_value,
+                         parsed_cache->Get(footer_key, [](const std::shared_ptr<CacheKey>&) {
+                             return Result<std::shared_ptr<CacheValue>>(
+                                 Status::Invalid("unexpected cache miss for wide footer"));
+                         }));
+    std::shared_ptr<CachedParquetFooter> cached_footer =
+        CacheValue::Get<CachedParquetFooter>(cached_value);
+    ASSERT_TRUE(cached_footer);
+    ASSERT_TRUE(cached_footer->file_metadata);
+    ASSERT_TRUE(cached_footer->page_index_ranges);
+    ASSERT_FALSE(cached_footer->page_index_ranges->empty());
+    ASSERT_EQ(kNumCols, cached_footer->file_metadata->num_columns());
+    ASSERT_EQ(kNumRowGroups, cached_footer->file_metadata->num_row_groups());
+    const int64_t expected_wide_memory_usage =
+        static_cast<int64_t>(cached_footer->file_metadata->size()) +
+        static_cast<int64_t>(kNumRowGroups) * static_cast<int64_t>(kNumCols) * 768 +
+        static_cast<int64_t>(kNumRowGroups) * 128 + static_cast<int64_t>(kNumCols) * 256 +
+        static_cast<int64_t>(cached_footer->page_index_ranges->size()) * 64;
+    ASSERT_EQ(expected_wide_memory_usage, cached_value->GetMemoryUsage());
+    ASSERT_GT(cached_value->GetMemoryUsage(),
+              static_cast<int64_t>(cached_footer->file_metadata->size()) * 4);
+
+    // Populate serialized MemorySegmentCacheValue fallback with the exact same footer bytes.
+    constexpr int64_t kParquetFooterSize = 8;
+    std::shared_ptr<arrow::io::BufferOutputStream> output_stream =
+        arrow::io::BufferOutputStream::Create(
+            cached_footer->file_metadata->size() + kParquetFooterSize, pool_.get())
+            .ValueOrDie();
+    ::parquet::WriteFileMetaData(*cached_footer->file_metadata, output_stream.get());
+    std::shared_ptr<arrow::Buffer> footer_buffer = output_stream->Finish().ValueOrDie();
+    MemorySegment segment =
+        AllocateParquetCacheSegment(static_cast<int32_t>(footer_buffer->size()), GetDefaultPool());
+    std::memcpy(segment.MutableData(), footer_buffer->data(), footer_buffer->size());
+
+    auto serialized_cache = std::make_shared<paimon::test::CountingRoutingCache>(
+        CacheKind::DATA_FILE_FOOTER, 128 * 1024 * 1024);
+    ASSERT_OK(serialized_cache->Put(
+        footer_key, std::make_shared<MemorySegmentCacheValue>(segment, CacheCallback())));
+
+    auto expected = std::make_shared<arrow::ChunkedArray>(wide_array);
+    auto verify_warm_reads = [&](const std::shared_ptr<Cache>& cache) {
+        for (int32_t i = 0; i < kIters; ++i) {
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(wide_path));
+            ParquetReaderBuilder builder({}, batch_size_);
+            builder.WithMemoryPool(GetDefaultPool())->WithCache(cache);
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
+            ASSERT_OK_AND_ASSIGN(
+                uint64_t warm_storage_bytes,
+                reader->GetReaderMetrics()->GetCounter(ParquetMetrics::READ_STORAGE_BYTES));
+            ASSERT_EQ(0u, warm_storage_bytes);
+            if (i == kIters - 1) {
+                ASSERT_OK_AND_ASSIGN(
+                    std::shared_ptr<arrow::ChunkedArray> result,
+                    paimon::test::ReadResultCollector::CollectResult(reader.get()));
+                ASSERT_TRUE(result->Equals(expected));
+            }
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verify_warm_reads(parsed_cache));
+    ASSERT_NO_FATAL_FAILURE(verify_warm_reads(serialized_cache));
+    ASSERT_EQ(1, parsed_cache->SupplierCallCount());
+    ASSERT_EQ(0, serialized_cache->SupplierCallCount());
 }
 
 TEST_F(ParquetFileBatchReaderTest, TestReadBinaryWrittenFromBinaryAndLargeBinary) {
@@ -1359,6 +1945,15 @@ TEST_F(ParquetFileBatchReaderTest, TestCreateReaderProperties) {
                                                          pool_, options,
                                                          /*hints=*/std::nullopt));
         ASSERT_EQ(reader_properties.is_buffered_stream_enabled(), true);
+        ASSERT_EQ(reader_properties.memory_pool(), pool_.get());
+    }
+    {
+        // null pool falls back to Arrow's default memory pool
+        std::map<std::string, std::string> options;
+        ASSERT_OK_AND_ASSIGN(auto reader_properties,
+                             ParquetFileBatchReader::CreateReaderProperties(
+                                 /*pool=*/nullptr, options, /*hints=*/std::nullopt));
+        ASSERT_EQ(reader_properties.memory_pool(), ::arrow::default_memory_pool());
     }
 }
 

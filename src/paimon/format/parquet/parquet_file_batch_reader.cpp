@@ -1001,7 +1001,8 @@ Result<std::vector<std::pair<uint64_t, uint64_t>>> ParquetFileBatchReader::PreBu
 Result<::parquet::ReaderProperties> ParquetFileBatchReader::CreateReaderProperties(
     const std::shared_ptr<arrow::MemoryPool>& pool,
     const std::map<std::string, std::string>& options, const std::optional<ReadHints>& hints) {
-    ::parquet::ReaderProperties reader_properties;
+    ::parquet::ReaderProperties reader_properties(pool ? pool.get()
+                                                       : ::arrow::default_memory_pool());
     // TODO(jinli.zjw): set more ReaderProperties (compare with java)
     PAIMON_ASSIGN_OR_RAISE(bool enable_pre_buffer, ResolvePreBufferEnabled(options, hints));
     if (enable_pre_buffer) {
