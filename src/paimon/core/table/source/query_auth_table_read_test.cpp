@@ -462,4 +462,120 @@ TEST(QueryAuthTableReadTest, FiltersAnUnprojectedMaskUsingItsUnprojectedInput) {
     }
 }
 
+TEST(QueryAuthTableReadTest, KeepsMaskedNonNullableColumnNullableAcrossBatches) {
+    auto fields = arrow::schema({arrow::field("id", arrow::int32(), false),
+                                 arrow::field("name", arrow::utf8(), false),
+                                 arrow::field("public_name", arrow::utf8(), true)});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> schema,
+                         TableSchema::Create(0, fields, {}, {}, {}));
+    auto b1 = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields->fields()),
+                                                        R"([[1,"p","A"],[2,"p","B"]])")
+                  .ValueOrDie();
+    auto b2 = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields->fields()),
+                                                        R"([[3,"p",null],[4,"p","D"]])")
+                  .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableQueryAuthResult> rules,
+        TableQueryAuthResult::Create(
+            {},
+            {{"name",
+              R"({"name":"FIELD_REF","fieldRef":{"index":2,"name":"public_name","type":"STRING"}})"}}));
+    QueryAuthScope scope{"table_root_path",
+                         "main",
+                         {{"id", schema->Fields()[0].Id()}, {"name", schema->Fields()[1].Id()}},
+                         rules->BindFieldIds(schema->Fields())};
+    auto s1 = std::make_shared<QueryAuthSplit>(std::make_shared<DummySplit>(), rules, scope);
+    auto s2 = std::make_shared<QueryAuthSplit>(std::make_shared<DummySplit>(), rules, scope);
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<ReadContext> ctx,
+        ReadContextBuilder(scope.table_path).SetReadFieldNames({"id", "name"}).Finish());
+    int idx = 0;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TableRead> read,
+        QueryAuthTableRead::Create(
+            ctx, schema, GetArrowPool(GetDefaultPool()),
+            [&](std::unique_ptr<ReadContext>) -> Result<std::unique_ptr<TableRead>> {
+                return std::unique_ptr<TableRead>(std::make_unique<SplitTableRead>(
+                    [&](const std::shared_ptr<Split>&) -> Result<std::unique_ptr<BatchReader>> {
+                        return std::unique_ptr<BatchReader>(
+                            std::make_unique<OneBatchReader>((idx++ % 2 == 0) ? b1 : b2));
+                    }));
+            }));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader, read->CreateReader({s1, s2}));
+    std::vector<std::shared_ptr<arrow::Schema>> schemas;
+    for (;;) {
+        ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch batch, reader->NextBatch());
+        if (BatchReader::IsEofBatch(batch)) break;
+        auto imported = arrow::ImportSchema(batch.second.get());
+        ReaderUtils::ReleaseReadBatch(std::move(batch));
+        ASSERT_TRUE(imported.ok());
+        schemas.push_back(std::move(imported).ValueOrDie());
+    }
+    reader->Close();
+    ASSERT_EQ(schemas.size(), 2u);
+    ASSERT_TRUE(schemas[0]->Equals(*schemas[1], /*check_metadata=*/true));
+    ASSERT_FALSE(schemas[0]->field(0)->nullable());
+    ASSERT_TRUE(schemas[0]->field(1)->nullable());
+}
+
+TEST(QueryAuthTableReadTest, RecursivelyLoosensMaskedNestedFieldNullability) {
+    auto fields = arrow::schema({
+        arrow::field("id", arrow::int32(), false),
+        arrow::field("s", arrow::struct_({arrow::field("x", arrow::int32(), false)}), true),
+        arrow::field("l", arrow::list(arrow::field("item", arrow::int32(), false)), false),
+        arrow::field("m",
+                     std::make_shared<arrow::MapType>(arrow::field("key", arrow::utf8(), false),
+                                                      arrow::field("value", arrow::int32(), false)),
+                     false),
+    });
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> schema,
+                         TableSchema::Create(0, fields, {}, {}, {}));
+    auto batch = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields->fields()),
+                                                           R"([[1, [10], [1, 2], [["k", 9]]]])")
+                     .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableQueryAuthResult> rules,
+                         TableQueryAuthResult::Create({}, {{"s", R"({"name":"NULL"})"},
+                                                           {"l", R"({"name":"NULL"})"},
+                                                           {"m", R"({"name":"NULL"})"}}));
+    QueryAuthScope scope{"table_root_path",
+                         "main",
+                         {{"id", schema->Fields()[0].Id()},
+                          {"s", schema->Fields()[1].Id()},
+                          {"l", schema->Fields()[2].Id()},
+                          {"m", schema->Fields()[3].Id()}},
+                         rules->BindFieldIds(schema->Fields())};
+    auto split = std::make_shared<QueryAuthSplit>(std::make_shared<DummySplit>(), rules, scope);
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<ReadContext> ctx,
+        ReadContextBuilder(scope.table_path).SetReadFieldNames({"id", "s", "l", "m"}).Finish());
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TableRead> read,
+        QueryAuthTableRead::Create(
+            ctx, schema, GetArrowPool(GetDefaultPool()),
+            [&](std::unique_ptr<ReadContext>) -> Result<std::unique_ptr<TableRead>> {
+                return std::unique_ptr<TableRead>(std::make_unique<SplitTableRead>(
+                    [&](const std::shared_ptr<Split>&) -> Result<std::unique_ptr<BatchReader>> {
+                        return std::unique_ptr<BatchReader>(
+                            std::make_unique<OneBatchReader>(batch));
+                    }));
+            }));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader, read->CreateReader(split));
+    ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch out, reader->NextBatch());
+    auto imported = arrow::ImportSchema(out.second.get());
+    ReaderUtils::ReleaseReadBatch(std::move(out));
+    reader->Close();
+    ASSERT_TRUE(imported.ok()) << imported.status().ToString();
+    auto out_schema = std::move(imported).ValueOrDie();
+    EXPECT_FALSE(out_schema->field(0)->nullable());
+    EXPECT_TRUE(out_schema->field(1)->nullable());
+    EXPECT_TRUE(out_schema->field(1)->type()->field(0)->nullable());
+    EXPECT_TRUE(out_schema->field(2)->nullable());
+    EXPECT_TRUE(out_schema->field(2)->type()->field(0)->nullable());
+    auto mt = checked_pointer_cast<arrow::MapType>(out_schema->field(3)->type());
+    EXPECT_TRUE(out_schema->field(3)->nullable());
+    EXPECT_FALSE(mt->value_field()->nullable());
+    EXPECT_FALSE(mt->key_field()->nullable());
+    EXPECT_TRUE(mt->item_field()->nullable());
+}
+
 }  // namespace paimon::test

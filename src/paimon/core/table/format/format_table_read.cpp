@@ -47,6 +47,7 @@
 #include "paimon/core/table/format/format_path_validation.h"
 #include "paimon/core/table/format/lazy_concat_batch_reader.h"
 #include "paimon/core/table/source/projection_batch_reader.h"
+#include "paimon/core/table/source/schema_normalize_batch_reader.h"
 #include "paimon/core/utils/field_mapping.h"
 #include "paimon/core/utils/read_schema_plan.h"
 #include "paimon/format/file_format.h"
@@ -616,7 +617,8 @@ Result<std::unique_ptr<BatchReader>> FormatTableRead::ApplyFilterAndRowKind(
             std::move(result), impl_->schema_plan->GetOutputSchema()->field_names(),
             impl_->arrow_pool);
     }
-    return result;
+    return SchemaNormalizeBatchReader::ApplyIfNeeded(std::move(result),
+                                                     impl_->schema_plan->GetOutputSchema());
 }
 
 Result<std::unique_ptr<BatchReader>> FormatTableRead::CreateReader(

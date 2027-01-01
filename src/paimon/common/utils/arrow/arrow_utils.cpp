@@ -188,7 +188,8 @@ Status CheckFieldNullability(const std::shared_ptr<arrow::Field>& field,
     const std::shared_ptr<arrow::DataType>& type = field->type();
     const bool needs_child_validation =
         type->id() == arrow::Type::STRUCT || type->id() == arrow::Type::LIST ||
-        type->id() == arrow::Type::FIXED_SIZE_LIST || type->id() == arrow::Type::MAP;
+        type->id() == arrow::Type::LARGE_LIST || type->id() == arrow::Type::FIXED_SIZE_LIST ||
+        type->id() == arrow::Type::MAP;
     if (!needs_child_validation &&
         (field->nullable() || visible_ranges.empty() || data->null_count() == 0)) {
         return Status::OK();
@@ -207,6 +208,12 @@ Status CheckFieldNullability(const std::shared_ptr<arrow::Field>& field,
     } else if (type->id() == arrow::Type::LIST) {
         auto list_type = checked_pointer_cast<arrow::ListType>(type);
         auto list_array = checked_pointer_cast<arrow::ListArray>(data);
+        VisibleRanges value_ranges = GetVisibleValueRanges(*list_array, valid_ranges);
+        PAIMON_RETURN_NOT_OK(
+            CheckFieldNullability(list_type->value_field(), list_array->values(), value_ranges));
+    } else if (type->id() == arrow::Type::LARGE_LIST) {
+        auto list_type = checked_pointer_cast<arrow::LargeListType>(type);
+        auto list_array = checked_pointer_cast<arrow::LargeListArray>(data);
         VisibleRanges value_ranges = GetVisibleValueRanges(*list_array, valid_ranges);
         PAIMON_RETURN_NOT_OK(
             CheckFieldNullability(list_type->value_field(), list_array->values(), value_ranges));
@@ -236,6 +243,9 @@ Status CheckFieldNullability(const std::shared_ptr<arrow::Field>& field,
         auto map_type = checked_pointer_cast<arrow::MapType>(type);
         auto map_array = checked_pointer_cast<arrow::MapArray>(data);
         VisibleRanges value_ranges = GetVisibleValueRanges(*map_array, valid_ranges);
+        PAIMON_RETURN_NOT_OK(
+            IntersectWithValidity(*map_array->values(), value_ranges, *map_type->value_field())
+                .status());
         PAIMON_RETURN_NOT_OK(
             CheckFieldNullability(map_type->key_field(), map_array->keys(), value_ranges));
         PAIMON_RETURN_NOT_OK(

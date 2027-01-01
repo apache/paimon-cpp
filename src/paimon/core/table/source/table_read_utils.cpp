@@ -31,7 +31,11 @@
 #include "paimon/core/operation/internal_read_context.h"
 #include "paimon/core/table/format/lazy_concat_batch_reader.h"
 #include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/table/source/realtime_split.h"
+#include "paimon/core/table/source/schema_normalize_batch_reader.h"
+#include "paimon/core/table/source/topk_batch_reader.h"
+#include "paimon/core/utils/read_schema_plan.h"
 #include "paimon/table/source/table_read.h"
 
 namespace paimon {
@@ -132,6 +136,14 @@ Result<std::unique_ptr<BatchReader>> TableReadUtils::CreateLazyReader(
         }
     }
     return reader;
+}
+
+std::unique_ptr<BatchReader> TableReadUtils::ApplyOutputReaders(
+    std::unique_ptr<BatchReader> reader, const InternalReadContext& context) {
+    reader = TopKBatchReader::ApplyTopkReaderIfNeeded(std::move(reader), context);
+    reader = ProjectionBatchReader::ApplyOutputProjectionIfNeeded(std::move(reader), context);
+    return SchemaNormalizeBatchReader::ApplyIfNeeded(
+        std::move(reader), context.GetReadSchemaPlan()->GetOutputSchema());
 }
 
 }  // namespace paimon

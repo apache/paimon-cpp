@@ -838,8 +838,22 @@ Result<std::shared_ptr<arrow::Field>> DataTypeJsonParser::ParseComplexTypeField(
         return Status::Invalid("complex data type cannot contain a NUL byte");
     }
     bool nullable = true;
-    if (type_str.find("NOT NULL") != std::string::npos) {
-        nullable = false;
+    if (type_json_value.HasMember("nullable") && type_json_value["nullable"].IsBool()) {
+        nullable = type_json_value["nullable"].GetBool();
+    } else {
+        // Ignore "NOT NULL" inside angle brackets (e.g. "MAP<TINYINT NOT NULL, SMALLINT>").
+        int32_t depth = 0;
+        size_t top_level_start = 0;
+        for (size_t i = 0; i < type_str.size(); ++i) {
+            if (type_str[i] == '<') {
+                ++depth;
+            } else if (type_str[i] == '>' && depth > 0 && --depth == 0) {
+                top_level_start = i + 1;
+            }
+        }
+        if (depth == 0 && type_str.find("NOT NULL", top_level_start) != std::string::npos) {
+            nullable = false;
+        }
     }
 
     if (StringUtils::StartsWith(type_str, "ARRAY")) {

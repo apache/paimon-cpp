@@ -39,6 +39,7 @@
 #include "paimon/core/catalog/catalog_utils.h"
 #include "paimon/core/table/source/projection_batch_reader.h"
 #include "paimon/core/table/source/query_auth_split.h"
+#include "paimon/core/table/source/schema_normalize_batch_reader.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/read_schema_plan.h"
 #include "paimon/defs.h"
@@ -61,6 +62,53 @@ Result<std::shared_ptr<arrow::Array>> DecodeDictionaryAndLargeString(
                                   pool);
     }
     return decoded;
+}
+
+/// Recursively marks a field and its nested children nullable while keeping MAP entries and key
+/// non-nullable as required by Arrow.
+std::shared_ptr<arrow::Field> MakeFieldNullableRecursive(
+    const std::shared_ptr<arrow::Field>& field) {
+    const auto& type = field->type();
+    std::shared_ptr<arrow::DataType> new_type = type;
+    switch (type->id()) {
+        case arrow::Type::STRUCT: {
+            arrow::FieldVector children;
+            children.reserve(type->num_fields());
+            for (const auto& child : type->fields()) {
+                children.push_back(MakeFieldNullableRecursive(child));
+            }
+            new_type = arrow::struct_(std::move(children));
+            break;
+        }
+        case arrow::Type::LIST:
+            new_type = arrow::list(MakeFieldNullableRecursive(type->field(0)));
+            break;
+        case arrow::Type::LARGE_LIST:
+            new_type = arrow::large_list(MakeFieldNullableRecursive(type->field(0)));
+            break;
+        case arrow::Type::FIXED_SIZE_LIST: {
+            const auto& fsl = checked_cast<const arrow::FixedSizeListType&>(*type);
+            new_type =
+                arrow::fixed_size_list(MakeFieldNullableRecursive(type->field(0)), fsl.list_size());
+            break;
+        }
+        case arrow::Type::MAP: {
+            const auto& mt = checked_cast<const arrow::MapType&>(*type);
+            auto entries = arrow::field(
+                mt.value_field()->name(),
+                arrow::struct_({MakeFieldNullableRecursive(mt.key_field())->WithNullable(false),
+                                MakeFieldNullableRecursive(mt.item_field())}),
+                /*nullable=*/false, mt.value_field()->metadata());
+            auto map_res = arrow::MapType::Make(std::move(entries), mt.keys_sorted());
+            if (map_res.ok()) {
+                new_type = std::move(map_res).ValueOrDie();
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return arrow::field(field->name(), std::move(new_type), /*nullable=*/true, field->metadata());
 }
 
 /// The type `DecodeDictionaryAndLargeString()` gives a column of `type`.
@@ -503,6 +551,18 @@ Result<std::unique_ptr<BatchReader>> QueryAuthTableRead::CreateReader(
         reader = std::make_unique<ProjectionBatchReader>(
             std::move(reader), schema_plan->GetOutputSchema()->field_names(), arrow_pool_);
     }
+    std::shared_ptr<arrow::Schema> target_schema = schema_plan->GetOutputSchema();
+    const std::set<std::string> masked_fields = rules.MaskedFields();
+    if (!masked_fields.empty()) {
+        arrow::FieldVector fields = target_schema->fields();
+        for (std::shared_ptr<arrow::Field>& field : fields) {
+            if (masked_fields.count(field->name()) > 0) {
+                field = MakeFieldNullableRecursive(field);
+            }
+        }
+        target_schema = arrow::schema(std::move(fields), target_schema->metadata());
+    }
+    reader = SchemaNormalizeBatchReader::ApplyIfNeeded(std::move(reader), target_schema);
     close_guard.Release();
     return reader;
 }

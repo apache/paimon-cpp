@@ -521,6 +521,7 @@ set(PAIMON_CORE_SRCS
     core/table/source/query_auth_table_read.cpp
     core/table/source/query_auth_table_scan.cpp
     core/table/source/realtime_table_scan.cpp
+    core/table/source/schema_normalize_batch_reader.cpp
     core/table/source/snapshot/snapshot_reader.cpp
     core/table/source/split_read_descriptor.cpp
     core/table/source/split_read_descriptor_builder.cpp
@@ -1122,6 +1123,7 @@ if(PAIMON_BUILD_TESTS)
                     core/table/source/projection_batch_reader_test.cpp
                     core/table/source/query_auth_split_test.cpp
                     core/table/source/query_auth_table_read_test.cpp
+                    core/table/source/schema_normalize_batch_reader_test.cpp
                     core/table/source/table_read_test.cpp
                     core/table/source/append_count_reader_test.cpp
                     core/table/source/pk_count_reader_test.cpp
