@@ -114,7 +114,7 @@ class PartialUpdateMergeFunctionTest : public testing::Test {
         EXPECT_OK(PartialUpdateMergeFunction::ParseSequenceGroupFields(
             options, &value_field_to_seq_group_field, &seq_group_key_set));
         EXPECT_OK(PartialUpdateMergeFunction::CompleteSequenceGroupFields(
-            table_schema, value_field_to_seq_group_field, &copy_value_fields));
+            table_schema, options, value_field_to_seq_group_field, &copy_value_fields));
         EXPECT_EQ(copy_value_fields, expected_completed_value_fields);
         auto value_schema = DataField::ConvertDataFieldsToArrowSchema(copy_value_fields);
         EXPECT_OK_AND_ASSIGN(std::unique_ptr<PartialUpdateMergeFunction> mfunc,
@@ -698,21 +698,42 @@ TEST_F(PartialUpdateMergeFunctionTest, TestInvalidDeleteRecord) {
         "you can choose one of the following solutions");
 }
 
-TEST_F(PartialUpdateMergeFunctionTest, TestRemoveRecordOnSequenceGroupNotRecalled) {
-    // fields f0-f6, only recall f0-f3, f6 is not recalled therefore, remove config will be ignored
+TEST_F(PartialUpdateMergeFunctionTest, TestRemoveRecordOnUnprojectedSequenceGroup) {
     std::map<std::string, std::string> options = {
         {"fields.f3.sequence-group", "f1,f2"},
         {"fields.f6.sequence-group", "f4,f5"},
-        {"partial-update.remove-record-on-sequence-group", "f6"}};
-    auto mfunc = CreateMergeFunction(/*value_arity=*/4, options);
+        {Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "f6"}};
+    auto fields = CreateDataFields(/*value_arity=*/7);
+    // Only f1 and the key are requested. f3 orders f1 and f6 controls row deletion.
+    auto mfunc = CreateMergeFunctionWithProjection(fields, {fields[1], fields[0]}, options,
+                                                   {fields[1], fields[0], fields[3], fields[6]});
     mfunc->Reset();
+    Add(mfunc, {10, 1, 1, 1});
+    Add(mfunc, RowKind::Delete(), {NullType(), 1, NullType(), 2});
+    ASSERT_OK_AND_ASSIGN(auto result, mfunc->GetResult());
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->value_kind, RowKind::Delete());
+}
 
-    Add(mfunc, {1, 1, 1, 1});
-    Add(mfunc, {1, 2, 2, 2});
-    CheckResult(mfunc, {1, 2, 2, 2});
-    // delete
-    Add(mfunc, RowKind::Delete(), {1, 1, 1, 3});
-    CheckResult(mfunc, {1, NullType(), NullType(), 3});
+TEST_F(PartialUpdateMergeFunctionTest, TestCompositeSequenceGroupDeleteWithEmptyProjection) {
+    std::map<std::string, std::string> options = {
+        {"fields.f2,f3.sequence-group", "f1"},
+        {Options::PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "f2"}};
+    auto fields = CreateDataFields(/*value_arity=*/4);
+    auto mfunc = CreateMergeFunctionWithProjection(fields, {}, options, {fields[2], fields[3]});
+    auto check_delete = [&](const BinaryRowGenerator::ValueType& sequence,
+                            const RowKind* expected) {
+        mfunc->Reset();
+        Add(mfunc, {1, 2});
+        Add(mfunc, RowKind::Delete(), sequence);
+        ASSERT_OK_AND_ASSIGN(auto result, mfunc->GetResult());
+        ASSERT_TRUE(result.has_value());
+        ASSERT_EQ(result->value_kind, expected);
+    };
+    check_delete({1, 3}, RowKind::Delete());
+    check_delete({1, 2}, RowKind::Delete());
+    check_delete({1, 1}, RowKind::Insert());
+    check_delete({NullType(), NullType()}, RowKind::Insert());
 }
 
 TEST_F(PartialUpdateMergeFunctionTest, TestCreateFieldAggregatorsWithDefaultAgg) {
