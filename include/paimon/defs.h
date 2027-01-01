@@ -740,6 +740,10 @@ struct PAIMON_EXPORT Options {
     /// "pk-vector.index.columns" - Comma-separated VECTOR columns indexed by primary-key vector
     /// indexes. No default value.
     static const char PK_VECTOR_INDEX_COLUMNS[];
+    /// "global-index.full-text.index-column" - Comma-separated character columns indexed by
+    /// full-text global indexes. Used when "global-index.full-text.index-columns" is absent; takes
+    /// precedence over legacy "pk-full-text.index.columns". No default value.
+    static const char GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMN[];
     /// "global-index.full-text.index-columns" - Comma-separated character columns indexed by
     /// full-text global indexes. Takes precedence over "global-index.full-text.index-column" and
     /// legacy "pk-full-text.index.columns". No default value.

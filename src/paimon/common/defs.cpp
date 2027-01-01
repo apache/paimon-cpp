@@ -190,6 +190,7 @@ const char Options::GLOBAL_INDEX_FILTER_REFINE_FROM_DATA[] = "global-index.filte
 const char Options::PK_BTREE_INDEX_COLUMNS[] = "pk-btree.index.columns";
 const char Options::PK_BITMAP_INDEX_COLUMNS[] = "pk-bitmap.index.columns";
 const char Options::PK_VECTOR_INDEX_COLUMNS[] = "pk-vector.index.columns";
+const char Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMN[] = "global-index.full-text.index-column";
 const char Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS[] = "global-index.full-text.index-columns";
 const char Options::PK_FULL_TEXT_INDEX_COLUMNS[] = "pk-full-text.index.columns";
 const char Options::AGGREGATION_REMOVE_RECORD_ON_DELETE[] = "aggregation.remove-record-on-delete";

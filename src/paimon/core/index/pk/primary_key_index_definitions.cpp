@@ -20,21 +20,16 @@
 #include "paimon/core/index/pk/primary_key_index_definitions.h"
 
 #include <functional>
-#include <optional>
 #include <set>
-#include <string_view>
 #include <utility>
 
 #include "fmt/format.h"
-#include "fmt/ranges.h"
-#include "paimon/common/data/variant/variant_json_utils.h"
 #include "paimon/common/global_index/btree/btree_defs.h"
-#include "paimon/common/utils/linked_hash_map.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/string_utils.h"
+#include "paimon/core/options/global_index_options.h"
 #include "paimon/defs.h"
 #include "rapidjson/document.h"
-#include "rapidjson/reader.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 
@@ -46,206 +41,10 @@ constexpr char kBitmapIndexType[] = "bitmap";
 constexpr char kFullTextIndexType[] = "full-text";
 constexpr char kBTreeOptionFamily[] = "pk-btree";
 constexpr char kBitmapOptionFamily[] = "pk-bitmap";
-constexpr char kFullTextOptionFamily[] = "pk-full-text";
 constexpr char kBTreeAlgorithmPrefix[] = "btree-index.";
 constexpr char kBitmapAlgorithmPrefix[] = "bitmap-index.";
-constexpr char kFullTextAlgorithmPrefix[] = "full-text.";
-constexpr char kFullTextIndexColumnSingularKey[] = "global-index.full-text.index-column";
 constexpr char kFieldScopedPrefix[] = "fields.";
-constexpr char kSharedFieldOptionsSuffix[] = "index-options";
-constexpr char kSortedIndexPrefix[] = "sorted-index.";
 constexpr char kRecordsPerRangeKey[] = "sorted-index.records-per-range";
-
-const char* FullTextIndexColumnsOptionKey(const std::map<std::string, std::string>& options) {
-    if (options.find(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS) != options.end()) {
-        return Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS;
-    }
-    if (options.find(kFullTextIndexColumnSingularKey) != options.end()) {
-        return kFullTextIndexColumnSingularKey;
-    }
-    if (options.find(Options::PK_FULL_TEXT_INDEX_COLUMNS) != options.end()) {
-        return Options::PK_FULL_TEXT_INDEX_COLUMNS;
-    }
-    return Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS;
-}
-
-std::string FormatJsonNumberLikeJava(std::string_view raw) {
-    if (raw.find_first_of(".eE") == std::string_view::npos) {
-        return raw == "-0" ? "0" : std::string(raw);
-    }
-    rapidjson::Document number_doc;
-    number_doc.Parse<rapidjson::kParseFullPrecisionFlag>(raw.data(), raw.size());
-    if (!number_doc.HasParseError() && number_doc.IsNumber()) {
-        return VariantJsonUtils::JavaDoubleToString(number_doc.GetDouble());
-    }
-    return std::string(raw);
-}
-
-struct FullTextJsonNode {
-    enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
-
-    Kind kind = Kind::kNull;
-    std::string text;
-    std::vector<FullTextJsonNode> array_items;
-    LinkedHashMap<std::string, FullTextJsonNode> object_members;
-};
-
-class FullTextJsonOptionsHandler
-    : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, FullTextJsonOptionsHandler> {
- public:
-    bool Null() {
-        return AddValue(FullTextJsonNode{FullTextJsonNode::Kind::kNull, "", {}, {}});
-    }
-
-    bool Bool(bool value) {
-        return AddValue(
-            FullTextJsonNode{FullTextJsonNode::Kind::kBool, value ? "true" : "false", {}, {}});
-    }
-
-    bool RawNumber(const char* str, rapidjson::SizeType length, bool /*copy*/) {
-        return AddValue(FullTextJsonNode{
-            FullTextJsonNode::Kind::kNumber,
-            FormatJsonNumberLikeJava(std::string_view(str, length)),
-            {},
-            {},
-        });
-    }
-
-    bool String(const char* str, rapidjson::SizeType length, bool /*copy*/) {
-        return AddValue(
-            FullTextJsonNode{FullTextJsonNode::Kind::kString, std::string(str, length), {}, {}});
-    }
-
-    bool StartObject() {
-        stack_.push_back(FullTextJsonNode{FullTextJsonNode::Kind::kObject, "", {}, {}});
-        return true;
-    }
-
-    bool Key(const char* str, rapidjson::SizeType length, bool /*copy*/) {
-        if (stack_.empty() || stack_.back().kind != FullTextJsonNode::Kind::kObject) {
-            return false;
-        }
-        pending_keys_.emplace_back(str, length);
-        return true;
-    }
-
-    bool EndObject(rapidjson::SizeType /*member_count*/) {
-        return FinishContainer(FullTextJsonNode::Kind::kObject);
-    }
-
-    bool StartArray() {
-        if (stack_.empty()) {
-            return false;
-        }
-        stack_.push_back(FullTextJsonNode{FullTextJsonNode::Kind::kArray, "", {}, {}});
-        return true;
-    }
-
-    bool EndArray(rapidjson::SizeType /*element_count*/) {
-        return FinishContainer(FullTextJsonNode::Kind::kArray);
-    }
-
-    const std::optional<FullTextJsonNode>& Root() const {
-        return root_;
-    }
-
- private:
-    bool AddValue(FullTextJsonNode node) {
-        if (stack_.empty()) {
-            return false;
-        }
-        FullTextJsonNode& parent = stack_.back();
-        if (parent.kind == FullTextJsonNode::Kind::kArray) {
-            parent.array_items.push_back(std::move(node));
-            return true;
-        }
-        if (parent.kind == FullTextJsonNode::Kind::kObject && !pending_keys_.empty()) {
-            std::string key = std::move(pending_keys_.back());
-            pending_keys_.pop_back();
-            parent.object_members.insert_or_assign(key, std::move(node));
-            return true;
-        }
-        return false;
-    }
-
-    bool FinishContainer(FullTextJsonNode::Kind expected_kind) {
-        if (stack_.empty() || stack_.back().kind != expected_kind) {
-            return false;
-        }
-        FullTextJsonNode completed = std::move(stack_.back());
-        stack_.pop_back();
-        if (stack_.empty()) {
-            root_ = std::move(completed);
-            return true;
-        }
-        return AddValue(std::move(completed));
-    }
-
-    std::vector<FullTextJsonNode> stack_;
-    std::vector<std::string> pending_keys_;
-    std::optional<FullTextJsonNode> root_;
-};
-
-void WriteFullTextJsonNode(const FullTextJsonNode& node,
-                           rapidjson::Writer<rapidjson::StringBuffer>* writer) {
-    switch (node.kind) {
-        case FullTextJsonNode::Kind::kNull:
-            writer->Null();
-            return;
-        case FullTextJsonNode::Kind::kBool:
-            writer->Bool(node.text == "true");
-            return;
-        case FullTextJsonNode::Kind::kNumber:
-            writer->RawValue(node.text.data(), node.text.size(), rapidjson::kNumberType);
-            return;
-        case FullTextJsonNode::Kind::kString:
-            writer->String(node.text.data(), static_cast<rapidjson::SizeType>(node.text.size()));
-            return;
-        case FullTextJsonNode::Kind::kArray:
-            writer->StartArray();
-            for (const FullTextJsonNode& item : node.array_items) {
-                WriteFullTextJsonNode(item, writer);
-            }
-            writer->EndArray();
-            return;
-        case FullTextJsonNode::Kind::kObject:
-            writer->StartObject();
-            for (const auto& [key, value] : node.object_members) {
-                writer->Key(key.data(), static_cast<rapidjson::SizeType>(key.size()));
-                WriteFullTextJsonNode(value, writer);
-            }
-            writer->EndObject();
-            return;
-    }
-}
-
-std::string SerializeFullTextOptionValue(const FullTextJsonNode& node, bool use_shared_options) {
-    if (use_shared_options && node.kind == FullTextJsonNode::Kind::kArray) {
-        std::vector<std::string> elements;
-        elements.reserve(node.array_items.size());
-        for (const FullTextJsonNode& item : node.array_items) {
-            if (item.kind == FullTextJsonNode::Kind::kObject ||
-                item.kind == FullTextJsonNode::Kind::kArray) {
-                // Jackson's JsonNode.asText() returns an empty string for container nodes.
-                elements.emplace_back("");
-            } else if (item.kind == FullTextJsonNode::Kind::kNull) {
-                elements.emplace_back("null");
-            } else {
-                elements.push_back(item.text);
-            }
-        }
-        return fmt::format("{}", fmt::join(elements, ";"));
-    }
-    if (node.kind == FullTextJsonNode::Kind::kString ||
-        node.kind == FullTextJsonNode::Kind::kBool ||
-        node.kind == FullTextJsonNode::Kind::kNumber) {
-        return node.text;
-    }
-    rapidjson::StringBuffer buffer;
-    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-    WriteFullTextJsonNode(node, &writer);
-    return std::string(buffer.GetString(), buffer.GetSize());
-}
 
 std::vector<std::string> IndexColumns(const std::map<std::string, std::string>& options,
                                       const char* option_key) {
@@ -271,11 +70,12 @@ Status AddUniqueColumns(const std::vector<std::string>& columns,
     return Status::OK();
 }
 
-Status ValidateNoDuplicates(const std::vector<std::string>& columns, const char* option_key) {
+Status ValidateNoDuplicates(const std::vector<std::string>& columns,
+                            const std::string& option_key) {
     std::set<std::string> unique_columns;
     return AddUniqueColumns(
         columns,
-        [option_key](const std::string& column) {
+        [&option_key](const std::string& column) {
             return Status::Invalid(
                 fmt::format("{} contains duplicate column '{}'.", option_key, column));
         },
@@ -365,72 +165,6 @@ Result<PrimaryKeyIndexDefinition> CreateBTreeDefinition(const DataField& field,
                                      std::move(definition_options));
 }
 
-/// Resolves the effective `full-text.*` option map of one full-text index definition,
-/// mirroring Java `CoreOptions#fullTextIndexOptions` and `CoreOptions#globalIndexOptions`;
-/// rejects null values in both shared and legacy field option JSON (stricter than Java's
-/// legacy `JsonSerdeUtil#parseJsonMap`).
-Result<IndexOptions> FullTextIndexOptions(const IndexOptions& table_options,
-                                          const std::string& column) {
-    IndexOptions resolved_options = table_options;
-    std::string shared_key =
-        fmt::format("{}{}.{}", kFieldScopedPrefix, column, kSharedFieldOptionsSuffix);
-    bool use_shared_options = table_options.find(shared_key) != table_options.end();
-    std::string option_key = use_shared_options
-                                 ? shared_key
-                                 : fmt::format("{}{}.{}.index.options", kFieldScopedPrefix, column,
-                                               kFullTextOptionFamily);
-    auto iter = table_options.find(option_key);
-    if (iter != table_options.end() && !StringUtils::IsEmptyAfterTrim(iter->second)) {
-        // RapidJSON treats an unescaped NUL as end-of-input, even with an explicit length.
-        if (iter->second.find('\0') != std::string::npos) {
-            return Status::Invalid(
-                fmt::format("{} must be a JSON object of option key-value pairs.", option_key));
-        }
-        rapidjson::MemoryStream stream(iter->second.data(), iter->second.size());
-        rapidjson::Reader reader;
-        FullTextJsonOptionsHandler handler;
-        rapidjson::ParseResult parse_result =
-            reader.Parse<rapidjson::kParseNumbersAsStringsFlag>(stream, handler);
-        if (parse_result.IsError() || !handler.Root().has_value() ||
-            handler.Root()->kind != FullTextJsonNode::Kind::kObject) {
-            return Status::Invalid(
-                fmt::format("{} must be a JSON object of option key-value pairs.", option_key));
-        }
-        for (const auto& [key, node] : handler.Root()->object_members) {
-            if (StringUtils::IsEmptyAfterTrim(key)) {
-                return Status::Invalid(fmt::format("{} contains an empty option key.", option_key));
-            }
-            if (node.kind == FullTextJsonNode::Kind::kNull) {
-                return Status::Invalid(
-                    fmt::format("{} value for key {} must not be null.", option_key, key));
-            }
-            std::string value = SerializeFullTextOptionValue(node, use_shared_options);
-            std::string qualified_key =
-                StringUtils::StartsWith(key, kFullTextAlgorithmPrefix) ||
-                        StringUtils::StartsWith(key, kFieldScopedPrefix) ||
-                        (use_shared_options && StringUtils::StartsWith(key, kSortedIndexPrefix))
-                    ? key
-                    : kFullTextAlgorithmPrefix + key;
-            if (!use_shared_options) {
-                auto previous = resolved_options.find(qualified_key);
-                if (previous != resolved_options.end() && previous->second != value) {
-                    return Status::Invalid(fmt::format("{} defines conflicting values for {}.",
-                                                       option_key, qualified_key));
-                }
-            }
-            resolved_options[qualified_key] = std::move(value);
-        }
-    }
-
-    IndexOptions full_text_options;
-    for (auto& [key, value] : resolved_options) {
-        if (StringUtils::StartsWith(key, kFullTextAlgorithmPrefix)) {
-            full_text_options.emplace(key, std::move(value));
-        }
-    }
-    return full_text_options;
-}
-
 }  // namespace
 
 Result<PrimaryKeyIndexDefinitions> PrimaryKeyIndexDefinitions::Create(const TableSchema& schema) {
@@ -440,8 +174,10 @@ Result<PrimaryKeyIndexDefinitions> PrimaryKeyIndexDefinitions::Create(const Tabl
     std::vector<std::string> btree_columns = IndexColumns(options, Options::PK_BTREE_INDEX_COLUMNS);
     std::vector<std::string> bitmap_columns =
         IndexColumns(options, Options::PK_BITMAP_INDEX_COLUMNS);
-    const char* full_text_option_key = FullTextIndexColumnsOptionKey(options);
-    std::vector<std::string> full_text_columns = IndexColumns(options, full_text_option_key);
+    std::string full_text_option_key =
+        GlobalIndexOptions::IndexColumnsOptionKey(options, kFullTextIndexType);
+    std::vector<std::string> full_text_columns =
+        GlobalIndexOptions::IndexColumns(options, kFullTextIndexType);
     PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(vector_columns, Options::PK_VECTOR_INDEX_COLUMNS));
     PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(btree_columns, Options::PK_BTREE_INDEX_COLUMNS));
     PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(bitmap_columns, Options::PK_BITMAP_INDEX_COLUMNS));
@@ -478,7 +214,7 @@ Result<PrimaryKeyIndexDefinitions> PrimaryKeyIndexDefinitions::Create(const Tabl
                                      std::map<std::string, std::string>());
         } else if (ObjectUtils::Contains(full_text_columns, column)) {
             PAIMON_ASSIGN_OR_RAISE(IndexOptions definition_options,
-                                   FullTextIndexOptions(options, column));
+                                   GlobalIndexOptions::FullTextIndexOptions(options, column));
             definitions.emplace_back(column, field.Id(), kFullTextIndexType,
                                      PrimaryKeyIndexDefinition::Family::FULL_TEXT,
                                      std::move(definition_options));
@@ -505,7 +241,7 @@ Result<std::vector<PrimaryKeyIndexDefinition>> PrimaryKeyIndexDefinitions::Creat
 
 std::vector<std::string> PrimaryKeyIndexDefinitions::FullTextIndexColumns(
     const std::map<std::string, std::string>& options) {
-    return IndexColumns(options, FullTextIndexColumnsOptionKey(options));
+    return GlobalIndexOptions::IndexColumns(options, kFullTextIndexType);
 }
 
 std::vector<PrimaryKeyIndexDefinition> PrimaryKeyIndexDefinitions::ScalarDefinitions() const {

@@ -289,6 +289,7 @@ set(PAIMON_CORE_SRCS
     core/catalog/identifier.cpp
     core/catalog/table_query_auth_result.cpp
     core/core_options.cpp
+    core/options/global_index_options.cpp
     core/deletionvectors/deletion_vector.cpp
     core/deletionvectors/deletion_file_writer.cpp
     core/deletionvectors/bitmap_deletion_vector.cpp
@@ -924,6 +925,7 @@ if(PAIMON_BUILD_TESTS)
                     core/compact/compact_future_manager_test.cpp
                     core/compact/noop_compact_manager_test.cpp
                     core/core_options_test.cpp
+                    core/options/global_index_options_test.cpp
                     core/options/lookup_strategy_test.cpp
                     core/options/table_type_test.cpp
                     core/deletionvectors/apply_deletion_vector_batch_reader_test.cpp

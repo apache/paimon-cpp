@@ -281,7 +281,7 @@ TEST(PrimaryKeyIndexDefinitionsTest, ResolvesUnifiedFullTextColumnDeclarationsAn
     ASSERT_EQ(std::vector<std::string>({"status"}),
               PrimaryKeyIndexDefinitions::FullTextIndexColumns(options));
 
-    options["global-index.full-text.index-column"] = "title";
+    options[Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMN] = "title";
     ASSERT_EQ(std::vector<std::string>({"title"}),
               PrimaryKeyIndexDefinitions::FullTextIndexColumns(options));
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> singular_schema, MakeSchema(options));
@@ -422,7 +422,7 @@ TEST(PrimaryKeyIndexDefinitionsTest, RejectsConflictingLegacyFullTextIndexOption
 TEST(PrimaryKeyIndexDefinitionsTest, RejectsInvalidFullTextColumnDeclarations) {
     for (const std::string& columns_key :
          {std::string(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS),
-          std::string("global-index.full-text.index-column"),
+          std::string(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMN),
           std::string(Options::PK_FULL_TEXT_INDEX_COLUMNS)}) {
         SCOPED_TRACE(columns_key);
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> schema,

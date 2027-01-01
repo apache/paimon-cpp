@@ -991,7 +991,7 @@ TEST_F(DataEvolutionFullTextReadTest, TestBuilderRejectsPrimaryKeyFullTextIndex)
     int32_t table_index = 0;
     for (const std::string& columns_key :
          {std::string(Options::PK_FULL_TEXT_INDEX_COLUMNS),
-          std::string("global-index.full-text.index-column"),
+          std::string(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMN),
           std::string(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS)}) {
         SCOPED_TRACE(columns_key);
         ::ArrowSchema c_schema;
@@ -1033,6 +1033,137 @@ TEST_F(DataEvolutionFullTextReadTest, TestBuilderRejectsPrimaryKeyFullTextIndex)
     cleared_pk_builder.SetQuery("content", kQuery).SetLimit(3);
     ASSERT_OK(cleared_pk_builder.NewFullTextScan());
     ASSERT_OK(cleared_pk_builder.NewFullTextRead());
+}
+
+TEST_F(DataEvolutionFullTextReadTest, TestBuilderRespectsDynamicPrimaryKeyFullTextOptions) {
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false),
+                                 arrow::field("content", arrow::utf8()),
+                                 arrow::field("title", arrow::utf8())});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Catalog> catalog, Catalog::Create(dir_->Str(), {}));
+
+    ::ArrowSchema plain_pk_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &plain_pk_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "pk_plain"), &plain_pk_schema,
+                                   /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                                   {{Options::FILE_FORMAT, "parquet"},
+                                    {Options::FILE_SYSTEM, "local"},
+                                    {Options::BUCKET, "1"},
+                                    {Options::DELETION_VECTORS_ENABLED, "true"}},
+                                   /*ignore_if_exists=*/false));
+    std::string plain_pk_path = PathUtil::JoinPath(dir_->Str(), "foo.db/pk_plain");
+    {
+        FullTextSearchBuilder builder(plain_pk_path);
+        builder.SetQuery("content", kQuery)
+            .SetLimit(3)
+            .AddOption(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "content");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "with a primary-key full-text index is not supported yet");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "with a primary-key full-text index is not supported yet");
+    }
+    {
+        FullTextSearchBuilder builder(plain_pk_path);
+        builder.SetQuery("content", kQuery)
+            .SetLimit(3)
+            .SetOptions({{Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMN, "content"}});
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "with a primary-key full-text index is not supported yet");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "with a primary-key full-text index is not supported yet");
+    }
+
+    ::ArrowSchema persisted_pk_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &persisted_pk_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "pk_persisted_ft"), &persisted_pk_schema,
+                                   /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                                   {{Options::FILE_FORMAT, "parquet"},
+                                    {Options::FILE_SYSTEM, "local"},
+                                    {Options::BUCKET, "1"},
+                                    {Options::DELETION_VECTORS_ENABLED, "true"},
+                                    {Options::PK_FULL_TEXT_INDEX_COLUMNS, "content"}},
+                                   /*ignore_if_exists=*/false));
+    std::string persisted_pk_path = PathUtil::JoinPath(dir_->Str(), "foo.db/pk_persisted_ft");
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("content", kQuery)
+            .SetLimit(3)
+            .AddOption(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "");
+        ASSERT_OK(builder.NewFullTextScan());
+        ASSERT_OK(builder.NewFullTextRead());
+    }
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("content", kQuery)
+            .SetLimit(3)
+            .AddOption(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "title");
+        ASSERT_OK(builder.NewFullTextScan());
+        ASSERT_OK(builder.NewFullTextRead());
+    }
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("title", kQuery)
+            .SetLimit(3)
+            .AddOption(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "title");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "with a primary-key full-text index is not supported yet");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "with a primary-key full-text index is not supported yet");
+    }
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("content", kQuery)
+            .SetLimit(3)
+            .AddOption("fields.content.index-options", "not-json");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "fields.content.index-options must be a JSON object of option "
+                            "key-value pairs.");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "fields.content.index-options must be a JSON object of option "
+                            "key-value pairs.");
+    }
+
+    const auto fs = dir_->GetFileSystem();
+    SnapshotManager persisted_snapshots(fs, persisted_pk_path);
+    ASSERT_OK_AND_ASSIGN(std::string snapshot_json, BuildTestSnapshot(1).ToJsonString());
+    ASSERT_OK(fs->WriteFile(persisted_snapshots.SnapshotPath(1), snapshot_json, false));
+    SchemaManager persisted_schemas(fs, persisted_pk_path);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> next_schema,
+                         TableSchema::Create(/*schema_id=*/1, schema, /*partition_keys=*/{},
+                                             /*primary_keys=*/{"id"},
+                                             {{Options::FILE_FORMAT, "parquet"},
+                                              {Options::FILE_SYSTEM, "local"},
+                                              {Options::BUCKET, "1"},
+                                              {Options::DELETION_VECTORS_ENABLED, "true"}}));
+    ASSERT_OK_AND_ASSIGN(std::string next_schema_json, next_schema->ToJsonString());
+    ASSERT_OK(fs->WriteFile(persisted_schemas.ToSchemaPath(1), next_schema_json, false));
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("content", kQuery).SetLimit(3).AddOption(Options::SCAN_SNAPSHOT_ID, "1");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "with a primary-key full-text index is not supported yet");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "with a primary-key full-text index is not supported yet");
+    }
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("content", kQuery)
+            .SetLimit(3)
+            .AddOption(Options::SCAN_SNAPSHOT_ID, "1")
+            .AddOption(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "");
+        ASSERT_OK(builder.NewFullTextScan());
+        ASSERT_OK(builder.NewFullTextRead());
+    }
+    {
+        FullTextSearchBuilder builder(persisted_pk_path);
+        builder.SetQuery("title", kQuery)
+            .SetLimit(3)
+            .AddOption(Options::SCAN_SNAPSHOT_ID, "1")
+            .AddOption(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "title");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "with a primary-key full-text index is not supported yet");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "with a primary-key full-text index is not supported yet");
+    }
 }
 
 TEST_F(DataEvolutionFullTextReadTest, TestBuilderRejectsInvalidPrimaryKeyFullTextDeclarations) {
