@@ -231,6 +231,10 @@ class FileReaderWrapper {
     // Keep one reader per row group so its page-index buffers are shared by all read stages.
     std::map<int32_t, std::shared_ptr<::parquet::RowGroupPageIndexReader>>
         row_group_page_index_readers_;
+
+    // Cached Arrow schema materialized lazily from file_reader_->manifest().
+    // FileReaderWrapper is used by a single reader thread at a time.
+    mutable std::shared_ptr<arrow::Schema> cached_schema_;
 };
 
 }  // namespace paimon::parquet

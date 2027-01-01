@@ -51,13 +51,29 @@ Result<std::shared_ptr<arrow::DataType>> ParquetReadTypeAdapter::NormalizeFileTy
         case arrow::Type::type::STRUCT: {
             auto* src_struct_type = checked_cast<arrow::StructType*>(src_data_type.get());
             arrow::FieldVector new_fields;
-            new_fields.reserve(src_struct_type->num_fields());
-            for (int32_t i = 0; i < src_struct_type->num_fields(); ++i) {
+            bool changed = false;
+            const int32_t num_fields = src_struct_type->num_fields();
+            for (int32_t i = 0; i < num_fields; ++i) {
+                const auto& orig_field = src_struct_type->field(i);
                 PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> sub_type,
-                                       NormalizeFileType(src_struct_type->field(i)->type()));
-                new_fields.push_back(src_struct_type->field(i)->WithType(sub_type));
+                                       NormalizeFileType(orig_field->type()));
+                if (sub_type != orig_field->type()) {
+                    if (!changed) {
+                        new_fields.reserve(num_fields);
+                        for (int32_t j = 0; j < i; ++j) {
+                            new_fields.push_back(src_struct_type->field(j));
+                        }
+                        changed = true;
+                    }
+                    new_fields.push_back(orig_field->WithType(std::move(sub_type)));
+                } else if (changed) {
+                    new_fields.push_back(orig_field);
+                }
             }
-            return arrow::struct_(new_fields);
+            if (!changed) {
+                return src_data_type;
+            }
+            return arrow::struct_(std::move(new_fields));
         }
         case arrow::Type::type::MAP: {
             auto* src_map_type = checked_cast<arrow::MapType*>(src_data_type.get());
@@ -65,21 +81,32 @@ Result<std::shared_ptr<arrow::DataType>> ParquetReadTypeAdapter::NormalizeFileTy
                                    NormalizeFileType(src_map_type->key_type()));
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> item_type,
                                    NormalizeFileType(src_map_type->item_type()));
-            return std::make_shared<arrow::MapType>(src_map_type->key_field()->WithType(key_type),
-                                                    src_map_type->item_field()->WithType(item_type),
-                                                    src_map_type->keys_sorted());
+            if (key_type == src_map_type->key_type() && item_type == src_map_type->item_type()) {
+                return src_data_type;
+            }
+            return std::make_shared<arrow::MapType>(
+                src_map_type->key_field()->WithType(std::move(key_type)),
+                src_map_type->item_field()->WithType(std::move(item_type)),
+                src_map_type->keys_sorted());
         }
         case arrow::Type::type::LIST: {
             auto* src_list_type = checked_cast<arrow::ListType*>(src_data_type.get());
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> value_type,
                                    NormalizeFileType(src_list_type->value_type()));
-            return arrow::list(src_list_type->value_field()->WithType(value_type));
+            if (value_type == src_list_type->value_type()) {
+                return src_data_type;
+            }
+            return arrow::list(src_list_type->value_field()->WithType(std::move(value_type)));
         }
         case arrow::Type::type::TIMESTAMP: {
             auto* src_ts_type = checked_cast<arrow::TimestampType*>(src_data_type.get());
             if (!src_ts_type->timezone().empty()) {
-                return arrow::timestamp(src_ts_type->unit(), DateTimeUtils::GetLocalTimezoneName());
+                const std::string local_tz = DateTimeUtils::GetLocalTimezoneName();
+                if (src_ts_type->timezone() != local_tz) {
+                    return arrow::timestamp(src_ts_type->unit(), local_tz);
+                }
             }
+            return src_data_type;
         }
         default:
             return src_data_type;

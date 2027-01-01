@@ -24,6 +24,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -62,6 +63,7 @@
 #include "paimon/format/parquet/parquet_read_type_adapter.h"
 #include "paimon/format/parquet/parquet_schema_util.h"
 #include "paimon/format/parquet/predicate_converter.h"
+#include "paimon/macros.h"
 #include "paimon/predicate/predicate_utils.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
@@ -253,6 +255,56 @@ Result<bool> ResolvePreBufferEnabled(const std::map<std::string, std::string>& o
     }
     return OptionsUtils::GetValueFromMap<bool>(options, PARQUET_READ_ENABLE_PRE_BUFFER, true);
 }
+
+int32_t GetFirstLeafColumnIndex(const ::parquet::arrow::SchemaField& schema_field) {
+    if (schema_field.is_leaf()) {
+        return schema_field.column_index;
+    }
+    for (const auto& child : schema_field.children) {
+        const int32_t idx = GetFirstLeafColumnIndex(child);
+        if (idx >= 0) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+bool HasGeospatialColumns(const ::parquet::SchemaDescriptor* parquet_schema,
+                          const std::vector<int32_t>& column_indices) {
+    if (parquet_schema == nullptr) {
+        return false;
+    }
+    for (int32_t col_idx : column_indices) {
+        if (col_idx >= 0 && col_idx < parquet_schema->num_columns()) {
+            const auto& logical_type = parquet_schema->Column(col_idx)->logical_type();
+            if (logical_type->is_geometry() || logical_type->is_geography()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool SchemaFieldHasGeospatial(const ::parquet::arrow::SchemaField& schema_field,
+                              const ::parquet::SchemaDescriptor* parquet_schema) {
+    if (parquet_schema == nullptr) {
+        return false;
+    }
+    if (schema_field.is_leaf()) {
+        const int32_t col_idx = schema_field.column_index;
+        if (col_idx >= 0 && col_idx < parquet_schema->num_columns()) {
+            const auto& logical_type = parquet_schema->Column(col_idx)->logical_type();
+            return logical_type->is_geometry() || logical_type->is_geography();
+        }
+        return false;
+    }
+    for (const auto& child : schema_field.children) {
+        if (SchemaFieldHasGeospatial(child, parquet_schema)) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 ParquetFileBatchReader::ParquetFileBatchReader(
@@ -260,12 +312,13 @@ ParquetFileBatchReader::ParquetFileBatchReader(
     std::unique_ptr<FileReaderWrapper>&& reader, const std::map<std::string, std::string>& options,
     const std::shared_ptr<arrow::MemoryPool>& arrow_pool,
     std::shared_ptr<std::atomic<uint64_t>> storage_read_bytes,
-    std::set<std::string> dictionary_fields)
+    std::set<std::string> dictionary_fields, bool enable_page_index_filter)
     : options_(options),
       arrow_pool_(arrow_pool),
       input_stream_(std::move(input_stream)),
       reader_(std::move(reader)),
       dictionary_fields_(std::move(dictionary_fields)),
+      enable_page_index_filter_(enable_page_index_filter),
       read_ranges_(reader_->GetAllRowGroupRanges()),
       metrics_(std::make_shared<MetricsImpl>()),
       storage_read_bytes_(std::move(storage_read_bytes)),
@@ -321,13 +374,13 @@ Result<std::shared_ptr<arrow::Schema>> ParquetFileBatchReader::GetLogicalFileSch
 }
 
 std::shared_ptr<arrow::DataType> ParquetFileBatchReader::ApplyDictionaryReadTypes(
-    const std::shared_ptr<arrow::Schema>& read_schema) const {
+    const arrow::FieldVector& read_fields) const {
     if (dictionary_fields_.empty()) {
-        return arrow::struct_(read_schema->fields());
+        return arrow::struct_(read_fields);
     }
     arrow::FieldVector fields;
-    fields.reserve(read_schema->num_fields());
-    for (const auto& field : read_schema->fields()) {
+    fields.reserve(read_fields.size());
+    for (const auto& field : read_fields) {
         // A passthrough column is always read at its file type, since this reader only ever casts
         // timestamps, so checking the read type is the same as checking the file type. The
         // predicate is the one the writer applies on the other side of the C data interface: both
@@ -341,6 +394,15 @@ std::shared_ptr<arrow::DataType> ParquetFileBatchReader::ApplyDictionaryReadType
         }
     }
     return arrow::struct_(fields);
+}
+
+std::shared_ptr<arrow::Field> ParquetFileBatchReader::StripTopLevelDictionary(
+    const std::shared_ptr<arrow::Field>& field) const {
+    if (!dictionary_fields_.empty() && field->type()->id() == arrow::Type::DICTIONARY) {
+        return field->WithType(
+            checked_cast<const arrow::DictionaryType&>(*field->type()).value_type());
+    }
+    return field;
 }
 
 Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
@@ -402,25 +464,37 @@ Result<std::unique_ptr<ParquetFileBatchReader>> ParquetFileBatchReader::Create(
                                       enable_offset_index_cache, prefetch_budget,
                                       prefetch_row_groups, pool));
         // Arrow silently ignores set_read_dictionary for leaves it cannot read as dictionaries,
-        // so take the columns it really emits that way from the schema it just derived.
+        // so take the columns it really emits that way from the manifest it just derived.
         std::set<std::string> dictionary_fields;
         if (enable_dictionary_passthrough) {
-            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> reader_schema,
-                                   reader->GetSchema());
-            for (const auto& field : reader_schema->fields()) {
-                if (field->type()->id() == arrow::Type::DICTIONARY) {
-                    dictionary_fields.insert(field->name());
+            for (const auto& schema_field : reader->GetFileReader()->manifest().schema_fields) {
+                if (schema_field.field->type()->id() == arrow::Type::DICTIONARY) {
+                    dictionary_fields.insert(schema_field.field->name());
                 }
             }
         }
-        auto parquet_file_batch_reader =
-            std::unique_ptr<ParquetFileBatchReader>(new ParquetFileBatchReader(
-                std::move(input_stream), std::move(reader), options, pool,
-                std::move(storage_read_bytes), std::move(dictionary_fields)));
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<::ArrowSchema> file_schema,
-                               parquet_file_batch_reader->GetFileSchema());
-        PAIMON_RETURN_NOT_OK(parquet_file_batch_reader->SetReadSchema(
-            file_schema.get(), /*predicate=*/nullptr, /*selection_bitmap=*/std::nullopt));
+        PAIMON_ASSIGN_OR_RAISE(
+            bool enable_page_index_filter,
+            OptionsUtils::GetValueFromMap<bool>(options, PARQUET_READ_ENABLE_PAGE_INDEX_FILTER,
+                                                DEFAULT_PARQUET_READ_ENABLE_PAGE_INDEX_FILTER));
+        auto parquet_file_batch_reader = std::unique_ptr<ParquetFileBatchReader>(
+            new ParquetFileBatchReader(std::move(input_stream), std::move(reader), options, pool,
+                                       std::move(storage_read_bytes), std::move(dictionary_fields),
+                                       enable_page_index_filter));
+        // FileReaderWrapper::Create already prepared all non-empty row groups and all columns
+        // lazily. Initialize row-group metrics and row ranges directly here without materializing
+        // or round-tripping the full file schema (which is discarded whenever SetReadSchema is
+        // called next). Default read_data_type_ and has_geospatial_columns_ are populated lazily
+        // in NextBatch() if the caller reads without calling SetReadSchema().
+        TargetRowGroups target_row_groups = TargetRowGroup::MakeForAllRowGroups(
+            parquet_file_batch_reader->reader_->GetAllRowGroupRanges());
+        parquet_file_batch_reader->metrics_->SetCounter(
+            ParquetMetrics::READ_ROW_GROUPS_TOTAL,
+            parquet_file_batch_reader->reader_->GetNumberOfRowGroups());
+        parquet_file_batch_reader->metrics_->SetCounter(
+            ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER, target_row_groups.size());
+        PAIMON_RETURN_NOT_OK(
+            parquet_file_batch_reader->UpdateAllTargetRowRanges(target_row_groups));
         return parquet_file_batch_reader;
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("ParquetFileBatchReader::Create")
@@ -452,29 +526,21 @@ Status ParquetFileBatchReader::SetReadSchema(
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Schema> read_schema,
                                           arrow::ImportSchema(schema));
 
-        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, GetLogicalFileSchema());
+        const ::parquet::arrow::SchemaManifest& manifest = reader_->GetFileReader()->manifest();
+        const ::parquet::SchemaDescriptor* parquet_schema = nullptr;
+        if (auto* parquet_reader = reader_->GetFileReader()->parquet_reader()) {
+            if (const auto& metadata = parquet_reader->metadata()) {
+                parquet_schema = metadata->schema();
+            }
+        }
 
-        // Recursively match read_schema against file_schema by field names. STRUCT supports
+        // Recursively match read_schema against manifest by field names. STRUCT supports
         // sub-field projection; LIST, MAP, and FIXED_SIZE_LIST require matching nested shapes.
         PAIMON_ASSIGN_OR_RAISE(std::vector<int32_t> column_indices,
-                               ComputeNestedColumnIndices(read_schema, file_schema));
-
-        // Build column name to index map for page-level filtering.
-        // We still need the full per-top-level-field leaf indices for predicate pushdown.
-        std::unordered_map<std::string, std::vector<int32_t>> field_index_map;
-        int32_t flat_idx = 0;
-        for (const auto& field : file_schema->fields()) {
-            std::vector<int32_t> leaf_indices;
-            FlattenSchema(field->type(), &flat_idx, &leaf_indices);
-            field_index_map[field->name()] = leaf_indices;
-        }
+                               ComputeNestedColumnIndices(read_schema, manifest, parquet_schema));
 
         TargetRowGroups target_row_groups =
             TargetRowGroup::MakeForAllRowGroups(reader_->GetAllRowGroupRanges());
-        PAIMON_ASSIGN_OR_RAISE(
-            bool enable_page_index_filter,
-            OptionsUtils::GetValueFromMap<bool>(options_, PARQUET_READ_ENABLE_PAGE_INDEX_FILTER,
-                                                DEFAULT_PARQUET_READ_ENABLE_PAGE_INDEX_FILTER));
 
         // Prune by bitmap before evaluating statistics for the remaining row groups.
         if (selection_bitmap) {
@@ -482,13 +548,15 @@ Status ParquetFileBatchReader::SetReadSchema(
                 target_row_groups,
                 FilterRowGroupsByBitmap(selection_bitmap.value(), target_row_groups));
         }
+        std::shared_ptr<arrow::Schema> file_schema;
         if (predicate && !target_row_groups.empty()) {
+            PAIMON_ASSIGN_OR_RAISE(file_schema, GetLogicalFileSchema());
             PAIMON_ASSIGN_OR_RAISE(
                 target_row_groups,
                 FilterRowGroupsByPredicate(predicate, file_schema, target_row_groups));
         }
         if (selection_bitmap) {
-            if (enable_page_index_filter) {
+            if (enable_page_index_filter_) {
                 // To decide which strategy to use, "trim" or "coalesce". "Coalesce" By default.
                 PAIMON_ASSIGN_OR_RAISE(
                     std::string strategy,
@@ -515,41 +583,27 @@ Status ParquetFileBatchReader::SetReadSchema(
         // Apply page-level filtering after bitmap pruning so we don't read page index
         // pages for row groups that the bitmap already excluded.
         // If no predicate is provided, skip page-level filtering
-        if (predicate && !target_row_groups.empty()) {
-            if (enable_page_index_filter) {
-                // Build column name to index map for page-level filtering.
-                // For leaf columns, indices[0] is the correct leaf column index in Parquet.
-                // For nested types (struct/list/map), FlattenSchema produces multiple leaf indices,
-                // but predicate pushdown only targets leaf columns with simple types, so indices[0]
-                // is always the correct single leaf index for predicate evaluation.
-                std::map<std::string, int32_t> column_name_to_index;
-                for (const auto& [name, indices] : field_index_map) {
-                    if (!indices.empty()) {
-                        column_name_to_index[name] = indices[0];
-                    }
-                }
-                PAIMON_ASSIGN_OR_RAISE(
-                    target_row_groups,
-                    FilterRowGroupsByPageIndex(predicate, column_name_to_index, target_row_groups));
+        if (predicate && !target_row_groups.empty() && enable_page_index_filter_) {
+            if (!file_schema) {
+                PAIMON_ASSIGN_OR_RAISE(file_schema, GetLogicalFileSchema());
             }
+            // Build column name to index map for page-level filtering.
+            std::map<std::string, int32_t> column_name_to_index;
+            int32_t flat_idx = 0;
+            for (const auto& field : file_schema->fields()) {
+                std::vector<int32_t> leaf_indices;
+                FlattenSchema(field->type(), &flat_idx, &leaf_indices);
+                if (!leaf_indices.empty()) {
+                    column_name_to_index[field->name()] = leaf_indices[0];
+                }
+            }
+            PAIMON_ASSIGN_OR_RAISE(
+                target_row_groups,
+                FilterRowGroupsByPageIndex(predicate, column_name_to_index, target_row_groups));
         }
 
         read_data_type_ = ApplyDictionaryReadTypes(read_schema);
-        has_geospatial_columns_ = false;
-        if (auto* parquet_reader = reader_->GetFileReader()->parquet_reader()) {
-            if (const auto& metadata = parquet_reader->metadata()) {
-                const auto& parquet_schema = *metadata->schema();
-                for (int32_t col_idx : column_indices) {
-                    if (col_idx >= 0 && col_idx < parquet_schema.num_columns()) {
-                        const auto& logical_type = parquet_schema.Column(col_idx)->logical_type();
-                        if (logical_type->is_geometry() || logical_type->is_geography()) {
-                            has_geospatial_columns_ = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        has_geospatial_columns_ = HasGeospatialColumns(parquet_schema, column_indices);
 
         metrics_->SetCounter(ParquetMetrics::READ_ROW_GROUPS_TOTAL,
                              reader_->GetNumberOfRowGroups());
@@ -950,6 +1004,26 @@ Result<BatchReader::ReadBatch> ParquetFileBatchReader::NextBatch() {
             row_mapping_.clear();
             return BatchReader::MakeEofBatch();
         }
+        if (PAIMON_UNLIKELY(!read_data_type_)) {
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> logical_schema,
+                                   GetLogicalFileSchema());
+            PAIMON_ASSIGN_OR_RAISE(
+                logical_schema,
+                ParquetFieldIdConverter::GetPaimonIdsFromParquetIds(logical_schema));
+            PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> normalized_type,
+                                   ParquetReadTypeAdapter::NormalizeFileType(
+                                       arrow::struct_(logical_schema->fields())));
+            auto normalized_struct = checked_pointer_cast<arrow::StructType>(normalized_type);
+            read_data_type_ = ApplyDictionaryReadTypes(normalized_struct->fields());
+            const ::parquet::SchemaDescriptor* parquet_schema = nullptr;
+            if (auto* parquet_reader = reader_->GetFileReader()->parquet_reader()) {
+                if (const auto& metadata = parquet_reader->metadata()) {
+                    parquet_schema = metadata->schema();
+                }
+            }
+            has_geospatial_columns_ =
+                HasGeospatialColumns(parquet_schema, reader_->GetTargetColumnIndices());
+        }
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> array,
                                           batch->ToStructArray());
         if (has_geospatial_columns_) {
@@ -1150,34 +1224,76 @@ void ParquetFileBatchReader::SkipLeafIndices(const std::shared_ptr<arrow::DataTy
 
 Result<std::vector<int32_t>> ParquetFileBatchReader::ComputeNestedColumnIndices(
     const std::shared_ptr<arrow::Schema>& read_schema,
-    const std::shared_ptr<arrow::Schema>& file_schema) {
+    const ::parquet::arrow::SchemaManifest& manifest,
+    const ::parquet::SchemaDescriptor* parquet_schema) const {
     std::vector<int32_t> indices;
-    std::vector<int32_t> file_field_leaf_starts;
-    file_field_leaf_starts.reserve(file_schema->num_fields());
-
-    int32_t file_leaf_index = 0;
-    for (const auto& file_field : file_schema->fields()) {
-        file_field_leaf_starts.push_back(file_leaf_index);
-        SkipLeafIndices(file_field->type(), &file_leaf_index);
-    }
-
-    const auto& file_fields = file_schema->fields();
+    indices.reserve(read_schema->num_fields());
+    // Resolve only the requested top-level read fields in a single forward scan over manifest
+    // so duplicate top-level column names deterministically match the first occurrence in O(N + M).
+    std::unordered_map<std::string_view, int32_t> requested_indices;
+    requested_indices.reserve(read_schema->num_fields());
     for (const auto& read_field : read_schema->fields()) {
-        int32_t file_field_idx = -1;
-        for (int32_t i = 0; i < static_cast<int32_t>(file_fields.size()); ++i) {
-            if (file_fields[i]->name() == read_field->name()) {
-                file_field_idx = i;
-                break;
+        requested_indices.emplace(read_field->name(), -1);
+    }
+    size_t remaining = requested_indices.size();
+    for (size_t i = 0; i < manifest.schema_fields.size() && remaining > 0; ++i) {
+        auto it = requested_indices.find(manifest.schema_fields[i].field->name());
+        if (it != requested_indices.end() && it->second == -1) {
+            it->second = static_cast<int32_t>(i);
+            --remaining;
+        }
+    }
+    std::shared_ptr<arrow::Schema> logical_file_schema;
+
+    auto resolve_file_field = [&](int32_t file_field_idx,
+                                  const ::parquet::arrow::SchemaField& schema_field)
+        -> Result<std::shared_ptr<arrow::Field>> {
+        if (SchemaFieldHasGeospatial(schema_field, parquet_schema)) {
+            if (!logical_file_schema) {
+                PAIMON_ASSIGN_OR_RAISE(logical_file_schema, GetLogicalFileSchema());
+            }
+            if (file_field_idx >= 0 && file_field_idx < logical_file_schema->num_fields()) {
+                return logical_file_schema->field(file_field_idx);
             }
         }
+        return StripTopLevelDictionary(schema_field.field);
+    };
+
+    for (const auto& read_field : read_schema->fields()) {
+        auto it = requested_indices.find(read_field->name());
+        const int32_t file_field_idx = it == requested_indices.end() ? -1 : it->second;
         if (file_field_idx < 0) {
             return Status::Invalid(
                 fmt::format("Field '{}' in read schema does not exist in parquet file schema",
                             read_field->name()));
         }
-        int32_t leaf_index = file_field_leaf_starts[file_field_idx];
-        PAIMON_RETURN_NOT_OK(
-            CollectLeafIndices(read_field, file_fields[file_field_idx], &leaf_index, &indices));
+        const ::parquet::arrow::SchemaField& schema_field = manifest.schema_fields[file_field_idx];
+        if (schema_field.is_leaf() && !ArrowSchemaValidator::IsNestedType(read_field->type())) {
+            if (SchemaFieldHasGeospatial(schema_field, parquet_schema) ||
+                GeospatialType::IsGeospatial(*read_field) ||
+                GeospatialType::IsGeospatial(*schema_field.field)) {
+                PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Field> file_field,
+                                       resolve_file_field(file_field_idx, schema_field));
+                PAIMON_RETURN_NOT_OK(GeospatialType::ValidateEvolution(*file_field, *read_field));
+            }
+            indices.push_back(schema_field.column_index);
+            continue;
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Field> file_field,
+                               resolve_file_field(file_field_idx, schema_field));
+        int32_t leaf_index = GetFirstLeafColumnIndex(schema_field);
+        if (leaf_index < 0) {
+            int32_t probe_leaf_index = 0;
+            std::vector<int32_t> probe_indices;
+            PAIMON_RETURN_NOT_OK(
+                CollectLeafIndices(read_field, file_field, &probe_leaf_index, &probe_indices));
+            if (!probe_indices.empty()) {
+                return Status::Invalid(fmt::format(
+                    "Field '{}' in parquet file schema has no leaf columns", read_field->name()));
+            }
+            continue;
+        }
+        PAIMON_RETURN_NOT_OK(CollectLeafIndices(read_field, file_field, &leaf_index, &indices));
     }
     return indices;
 }

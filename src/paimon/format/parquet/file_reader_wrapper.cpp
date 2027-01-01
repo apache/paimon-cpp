@@ -179,15 +179,28 @@ FileReaderWrapper::~FileReaderWrapper() {
 }
 
 Result<std::shared_ptr<arrow::Schema>> FileReaderWrapper::GetSchema() const {
+    if (cached_schema_) {
+        return cached_schema_;
+    }
     try {
-        std::shared_ptr<arrow::Schema> file_schema;
-        PAIMON_RETURN_NOT_OK_FROM_ARROW(file_reader_->GetSchema(&file_schema));
-        if (auto* parquet_reader = file_reader_->parquet_reader()) {
-            if (const auto& metadata = parquet_reader->metadata()) {
-                return RestoreGeospatialMetadata(file_schema, *metadata->schema());
-            }
+        const ::parquet::arrow::SchemaManifest& manifest = file_reader_->manifest();
+        arrow::FieldVector fields;
+        fields.reserve(manifest.schema_fields.size());
+        for (const auto& schema_field : manifest.schema_fields) {
+            fields.push_back(schema_field.field);
         }
-        return file_schema;
+        std::shared_ptr<const arrow::KeyValueMetadata> metadata =
+            manifest.origin_schema ? manifest.origin_schema->metadata() : manifest.schema_metadata;
+        std::shared_ptr<arrow::Schema> file_schema =
+            arrow::schema(std::move(fields), std::move(metadata));
+        const std::shared_ptr<::parquet::FileMetaData> file_metadata =
+            file_reader_->parquet_reader() ? file_reader_->parquet_reader()->metadata() : nullptr;
+        if (file_metadata) {
+            PAIMON_ASSIGN_OR_RAISE(
+                file_schema, RestoreGeospatialMetadata(file_schema, *file_metadata->schema()));
+        }
+        cached_schema_ = std::move(file_schema);
+        return cached_schema_;
     }
     PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("FileReaderWrapper::GetSchema")
 }
@@ -655,6 +668,13 @@ Status FileReaderWrapper::ApplyReadRanges(
     // A read-range change invalidates any seek recorded before initialization.
     pending_seek_row_group_idx_.reset();
     ResetPrefetchWindow();
+    if (read_ranges == all_row_group_ranges_) {
+        for (auto& target : target_row_groups_) {
+            target.SetExcludedByReadRange(false);
+        }
+        reader_initialized_ = false;
+        return Status::OK();
+    }
     const std::set<std::pair<uint64_t, uint64_t>> selected_ranges(read_ranges.begin(),
                                                                   read_ranges.end());
     for (auto& target : target_row_groups_) {

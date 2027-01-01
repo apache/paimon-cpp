@@ -27,6 +27,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,7 @@
 #include "paimon/common/metrics/metrics_impl.h"
 #include "paimon/common/predicate/equal.h"
 #include "paimon/common/types/data_field.h"
+#include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/arrow/arrow_input_stream_adapter.h"
 #include "paimon/common/utils/arrow/arrow_utils.h"
 #include "paimon/common/utils/arrow/mem_utils.h"
@@ -80,6 +82,7 @@
 #include "paimon/testing/utils/timezone_guard.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "parquet/arrow/reader.h"
+#include "parquet/arrow/schema.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
 #include "parquet/properties.h"
@@ -146,6 +149,13 @@ class FailedUriInputStream : public InputStream {
 class ParquetFileBatchReaderTest : public ::testing::Test,
                                    public ::testing::WithParamInterface<bool> {
  public:
+    static Result<std::vector<int32_t>> ComputeNestedColumnIndicesForTest(
+        const ParquetFileBatchReader& reader, const std::shared_ptr<arrow::Schema>& read_schema,
+        const ::parquet::arrow::SchemaManifest& manifest,
+        const ::parquet::SchemaDescriptor* parquet_schema) {
+        return reader.ComputeNestedColumnIndices(read_schema, manifest, parquet_schema);
+    }
+
     static std::shared_ptr<arrow::Field> WithMapSelectedKeys(
         const std::shared_ptr<arrow::Field>& field, const std::string& selected_keys) {
         auto metadata =
@@ -2919,6 +2929,423 @@ TEST_F(ParquetFileBatchReaderTest, TestBlockCacheSharesTailReadsAcrossReaders) {
     ASSERT_OK_AND_ASSIGN(uint64_t block_hits,
                          metrics->GetCounter(ReadAheadCacheMetrics::BLOCK_HITS));
     ASSERT_GT(block_hits, 1u);
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestCreateAndNextBatchWithoutSetReadSchema) {
+    paimon::test::TimezoneGuard tz_guard("Asia/Tokyo");
+    auto ts_ltz_type = arrow::timestamp(arrow::TimeUnit::MICRO, "UTC");
+    auto ts_ntz_type = arrow::timestamp(arrow::TimeUnit::MICRO);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Field> geom_field,
+                         GeospatialType::GeometryField("geom", "EPSG:3857"));
+    auto write_schema = arrow::schema({
+        arrow::field("id", arrow::int32()),
+        arrow::field("tag", arrow::utf8()),
+        arrow::field("ts_ltz", ts_ltz_type),
+        arrow::field("ts_ntz", ts_ntz_type),
+        geom_field,
+    });
+
+    constexpr std::string_view kPoint(
+        "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f"
+        "\x00\x00\x00\x00\x00\x00\x00\x40",
+        21);
+    arrow::Int32Builder id_builder;
+    arrow::StringBuilder tag_builder;
+    arrow::TimestampBuilder ts_ltz_builder(ts_ltz_type, pool_.get());
+    arrow::TimestampBuilder ts_ntz_builder(ts_ntz_type, pool_.get());
+    arrow::BinaryBuilder geom_builder;
+    for (int32_t i = 0; i < 6; ++i) {
+        ASSERT_TRUE(id_builder.Append(i).ok());
+        ASSERT_TRUE(tag_builder.Append(i % 2 == 0 ? "alpha" : "beta").ok());
+        ASSERT_TRUE(ts_ltz_builder.Append(1700000000000000LL + i * 1000LL).ok());
+        ASSERT_TRUE(ts_ntz_builder.Append(1700000000000000LL + i * 2000LL).ok());
+        ASSERT_TRUE(geom_builder.Append(kPoint).ok());
+    }
+    std::shared_ptr<arrow::Array> id_arr;
+    std::shared_ptr<arrow::Array> tag_arr;
+    std::shared_ptr<arrow::Array> ts_ltz_arr;
+    std::shared_ptr<arrow::Array> ts_ntz_arr;
+    std::shared_ptr<arrow::Array> geom_arr;
+    ASSERT_TRUE(id_builder.Finish(&id_arr).ok());
+    ASSERT_TRUE(tag_builder.Finish(&tag_arr).ok());
+    ASSERT_TRUE(ts_ltz_builder.Finish(&ts_ltz_arr).ok());
+    ASSERT_TRUE(ts_ntz_builder.Finish(&ts_ntz_arr).ok());
+    ASSERT_TRUE(geom_builder.Finish(&geom_arr).ok());
+    auto write_array = arrow::StructArray::Make({id_arr, tag_arr, ts_ltz_arr, ts_ntz_arr, geom_arr},
+                                                write_schema->fields())
+                           .ValueOrDie();
+    WriteArray(file_path_, write_array, write_schema, /*write_batch_size=*/3,
+               /*enable_dictionary=*/true, /*max_row_group_length=*/3);
+
+    auto open_default_reader =
+        [&](int32_t batch_size) -> Result<std::unique_ptr<ParquetFileBatchReader>> {
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        PAIMON_ASSIGN_OR_RAISE(FileStatus status, fs_->GetFileStatus(file_path_));
+        auto stream =
+            std::make_shared<ArrowInputStreamAdapter>(std::move(input), status.GetLen(), pool_);
+        std::map<std::string, std::string> options = {
+            {PARQUET_READ_ENABLE_DICTIONARY_PASSTHROUGH, "true"},
+        };
+        return ParquetFileBatchReader::Create(std::move(stream), options, batch_size,
+                                              /*file_metadata=*/nullptr,
+                                              /*storage_read_bytes=*/nullptr, pool_, std::nullopt);
+    };
+
+    // Read first batch directly without SetReadSchema, then SeekToRow into RG 1 and read again.
+    {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ParquetFileBatchReader> reader,
+                             open_default_reader(/*batch_size=*/2));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_total, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_TOTAL));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_after, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        ASSERT_EQ(2u, rg_total);
+        ASSERT_EQ(2u, rg_after);
+
+        ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch batch1, reader->NextBatch());
+        ASSERT_FALSE(BatchReader::IsEofBatch(batch1));
+        auto arr1 = std::dynamic_pointer_cast<arrow::StructArray>(
+            arrow::ImportArray(batch1.first.get(), batch1.second.get()).ValueOrDie());
+        ASSERT_TRUE(arr1);
+        ASSERT_OK_AND_ASSIGN(uint64_t first_row_id, reader->GetPreviousBatchFileRowId(0));
+        ASSERT_EQ(0u, first_row_id);
+        ASSERT_EQ(2, arr1->length());
+        ASSERT_EQ(arrow::Type::DICTIONARY, arr1->field(1)->type_id());
+        auto ts_ltz_out = std::dynamic_pointer_cast<arrow::TimestampArray>(arr1->field(2));
+        auto ts_ntz_out = std::dynamic_pointer_cast<arrow::TimestampArray>(arr1->field(3));
+        ASSERT_TRUE(ts_ltz_out);
+        ASSERT_TRUE(ts_ntz_out);
+        ASSERT_EQ(1700000000000000LL, ts_ltz_out->Value(0));
+        ASSERT_EQ(1700000000002000LL, ts_ntz_out->Value(1));
+        auto ts_ltz_out_type = std::dynamic_pointer_cast<arrow::TimestampType>(ts_ltz_out->type());
+        ASSERT_TRUE(ts_ltz_out_type);
+        ASSERT_EQ("Asia/Tokyo", ts_ltz_out_type->timezone());
+        ASSERT_TRUE(
+            GeospatialType::HasSameGeospatialMetadata(*arr1->type()->field(4), *geom_field));
+
+        ASSERT_OK(reader->SeekToRow(3));
+        ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch batch2, reader->NextBatch());
+        ASSERT_FALSE(BatchReader::IsEofBatch(batch2));
+        auto arr2 = std::dynamic_pointer_cast<arrow::StructArray>(
+            arrow::ImportArray(batch2.first.get(), batch2.second.get()).ValueOrDie());
+        ASSERT_TRUE(arr2);
+        ASSERT_EQ(2, arr2->length());
+        ASSERT_EQ(arrow::Type::DICTIONARY, arr2->field(1)->type_id());
+        auto id_out2 = std::dynamic_pointer_cast<arrow::Int32Array>(arr2->field(0));
+        ASSERT_TRUE(id_out2);
+        ASSERT_EQ(3, id_out2->Value(0));
+        ASSERT_EQ(4, id_out2->Value(1));
+        ASSERT_TRUE(
+            GeospatialType::HasSameGeospatialMetadata(*arr2->type()->field(4), *geom_field));
+        reader->Close();
+    }
+
+    // SeekToRow before the very first NextBatch (while read_data_type_ is still uninitialized).
+    {
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<ParquetFileBatchReader> reader,
+                             open_default_reader(/*batch_size=*/4));
+        ASSERT_OK(reader->SeekToRow(3));
+        ASSERT_OK_AND_ASSIGN(BatchReader::ReadBatch batch, reader->NextBatch());
+        ASSERT_FALSE(BatchReader::IsEofBatch(batch));
+        auto arr = std::dynamic_pointer_cast<arrow::StructArray>(
+            arrow::ImportArray(batch.first.get(), batch.second.get()).ValueOrDie());
+        ASSERT_TRUE(arr);
+        ASSERT_OK_AND_ASSIGN(uint64_t seeked_row_id, reader->GetPreviousBatchFileRowId(0));
+        ASSERT_EQ(3u, seeked_row_id);
+        ASSERT_EQ(3, arr->length());
+        ASSERT_EQ(arrow::Type::DICTIONARY, arr->field(1)->type_id());
+        auto id_out = std::dynamic_pointer_cast<arrow::Int32Array>(arr->field(0));
+        ASSERT_TRUE(id_out);
+        ASSERT_EQ(3, id_out->Value(0));
+        ASSERT_EQ(5, id_out->Value(2));
+        ASSERT_TRUE(GeospatialType::HasSameGeospatialMetadata(*arr->type()->field(4), *geom_field));
+        reader->Close();
+    }
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestNestedStructEmptyLeadingChild) {
+    // Open a valid reader instance to invoke ComputeNestedColumnIndices against a synthetic
+    // SchemaManifest with an empty leading STRUCT<> child
+    // (`struct<empty: struct<>, x: int64, y: int64>`) and an all-empty `struct<>` column.
+    auto dummy_schema = arrow::schema({arrow::field("id", arrow::int32())});
+    arrow::Int32Builder id_builder;
+    ASSERT_TRUE(id_builder.AppendValues({1, 2}).ok());
+    std::shared_ptr<arrow::Array> id_arr;
+    ASSERT_TRUE(id_builder.Finish(&id_arr).ok());
+    auto dummy_arr = arrow::StructArray::Make({id_arr}, dummy_schema->fields()).ValueOrDie();
+    WriteArray(file_path_, dummy_arr, dummy_schema, /*write_batch_size=*/2,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/2);
+    auto reader =
+        PrepareParquetFileBatchReader(file_path_, dummy_schema, /*predicate=*/nullptr,
+                                      /*selection_bitmap=*/std::nullopt, /*batch_size=*/4);
+
+    auto empty_struct_type = arrow::struct_({});
+    auto nested_type = arrow::struct_({
+        arrow::field("empty", empty_struct_type),
+        arrow::field("x", arrow::int64()),
+        arrow::field("y", arrow::int64()),
+    });
+    ::parquet::arrow::SchemaManifest manifest;
+    ::parquet::arrow::SchemaField id_sf;
+    id_sf.field = arrow::field("id", arrow::int64());
+    id_sf.column_index = 0;
+
+    ::parquet::arrow::SchemaField empty_child_sf;
+    empty_child_sf.field = arrow::field("empty", empty_struct_type);
+    empty_child_sf.column_index = -1;
+    ::parquet::arrow::SchemaField x_sf;
+    x_sf.field = arrow::field("x", arrow::int64());
+    x_sf.column_index = 1;
+    ::parquet::arrow::SchemaField y_sf;
+    y_sf.field = arrow::field("y", arrow::int64());
+    y_sf.column_index = 2;
+    ::parquet::arrow::SchemaField nested_sf;
+    nested_sf.field = arrow::field("nested", nested_type);
+    nested_sf.column_index = -1;
+    nested_sf.children = {empty_child_sf, x_sf, y_sf};
+
+    ::parquet::arrow::SchemaField all_empty_sf;
+    all_empty_sf.field = arrow::field("all_empty", empty_struct_type);
+    all_empty_sf.column_index = -1;
+
+    ::parquet::arrow::SchemaField malformed_no_leaf_sf;
+    malformed_no_leaf_sf.field =
+        arrow::field("malformed", arrow::struct_({arrow::field("z", arrow::int64())}));
+    malformed_no_leaf_sf.column_index = -1;
+
+    manifest.schema_fields = {id_sf, nested_sf, all_empty_sf, malformed_no_leaf_sf};
+
+    // Reading `nested.x` skips empty leading child and returns column_index 1 (not -1).
+    auto read_x = arrow::schema(
+        {arrow::field("nested", arrow::struct_({arrow::field("x", arrow::int64())}))});
+    ASSERT_OK_AND_ASSIGN(std::vector<int32_t> x_indices,
+                         ComputeNestedColumnIndicesForTest(*reader, read_x, manifest, nullptr));
+    ASSERT_EQ(std::vector<int32_t>({1}), x_indices);
+
+    // Reading `{empty, y}` skips empty leading child and `x`, returning column_index 2.
+    auto read_empty_and_y = arrow::schema(
+        {arrow::field("nested", arrow::struct_({arrow::field("empty", empty_struct_type),
+                                                arrow::field("y", arrow::int64())}))});
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<int32_t> y_indices,
+        ComputeNestedColumnIndicesForTest(*reader, read_empty_and_y, manifest, nullptr));
+    ASSERT_EQ(std::vector<int32_t>({2}), y_indices);
+
+    // Reordered struct children must still be rejected in direct projection.
+    auto read_reordered = arrow::schema({arrow::field(
+        "nested",
+        arrow::struct_({arrow::field("y", arrow::int64()), arrow::field("x", arrow::int64())}))});
+    ASSERT_NOK_WITH_MSG(
+        ComputeNestedColumnIndicesForTest(*reader, read_reordered, manifest, nullptr),
+        "out of file order");
+
+    // Zero-leaf projection on all-empty struct succeeds with empty index list.
+    auto read_all_empty = arrow::schema({arrow::field("all_empty", empty_struct_type)});
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<int32_t> empty_indices,
+        ComputeNestedColumnIndicesForTest(*reader, read_all_empty, manifest, nullptr));
+    ASSERT_TRUE(empty_indices.empty());
+
+    // Projecting a leaf from a manifest field with no leaf columns returns Invalid (never -1).
+    auto read_malformed = arrow::schema(
+        {arrow::field("malformed", arrow::struct_({arrow::field("z", arrow::int64())}))});
+    ASSERT_NOK_WITH_MSG(
+        ComputeNestedColumnIndicesForTest(*reader, read_malformed, manifest, nullptr),
+        "has no leaf columns");
+    reader->Close();
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestWideSchemaProjection) {
+    constexpr int32_t kNumCols = 256;
+    constexpr int32_t kNumRowGroups = 4;
+    constexpr int32_t kRowsPerGroup = 16;
+    constexpr int32_t kProjectedCols = 32;
+    constexpr int32_t kWarmReads = 1;
+
+    std::vector<DataField> data_fields;
+    data_fields.reserve(kNumCols);
+    data_fields.emplace_back(0, arrow::field("k0", arrow::int64()));
+    data_fields.emplace_back(1, arrow::field("k1", arrow::int64()));
+    for (int32_t c = 2; c < kNumCols; ++c) {
+        data_fields.emplace_back(c, arrow::field(fmt::format("c{}", c), arrow::int64()));
+    }
+    auto logical_schema = DataField::ConvertDataFieldsToArrowSchema(data_fields);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Schema> write_schema,
+                         ParquetFieldIdConverter::AddParquetIdsFromPaimonIds(logical_schema));
+
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<OutputStream> out,
+                         fs_->Create(file_path_, /*overwrite=*/true));
+    ::parquet::WriterProperties::Builder writer_props_builder;
+    writer_props_builder.write_batch_size(kRowsPerGroup);
+    writer_props_builder.max_row_group_length(kRowsPerGroup);
+    writer_props_builder.disable_dictionary();
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ParquetFormatWriter> format_writer,
+        ParquetFormatWriter::Create(out, write_schema, writer_props_builder.build(),
+                                    DEFAULT_PARQUET_WRITER_MAX_MEMORY_USE, pool_));
+    for (int32_t rg = 0; rg < kNumRowGroups; ++rg) {
+        arrow::Int64Builder k0_builder;
+        arrow::Int64Builder k1_builder;
+        ASSERT_TRUE(k0_builder.Reserve(kRowsPerGroup).ok());
+        ASSERT_TRUE(k1_builder.Reserve(kRowsPerGroup).ok());
+        for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
+            int32_t r = rg * kRowsPerGroup + local_r;
+            k0_builder.UnsafeAppend(static_cast<int64_t>(rg) * 1000 + local_r);
+            k1_builder.UnsafeAppend(static_cast<int64_t>(r) * 7);
+        }
+        std::shared_ptr<arrow::Array> k0_array;
+        std::shared_ptr<arrow::Array> k1_array;
+        ASSERT_TRUE(k0_builder.Finish(&k0_array).ok());
+        ASSERT_TRUE(k1_builder.Finish(&k1_array).ok());
+
+        arrow::ArrayVector col_arrays;
+        col_arrays.reserve(kNumCols);
+        col_arrays.push_back(k0_array);
+        col_arrays.push_back(k1_array);
+        for (int32_t c = 2; c < kNumCols; ++c) {
+            arrow::Int64Builder b;
+            ASSERT_TRUE(b.Reserve(kRowsPerGroup).ok());
+            for (int32_t local_r = 0; local_r < kRowsPerGroup; ++local_r) {
+                int32_t r = rg * kRowsPerGroup + local_r;
+                b.UnsafeAppend(static_cast<int64_t>(r) * 1000 + c);
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(b.Finish(&arr).ok());
+            col_arrays.push_back(std::move(arr));
+        }
+        auto rg_struct = arrow::StructArray::Make(col_arrays, write_schema->fields()).ValueOrDie();
+        auto c_array = std::make_unique<ArrowArray>();
+        ASSERT_TRUE(arrow::ExportArray(*rg_struct, c_array.get()).ok());
+        ASSERT_OK(format_writer->AddBatch(c_array.get()));
+        ASSERT_OK(format_writer->Flush());
+    }
+    ASSERT_OK(format_writer->Finish());
+    ASSERT_OK(out->Flush());
+    ASSERT_OK(out->Close());
+
+    // Build projected schema spread across all columns.
+    arrow::FieldVector projected_fields;
+    projected_fields.reserve(kProjectedCols);
+    projected_fields.push_back(logical_schema->field(0));
+    projected_fields.push_back(logical_schema->field(1));
+    for (int32_t i = 2; i < kProjectedCols; ++i) {
+        int32_t col_idx = 2 + ((i - 2) * (kNumCols - 2)) / (kProjectedCols - 2);
+        projected_fields.push_back(logical_schema->field(col_idx));
+    }
+    auto read_schema = arrow::schema(projected_fields);
+
+    auto cache = std::make_shared<paimon::test::CountingRoutingCache>(CacheKind::DATA_FILE_FOOTER,
+                                                                      256 * 1024 * 1024);
+    std::map<std::string, std::string> options = {
+        {PARQUET_READ_EXECUTOR_THREAD_COUNT, "0"},
+    };
+
+    auto run_once = [&]() {
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<InputStream> input, fs_->Open(file_path_));
+        ParquetReaderBuilder builder(options, /*batch_size=*/64);
+        builder.WithMemoryPool(GetDefaultPool())->WithCache(cache);
+
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileBatchReader> reader, builder.Build(input));
+
+        ArrowSchema c_read_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*read_schema, &c_read_schema).ok());
+        ASSERT_OK(reader->SetReadSchema(&c_read_schema, /*predicate=*/nullptr, std::nullopt));
+
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                             paimon::test::ReadResultCollector::CollectResult(reader.get()));
+
+        ASSERT_TRUE(result);
+        ASSERT_EQ(kNumRowGroups * kRowsPerGroup, result->length());
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_total, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_TOTAL));
+        ASSERT_OK_AND_ASSIGN(uint64_t rg_after, reader->GetReaderMetrics()->GetCounter(
+                                                    ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+        ASSERT_EQ(static_cast<uint64_t>(kNumRowGroups), rg_total);
+        ASSERT_EQ(static_cast<uint64_t>(kNumRowGroups), rg_after);
+
+        int64_t row_idx = 0;
+        for (int32_t chunk_idx = 0; chunk_idx < result->num_chunks(); ++chunk_idx) {
+            auto rows = std::dynamic_pointer_cast<arrow::StructArray>(result->chunk(chunk_idx));
+            ASSERT_TRUE(rows);
+            ASSERT_EQ(kProjectedCols, rows->num_fields());
+            auto k0_col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(0));
+            auto k1_col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(1));
+            ASSERT_TRUE(k0_col);
+            ASSERT_TRUE(k1_col);
+            for (int64_t local = 0; local < rows->length(); ++local, ++row_idx) {
+                auto rg = static_cast<int32_t>(row_idx / kRowsPerGroup);
+                auto local_r = static_cast<int32_t>(row_idx % kRowsPerGroup);
+                ASSERT_EQ(static_cast<int64_t>(rg) * 1000 + local_r, k0_col->Value(local));
+                ASSERT_EQ(row_idx * 7, k1_col->Value(local));
+                for (int32_t i = 2; i < kProjectedCols; ++i) {
+                    int32_t col_idx = 2 + ((i - 2) * (kNumCols - 2)) / (kProjectedCols - 2);
+                    auto col = std::dynamic_pointer_cast<arrow::Int64Array>(rows->field(i));
+                    ASSERT_TRUE(col);
+                    ASSERT_EQ(row_idx * 1000 + col_idx, col->Value(local));
+                }
+            }
+        }
+        ASSERT_EQ(static_cast<int64_t>(kNumRowGroups * kRowsPerGroup), row_idx);
+        reader->Close();
+    };
+
+    // Cold read warms footer cache.
+    ASSERT_NO_FATAL_FAILURE(run_once());
+    const int64_t cold_supplier_calls = cache->SupplierCallCount();
+    ASSERT_GE(cold_supplier_calls, 1);
+
+    for (int32_t i = 0; i < kWarmReads; ++i) {
+        ASSERT_NO_FATAL_FAILURE(run_once());
+    }
+    ASSERT_EQ(cold_supplier_calls, cache->SupplierCallCount());
+}
+
+TEST_F(ParquetFileBatchReaderTest, TestDuplicateTopLevelColumnSelectsFirst) {
+    // Include >20 top-level columns (23 total) so Parquet's internal GroupNode multimap has >20
+    // entries; projection must still deterministically select the first occurrence of "x".
+    arrow::FieldVector fields;
+    arrow::ArrayVector arrays;
+    fields.reserve(23);
+    arrays.reserve(23);
+
+    auto make_int32_array = [](int32_t v0, int32_t v1) {
+        arrow::Int32Builder builder;
+        EXPECT_TRUE(builder.AppendValues({v0, v1}).ok());
+        return builder.Finish().ValueOrDie();
+    };
+
+    fields.push_back(arrow::field("x", arrow::int32()));
+    arrays.push_back(make_int32_array(1, 2));
+    for (int32_t i = 1; i <= 21; ++i) {
+        fields.push_back(arrow::field(fmt::format("c{}", i), arrow::int32()));
+        arrays.push_back(make_int32_array(10 + i, 20 + i));
+    }
+    fields.push_back(arrow::field("x", arrow::int32()));
+    arrays.push_back(make_int32_array(100, 200));
+
+    std::shared_ptr<arrow::Schema> write_schema = arrow::schema(fields);
+    std::shared_ptr<arrow::StructArray> write_array =
+        arrow::StructArray::Make(arrays, fields).ValueOrDie();
+    WriteArray(file_path_, write_array, write_schema, /*write_batch_size=*/2,
+               /*enable_dictionary=*/false, /*max_row_group_length=*/2);
+
+    std::shared_ptr<arrow::Schema> read_schema = arrow::schema({arrow::field("x", arrow::int32())});
+    auto reader =
+        PrepareParquetFileBatchReader(file_path_, read_schema, /*predicate=*/nullptr,
+                                      /*selection_bitmap=*/std::nullopt, /*batch_size=*/4);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                         paimon::test::ReadResultCollector::CollectResult(reader.get()));
+    ASSERT_TRUE(result);
+    ASSERT_EQ(2, result->length());
+    auto rows = std::dynamic_pointer_cast<arrow::StructArray>(result->chunk(0));
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(1, rows->num_fields());
+    auto x_col = std::dynamic_pointer_cast<arrow::Int32Array>(rows->field(0));
+    ASSERT_TRUE(x_col);
+    ASSERT_EQ(2, x_col->length());
+    ASSERT_EQ(1, x_col->Value(0));
+    ASSERT_EQ(2, x_col->Value(1));
+    reader->Close();
 }
 
 }  // namespace paimon::parquet::test
