@@ -26,7 +26,6 @@
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/path_util.h"
-#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/index/pk/primary_key_index_definitions.h"
 #include "paimon/core/operation/file_store_scan.h"
@@ -117,12 +116,10 @@ namespace {
 /// `PrimaryKeyFullTextScan` and `PrimaryKeyFullTextRead` instead.
 Status CheckNoPrimaryKeyFullTextIndex(const TableSchema& table_schema, const CoreOptions& options,
                                       const DataField& text_field) {
-    if (options.DataEvolutionEnabled()) {
+    if (table_schema.PrimaryKeys().empty() || options.DataEvolutionEnabled()) {
         return Status::OK();
     }
-    const auto& schema_options = table_schema.Options();
-    auto columns = schema_options.find(Options::PK_FULL_TEXT_INDEX_COLUMNS);
-    if (columns == schema_options.end() || StringUtils::IsNullOrWhitespaceOnly(columns->second)) {
+    if (PrimaryKeyIndexDefinitions::FullTextIndexColumns(table_schema.Options()).empty()) {
         return Status::OK();
     }
     PAIMON_ASSIGN_OR_RAISE(PrimaryKeyIndexDefinitions definitions,
@@ -166,11 +163,13 @@ Result<FullTextSearchBuilder::Impl::LoadedTable> FullTextSearchBuilder::Impl::Lo
     std::shared_ptr<TableSchema> table_schema = latest_schema.value();
     PAIMON_RETURN_NOT_OK(
         SchemaValidation::RejectQueryAuth(*table_schema, options_, "Full-text search"));
-    std::map<std::string, std::string> merged_options = table_schema->Options();
-    for (const auto& [key, value] : options_) {
-        merged_options[key] = value;
+    if (!options_.empty()) {
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> merged_schema,
+                               table_schema->MergeOptions(options_));
+        table_schema = std::move(merged_schema);
     }
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(merged_options, file_system_));
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions options,
+                           CoreOptions::FromMap(table_schema->Options(), file_system_));
     PAIMON_RETURN_NOT_OK(ValidateSupportedTimeTravelOptions(options));
     return LoadedTable{std::move(root_path), std::move(branch), std::move(table_schema),
                        std::move(options)};
@@ -184,6 +183,11 @@ Result<FullTextSearchBuilder::Impl::ResolvedSearch> FullTextSearchBuilder::Impl:
         PAIMON_ASSIGN_OR_RAISE(table_schema, schema_manager.ReadSchema(snapshot->SchemaId()));
         PAIMON_RETURN_NOT_OK(
             DataEvolutionFullTextRead::BindSchemaOptions(*table_schema, options_, &options));
+        if (!options_.empty()) {
+            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<TableSchema> merged_schema,
+                                   table_schema->MergeOptions(options_));
+            table_schema = std::move(merged_schema);
+        }
     }
     Result<DataField> text_field = table_schema->GetField(field_name_.value());
     if (!text_field.ok()) {

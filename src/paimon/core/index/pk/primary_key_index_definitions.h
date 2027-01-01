@@ -33,10 +33,21 @@ namespace paimon {
 class PrimaryKeyIndexDefinitions {
  public:
     /// Resolves index definitions from `pk-btree.index.columns`, `pk-bitmap.index.columns`,
-    /// `pk-vector.index.columns` and `pk-full-text.index.columns` together with their
-    /// field-scoped option JSON, rejecting duplicate columns and columns owned by more than
-    /// one index family.
+    /// `pk-vector.index.columns` and `global-index.full-text.index-columns` (falling back to
+    /// `global-index.full-text.index-column` and `pk-full-text.index.columns`) together with
+    /// their field-scoped option JSON, rejecting duplicate columns and columns owned by more
+    /// than one index family.
     static Result<PrimaryKeyIndexDefinitions> Create(const TableSchema& schema);
+
+    /// Resolves only primary-key BTree index definitions from `pk-btree.index.columns` and
+    /// `fields.<col>.pk-btree.index.options` without parsing other index families.
+    static Result<std::vector<PrimaryKeyIndexDefinition>> CreateBTreeDefinitions(
+        const TableSchema& schema);
+
+    /// Resolves configured full-text index columns from `global-index.full-text.index-columns`,
+    /// falling back to `global-index.full-text.index-column` and `pk-full-text.index.columns`.
+    static std::vector<std::string> FullTextIndexColumns(
+        const std::map<std::string, std::string>& options);
 
     const std::vector<PrimaryKeyIndexDefinition>& Definitions() const {
         return definitions_;

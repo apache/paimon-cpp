@@ -27,6 +27,7 @@
 #include "paimon/common/global_index/btree/btree_defs.h"
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/string_utils.h"
+#include "paimon/core/options/global_index_options.h"
 #include "paimon/defs.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
@@ -69,11 +70,12 @@ Status AddUniqueColumns(const std::vector<std::string>& columns,
     return Status::OK();
 }
 
-Status ValidateNoDuplicates(const std::vector<std::string>& columns, const char* option_key) {
+Status ValidateNoDuplicates(const std::vector<std::string>& columns,
+                            const std::string& option_key) {
     std::set<std::string> unique_columns;
     return AddUniqueColumns(
         columns,
-        [option_key](const std::string& column) {
+        [&option_key](const std::string& column) {
             return Status::Invalid(
                 fmt::format("{} contains duplicate column '{}'.", option_key, column));
         },
@@ -93,20 +95,17 @@ Status ValidateUniqueColumns(const std::vector<std::string>& columns,
 
 /// Resolves the effective option map of one sorted-index definition: table options first,
 /// then the field-scoped JSON options with unqualified keys prefixed by the algorithm
-/// prefix, mirroring Java `CoreOptions#primaryKeySortedIndexOptions`.
-Result<std::map<std::string, std::string>> SortedIndexOptions(
-    const std::map<std::string, std::string>& table_options, const std::string& column,
-    const char* option_family, const char* algorithm_prefix) {
-    std::map<std::string, std::string> resolved = table_options;
-    resolved.erase(kRecordsPerRangeKey);
+/// prefix, mirroring Java `CoreOptions#sortedIndexOptions`.
+Result<IndexOptions> SortedIndexOptions(const IndexOptions& table_options,
+                                        const std::string& column, const char* option_family,
+                                        const char* algorithm_prefix) {
+    IndexOptions resolved_options = table_options;
+    resolved_options.erase(kRecordsPerRangeKey);
     std::string option_key =
         fmt::format("{}{}.{}.index.options", kFieldScopedPrefix, column, option_family);
     auto iter = table_options.find(option_key);
-    if (iter == table_options.end()) {
-        return resolved;
-    }
-    if (StringUtils::IsEmptyAfterTrim(iter->second)) {
-        return resolved;
+    if (iter == table_options.end() || StringUtils::IsEmptyAfterTrim(iter->second)) {
+        return resolved_options;
     }
 
     rapidjson::Document document;
@@ -146,14 +145,24 @@ Result<std::map<std::string, std::string>> SortedIndexOptions(
                                             StringUtils::StartsWith(key, kFieldScopedPrefix)
                                         ? key
                                         : algorithm_prefix + key;
-        auto previous = resolved.find(qualified_key);
-        if (previous != resolved.end() && previous->second != value) {
+        auto previous = resolved_options.find(qualified_key);
+        if (previous != resolved_options.end() && previous->second != value) {
             return Status::Invalid(
                 fmt::format("{} defines conflicting values for {}.", option_key, qualified_key));
         }
-        resolved[qualified_key] = value;
+        resolved_options[qualified_key] = std::move(value);
     }
-    return resolved;
+    return resolved_options;
+}
+
+Result<PrimaryKeyIndexDefinition> CreateBTreeDefinition(const DataField& field,
+                                                        const IndexOptions& table_options) {
+    PAIMON_ASSIGN_OR_RAISE(
+        IndexOptions definition_options,
+        SortedIndexOptions(table_options, field.Name(), kBTreeOptionFamily, kBTreeAlgorithmPrefix));
+    return PrimaryKeyIndexDefinition(field.Name(), field.Id(), BtreeDefs::kIdentifier,
+                                     PrimaryKeyIndexDefinition::Family::BTREE,
+                                     std::move(definition_options));
 }
 
 }  // namespace
@@ -165,13 +174,14 @@ Result<PrimaryKeyIndexDefinitions> PrimaryKeyIndexDefinitions::Create(const Tabl
     std::vector<std::string> btree_columns = IndexColumns(options, Options::PK_BTREE_INDEX_COLUMNS);
     std::vector<std::string> bitmap_columns =
         IndexColumns(options, Options::PK_BITMAP_INDEX_COLUMNS);
+    std::string full_text_option_key =
+        GlobalIndexOptions::IndexColumnsOptionKey(options, kFullTextIndexType);
     std::vector<std::string> full_text_columns =
-        IndexColumns(options, Options::PK_FULL_TEXT_INDEX_COLUMNS);
+        GlobalIndexOptions::IndexColumns(options, kFullTextIndexType);
     PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(vector_columns, Options::PK_VECTOR_INDEX_COLUMNS));
     PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(btree_columns, Options::PK_BTREE_INDEX_COLUMNS));
     PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(bitmap_columns, Options::PK_BITMAP_INDEX_COLUMNS));
-    PAIMON_RETURN_NOT_OK(
-        ValidateNoDuplicates(full_text_columns, Options::PK_FULL_TEXT_INDEX_COLUMNS));
+    PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(full_text_columns, full_text_option_key));
     std::set<std::string> indexed_columns;
     PAIMON_RETURN_NOT_OK(ValidateUniqueColumns(vector_columns, &indexed_columns));
     PAIMON_RETURN_NOT_OK(ValidateUniqueColumns(btree_columns, &indexed_columns));
@@ -182,12 +192,9 @@ Result<PrimaryKeyIndexDefinitions> PrimaryKeyIndexDefinitions::Create(const Tabl
     for (const DataField& field : schema.Fields()) {
         const std::string& column = field.Name();
         if (ObjectUtils::Contains(btree_columns, column)) {
-            PAIMON_ASSIGN_OR_RAISE(
-                IndexOptions definition_options,
-                SortedIndexOptions(options, column, kBTreeOptionFamily, kBTreeAlgorithmPrefix));
-            definitions.emplace_back(column, field.Id(), BtreeDefs::kIdentifier,
-                                     PrimaryKeyIndexDefinition::Family::BTREE,
-                                     std::move(definition_options));
+            PAIMON_ASSIGN_OR_RAISE(PrimaryKeyIndexDefinition definition,
+                                   CreateBTreeDefinition(field, options));
+            definitions.push_back(std::move(definition));
         } else if (ObjectUtils::Contains(bitmap_columns, column)) {
             PAIMON_ASSIGN_OR_RAISE(
                 IndexOptions definition_options,
@@ -206,12 +213,35 @@ Result<PrimaryKeyIndexDefinitions> PrimaryKeyIndexDefinitions::Create(const Tabl
                                      PrimaryKeyIndexDefinition::Family::VECTOR,
                                      std::map<std::string, std::string>());
         } else if (ObjectUtils::Contains(full_text_columns, column)) {
+            PAIMON_ASSIGN_OR_RAISE(IndexOptions definition_options,
+                                   GlobalIndexOptions::FullTextIndexOptions(options, column));
             definitions.emplace_back(column, field.Id(), kFullTextIndexType,
                                      PrimaryKeyIndexDefinition::Family::FULL_TEXT,
-                                     std::map<std::string, std::string>());
+                                     std::move(definition_options));
         }
     }
     return PrimaryKeyIndexDefinitions(std::move(definitions));
+}
+
+Result<std::vector<PrimaryKeyIndexDefinition>> PrimaryKeyIndexDefinitions::CreateBTreeDefinitions(
+    const TableSchema& schema) {
+    const std::map<std::string, std::string>& options = schema.Options();
+    std::vector<std::string> btree_columns = IndexColumns(options, Options::PK_BTREE_INDEX_COLUMNS);
+    PAIMON_RETURN_NOT_OK(ValidateNoDuplicates(btree_columns, Options::PK_BTREE_INDEX_COLUMNS));
+    std::vector<PrimaryKeyIndexDefinition> definitions;
+    for (const DataField& field : schema.Fields()) {
+        if (ObjectUtils::Contains(btree_columns, field.Name())) {
+            PAIMON_ASSIGN_OR_RAISE(PrimaryKeyIndexDefinition definition,
+                                   CreateBTreeDefinition(field, options));
+            definitions.push_back(std::move(definition));
+        }
+    }
+    return definitions;
+}
+
+std::vector<std::string> PrimaryKeyIndexDefinitions::FullTextIndexColumns(
+    const std::map<std::string, std::string>& options) {
+    return GlobalIndexOptions::IndexColumns(options, kFullTextIndexType);
 }
 
 std::vector<PrimaryKeyIndexDefinition> PrimaryKeyIndexDefinitions::ScalarDefinitions() const {
