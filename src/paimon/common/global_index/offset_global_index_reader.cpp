@@ -119,6 +119,27 @@ Result<std::shared_ptr<GlobalIndexResult>> OffsetGlobalIndexReader::VisitLike(
     return ApplyOffset(result);
 }
 
+Result<std::shared_ptr<GlobalIndexResult>> OffsetGlobalIndexReader::VisitArrayContains(
+    const Literal& literal) {
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result,
+                           wrapped_->VisitArrayContains(literal));
+    return ApplyOffset(result);
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> OffsetGlobalIndexReader::VisitArraysOverlap(
+    const std::vector<Literal>& literals) {
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result,
+                           wrapped_->VisitArraysOverlap(literals));
+    return ApplyOffset(result);
+}
+
+Result<std::shared_ptr<GlobalIndexResult>> OffsetGlobalIndexReader::VisitArrayContainsAll(
+    const std::vector<Literal>& literals) {
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<GlobalIndexResult> result,
+                           wrapped_->VisitArrayContainsAll(literals));
+    return ApplyOffset(result);
+}
+
 Result<std::shared_ptr<ScoredGlobalIndexResult>> OffsetGlobalIndexReader::VisitVectorSearch(
     const std::shared_ptr<VectorSearch>& vector_search) {
     std::shared_ptr<VectorSearch> rewritten_search = vector_search;

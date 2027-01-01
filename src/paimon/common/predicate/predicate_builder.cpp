@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "paimon/common/predicate/and.h"
+#include "paimon/common/predicate/array_membership.h"
 #include "paimon/common/predicate/compound_predicate_impl.h"
 #include "paimon/common/predicate/contains.h"
 #include "paimon/common/predicate/ends_with.h"
@@ -190,6 +191,40 @@ Result<std::shared_ptr<Predicate>> PredicateBuilder::Not(
         return Status::Invalid("Could not construct A NOT predicate from " + predicate->ToString());
     }
     return negate_predicate;
+}
+
+Result<std::shared_ptr<Predicate>> PredicateBuilder::ArrayContains(int32_t field_index,
+                                                                   const std::string& field_name,
+                                                                   const FieldType& field_type,
+                                                                   const Literal& literal) {
+    if (field_type != FieldType::ARRAY) {
+        return Status::Invalid("ArrayContains requires an ARRAY field");
+    }
+    static const ArrayMembership function(Function::Type::ARRAY_CONTAINS, "ArrayContains");
+    return std::make_shared<LeafPredicateImpl>(function, field_index, field_name, field_type,
+                                               std::vector<Literal>{literal});
+}
+
+Result<std::shared_ptr<Predicate>> PredicateBuilder::ArraysOverlap(
+    int32_t field_index, const std::string& field_name, const FieldType& field_type,
+    const std::vector<Literal>& literals) {
+    if (field_type != FieldType::ARRAY) {
+        return Status::Invalid("ArraysOverlap requires an ARRAY field");
+    }
+    static const ArrayMembership function(Function::Type::ARRAYS_OVERLAP, "ArraysOverlap");
+    return std::make_shared<LeafPredicateImpl>(function, field_index, field_name, field_type,
+                                               literals);
+}
+
+Result<std::shared_ptr<Predicate>> PredicateBuilder::ArrayContainsAll(
+    int32_t field_index, const std::string& field_name, const FieldType& field_type,
+    const std::vector<Literal>& literals) {
+    if (field_type != FieldType::ARRAY) {
+        return Status::Invalid("ArrayContainsAll requires an ARRAY field");
+    }
+    static const ArrayMembership function(Function::Type::ARRAY_CONTAINS_ALL, "ArrayContainsAll");
+    return std::make_shared<LeafPredicateImpl>(function, field_index, field_name, field_type,
+                                               literals);
 }
 
 Result<std::shared_ptr<Predicate>> PredicateBuilder::StartsWith(int32_t field_index,

@@ -113,6 +113,26 @@ class PAIMON_EXPORT PredicateBuilder {
                                             const FieldType& field_type,
                                             const std::vector<Literal>& literals);
 
+    /// Tests whether an ARRAY field contains the given scalar element.
+    /// Null arrays, null elements and a null literal never match.
+    static Result<std::shared_ptr<Predicate>> ArrayContains(int32_t field_index,
+                                                            const std::string& field_name,
+                                                            const FieldType& field_type,
+                                                            const Literal& literal);
+
+    /// Tests whether an ARRAY field contains any of the given non-null scalar elements.
+    /// Null arrays and empty literal lists never match.
+    static Result<std::shared_ptr<Predicate>> ArraysOverlap(int32_t field_index,
+                                                            const std::string& field_name,
+                                                            const FieldType& field_type,
+                                                            const std::vector<Literal>& literals);
+
+    /// Tests whether an ARRAY field contains every distinct scalar literal.
+    /// An empty list matches any non-null array. A list containing null never matches.
+    static Result<std::shared_ptr<Predicate>> ArrayContainsAll(
+        int32_t field_index, const std::string& field_name, const FieldType& field_type,
+        const std::vector<Literal>& literals);
+
     /// Create a BETWEEN predicate (field BETWEEN lower_bound AND upper_bound).
     ///
     /// Tests whether the field value falls within the specified range (inclusive on both ends).

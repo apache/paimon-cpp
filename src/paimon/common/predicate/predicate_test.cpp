@@ -35,8 +35,13 @@
 #include "paimon/common/data/binary_array.h"
 #include "paimon/common/data/binary_row.h"
 #include "paimon/common/data/binary_row_writer.h"
+#include "paimon/common/data/columnar/columnar_row.h"
+#include "paimon/common/data/generic_array.h"
+#include "paimon/common/data/generic_row.h"
 #include "paimon/common/predicate/leaf_predicate_impl.h"
 #include "paimon/common/predicate/predicate_filter.h"
+#include "paimon/data/decimal.h"
+#include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/function.h"
@@ -55,6 +60,33 @@ class PredicateTest : public ::testing::Test {
  public:
     void SetUp() override {}
     void TearDown() override {}
+
+    void CheckArrayPredicate(const std::shared_ptr<Predicate>& predicate,
+                             const std::vector<char>& expected) const {
+        CheckArrayPredicate(predicate, expected, arrow::int32(),
+                            "[null, [], [null], [1, null, 2, 2], [1, 3], [2], [2, 1]]");
+    }
+
+    void CheckArrayPredicate(const std::shared_ptr<Predicate>& predicate,
+                             const std::vector<char>& expected,
+                             const std::shared_ptr<arrow::DataType>& element_type,
+                             const std::string& json) const {
+        SCOPED_TRACE(predicate->ToString());
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        auto type = arrow::list(element_type);
+        auto schema = arrow::schema({arrow::field("tags", type)});
+        auto lists = arrow::ipc::internal::json::ArrayFromJSON(type, json).ValueOrDie();
+        auto batch = arrow::StructArray::Make({lists}, schema->fields()).ValueOrDie();
+        ASSERT_OK_AND_ASSIGN(auto matches, filter->Test(*batch, arrow::default_memory_pool()));
+        ASSERT_EQ(matches, expected);
+        for (int64_t i = 0; i < batch->length(); ++i) {
+            ColumnarRow row(batch->fields(), GetDefaultPool(), i);
+            ASSERT_OK_AND_ASSIGN(bool matched, filter->Test(schema, row));
+            ASSERT_EQ(matched, expected[i] != 0) << "row " << i;
+        }
+    }
+
     struct FieldStats {
         FieldStats(const std::optional<int64_t>& _min_value,
                    const std::optional<int64_t>& _max_value, int64_t _null_count)
@@ -669,6 +701,227 @@ TEST_F(PredicateTest, TestIsNotNull) {
     ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(6ll, 7ll, 0ll)}));
     ASSERT_TRUE(StatsCheck(*predicate, 3ll, {FieldStats(5ll, 7ll, 1ll)}));
     ASSERT_FALSE(StatsCheck(*predicate, 3ll, {FieldStats(std::nullopt, std::nullopt, 3ll)}));
+}
+
+TEST_F(PredicateTest, TestArrayContains) {
+    ASSERT_OK_AND_ASSIGN(auto contains,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(2)));
+    CheckArrayPredicate(contains, {0, 0, 0, 1, 0, 1, 1});
+    ASSERT_EQ(contains->ToString(), "ArrayContains(tags, 2)");
+    ASSERT_FALSE(contains->Negate());
+    ASSERT_OK_AND_ASSIGN(
+        auto contains_null,
+        PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(FieldType::INT)));
+    CheckArrayPredicate(contains_null, {0, 0, 0, 0, 0, 0, 0});
+}
+
+TEST_F(PredicateTest, TestArraysOverlap) {
+    const Literal null_value(FieldType::INT);
+    ASSERT_OK_AND_ASSIGN(auto overlap, PredicateBuilder::ArraysOverlap(
+                                           0, "tags", FieldType::ARRAY,
+                                           {Literal(9), null_value, Literal(2), Literal(2)}));
+    CheckArrayPredicate(overlap, {0, 0, 0, 1, 0, 1, 1});
+    ASSERT_EQ(overlap->ToString(), "ArraysOverlap(tags, [9, null, 2, 2])");
+    ASSERT_FALSE(overlap->Negate());
+    ASSERT_OK_AND_ASSIGN(auto missing, PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY,
+                                                                       {Literal(9), null_value}));
+    CheckArrayPredicate(missing, {0, 0, 0, 0, 0, 0, 0});
+    ASSERT_OK_AND_ASSIGN(auto empty,
+                         PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY, {}));
+    CheckArrayPredicate(empty, {0, 0, 0, 0, 0, 0, 0});
+}
+
+TEST_F(PredicateTest, TestArrayContainsAll) {
+    ASSERT_OK_AND_ASSIGN(auto all,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY,
+                                                            {Literal(2), Literal(1), Literal(2)}));
+    CheckArrayPredicate(all, {0, 0, 0, 1, 0, 0, 1});
+    ASSERT_EQ(all->ToString(), "ArrayContainsAll(tags, [2, 1, 2])");
+    ASSERT_FALSE(all->Negate());
+    ASSERT_OK_AND_ASSIGN(auto with_null,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY,
+                                                            {Literal(1), Literal(FieldType::INT)}));
+    CheckArrayPredicate(with_null, {0, 0, 0, 0, 0, 0, 0});
+    ASSERT_OK_AND_ASSIGN(auto empty,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY, {}));
+    CheckArrayPredicate(empty, {0, 1, 1, 1, 1, 1, 1});
+}
+
+TEST_F(PredicateTest, TestArrayMembershipCompound) {
+    ASSERT_OK_AND_ASSIGN(auto one,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(1)));
+    ASSERT_OK_AND_ASSIGN(
+        auto two, PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY, {Literal(2)}));
+    ASSERT_OK_AND_ASSIGN(auto both, PredicateBuilder::And({one, two}));
+    ASSERT_OK_AND_ASSIGN(auto either, PredicateBuilder::Or({one, two}));
+    CheckArrayPredicate(both, {0, 0, 0, 1, 0, 0, 1});
+    CheckArrayPredicate(either, {0, 0, 0, 1, 1, 1, 1});
+}
+
+TEST_F(PredicateTest, TestArrayMembershipShortCircuit) {
+    class CountingArray : public GenericArray {
+     public:
+        CountingArray() : GenericArray({1, 2, 3}) {}
+        int32_t GetInt(int32_t pos) const override {
+            ++reads;
+            return GenericArray::GetInt(pos);
+        }
+        mutable int32_t reads = 0;
+    };
+    auto check = [](const std::shared_ptr<Predicate>& predicate, bool expected, int32_t reads) {
+        auto array = std::make_shared<CountingArray>();
+        GenericRow row(1);
+        row.SetField(0, std::shared_ptr<InternalArray>(array));
+        auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        ASSERT_OK_AND_ASSIGN(bool matched, filter->Test(schema, row));
+        ASSERT_EQ(matched, expected);
+        ASSERT_EQ(array->reads, reads);
+    };
+    ASSERT_OK_AND_ASSIGN(auto contains,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(1)));
+    ASSERT_OK_AND_ASSIGN(auto overlap, PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY,
+                                                                       {Literal(1), Literal(3)}));
+    ASSERT_OK_AND_ASSIGN(auto all, PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY,
+                                                                      {Literal(4), Literal(1)}));
+    check(contains, true, 1);
+    check(overlap, true, 1);
+    check(all, false, 3);
+}
+
+TEST_F(PredicateTest, TestArrayMembershipElementTypes) {
+    auto check = [this](const std::shared_ptr<arrow::DataType>& type, const Literal& literal,
+                        const std::string& json) {
+        SCOPED_TRACE(type->ToString());
+        ASSERT_OK_AND_ASSIGN(auto predicate,
+                             PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, literal));
+        CheckArrayPredicate(predicate, {1, 0, 0}, type, json);
+    };
+    check(arrow::boolean(), Literal(false), "[[true, false], [true], [null]]");
+    check(arrow::int8(), Literal(int8_t{-128}), "[[-128], [127], [null]]");
+    check(arrow::int16(), Literal(int16_t{-123}), "[[-123], [123], [null]]");
+    check(arrow::int64(), Literal(INT64_MAX), "[[9223372036854775807], [-1], [null]]");
+    check(arrow::float32(), Literal(std::numeric_limits<float>::quiet_NaN()),
+          "[[NaN], [0], [null]]");
+    check(arrow::float64(), Literal(-0.0), "[[-0.0], [0.0], [null]]");
+    check(arrow::utf8(), Literal(FieldType::STRING, "", 0), R"([["a", ""], ["x"], [null]])");
+    check(arrow::binary(), Literal(FieldType::BINARY, "a\0b", 3),
+          R"([["a\u0000b"], ["a"], [null]])");
+    check(arrow::decimal128(8, 2), Literal(Decimal(8, 2, -125)),
+          R"([["-1.25"], ["1.25"], [null]])");
+    check(arrow::date32(), Literal(FieldType::DATE, -1), "[[-1], [1], [null]]");
+    check(arrow::time32(arrow::TimeUnit::MILLI), Literal(FieldType::TIME, 123),
+          "[[123], [12], [null]]");
+    check(arrow::timestamp(arrow::TimeUnit::MICRO), Literal(Timestamp(1, 234000)),
+          "[[1234], [1235], [null]]");
+}
+
+TEST_F(PredicateTest, TestArrayMembershipSlices) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto dictionary = ArrayFromJSON(arrow::utf8(), R"(["hit", "miss"])").ValueOrDie();
+    auto indices = ArrayFromJSON(arrow::int32(), "[0, 0, 1, null, 0, 1, 0]").ValueOrDie();
+    auto values = arrow::DictionaryArray::FromArrays(
+                      arrow::dictionary(arrow::int32(), arrow::utf8()), indices, dictionary)
+                      .ValueOrDie();
+    auto offsets = ArrayFromJSON(arrow::int32(), "[0, 2, 3, 3, 5, 6, 7]").ValueOrDie();
+    auto plain =
+        ArrayFromJSON(arrow::utf8(), R"(["hit", "hit", "miss", null, "hit", "miss", "hit"])")
+            .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY,
+                                                         Literal(FieldType::STRING, "hit", 3)));
+    auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+    ASSERT_TRUE(filter);
+    for (const auto& child : arrow::ArrayVector{plain, values}) {
+        SCOPED_TRACE(child->type()->ToString());
+        auto lists = arrow::ListArray::FromArrays(*offsets, *child).ValueOrDie();
+        auto batch =
+            arrow::StructArray::Make({lists}, std::vector<std::string>{"tags"}).ValueOrDie();
+        ASSERT_OK_AND_ASSIGN(auto matches,
+                             filter->Test(*batch->Slice(1, 4), arrow::default_memory_pool()));
+        ASSERT_EQ(matches, std::vector<char>({0, 0, 1, 0}));
+        ASSERT_OK_AND_ASSIGN(auto empty,
+                             filter->Test(*batch->Slice(2, 0), arrow::default_memory_pool()));
+        ASSERT_TRUE(empty.empty());
+    }
+}
+
+TEST_F(PredicateTest, TestArrayMembershipRowBounds) {
+    auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+    for (int32_t index : {-1, 1}) {
+        ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::ArrayContains(
+                                                 index, "tags", FieldType::ARRAY, Literal(1)));
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        ASSERT_NOK_WITH_MSG(filter->Test(schema, GenericRow(1)), "field index");
+        ASSERT_NOK_WITH_MSG(filter->Test(schema, GenericRow(2)), "field index");
+    }
+}
+
+TEST_F(PredicateTest, TestArrayMembershipDictionaryRow) {
+    using arrow::ipc::internal::json::ArrayFromJSON;
+    auto indices = ArrayFromJSON(arrow::int32(), "[0, null, 1, 2, 0]").ValueOrDie();
+    auto offsets = ArrayFromJSON(arrow::int32(), "[0, 1, 3, 4, 5]").ValueOrDie();
+    for (auto type : {FieldType::STRING, FieldType::BINARY}) {
+        auto value_type = type == FieldType::STRING ? arrow::utf8() : arrow::binary();
+        auto dictionary = ArrayFromJSON(value_type, R"(["hit", null, ""])").ValueOrDie();
+        auto child = arrow::DictionaryArray::FromArrays(indices, dictionary).ValueOrDie();
+        auto lists = arrow::ListArray::FromArrays(*offsets, *child).ValueOrDie();
+        ASSERT_OK_AND_ASSIGN(
+            auto predicate,
+            PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(type, "", 0)));
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        for (const auto& element : {value_type, child->type()}) {
+            SCOPED_TRACE(element->ToString());
+            auto schema = arrow::schema({arrow::field("tags", arrow::list(element))});
+            // Both a null index and a null dictionary value must differ from an empty string.
+            for (int32_t i = 0; i < lists->length(); ++i) {
+                ColumnarRow row({lists}, GetDefaultPool(), i);
+                ASSERT_OK_AND_ASSIGN(bool matched, filter->Test(schema, row));
+                ASSERT_EQ(matched, i == 2);
+            }
+        }
+    }
+
+    auto dictionary = ArrayFromJSON(arrow::int32(), "[1, 2, 3]").ValueOrDie();
+    auto child = arrow::DictionaryArray::FromArrays(indices, dictionary).ValueOrDie();
+    auto lists = arrow::ListArray::FromArrays(*offsets, *child).ValueOrDie();
+    ColumnarRow row({lists}, GetDefaultPool(), 0);
+    auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(1)));
+    auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+    ASSERT_TRUE(filter);
+    ASSERT_NOK_WITH_MSG(filter->Test(schema, row), "Unsupported dictionary");
+}
+
+TEST_F(PredicateTest, TestArrayMembershipStats) {
+    auto schema = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+    GenericRow bounds(1);
+    ASSERT_OK_AND_ASSIGN(auto contains,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, Literal(1)));
+    ASSERT_OK_AND_ASSIGN(
+        auto overlap, PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY, {Literal(1)}));
+    ASSERT_OK_AND_ASSIGN(auto all,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY, {}));
+    // Missing bounds must also keep the file for a predicate with no matching literal.
+    ASSERT_OK_AND_ASSIGN(auto empty_overlap,
+                         PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY, {}));
+    for (const auto& predicate : {contains, overlap, all, empty_overlap}) {
+        SCOPED_TRACE(predicate->ToString());
+        auto filter = std::dynamic_pointer_cast<PredicateFilter>(predicate);
+        ASSERT_TRUE(filter);
+        auto check = [&](const GenericArray& null_counts, bool expected) {
+            ASSERT_OK_AND_ASSIGN(bool keep, filter->Test(schema, 3, bounds, bounds, null_counts));
+            ASSERT_EQ(keep, expected);
+        };
+        check(GenericArray({int64_t{3}}), false);
+        check(GenericArray({int64_t{1}}), true);
+        check(GenericArray({NullType{}}), true);
+        check(GenericArray({}), true);
+    }
 }
 
 TEST_F(PredicateTest, TestIn) {

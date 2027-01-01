@@ -64,6 +64,20 @@ Result<std::shared_ptr<FileIndexResult>> FileIndexReader::VisitLike(const Litera
     return FileIndexResult::Remain();
 }
 
+Result<std::shared_ptr<FileIndexResult>> FileIndexReader::VisitArrayContains(const Literal&) {
+    return FileIndexResult::Remain();
+}
+
+Result<std::shared_ptr<FileIndexResult>> FileIndexReader::VisitArraysOverlap(
+    const std::vector<Literal>&) {
+    return FileIndexResult::Remain();
+}
+
+Result<std::shared_ptr<FileIndexResult>> FileIndexReader::VisitArrayContainsAll(
+    const std::vector<Literal>&) {
+    return FileIndexResult::Remain();
+}
+
 Result<std::shared_ptr<FileIndexResult>> FileIndexReader::VisitLessThan(const Literal& literal) {
     return FileIndexResult::Remain();
 }

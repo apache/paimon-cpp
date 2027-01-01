@@ -392,7 +392,8 @@ Result<bool> PredicateConverter::IsLeafPredicatePushable(
     if (iter == name_id_mapping.end()) {
         return Status::Invalid(fmt::format("field {} is not exist in data file", field_name));
     }
-    if (leaf_predicate->GetFieldType() == FieldType::BINARY) {
+    if (leaf_predicate->GetFieldType() == FieldType::BINARY ||
+        leaf_predicate->GetFunction().IsArrayMembership()) {
         return false;
     }
     return true;

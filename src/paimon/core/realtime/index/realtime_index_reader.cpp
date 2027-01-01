@@ -147,4 +147,19 @@ Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitLike(cons
     return RealtimeIndexResult::Remain();
 }
 
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitArrayContains(
+    const Literal&) {
+    return RealtimeIndexResult::Remain();
+}
+
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitArraysOverlap(
+    const std::vector<Literal>&) {
+    return RealtimeIndexResult::Remain();
+}
+
+Result<std::shared_ptr<RealtimeIndexResult>> RealtimeIndexReader::VisitArrayContainsAll(
+    const std::vector<Literal>&) {
+    return RealtimeIndexResult::Remain();
+}
+
 }  // namespace paimon

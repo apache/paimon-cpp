@@ -216,6 +216,9 @@ Result<arrow::compute::Expression> PredicateConverter::ConvertLeaf(
     const auto& literals = leaf_predicate->Literals();
     const auto& function = leaf_predicate->GetFunction();
     auto function_type = function.GetType();
+    if (function.IsArrayMembership()) {
+        return AlwaysTrue();
+    }
     if (GeospatialType::IsGeospatial(leaf_predicate->GetFieldType()) &&
         function_type != Function::Type::IS_NULL && function_type != Function::Type::IS_NOT_NULL) {
         return AlwaysTrue();

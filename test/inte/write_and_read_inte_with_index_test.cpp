@@ -59,7 +59,11 @@
 #include "paimon/data/timestamp.h"
 #include "paimon/defs.h"
 #include "paimon/factories/factory_creator.h"
+#include "paimon/file_index/file_index_format.h"
+#include "paimon/file_index/file_index_reader.h"
 #include "paimon/file_index/file_index_writer.h"
+#include "paimon/file_index/file_indexer.h"
+#include "paimon/file_index/file_indexer_factory.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/io/byte_array_input_stream.h"
@@ -68,6 +72,7 @@
 #include "paimon/metrics.h"
 #include "paimon/predicate/full_text_match.h"
 #include "paimon/predicate/full_text_search.h"
+#include "paimon/predicate/function.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/predicate/vector_search.h"
@@ -86,6 +91,7 @@
 #include "paimon/testing/utils/read_result_collector.h"
 #include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/utils/roaring_bitmap32.h"
 
 namespace paimon {
 class DataSplit;
@@ -1426,6 +1432,198 @@ INSTANTIATE_TEST_SUITE_P(
         return std::get<0>(info.param) + (std::get<1>(info.param) ? "Prefetch" : "NoPrefetch") +
                source_name;
     });
+
+namespace {
+class ArrayPredicateReadTest : public ::testing::TestWithParam<std::string> {
+ protected:
+    void SetUp() override {
+        dir_ = UniqueTestDirectory::Create();
+        ASSERT_TRUE(dir_);
+        arrow::FieldVector fields = {arrow::field("id", arrow::int32()),
+                                     arrow::field("tags", arrow::list(arrow::int32())),
+                                     arrow::field("payload", arrow::utf8())};
+        ASSERT_OK_AND_ASSIGN(helper_, TestHelper::Create(dir_->Str(), arrow::schema(fields), {}, {},
+                                                         {{Options::FILE_FORMAT, GetParam()},
+                                                          {Options::BUCKET, "-1"}},
+                                                         /*is_streaming_mode=*/false));
+        const std::string json = R"([
+            [10, null, "null"], [11, [], "empty"], [12, [null], "null element"],
+            [13, [1, null, 2], "both"], [14, [2, 2], "twice"], [15, [3, 1], null],
+            [16, [2, 1], "reverse"], [17, [9], "last"]
+        ])";
+        ASSERT_OK_AND_ASSIGN(auto batch,
+                             TestHelper::MakeRecordBatch(arrow::struct_(fields), json, {}, 0, {}));
+        ASSERT_OK(helper_->WriteAndCommit(std::move(batch), 0, std::nullopt));
+        ASSERT_OK_AND_ASSIGN(auto splits,
+                             helper_->NewScan(StartupMode::LatestFull(), std::nullopt, false));
+        ASSERT_EQ(splits.size(), 1u);
+        split_ = checked_pointer_cast<DataSplitImpl>(splits.front());
+        ASSERT_EQ(split_->DataFiles().size(), 1u);
+
+        // Build the expected rows from explicit input positions, independently of the filter.
+        auto input = checked_pointer_cast<arrow::StructArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields), json).ValueOrDie());
+        auto kinds = arrow::MakeArrayFromScalar(arrow::Int8Scalar(0), input->length()).ValueOrDie();
+        expected_ = arrow::StructArray::Make(
+                        {kinds, input->field(0), input->field(1), input->field(2)},
+                        std::vector<std::string>{"_VALUE_KIND", "id", "tags", "payload"})
+                        .ValueOrDie();
+
+        ASSERT_OK_AND_ASSIGN(auto contains, PredicateBuilder::ArrayContains(
+                                                1, "tags", FieldType::ARRAY, Literal(2)));
+        ASSERT_OK_AND_ASSIGN(auto overlap, PredicateBuilder::ArraysOverlap(
+                                               1, "tags", FieldType::ARRAY,
+                                               {Literal(3), Literal(FieldType::INT), Literal(9)}));
+        ASSERT_OK_AND_ASSIGN(
+            auto all, PredicateBuilder::ArrayContainsAll(1, "tags", FieldType::ARRAY,
+                                                         {Literal(2), Literal(1), Literal(2)}));
+        cases_ = {{contains, {3, 4, 6}}, {overlap, {5, 7}}, {all, {3, 6}}};
+    }
+
+    void CheckRead(ReadContextBuilder* builder, const std::vector<int32_t>& positions) const {
+        builder->EnablePrefetch(false).AddOption(Options::READ_BATCH_SIZE, "2");
+        ASSERT_OK_AND_ASSIGN(auto context, builder->Finish());
+        ASSERT_OK_AND_ASSIGN(auto read, TableRead::Create(std::move(context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, read->CreateReader(split_));
+        ASSERT_OK_AND_ASSIGN(auto actual, ReadResultCollector::CollectResult(std::move(reader)));
+        ASSERT_TRUE(actual);
+        arrow::ArrayVector rows;
+        for (int32_t pos : positions) {
+            rows.push_back(expected_->Slice(pos, 1));
+        }
+        ASSERT_TRUE(actual->Equals(arrow::ChunkedArray(rows))) << actual->ToString();
+    }
+
+    std::unique_ptr<UniqueTestDirectory> dir_;
+    std::unique_ptr<TestHelper> helper_;
+    std::shared_ptr<DataSplitImpl> split_;
+    std::shared_ptr<arrow::StructArray> expected_;
+    std::vector<std::pair<std::shared_ptr<Predicate>, std::vector<int32_t>>> cases_;
+};
+
+INSTANTIATE_TEST_SUITE_P(FileFormat, ArrayPredicateReadTest,
+                         ::testing::ValuesIn(GetFileFormatsForWriteAndReadInteWithIndexTest()));
+
+TEST_P(ArrayPredicateReadTest, PredicateFilterAndLateMaterialization) {
+    for (const auto& [predicate, positions] : cases_) {
+        SCOPED_TRACE(predicate->ToString());
+        // Neither format can push down these predicates. Check the unfiltered baseline first.
+        ReadContextBuilder baseline(helper_->TablePath());
+        baseline.SetPredicate(predicate).EnablePredicateFilter(false).EnableLateMaterializing(
+            false);
+        ASSERT_NO_FATAL_FAILURE(CheckRead(&baseline, {0, 1, 2, 3, 4, 5, 6, 7}));
+        for (bool late : {false, true}) {
+            SCOPED_TRACE(late);
+            // Exercise each path independently. In the late path tags is the only probe column.
+            ReadContextBuilder builder(helper_->TablePath());
+            builder.SetPredicate(predicate).EnablePredicateFilter(!late).EnableLateMaterializing(
+                late);
+            ASSERT_NO_FATAL_FAILURE(CheckRead(&builder, positions));
+        }
+    }
+}
+
+class MockArrayIndexReader final : public FileIndexReader {
+ public:
+    Result<std::shared_ptr<FileIndexResult>> VisitArrayContains(const Literal& literal) override {
+        EXPECT_EQ(literal, Literal(2));
+        visits.push_back(Function::Type::ARRAY_CONTAINS);
+        return std::make_shared<BitmapIndexResult>(
+            []() -> Result<RoaringBitmap32> { return RoaringBitmap32::From({3, 4, 6}); },
+            /*is_exact=*/true);
+    }
+
+    Result<std::shared_ptr<FileIndexResult>> VisitArraysOverlap(
+        const std::vector<Literal>& literals) override {
+        EXPECT_EQ(literals,
+                  std::vector<Literal>({Literal(3), Literal(FieldType::INT), Literal(9)}));
+        visits.push_back(Function::Type::ARRAYS_OVERLAP);
+        // Positions 0 and 2 are false positives that require a data scan.
+        return std::make_shared<BitmapIndexResult>(
+            []() -> Result<RoaringBitmap32> { return RoaringBitmap32::From({0, 2, 5, 7}); },
+            /*is_exact=*/false);
+    }
+
+    Result<std::shared_ptr<FileIndexResult>> VisitArrayContainsAll(
+        const std::vector<Literal>& literals) override {
+        EXPECT_EQ(literals, std::vector<Literal>({Literal(2), Literal(1), Literal(2)}));
+        visits.push_back(Function::Type::ARRAY_CONTAINS_ALL);
+        // An index may only have candidates for the first literal.
+        return std::make_shared<BitmapIndexResult>(
+            []() -> Result<RoaringBitmap32> { return RoaringBitmap32::From({3, 4, 6}); },
+            /*is_exact=*/false);
+    }
+
+    std::vector<Function::Type> visits;
+};
+
+class MockArrayIndexer final : public FileIndexer {
+ public:
+    explicit MockArrayIndexer(std::shared_ptr<FileIndexReader> reader)
+        : reader_(std::move(reader)) {}
+
+    Result<std::shared_ptr<FileIndexReader>> CreateReader(
+        ::ArrowSchema*, int64_t, int64_t, const std::shared_ptr<InputStream>&,
+        const std::shared_ptr<MemoryPool>&) const override {
+        return reader_;
+    }
+
+    Result<std::shared_ptr<FileIndexWriter>> CreateWriter(
+        ::ArrowSchema*, const std::shared_ptr<MemoryPool>&) const override {
+        return Status::NotImplemented("Mock array index is read-only");
+    }
+
+ private:
+    std::shared_ptr<FileIndexReader> reader_;
+};
+
+class MockArrayIndexFactory final : public FileIndexerFactory {
+ public:
+    explicit MockArrayIndexFactory(std::shared_ptr<FileIndexReader> reader)
+        : reader_(std::move(reader)) {}
+
+    const char* Identifier() const override {
+        return "array-predicate-precise-read-inte";
+    }
+
+    Result<std::unique_ptr<FileIndexer>> Create(
+        const std::map<std::string, std::string>&) const override {
+        return std::make_unique<MockArrayIndexer>(reader_);
+    }
+
+ private:
+    std::shared_ptr<FileIndexReader> reader_;
+};
+
+TEST_P(ArrayPredicateReadTest, PreciseReadWithMockFileIndex) {
+    auto index = std::make_shared<MockArrayIndexReader>();
+    auto factory = std::make_unique<MockArrayIndexFactory>(index);
+    const std::string identifier = factory->Identifier();
+    auto* factories = FactoryCreator::GetInstance();
+    factories->Register(identifier, factory.release());
+    ScopeGuard unregister([&]() { factories->TEST_Unregister(identifier); });
+
+    // A non-empty entry opens the registered reader, which supplies the candidate bitmaps.
+    auto pool = GetDefaultPool();
+    FileIndexFormat::ColumnIndexes indexes;
+    indexes["tags"][identifier] = std::make_shared<Bytes>("mock", pool.get());
+    ASSERT_OK_AND_ASSIGN(split_->DataFiles().front()->embedded_index,
+                         MockSearchFileIndex::Serialize(indexes, pool));
+    // Precise reads recheck inexact candidates against the data, so the final matches must
+    // agree with the same predicates evaluated without an index.
+    for (const auto& [predicate, expected_matches] : cases_) {
+        SCOPED_TRACE(predicate->ToString());
+        index->visits.clear();
+        ReadContextBuilder builder(helper_->TablePath());
+        builder.SetPredicate(predicate)
+            .EnablePreciseFileIndexEvaluate(true)
+            .EnablePredicateFilter(false)
+            .EnableLateMaterializing(false);
+        ASSERT_NO_FATAL_FAILURE(CheckRead(&builder, expected_matches));
+        ASSERT_EQ(index->visits, std::vector<Function::Type>({predicate->GetFunction().GetType()}));
+    }
+}
+}  // namespace
 
 class FileIndexAlignmentInteTest : public ::testing::TestWithParam<int32_t> {
  protected:

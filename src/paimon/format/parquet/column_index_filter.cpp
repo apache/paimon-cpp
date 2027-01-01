@@ -74,6 +74,9 @@ Result<RowRanges> ColumnIndexFilter::VisitLeafPredicate(
     const std::map<std::string, int32_t>& column_name_to_index,
     const ::parquet::SchemaDescriptor* schema, int64_t row_group_row_count,
     ::parquet::RowGroupPageIndexReader* rg_page_index_reader) {
+    if (leaf_predicate->GetFunction().IsArrayMembership()) {
+        return RowRanges::CreateSingle(row_group_row_count);
+    }
     const std::string& field_name = leaf_predicate->FieldName();
     auto it = column_name_to_index.find(field_name);
     if (it == column_name_to_index.end()) {

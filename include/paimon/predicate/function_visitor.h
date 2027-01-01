@@ -24,10 +24,11 @@
 #include "paimon/predicate/leaf_predicate.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/result.h"
+#include "paimon/status.h"
 #include "paimon/visibility.h"
 
 namespace paimon {
-/// A visitor interface for evaluating scalar filter predicates on indexed columns.
+/// A visitor interface for evaluating filter predicates on indexed columns.
 /// @tparam T The result type produced by each visit method (e.g., a file index result or global
 /// index result).
 template <typename T>
@@ -76,5 +77,20 @@ class PAIMON_EXPORT FunctionVisitor {
 
     /// Evaluates whether string values like the given string.
     virtual Result<T> VisitLike(const Literal& literal) = 0;
+
+    /// Evaluates whether an array contains the given element.
+    virtual Result<T> VisitArrayContains(const Literal&) {
+        return Status::NotImplemented("ArrayContains is not supported by this visitor");
+    }
+
+    /// Evaluates whether an array contains any of the given elements.
+    virtual Result<T> VisitArraysOverlap(const std::vector<Literal>&) {
+        return Status::NotImplemented("ArraysOverlap is not supported by this visitor");
+    }
+
+    /// Evaluates whether an array contains all of the given elements.
+    virtual Result<T> VisitArrayContainsAll(const std::vector<Literal>&) {
+        return Status::NotImplemented("ArrayContainsAll is not supported by this visitor");
+    }
 };
 }  // namespace paimon

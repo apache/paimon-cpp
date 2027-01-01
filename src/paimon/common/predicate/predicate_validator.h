@@ -116,6 +116,10 @@ class PredicateValidator {
             auto field_type = leaf_predicate->GetFieldType();
             const auto& literals = leaf_predicate->Literals();
             const Function& function = leaf_predicate->GetFunction();
+            if (function.IsArrayMembership()) {
+                // Literal types are checked against the element type once the field is resolved.
+                return Status::OK();
+            }
             if ((function.GetType() == Function::Type::IN ||
                  function.GetType() == Function::Type::NOT_IN) &&
                 literals.empty()) {
@@ -172,10 +176,25 @@ class PredicateValidator {
                 }
                 return Status::OK();
             }
-            const std::shared_ptr<arrow::DataType>& schema_type =
-                schema.field(schema_field_idx)->type();
-            PAIMON_RETURN_NOT_OK(ValidateDataTypeWithSchemaAndPredicate(
-                *schema_type, leaf_predicate->GetFieldType()));
+            auto schema_type = schema.field(schema_field_idx)->type();
+            FieldType field_type = leaf_predicate->GetFieldType();
+            if (leaf_predicate->GetFunction().IsArrayMembership()) {
+                if (schema_type->id() != arrow::Type::LIST || field_type != FieldType::ARRAY) {
+                    return Status::Invalid("Array membership requires an ARRAY field: ",
+                                           field_name);
+                }
+                const auto& list = checked_cast<const arrow::ListType&>(*schema_type);
+                PAIMON_ASSIGN_OR_RAISE(field_type,
+                                       FieldTypeUtils::ConvertToFieldType(list.value_field()));
+                schema_type = list.value_type();
+                for (const auto& literal : leaf_predicate->Literals()) {
+                    if (literal.GetType() != field_type) {
+                        return Status::Invalid("Literal type does not match element type ",
+                                               schema_type->ToString(), " for field ", field_name);
+                    }
+                }
+            }
+            PAIMON_RETURN_NOT_OK(ValidateDataTypeWithSchemaAndPredicate(*schema_type, field_type));
             if (schema_type->id() == arrow::Type::DECIMAL128) {
                 PAIMON_RETURN_NOT_OK(ValidateDecimalLiterals(
                     *checked_pointer_cast<arrow::Decimal128Type>(schema_type), *leaf_predicate));
@@ -199,6 +218,9 @@ class PredicateValidator {
                                           const LeafPredicate& predicate) {
         const std::string& field_name = predicate.FieldName();
         for (const Literal& literal : predicate.Literals()) {
+            if (literal.IsNull()) {
+                continue;
+            }
             const auto decimal = literal.GetValue<Decimal>();
             if (decimal.Scale() != field_type.scale()) {
                 return Status::Invalid(fmt::format(

@@ -124,6 +124,7 @@ set(PAIMON_COMMON_SRCS
     common/options/memory_size.cpp
     common/options/time_duration.cpp
     common/predicate/and.cpp
+    common/predicate/array_membership.cpp
     common/predicate/compound_predicate.cpp
     common/predicate/contains.cpp
     common/predicate/ends_with.cpp

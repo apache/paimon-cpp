@@ -182,6 +182,92 @@ TEST(PredicateValidatorTest, TestFullTextMatchAllowsOrAndRepeatedFields) {
     ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, disjunction));
 }
 
+TEST(PredicateValidatorTest, TestArrayMembershipRequiresArrayField) {
+    const Literal value(1);
+    ASSERT_NOK_WITH_MSG(PredicateBuilder::ArrayContains(0, "tags", FieldType::INT, value),
+                        "requires an ARRAY field");
+    ASSERT_NOK_WITH_MSG(PredicateBuilder::ArraysOverlap(0, "tags", FieldType::INT, {value}),
+                        "requires an ARRAY field");
+    ASSERT_NOK_WITH_MSG(PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::INT, {value}),
+                        "requires an ARRAY field");
+
+    auto scalar = arrow::schema({arrow::field("tags", arrow::int32())});
+    auto array = arrow::schema({arrow::field("tags", arrow::list(arrow::int32()))});
+    ASSERT_OK_AND_ASSIGN(auto contains,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, value));
+    ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*scalar, contains),
+                        "requires an ARRAY field");
+    ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*array, contains));
+    ASSERT_OK_AND_ASSIGN(auto mixed, PredicateBuilder::ArraysOverlap(
+                                         0, "tags", FieldType::ARRAY,
+                                         {value, Literal(FieldType::INT), Literal(int64_t{2})}));
+    ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*array, mixed),
+                        "Literal type does not match element type");
+}
+
+TEST(PredicateValidatorTest, TestArrayMembershipNullAndEmptyLiterals) {
+    auto schema = arrow::schema(
+        {arrow::field("tags", arrow::list(arrow::int32())), arrow::field("id", arrow::int32())});
+    const Literal null_value(FieldType::INT);
+    ASSERT_OK_AND_ASSIGN(auto contains,
+                         PredicateBuilder::ArrayContains(0, "tags", FieldType::ARRAY, null_value));
+    ASSERT_OK_AND_ASSIGN(auto overlap,
+                         PredicateBuilder::ArraysOverlap(0, "tags", FieldType::ARRAY, {}));
+    ASSERT_OK_AND_ASSIGN(auto all,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY, {}));
+    for (const auto& predicate : {contains, overlap, all}) {
+        ASSERT_OK(PredicateValidator::ValidatePredicateWithSchema(*schema, predicate));
+    }
+    for (auto type : {FieldType::STRING, FieldType::ARRAY}) {
+        ASSERT_OK_AND_ASSIGN(auto invalid, PredicateBuilder::ArrayContains(
+                                               0, "tags", FieldType::ARRAY, Literal(type)));
+        ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*schema, invalid),
+                            "Literal type does not match element type");
+    }
+    auto scalar = PredicateBuilder::Equal(1, "id", FieldType::INT, null_value);
+    ASSERT_OK_AND_ASSIGN(auto compound, PredicateBuilder::And({contains, scalar}));
+    ASSERT_NOK_WITH_MSG(PredicateValidator::ValidatePredicateWithSchema(*schema, compound),
+                        "literal cannot be null in predicate, field name id");
+}
+
+TEST(PredicateValidatorTest, TestArrayMembershipUnsupportedElements) {
+    ASSERT_OK_AND_ASSIGN(auto geom, GeospatialType::GeometryField("item"));
+    ASSERT_OK_AND_ASSIGN(auto geog, GeospatialType::GeographyField("item"));
+    ASSERT_OK_AND_ASSIGN(auto predicate,
+                         PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY, {}));
+    for (const auto& element :
+         {arrow::field("item", arrow::list(arrow::int32())),
+          arrow::field("item", arrow::map(arrow::int32(), arrow::utf8())),
+          arrow::field("item", arrow::struct_({arrow::field("id", arrow::int32())})),
+          arrow::field("item", arrow::large_binary()), geom, geog}) {
+        SCOPED_TRACE(element->ToString(true));
+        auto schema = arrow::schema({arrow::field("tags", arrow::list(element))});
+        ASSERT_NOK(PredicateValidator::ValidatePredicateWithSchema(*schema, predicate));
+    }
+}
+
+TEST(PredicateValidatorTest, TestArrayMembershipElementPrecision) {
+    auto validate = [](const std::shared_ptr<arrow::DataType>& type,
+                       const Literal& literal) -> Status {
+        auto schema = arrow::schema({arrow::field("tags", arrow::list(type))});
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<Predicate> predicate,
+            PredicateBuilder::ArrayContainsAll(0, "tags", FieldType::ARRAY,
+                                               {Literal(literal.GetType()), literal}));
+        return PredicateValidator::ValidatePredicateWithSchema(*schema, predicate);
+    };
+    auto decimal = arrow::decimal128(4, 2);
+    ASSERT_OK(validate(decimal, Literal(Decimal(4, 2, 1234))));
+    ASSERT_NOK_WITH_MSG(validate(decimal, Literal(Decimal(4, 1, 1234))), "has scale 1, expected 2");
+    ASSERT_NOK_WITH_MSG(validate(decimal, Literal(Decimal(5, 2, 12345))), "does not fit");
+    auto timestamp = arrow::timestamp(arrow::TimeUnit::MICRO);
+    ASSERT_OK(validate(timestamp, Literal(Timestamp(1, 1000))));
+    ASSERT_NOK_WITH_MSG(validate(timestamp, Literal(Timestamp(1, 1001))), "precision loss");
+    auto time = arrow::time32(arrow::TimeUnit::MILLI);
+    ASSERT_OK(validate(time, Literal(FieldType::TIME, 0)));
+    ASSERT_NOK_WITH_MSG(validate(time, Literal(FieldType::TIME, -1)), "out of range");
+}
+
 TEST(PredicateValidatorTest, TestRejectEmptyInLiterals) {
     auto schema = arrow::schema({arrow::field("f0", arrow::int32())});
     auto valid = PredicateBuilder::Equal(0, "f0", FieldType::INT, Literal(1));

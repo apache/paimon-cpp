@@ -23,11 +23,13 @@
 #include <vector>
 
 #include "arrow/array/array_base.h"
+#include "arrow/array/array_dict.h"
 #include "paimon/common/data/binary_string.h"
 #include "paimon/common/data/columnar/columnar_utils.h"
 #include "paimon/common/data/internal_array.h"
 #include "paimon/common/data/internal_map.h"
 #include "paimon/common/data/internal_row.h"
+#include "paimon/common/utils/checked_cast.h"
 #include "paimon/data/decimal.h"
 #include "paimon/data/timestamp.h"
 #include "paimon/result.h"
@@ -69,8 +71,21 @@ class ColumnarArray : public InternalArray {
         return length_;
     }
 
+    const arrow::DictionaryArray* GetDictionaryArray() const {
+        return array_->type_id() == arrow::Type::DICTIONARY
+                   ? checked_cast<const arrow::DictionaryArray*>(array_)
+                   : nullptr;
+    }
+
     bool IsNullAt(int32_t pos) const override {
-        return array_->IsNull(offset_ + pos);
+        const int32_t index = offset_ + pos;
+        if (array_->IsNull(index)) {
+            return true;
+        }
+        // A valid index can reference a null dictionary value.
+        const auto* dict = GetDictionaryArray();
+        return dict && dict->dictionary()->null_count() != 0 &&
+               dict->dictionary()->IsNull(dict->GetValueIndex(index));
     }
 
     bool GetBoolean(int32_t pos) const override {

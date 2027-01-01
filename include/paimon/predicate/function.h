@@ -44,10 +44,20 @@ class PAIMON_EXPORT Function {
         ENDS_WITH = 14,
         CONTAINS = 15,
         LIKE = 16,
-        FULL_TEXT_MATCH = 17
+        FULL_TEXT_MATCH = 17,
+        ARRAY_CONTAINS = 18,
+        ARRAYS_OVERLAP = 19,
+        ARRAY_CONTAINS_ALL = 20
     };
     virtual ~Function() = default;
     virtual Type GetType() const = 0;
     virtual std::string ToString() const = 0;
+
+    /// Whether the literals are elements of an array field.
+    bool IsArrayMembership() const {
+        const Type type = GetType();
+        return type == Type::ARRAY_CONTAINS || type == Type::ARRAYS_OVERLAP ||
+               type == Type::ARRAY_CONTAINS_ALL;
+    }
 };
 }  // namespace paimon
