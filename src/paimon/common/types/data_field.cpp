@@ -131,9 +131,9 @@ Result<DataField> DataField::ConvertArrowFieldToDataField(
                         field_id_str, field->name()));
     }
     std::optional<std::string> description;
-    auto description_result = field->metadata()->Get(DataField::DESCRIPTION);
-    if (description_result.ok()) {
-        description = description_result.ValueUnsafe();
+    int32_t description_idx = field->metadata()->FindKey(DataField::DESCRIPTION);
+    if (description_idx >= 0) {
+        description = field->metadata()->value(description_idx);
     }
 
     return DataField(field_id.value(), field, description);
@@ -178,11 +178,12 @@ std::shared_ptr<arrow::Field> DataField::MergeFieldMetadataByWhitelist(
         return target_field;
     }
 
+    const auto& source_metadata = source_field->metadata();
     std::unordered_map<std::string, std::string> metadata_map;
     for (const auto& key : metadata_keys_whitelist) {
-        auto metadata_value_result = source_field->metadata()->Get(key);
-        if (metadata_value_result.ok()) {
-            metadata_map[key] = metadata_value_result.ValueUnsafe();
+        int32_t idx = source_metadata->FindKey(key);
+        if (idx >= 0) {
+            metadata_map[key] = source_metadata->value(idx);
         }
     }
 

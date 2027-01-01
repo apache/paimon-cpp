@@ -113,9 +113,37 @@ TEST_F(DataFieldTest, GetAllFieldIds) {
 TEST_F(DataFieldTest, ConvertArrowFieldToDataField) {
     {
         auto arrow_field = DataField::ConvertDataFieldToArrowField(field1_);
-        ASSERT_OK_AND_ASSIGN(auto converted_data_field,
+        ASSERT_OK_AND_ASSIGN(DataField converted_data_field,
                              DataField::ConvertArrowFieldToDataField(arrow_field));
         ASSERT_EQ(converted_data_field, field1_);
+        ASSERT_EQ(converted_data_field.Description(), "description1");
+    }
+    {
+        auto arrow_field = DataField::ConvertDataFieldToArrowField(field2_);
+        ASSERT_OK_AND_ASSIGN(DataField converted_data_field,
+                             DataField::ConvertArrowFieldToDataField(arrow_field));
+        ASSERT_EQ(converted_data_field, field2_);
+        ASSERT_EQ(converted_data_field.Description(), std::nullopt);
+    }
+    {
+        std::shared_ptr<arrow::KeyValueMetadata> meta = arrow::KeyValueMetadata::Make(
+            {std::string(DataField::FIELD_ID), std::string(DataField::DESCRIPTION),
+             std::string(DataField::DESCRIPTION)},
+            {"7", "first_desc", "second_desc"});
+        auto arrow_field = arrow::field("dup_desc", arrow::int64())->WithMetadata(meta);
+        ASSERT_OK_AND_ASSIGN(DataField converted_data_field,
+                             DataField::ConvertArrowFieldToDataField(arrow_field));
+        ASSERT_EQ(converted_data_field.Id(), 7);
+        ASSERT_EQ(converted_data_field.Description(), "first_desc");
+    }
+    {
+        std::shared_ptr<arrow::KeyValueMetadata> meta = arrow::KeyValueMetadata::Make(
+            {std::string(DataField::FIELD_ID), std::string(DataField::DESCRIPTION)}, {"8", ""});
+        auto arrow_field = arrow::field("empty_desc", arrow::int64())->WithMetadata(meta);
+        ASSERT_OK_AND_ASSIGN(DataField converted_data_field,
+                             DataField::ConvertArrowFieldToDataField(arrow_field));
+        ASSERT_EQ(converted_data_field.Id(), 8);
+        ASSERT_EQ(converted_data_field.Description(), "");
     }
     {
         std::vector<std::string> keys = {"invalid_field_id"};
@@ -335,6 +363,64 @@ TEST_F(DataFieldTest, TestProjectFields) {
             DataField::ProjectFields(fields, std::vector<std::string>({"f0", "non-exist"})),
             "projected field non-exist not in src field set");
     }
+}
+
+TEST_F(DataFieldTest, MergeFieldMetadataByWhitelist) {
+    auto target_meta = arrow::KeyValueMetadata::Make({std::string(DataField::FIELD_ID), "keep"},
+                                                     {"1", "target_val"});
+    auto target = arrow::field("f", arrow::int32(), /*nullable=*/true, target_meta);
+    const std::vector<std::string> whitelist = {std::string(DataField::MAP_SELECTED_KEYS),
+                                                std::string(DataField::DESCRIPTION)};
+
+    // Null or metadata-free source returns target unchanged.
+    ASSERT_EQ(DataField::MergeFieldMetadataByWhitelist(target, nullptr, whitelist), target);
+    auto source_no_meta = arrow::field("f", arrow::int32());
+    ASSERT_EQ(DataField::MergeFieldMetadataByWhitelist(target, source_no_meta, whitelist), target);
+
+    // No whitelist keys matched returns target unchanged.
+    auto source_none = arrow::field("f", arrow::int32(), /*nullable=*/true,
+                                    arrow::KeyValueMetadata::Make({"other"}, {"v"}));
+    ASSERT_EQ(DataField::MergeFieldMetadataByWhitelist(target, source_none, whitelist), target);
+
+    auto expect_meta_value = [](const std::shared_ptr<arrow::Field>& field, const std::string& key,
+                                const std::string& expected) {
+        ASSERT_TRUE(field != nullptr && field->HasMetadata() && field->metadata() != nullptr);
+        arrow::Result<std::string> res = field->metadata()->Get(key);
+        ASSERT_TRUE(res.ok()) << res.status().ToString();
+        ASSERT_EQ(*res, expected);
+    };
+
+    // Partial whitelist match merges only allowed keys.
+    auto source_partial = arrow::field(
+        "f", arrow::int32(), /*nullable=*/true,
+        arrow::KeyValueMetadata::Make({std::string(DataField::MAP_SELECTED_KEYS), "ignored"},
+                                      {"k1,k2", "secret"}));
+    auto merged_partial =
+        DataField::MergeFieldMetadataByWhitelist(target, source_partial, whitelist);
+    expect_meta_value(merged_partial, DataField::FIELD_ID, "1");
+    expect_meta_value(merged_partial, "keep", "target_val");
+    expect_meta_value(merged_partial, DataField::MAP_SELECTED_KEYS, "k1,k2");
+    ASSERT_FALSE(merged_partial->metadata()->Contains(DataField::DESCRIPTION));
+    ASSERT_FALSE(merged_partial->metadata()->Contains("ignored"));
+
+    // Full whitelist match with duplicate keys preserves first occurrence (matching Get()).
+    auto source_all_dup =
+        arrow::field("f", arrow::int32(), /*nullable=*/true,
+                     arrow::KeyValueMetadata::Make(
+                         {std::string(DataField::MAP_SELECTED_KEYS),
+                          std::string(DataField::DESCRIPTION), std::string(DataField::DESCRIPTION)},
+                         {"a,b", "first", "second"}));
+    auto merged_all = DataField::MergeFieldMetadataByWhitelist(target, source_all_dup, whitelist);
+    expect_meta_value(merged_all, DataField::MAP_SELECTED_KEYS, "a,b");
+    expect_meta_value(merged_all, DataField::DESCRIPTION, "first");
+
+    // DataField overload preserves target id and description while merging arrow metadata.
+    DataField target_df(1, target, "orig_desc");
+    DataField source_df(99, source_partial, "source_desc");
+    DataField merged_df = DataField::MergeFieldMetadataByWhitelist(target_df, source_df, whitelist);
+    ASSERT_EQ(merged_df.Id(), 1);
+    ASSERT_EQ(merged_df.Description(), "orig_desc");
+    expect_meta_value(merged_df.ArrowField(), DataField::MAP_SELECTED_KEYS, "k1,k2");
 }
 
 }  // namespace paimon::test

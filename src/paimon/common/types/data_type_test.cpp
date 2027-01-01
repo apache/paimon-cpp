@@ -162,4 +162,38 @@ TEST(DataTypeTest, VectorTypeSerialization) {
               R"({"type":"VECTOR NOT NULL","element":"FLOAT","length":3})");
 }
 
+TEST(DataTypeTest, RowTypeToJsonMetadataLookup) {
+    auto id_only = arrow::field("a", arrow::int32(), /*nullable=*/true,
+                                arrow::KeyValueMetadata::Make({DataField::FIELD_ID}, {"10"}));
+    auto id_and_desc =
+        arrow::field("b", arrow::utf8(), /*nullable=*/false,
+                     arrow::KeyValueMetadata::Make({DataField::FIELD_ID, DataField::DESCRIPTION},
+                                                   {"11", "desc_b"}));
+    auto desc_only =
+        arrow::field("c", arrow::int64(), /*nullable=*/true,
+                     arrow::KeyValueMetadata::Make({DataField::DESCRIPTION}, {"desc_c"}));
+    auto no_meta = arrow::field("d", arrow::boolean());
+    auto dup_meta =
+        arrow::field("e", arrow::int32(), /*nullable=*/true,
+                     arrow::KeyValueMetadata::Make({DataField::FIELD_ID, DataField::FIELD_ID,
+                                                    DataField::DESCRIPTION, DataField::DESCRIPTION},
+                                                   {"12", "99", "first_e", "second_e"}));
+
+    auto struct_type = arrow::struct_({id_only, id_and_desc, desc_only, no_meta, dup_meta});
+    auto data_type = DataType::Create(struct_type, /*nullable=*/true, /*metadata=*/nullptr);
+    rapidjson::Document doc;
+    auto value = data_type->ToJson(&doc.GetAllocator());
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    value.Accept(writer);
+    const std::string expected_json =
+        R"({"type":"ROW","fields":[)"
+        R"({"id":10,"name":"a","type":"INT"},)"
+        R"({"id":11,"name":"b","type":"STRING NOT NULL","description":"desc_b"},)"
+        R"({"id":-1,"name":"c","type":"BIGINT","description":"desc_c"},)"
+        R"({"id":-1,"name":"d","type":"BOOLEAN"},)"
+        R"({"id":12,"name":"e","type":"INT","description":"first_e"}]})";
+    ASSERT_EQ(std::string(buffer.GetString()), expected_json);
+}
+
 }  // namespace paimon::test

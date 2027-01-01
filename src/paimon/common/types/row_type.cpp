@@ -56,23 +56,20 @@ rapidjson::Value RowType::ToJson(rapidjson::Document::AllocatorType* allocator) 
         std::optional<std::string> description;
         int32_t field_id = -1;
         if (field->HasMetadata() && field->metadata()) {
-            if (field->metadata()->Contains(DataField::FIELD_ID)) {
-                auto field_id_result = field->metadata()->Get(DataField::FIELD_ID);
-                if (!field_id_result.ok()) {
-                    throw std::invalid_argument("get FIELD_ID from meta data failed");
+            const auto& metadata = field->metadata();
+            int32_t field_id_idx = metadata->FindKey(DataField::FIELD_ID);
+            if (field_id_idx >= 0) {
+                std::optional<int32_t> id =
+                    StringUtils::StringToValue<int32_t>(metadata->value(field_id_idx));
+                if (id != std::nullopt) {
+                    field_id = id.value();
                 } else {
-                    std::optional<int32_t> id =
-                        StringUtils::StringToValue<int32_t>(field_id_result.ValueUnsafe());
-                    if (id != std::nullopt) {
-                        field_id = id.value();
-                    } else {
-                        assert(false);
-                    }
+                    assert(false);
                 }
             }
-            auto description_result = field->metadata()->Get(DataField::DESCRIPTION);
-            if (description_result.ok()) {
-                description = description_result.ValueUnsafe();
+            int32_t description_idx = metadata->FindKey(DataField::DESCRIPTION);
+            if (description_idx >= 0) {
+                description = metadata->value(description_idx);
             }
         }
         fields.emplace_back(field_id, field, description);

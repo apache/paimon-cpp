@@ -19,6 +19,8 @@
 
 #include "paimon/common/data/variant/variant_type_utils.h"
 
+#include <cstdint>
+
 #include "arrow/api.h"
 #include "fmt/format.h"
 #include "paimon/common/data/variant/variant_defs.h"
@@ -54,8 +56,8 @@ bool VariantTypeUtils::IsVariantMetadata(
     if (!metadata) {
         return false;
     }
-    auto extension_name = metadata->Get(VariantDefs::kExtensionTypeKey);
-    return extension_name.ok() && *extension_name == VariantDefs::kExtensionTypeValue;
+    int32_t idx = metadata->FindKey(VariantDefs::kExtensionTypeKey);
+    return idx >= 0 && metadata->value(idx) == VariantDefs::kExtensionTypeValue;
 }
 
 std::shared_ptr<arrow::DataType> VariantTypeUtils::UnshreddedStructType() {

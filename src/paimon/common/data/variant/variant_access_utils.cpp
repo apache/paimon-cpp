@@ -19,6 +19,7 @@
 
 #include "paimon/common/data/variant/variant_access_utils.h"
 
+#include <cstdint>
 #include <set>
 #include <utility>
 
@@ -36,11 +37,11 @@ std::string GetDescription(const std::shared_ptr<arrow::Field>& field) {
     if (field->metadata() == nullptr) {
         return std::string();
     }
-    auto result = field->metadata()->Get(DataField::DESCRIPTION);
-    if (!result.ok()) {
+    int32_t idx = field->metadata()->FindKey(DataField::DESCRIPTION);
+    if (idx < 0) {
         return std::string();
     }
-    return result.ValueOrDie();
+    return field->metadata()->value(idx);
 }
 
 // Parses the description body from the right: the last two delimited tokens are `failOnError`
