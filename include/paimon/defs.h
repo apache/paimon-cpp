@@ -740,8 +740,12 @@ struct PAIMON_EXPORT Options {
     /// "pk-vector.index.columns" - Comma-separated VECTOR columns indexed by primary-key vector
     /// indexes. No default value.
     static const char PK_VECTOR_INDEX_COLUMNS[];
-    /// "pk-full-text.index.columns" - Comma-separated character columns indexed by primary-key
-    /// full-text indexes. No default value.
+    /// "global-index.full-text.index-columns" - Comma-separated character columns indexed by
+    /// full-text global indexes. Takes precedence over "global-index.full-text.index-column" and
+    /// legacy "pk-full-text.index.columns". No default value.
+    static const char GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS[];
+    /// "pk-full-text.index.columns" - Legacy comma-separated character columns indexed by
+    /// primary-key full-text indexes. No default value.
     static const char PK_FULL_TEXT_INDEX_COLUMNS[];
     /// "aggregation.remove-record-on-delete" - Whether to remove the whole row in aggregation
     /// engine when delete records are received. Default value is "false".

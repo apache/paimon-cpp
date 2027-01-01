@@ -37,6 +37,7 @@
 
 #include "arrow/api.h"
 #include "arrow/c/bridge.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "paimon/catalog/catalog.h"
 #include "paimon/catalog/identifier.h"
@@ -984,24 +985,111 @@ TEST_F(DataEvolutionFullTextReadTest, TestBuilderValidatesSettings) {
 
 TEST_F(DataEvolutionFullTextReadTest, TestBuilderRejectsPrimaryKeyFullTextIndex) {
     auto schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false),
-                                 arrow::field("content", arrow::utf8())});
-    ::ArrowSchema c_schema;
-    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+                                 arrow::field("content", arrow::utf8()),
+                                 arrow::field("title", arrow::utf8())});
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Catalog> catalog, Catalog::Create(dir_->Str(), {}));
-    ASSERT_OK(catalog->CreateTable(Identifier("foo", "pk"), &c_schema, /*partition_keys=*/{},
-                                   /*primary_keys=*/{"id"},
+    int32_t table_index = 0;
+    for (const std::string& columns_key :
+         {std::string(Options::PK_FULL_TEXT_INDEX_COLUMNS),
+          std::string("global-index.full-text.index-column"),
+          std::string(Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS)}) {
+        SCOPED_TRACE(columns_key);
+        ::ArrowSchema c_schema;
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+        std::string table_name = fmt::format("pk_{}", table_index++);
+        ASSERT_OK(catalog->CreateTable(Identifier("foo", table_name), &c_schema,
+                                       /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                                       {{Options::FILE_FORMAT, "parquet"},
+                                        {Options::FILE_SYSTEM, "local"},
+                                        {Options::BUCKET, "1"},
+                                        {Options::DELETION_VECTORS_ENABLED, "true"},
+                                        {columns_key, "content"}},
+                                       /*ignore_if_exists=*/false));
+        FullTextSearchBuilder builder(PathUtil::JoinPath(dir_->Str(), "foo.db/" + table_name));
+        builder.SetQuery("content", kQuery).SetLimit(3);
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
+                            "with a primary-key full-text index is not supported yet");
+        ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
+                            "with a primary-key full-text index is not supported yet");
+        FullTextSearchBuilder unindexed_builder(
+            PathUtil::JoinPath(dir_->Str(), "foo.db/" + table_name));
+        unindexed_builder.SetQuery("title", kQuery).SetLimit(3);
+        ASSERT_OK(unindexed_builder.NewFullTextScan());
+        ASSERT_OK(unindexed_builder.NewFullTextRead());
+    }
+
+    ::ArrowSchema cleared_pk_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &cleared_pk_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "pk_cleared"), &cleared_pk_schema,
+                                   /*partition_keys=*/{}, /*primary_keys=*/{"id"},
                                    {{Options::FILE_FORMAT, "parquet"},
                                     {Options::FILE_SYSTEM, "local"},
                                     {Options::BUCKET, "1"},
                                     {Options::DELETION_VECTORS_ENABLED, "true"},
-                                    {Options::PK_FULL_TEXT_INDEX_COLUMNS, "content"}},
+                                    {Options::PK_FULL_TEXT_INDEX_COLUMNS, "content"},
+                                    {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "   "}},
                                    /*ignore_if_exists=*/false));
-    FullTextSearchBuilder builder(PathUtil::JoinPath(dir_->Str(), "foo.db/pk"));
-    builder.SetQuery("content", kQuery).SetLimit(3);
-    ASSERT_NOK_WITH_MSG(builder.NewFullTextScan(),
-                        "with a primary-key full-text index is not supported yet");
-    ASSERT_NOK_WITH_MSG(builder.NewFullTextRead(),
-                        "with a primary-key full-text index is not supported yet");
+    FullTextSearchBuilder cleared_pk_builder(PathUtil::JoinPath(dir_->Str(), "foo.db/pk_cleared"));
+    cleared_pk_builder.SetQuery("content", kQuery).SetLimit(3);
+    ASSERT_OK(cleared_pk_builder.NewFullTextScan());
+    ASSERT_OK(cleared_pk_builder.NewFullTextRead());
+}
+
+TEST_F(DataEvolutionFullTextReadTest, TestBuilderRejectsInvalidPrimaryKeyFullTextDeclarations) {
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false),
+                                 arrow::field("content", arrow::utf8())});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Catalog> catalog, Catalog::Create(dir_->Str(), {}));
+    ::ArrowSchema dup_empty_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &dup_empty_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "pk_dup_empty"), &dup_empty_schema,
+                                   /*partition_keys=*/{}, /*primary_keys=*/{"id"},
+                                   {{Options::FILE_FORMAT, "parquet"},
+                                    {Options::FILE_SYSTEM, "local"},
+                                    {Options::BUCKET, "1"},
+                                    {Options::DELETION_VECTORS_ENABLED, "true"},
+                                    {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, ","}},
+                                   /*ignore_if_exists=*/false));
+    FullTextSearchBuilder dup_empty_builder(PathUtil::JoinPath(dir_->Str(), "foo.db/pk_dup_empty"));
+    dup_empty_builder.SetQuery("content", kQuery).SetLimit(3);
+    ASSERT_NOK_WITH_MSG(dup_empty_builder.NewFullTextScan(),
+                        "global-index.full-text.index-columns contains duplicate column ''.");
+    ASSERT_NOK_WITH_MSG(dup_empty_builder.NewFullTextRead(),
+                        "global-index.full-text.index-columns contains duplicate column ''.");
+}
+
+TEST_F(DataEvolutionFullTextReadTest, TestBuilderAllowsFullTextOptionsOnNonPrimaryKeyTables) {
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false),
+                                 arrow::field("content", arrow::utf8())});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Catalog> catalog, Catalog::Create(dir_->Str(), {}));
+    ::ArrowSchema append_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &append_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "append_ft"), &append_schema,
+                                   /*partition_keys=*/{}, /*primary_keys=*/{},
+                                   {{Options::FILE_FORMAT, "parquet"},
+                                    {Options::FILE_SYSTEM, "local"},
+                                    {Options::BUCKET, "-1"},
+                                    {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "content"}},
+                                   /*ignore_if_exists=*/false));
+    FullTextSearchBuilder append_builder(PathUtil::JoinPath(dir_->Str(), "foo.db/append_ft"));
+    append_builder.SetQuery("content", kQuery).SetLimit(3);
+    ASSERT_OK(append_builder.NewFullTextScan());
+    ASSERT_OK(append_builder.NewFullTextRead());
+
+    ::ArrowSchema de_schema;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &de_schema).ok());
+    ASSERT_OK(catalog->CreateTable(Identifier("foo", "de_ft"), &de_schema, /*partition_keys=*/{},
+                                   /*primary_keys=*/{},
+                                   {{Options::FILE_FORMAT, "parquet"},
+                                    {Options::FILE_SYSTEM, "local"},
+                                    {Options::BUCKET, "-1"},
+                                    {Options::ROW_TRACKING_ENABLED, "true"},
+                                    {Options::DATA_EVOLUTION_ENABLED, "true"},
+                                    {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "content"}},
+                                   /*ignore_if_exists=*/false));
+    FullTextSearchBuilder de_builder(PathUtil::JoinPath(dir_->Str(), "foo.db/de_ft"));
+    de_builder.SetQuery("content", kQuery).SetLimit(3);
+    ASSERT_OK(de_builder.NewFullTextScan());
+    ASSERT_OK(de_builder.NewFullTextRead());
 }
 
 TEST_F(DataEvolutionFullTextReadTest, TestResolvesPlanSnapshot) {

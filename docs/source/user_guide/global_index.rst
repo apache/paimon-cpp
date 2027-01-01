@@ -372,7 +372,8 @@ at its cutoff. The merge breaks ties among the returned candidates by ascending 
   or lower-level reads may submit tasks to the same executor and wait for them.
 - If Paimon C++ is built without the backend of a ``full-text`` or ``lucene-fts`` index, the
   search fails instead of skipping the index and leaving its rows out of the result.
-- A column with a primary-key full-text index (``pk-full-text.index.columns``) cannot be searched
+- A column with a primary-key full-text index (``global-index.full-text.index-columns``,
+  ``global-index.full-text.index-column``, or ``pk-full-text.index.columns``) cannot be searched
   yet.
 
 Search Modes

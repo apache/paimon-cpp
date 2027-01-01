@@ -26,7 +26,6 @@
 #include "paimon/common/predicate/predicate_filter.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/path_util.h"
-#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/index/pk/primary_key_index_definitions.h"
 #include "paimon/core/operation/file_store_scan.h"
@@ -117,12 +116,10 @@ namespace {
 /// `PrimaryKeyFullTextScan` and `PrimaryKeyFullTextRead` instead.
 Status CheckNoPrimaryKeyFullTextIndex(const TableSchema& table_schema, const CoreOptions& options,
                                       const DataField& text_field) {
-    if (options.DataEvolutionEnabled()) {
+    if (table_schema.PrimaryKeys().empty() || options.DataEvolutionEnabled()) {
         return Status::OK();
     }
-    const auto& schema_options = table_schema.Options();
-    auto columns = schema_options.find(Options::PK_FULL_TEXT_INDEX_COLUMNS);
-    if (columns == schema_options.end() || StringUtils::IsNullOrWhitespaceOnly(columns->second)) {
+    if (PrimaryKeyIndexDefinitions::FullTextIndexColumns(table_schema.Options()).empty()) {
         return Status::OK();
     }
     PAIMON_ASSIGN_OR_RAISE(PrimaryKeyIndexDefinitions definitions,

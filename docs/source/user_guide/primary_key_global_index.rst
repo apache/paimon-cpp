@@ -77,12 +77,45 @@ Semantics
   change visibility semantics.
 - ``'global-index.enabled' = 'false'`` disables the planner.
 
+Full-text index configuration
+-----------------------------
+
+Full-text column declarations follow ``global-index.full-text.index-columns`` >
+``global-index.full-text.index-column`` > ``pk-full-text.index.columns``. Field-scoped
+options follow ``fields.<col>.index-options`` > ``fields.<col>.pk-full-text.index.options``
+and are merged with table-level ``full-text.*`` defaults (retaining only ``full-text.*``
+keys). Shared ``fields.<col>.index-options`` entries override table-level defaults, whereas
+legacy ``fields.<col>.pk-full-text.index.options`` entries report a conflict when a key
+resolves to a different value than the table-level setting. Explicitly setting a
+higher-precedence column or field-option key to an empty or blank value masks
+lower-precedence keys rather than falling back:
+
+.. code-block:: properties
+
+   global-index.full-text.index-columns=content
+   full-text.tokenizer=default
+   fields.content.index-options={"tokenizer":"jieba","lower-case":false,"stop-words":["paimon","lake"]}
+
+The example above resolves to the following options on the ``content`` definition:
+
+.. code-block:: properties
+
+   full-text.tokenizer=jieba
+   full-text.lower-case=false
+   full-text.stop-words=paimon;lake
+
 Current scope
 -------------
 
-- The BTree payload reader is wired up. ``pk-bitmap`` (and vector / full-text)
-  definitions are recognized for validation, but their evaluation conservatively falls
-  back to a normal scan until their dedicated payload readers are supported.
+- The BTree payload reader is wired up. ``pk-bitmap``, vector, and full-text
+  definitions are resolved by ``PrimaryKeyIndexDefinitions`` (including full-text
+  option merging and cross-family column uniqueness checks). Among primary-key
+  global indexes, only BTree declarations are validated during table creation.
+  Full-text declarations and options are checked when index definitions are
+  resolved. Ordinary batch scans conservatively fall back to a normal scan for
+  non-BTree families, while explicit ``FullTextSearchBuilder`` searches on a
+  primary-key full-text column return ``NotImplemented`` until primary-key
+  full-text maintenance and search are supported.
 - The read path targets the Java release-2.0.0 layout and scan semantics (source metadata
   v1, ``GlobalIndexMeta`` with ``_SOURCE_META``). Commit messages are written at version 13
   and remain readable down to version 3. Source-file names currently use the existing C++

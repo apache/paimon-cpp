@@ -31,6 +31,7 @@
 #include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/core/core_options.h"
+#include "paimon/core/index/pk/primary_key_index_definitions.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/defs.h"
 #include "paimon/testing/utils/testharness.h"
@@ -1594,6 +1595,69 @@ TEST(SchemaValidationTest, ValidatePrimaryKeyBTreeIndexColumnsAndOptions) {
         ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> schema,
                              MakePrimaryKeyBTreeSchema(options));
         ASSERT_NOK_WITH_MSG(SchemaValidation::ValidateTableSchema(*schema), "not-a-size");
+    }
+}
+
+TEST(SchemaValidationTest, DoesNotValidateFullTextIndexDeclarationsAndOptions) {
+    auto schema = arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false),
+                                 arrow::field("price", arrow::int32()),
+                                 arrow::field("content", arrow::utf8())});
+    {
+        std::map<std::string, std::string> options = {
+            {Options::BUCKET, "1"},
+            {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "unknown,,content,content"},
+            {Options::PK_FULL_TEXT_INDEX_COLUMNS, "unknown,,content,content"},
+            {"fields.content.index-options", "invalid JSON"},
+            {"fields.content.pk-full-text.index.options", "invalid JSON"}};
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> pk_schema,
+                             TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                                 /*primary_keys=*/{"id"}, options));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*pk_schema));
+        ASSERT_NOK(PrimaryKeyIndexDefinitions::Create(*pk_schema));
+    }
+    {
+        std::map<std::string, std::string> options = {
+            {Options::BUCKET, "-1"},
+            {Options::ROW_TRACKING_ENABLED, "true"},
+            {Options::DATA_EVOLUTION_ENABLED, "true"},
+            {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "unknown,,content,content"},
+            {Options::PK_FULL_TEXT_INDEX_COLUMNS, "unknown,,content,content"},
+            {"fields.content.index-options", "invalid JSON"},
+            {"fields.content.pk-full-text.index.options", "invalid JSON"}};
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> de_schema,
+                             TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                                 /*primary_keys=*/{}, options));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*de_schema));
+    }
+    {
+        std::map<std::string, std::string> options = {
+            {Options::BUCKET, "1"},
+            {Options::DELETION_VECTORS_ENABLED, "true"},
+            {Options::PK_BTREE_INDEX_COLUMNS, "price"},
+            {Options::GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS, "content"},
+            {"fields.content.index-options", "bad"}};
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> mixed_schema,
+                             TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                                 /*primary_keys=*/{"id"}, options));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*mixed_schema));
+        ASSERT_NOK_WITH_MSG(
+            PrimaryKeyIndexDefinitions::Create(*mixed_schema),
+            "fields.content.index-options must be a JSON object of option key-value pairs.");
+    }
+    {
+        std::map<std::string, std::string> options = {
+            {Options::BUCKET, "1"},
+            {Options::DELETION_VECTORS_ENABLED, "true"},
+            {Options::PK_BTREE_INDEX_COLUMNS, "price"},
+            {Options::PK_BITMAP_INDEX_COLUMNS, "content"},
+            {"fields.content.pk-bitmap.index.options", "bad"}};
+        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> mixed_bitmap_schema,
+                             TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                                 /*primary_keys=*/{"id"}, options));
+        ASSERT_OK(SchemaValidation::ValidateTableSchema(*mixed_bitmap_schema));
+        ASSERT_NOK_WITH_MSG(PrimaryKeyIndexDefinitions::Create(*mixed_bitmap_schema),
+                            "fields.content.pk-bitmap.index.options must be a JSON object of "
+                            "option key-value pairs.");
     }
 }
 

@@ -717,8 +717,8 @@ Status SchemaValidation::ValidatePrimaryKeyBTreeIndexes(const TableSchema& schem
         return Status::OK();
     }
 
-    PAIMON_ASSIGN_OR_RAISE(PrimaryKeyIndexDefinitions definitions,
-                           PrimaryKeyIndexDefinitions::Create(schema));
+    PAIMON_ASSIGN_OR_RAISE(std::vector<PrimaryKeyIndexDefinition> definitions,
+                           PrimaryKeyIndexDefinitions::CreateBTreeDefinitions(schema));
     if (!options.DeletionVectorsEnabled()) {
         return Status::Invalid(
             "Primary-key BTree indexes require deletion-vectors.enabled = true.");
@@ -756,10 +756,8 @@ Status SchemaValidation::ValidatePrimaryKeyBTreeIndexes(const TableSchema& schem
                                                field_iter->Type()->ToString()));
         }
     }
-    for (const PrimaryKeyIndexDefinition& definition : definitions.Definitions()) {
-        if (definition.GetFamily() == PrimaryKeyIndexDefinition::Family::BTREE) {
-            PAIMON_RETURN_NOT_OK(ValidateBTreeIndexerOptions(definition.Options()));
-        }
+    for (const PrimaryKeyIndexDefinition& definition : definitions) {
+        PAIMON_RETURN_NOT_OK(ValidateBTreeIndexerOptions(definition.Options()));
     }
     return Status::OK();
 }

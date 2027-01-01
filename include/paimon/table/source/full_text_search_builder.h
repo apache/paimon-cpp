@@ -117,8 +117,9 @@ class PAIMON_EXPORT FullTextSearchBuilder {
     /// its column must exist in the selected snapshot's schema for time travel, or in the latest
     /// table schema for a current search.
     /// @return The scan, or an error if the settings are invalid or the table cannot be loaded;
-    ///         `NotImplemented` for a primary-key full-text index (`pk-full-text.index.columns`) or
-    ///         a filter with a full-text match.
+    ///         `NotImplemented` for a primary-key full-text index
+    ///         (`global-index.full-text.index-columns` / `global-index.full-text.index-column` /
+    ///         `pk-full-text.index.columns`) or a filter with a full-text match.
     Result<std::unique_ptr<FullTextScan>> NewFullTextScan() const;
 
     /// Creates a worker for the configured query and positive limit. The worker validates the
