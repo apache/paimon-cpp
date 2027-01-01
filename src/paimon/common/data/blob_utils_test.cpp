@@ -100,6 +100,20 @@ TEST_F(BlobUtilsTest, IsArrayBlobField) {
         arrow::field("nested", arrow::list(arrow::list(BlobUtils::ToArrowField("item", true))))));
 }
 
+TEST_F(BlobUtilsTest, IsMapBlobField) {
+    auto value = BlobUtils::ToArrowField("value");
+    auto map = arrow::field("by_key", arrow::map(arrow::utf8(), value));
+    ASSERT_TRUE(BlobUtils::IsMapBlobField(map));
+    ASSERT_TRUE(BlobUtils::IsAnyBlobField(map));
+
+    ASSERT_FALSE(BlobUtils::IsMapBlobField(nullptr));
+    auto unmarked = map->WithType(arrow::map(arrow::utf8(), value->RemoveMetadata()));
+    ASSERT_FALSE(BlobUtils::IsAnyBlobField(unmarked));
+    ASSERT_FALSE(BlobUtils::IsMapBlobField(unmarked->WithMetadata(value->metadata())));
+    ASSERT_FALSE(
+        BlobUtils::IsMapBlobField(map->WithType(arrow::map(arrow::utf8(), arrow::list(value)))));
+}
+
 TEST_F(BlobUtilsTest, IsSupportedMapBlobKeyType) {
     for (const auto& key_type : {arrow::boolean(), arrow::int8(), arrow::int16(), arrow::int32(),
                                  arrow::int64(), arrow::date32(), arrow::decimal128(10, 2),
@@ -547,6 +561,29 @@ TEST_F(BlobUtilsTest, TestConvertBlobInlineDataFields) {
         auto result = BlobUtils::ConvertBlobInlineDataFields(data_fields, {"non_existent_field"});
         ASSERT_EQ(result[1].ArrowField()->type()->id(), arrow::Type::LARGE_BINARY);
     }
+}
+
+TEST_F(BlobUtilsTest, ConvertNestedInlineBlobFields) {
+    auto element = BlobUtils::ToArrowField("element", /*nullable=*/false);
+    auto list = arrow::field("images", arrow::list(element), /*nullable=*/false);
+    auto key = arrow::field("key", arrow::utf8(), /*nullable=*/false);
+    auto value = BlobUtils::ToArrowField("value", /*nullable=*/false, {{"custom", "keep"}});
+    auto map =
+        arrow::field("by_key", std::make_shared<arrow::MapType>(key, value, /*keys_sorted=*/true));
+    std::vector<DataField> fields = {DataField(1, list, "inline images"), DataField(2, map),
+                                     DataField(3, list->WithName("standalone"))};
+
+    auto converted = BlobUtils::ConvertBlobInlineDataFields(fields, {"images", "by_key"});
+    ASSERT_EQ(converted.size(), fields.size());
+    ASSERT_EQ(converted[0].Id(), fields[0].Id());
+    ASSERT_EQ(converted[0].Description(), fields[0].Description());
+    auto expected_list = list->WithType(arrow::list(element->WithType(arrow::binary())));
+    ASSERT_TRUE(converted[0].ArrowField()->Equals(expected_list, /*check_metadata=*/true));
+
+    auto expected_map = map->WithType(std::make_shared<arrow::MapType>(
+        key, value->WithType(arrow::binary()), /*keys_sorted=*/true));
+    ASSERT_TRUE(converted[1].ArrowField()->Equals(expected_map, /*check_metadata=*/true));
+    ASSERT_TRUE(converted[2].ArrowField()->Equals(fields[2].ArrowField(), /*check_metadata=*/true));
 }
 
 }  // namespace paimon::test

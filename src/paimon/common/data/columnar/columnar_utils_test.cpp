@@ -72,6 +72,9 @@ TYPED_TEST(ColumnarUtilsBinaryDictionaryTest, GetViewAndBytes) {
     std::shared_ptr<arrow::Array> dictionary;
     ASSERT_TRUE(builder.Finish(&dictionary).ok());
     dictionary = dictionary->Slice(1);
+    for (int32_t pos = 0; pos < dictionary->length(); ++pos) {
+        ASSERT_EQ(values[pos], ColumnarUtils::GetView(dictionary.get(), pos));
+    }
 
     const std::vector<std::shared_ptr<arrow::DataType>> index_types = {
         arrow::int8(), arrow::int16(), arrow::int32(), arrow::int64()};

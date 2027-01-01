@@ -59,8 +59,13 @@ class ColumnarUtils {
         auto type_id = array->type_id();
         bool is_dict = (type_id == arrow::Type::type::DICTIONARY);
         if (!is_dict) {
-            const auto* typed_array = checked_cast<const arrow::BinaryArray*>(array);
-            return typed_array->GetView(pos);
+            if (type_id == arrow::Type::LARGE_BINARY) {
+                return checked_cast<const arrow::LargeBinaryArray*>(array)->GetView(pos);
+            } else if (type_id == arrow::Type::STRING || type_id == arrow::Type::BINARY) {
+                return checked_cast<const arrow::BinaryArray*>(array)->GetView(pos);
+            }
+            assert(false);
+            return std::string_view();
         } else {
             const auto* typed_array = checked_cast<const arrow::DictionaryArray*>(array);
             auto dict_type = checked_pointer_cast<arrow::DictionaryType>(array->type());

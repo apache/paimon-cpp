@@ -1376,25 +1376,29 @@ TEST_F(TableSchemaTest, CreatingMapBlobSchemaIsAllowed) {
     ::ArrowSchema c_schema;
     ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
     std::shared_ptr<arrow::Schema> imported = arrow::ImportSchema(&c_schema).ValueOrDie();
-    auto missing_metadata_value = arrow::field("value", arrow::large_binary(), /*nullable=*/true);
-    ASSERT_FALSE(BlobUtils::IsBlobField(missing_metadata_value));
-    auto missing_metadata = arrow::schema(
-        {arrow::field("id", arrow::int32()),
-         arrow::field("blob_map", arrow::map(arrow::utf8(), missing_metadata_value))});
+    ASSERT_TRUE(imported->Equals(*schema, /*check_metadata=*/true));
 
-    for (const auto& input : {schema, imported, missing_metadata}) {
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> table_schema,
-                             TableSchema::Create(/*schema_id=*/0, input, /*partition_keys=*/{},
-                                                 /*primary_keys=*/{}, /*options=*/{}));
-        ASSERT_OK_AND_ASSIGN(std::string serialized, table_schema->ToJsonString());
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> restored,
-                             TableSchema::CreateFromJson(serialized));
-        for (const auto& fields : {table_schema->Fields(), restored->Fields()}) {
-            auto field = DataField::ConvertDataFieldToArrowField(fields[1]);
-            ASSERT_TRUE(BlobUtils::IsMapBlobField(field));
-            ASSERT_TRUE(BlobUtils::IsBlobField(
-                checked_cast<const arrow::MapType&>(*field->type()).item_field()));
-        }
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> table_schema,
+                         TableSchema::Create(/*schema_id=*/0, imported, /*partition_keys=*/{},
+                                             /*primary_keys=*/{}, /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(std::string serialized, table_schema->ToJsonString());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableSchema> restored,
+                         TableSchema::CreateFromJson(serialized));
+    for (const auto& fields : {table_schema->Fields(), restored->Fields()}) {
+        auto field = DataField::ConvertDataFieldToArrowField(fields[1]);
+        ASSERT_TRUE(BlobUtils::IsMapBlobField(field));
+        ASSERT_TRUE(BlobUtils::IsBlobField(
+            checked_cast<const arrow::MapType&>(*field->type()).item_field()));
+    }
+}
+
+TEST_F(TableSchemaTest, RejectsUnmarkedLargeBinaryInListAndMap) {
+    for (const auto& type :
+         {arrow::list(arrow::large_binary()), arrow::map(arrow::utf8(), arrow::large_binary())}) {
+        auto schema = arrow::schema({arrow::field("payloads", type)});
+        ASSERT_NOK_WITH_MSG(TableSchema::Create(/*schema_id=*/0, schema, /*partition_keys=*/{},
+                                                /*primary_keys=*/{}, /*options=*/{}),
+                            "Unknown or unsupported arrow type: large_binary");
     }
 }
 

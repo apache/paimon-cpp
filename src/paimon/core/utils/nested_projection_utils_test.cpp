@@ -284,6 +284,45 @@ TEST(NestedProjectionUtilsTest, PruneDataTypeMapWithStructValue) {
                         "partial projection inside map");
 }
 
+TEST(NestedProjectionUtilsTest, PruneInlineBlobValues) {
+    auto blob = BlobUtils::ToArrowField("item", /*nullable=*/true);
+    auto inline_blob = blob->WithType(arrow::binary());
+    auto file_list = arrow::list(inline_blob);
+    auto file_map = arrow::map(arrow::utf8(), inline_blob);
+    ASSERT_OK_AND_ASSIGN(auto list,
+                         NestedProjectionUtils::PruneDataType(arrow::list(blob), file_list));
+    ASSERT_TRUE(list.has_value());
+    ASSERT_TRUE((*list)->Equals(file_list, /*check_metadata=*/true));
+
+    auto read_map = arrow::map(arrow::utf8(), blob);
+    ASSERT_OK_AND_ASSIGN(auto map, NestedProjectionUtils::PruneDataType(read_map, file_map));
+    ASSERT_TRUE(map.has_value());
+    ASSERT_TRUE((*map)->Equals(file_map, /*check_metadata=*/true));
+
+    auto unmarked = blob->RemoveMetadata();
+    ASSERT_NOK_WITH_MSG(NestedProjectionUtils::PruneDataType(arrow::list(unmarked), file_list),
+                        "nested item type mismatch inside list");
+    ASSERT_NOK_WITH_MSG(
+        NestedProjectionUtils::PruneDataType(arrow::map(arrow::utf8(), unmarked), file_map),
+        "nested item type mismatch inside map");
+
+    // Keep checking map keys even when the item is a valid inline BLOB.
+    ASSERT_NOK_WITH_MSG(
+        NestedProjectionUtils::PruneDataType(arrow::map(arrow::int32(), blob), file_map),
+        "nested item type mismatch inside map");
+}
+
+TEST(NestedProjectionUtilsTest, PruneRejectsOrdinaryBytesAsNestedBlob) {
+    auto blob = BlobUtils::ToArrowField("item", /*nullable=*/true);
+    ASSERT_NOK_WITH_MSG(
+        NestedProjectionUtils::PruneDataType(arrow::list(blob), arrow::list(arrow::binary())),
+        "nested item type mismatch inside list");
+    ASSERT_NOK_WITH_MSG(
+        NestedProjectionUtils::PruneDataType(arrow::map(arrow::utf8(), blob),
+                                             arrow::map(arrow::utf8(), arrow::binary())),
+        "nested item type mismatch inside map");
+}
+
 TEST(NestedProjectionUtilsTest, PruneDataTypeListWithVariantAccessElement) {
     // data: LIST<VARIANT>, read: LIST<variant-access projection>
     // Not a projection of the list itself, so it must pass through to the variant read plans.

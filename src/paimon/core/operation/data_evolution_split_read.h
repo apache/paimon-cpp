@@ -24,11 +24,9 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "paimon/common/data/blob_view_struct.h"
 #include "paimon/common/reader/data_evolution_file_reader.h"
 #include "paimon/core/io/data_file_meta.h"
 #include "paimon/core/operation/abstract_split_read.h"
@@ -255,11 +253,6 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
 
     static bool HasIndexScoreField(const std::shared_ptr<arrow::Schema>& read_schema);
 
-    static std::vector<std::string> HasBlobViewField(
-        const CoreOptions& options, const std::shared_ptr<arrow::Schema>& read_schema);
-
-    static Result<std::unordered_set<BlobViewStruct>> ExtractBlobViewStructs(BatchReader* reader);
-
     /// Pre-reads the blob view columns of `data_split` to collect the BlobViewStructs to
     /// resolve. It applies the same `row_ranges` selection and the same row range group deletion
     /// vectors as the main read, so a reference held only by a row those two drop is never
@@ -270,7 +263,7 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
     /// filter out or overwrite is still resolved here, and a dangling one still fails the query.
     Result<std::unique_ptr<BatchReader>> CreateBlobViewReader(
         const std::shared_ptr<DataSplit>& data_split,
-        const std::vector<std::string>& read_blob_view_fields,
+        const std::shared_ptr<arrow::Schema>& blob_view_schema,
         const std::optional<std::vector<Range>>& row_ranges) const;
 
     Result<std::unique_ptr<BatchReader>> WrapWithBlobViewResolverIfNeeded(

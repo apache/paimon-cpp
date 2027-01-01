@@ -36,6 +36,7 @@
 #include "gtest/gtest.h"
 #include "paimon/commit_context.h"
 #include "paimon/common/catalog/catalog_context.h"
+#include "paimon/common/data/blob_utils.h"
 #include "paimon/common/fs/resolving_file_system.h"
 #include "paimon/common/reader/reader_utils.h"
 #include "paimon/common/table/special_fields.h"
@@ -2025,6 +2026,43 @@ TEST(TableTest, TestNewWriteCreatesAFileStoreWrite) {
         WriteContextBuilder(dir->Str(), "commit-user").WithCatalog(catalog, identifier).Finish());
     ASSERT_OK_AND_ASSIGN([[maybe_unused]] std::unique_ptr<FileStoreWrite> write,
                          table->NewWrite(std::move(ctx)));
+}
+
+TEST(TableTest, TestPrimaryKeyBlobWriteModes) {
+    auto dir = UniqueTestDirectory::Create();
+    ASSERT_TRUE(dir);
+    auto create_writer = [&](const std::shared_ptr<arrow::Field>& payload)
+        -> Result<std::unique_ptr<FileStoreWrite>> {
+        auto schema =
+            arrow::schema({arrow::field("id", arrow::int32()), payload,
+                           BlobUtils::ToArrowField("ref"), BlobUtils::ToArrowField("view")});
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> table_schema,
+                               TableSchema::Create(0, schema, {}, {"id"},
+                                                   {{Options::BUCKET, "1"},
+                                                    {Options::BLOB_DESCRIPTOR_FIELD, "ref"},
+                                                    {Options::BLOB_VIEW_FIELD, "view"}}));
+        PAIMON_ASSIGN_OR_RAISE(
+            std::shared_ptr<FileStoreTable> table,
+            FileStoreTable::Create(dir->GetFileSystem(), dir->Str(), table_schema,
+                                   Identifier("db", "tbl"), "", "main"));
+        WriteContextBuilder builder(dir->Str(), "commit_user");
+        if (BlobUtils::IsBlobField(payload)) {
+            // A per-write override cannot turn a managed BLOB into an external descriptor.
+            builder.AddOption(Options::BLOB_DESCRIPTOR_FIELD, "ref,payload");
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<WriteContext> context, builder.Finish());
+        return table->NewWrite(std::move(context));
+    };
+
+    ASSERT_OK_AND_ASSIGN(auto writer, create_writer(arrow::field("payload", arrow::binary())));
+    ASSERT_OK(writer->Close());
+    auto blob = BlobUtils::ToArrowField("payload");
+    for (const auto& field : arrow::FieldVector{
+             blob, arrow::field("payload", arrow::list(BlobUtils::ToArrowField("item"))),
+             arrow::field("payload",
+                          arrow::map(arrow::utf8(), BlobUtils::ToArrowField("value")))}) {
+        ASSERT_NOK_WITH_MSG(create_writer(field), "managed BLOB field 'payload'");
+    }
 }
 
 TEST(TableTest, TestNewCommitCreatesAFileStoreCommit) {

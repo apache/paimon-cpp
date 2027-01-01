@@ -119,8 +119,6 @@ bool BlobUtils::IsArrayBlobField(const std::shared_ptr<arrow::Field>& field) {
         return false;
     }
     const auto& list_type = checked_cast<const arrow::ListType&>(*field->type());
-    // Arrow's C schema importer passes MakeChildField(0) directly to ListType, retaining the
-    // element field's metadata.
     return IsBlobField(list_type.value_field());
 }
 
@@ -129,9 +127,7 @@ bool BlobUtils::IsMapBlobField(const std::shared_ptr<arrow::Field>& field) {
         return false;
     }
     const auto& map_type = checked_cast<const arrow::MapType&>(*field->type());
-    // Arrow's C schema bridge does not retain nested field metadata for MapType. Paimon's
-    // ordinary binary type is BINARY, so LARGE_BINARY uniquely identifies a BLOB value here.
-    return map_type.item_type()->id() == arrow::Type::LARGE_BINARY;
+    return IsBlobField(map_type.item_field());
 }
 
 bool BlobUtils::IsAnyBlobField(const std::shared_ptr<arrow::Field>& field) {
@@ -260,6 +256,22 @@ Status BlobUtils::ValidateBlobInlineFields(const std::shared_ptr<arrow::StructAr
     return Status::OK();
 }
 
+std::shared_ptr<arrow::Field> BlobUtils::ToInlineBlobFileField(
+    const std::shared_ptr<arrow::Field>& field) {
+    if (IsBlobField(field)) {
+        return field->WithType(arrow::binary());
+    }
+    if (IsArrayBlobField(field)) {
+        return field->WithType(arrow::list(field->type()->field(0)->WithType(arrow::binary())));
+    }
+    if (IsMapBlobField(field)) {
+        const auto& map = checked_cast<const arrow::MapType&>(*field->type());
+        return field->WithType(std::make_shared<arrow::MapType>(
+            map.key_field(), map.item_field()->WithType(arrow::binary()), map.keys_sorted()));
+    }
+    return field;
+}
+
 std::vector<DataField> BlobUtils::ConvertBlobInlineDataFields(
     const std::vector<DataField>& data_fields, const std::vector<std::string>& blob_inline_fields) {
     if (blob_inline_fields.empty()) {
@@ -276,9 +288,9 @@ std::vector<DataField> BlobUtils::ConvertBlobInlineDataFields(
             continue;
         }
 
-        auto binary_field = arrow::field(data_field.Name(), arrow::binary(), data_field.Nullable(),
-                                         data_field.ArrowField()->metadata());
-        converted_fields.emplace_back(data_field.Id(), binary_field, data_field.Description());
+        converted_fields.emplace_back(data_field.Id(),
+                                      ToInlineBlobFileField(data_field.ArrowField()),
+                                      data_field.Description());
     }
     return converted_fields;
 }

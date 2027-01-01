@@ -86,7 +86,8 @@ Result<std::shared_ptr<arrow::Array>> ManifestMetaReader::AlignArrayWithSchema(
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> converted,
                                    AlignArrayWithSchema(list_src_array->values(),
                                                         list_target_type->value_type(), pool));
-            auto new_list_type = std::make_shared<arrow::ListType>(converted->type());
+            auto new_list_type =
+                arrow::list(list_target_type->value_field()->WithType(converted->type()));
             return std::make_shared<arrow::ListArray>(
                 new_list_type, list_src_array->length(), list_src_array->value_offsets(), converted,
                 list_src_array->null_bitmap(), list_src_array->null_count(),
@@ -106,8 +107,10 @@ Result<std::shared_ptr<arrow::Array>> ManifestMetaReader::AlignArrayWithSchema(
             PAIMON_ASSIGN_OR_RAISE(
                 std::shared_ptr<arrow::Array> value_converted,
                 AlignArrayWithSchema(map_src_array->items(), map_target_type->item_type(), pool));
-            auto new_map_type =
-                std::make_shared<arrow::MapType>(key_converted->type(), value_converted->type());
+            auto new_map_type = std::make_shared<arrow::MapType>(
+                map_target_type->key_field()->WithType(key_converted->type()),
+                map_target_type->item_field()->WithType(value_converted->type()),
+                map_target_type->keys_sorted());
             return std::make_shared<arrow::MapArray>(
                 new_map_type, map_src_array->length(), map_src_array->value_offsets(),
                 key_converted, value_converted, map_src_array->null_bitmap(),
@@ -120,20 +123,18 @@ Result<std::shared_ptr<arrow::Array>> ManifestMetaReader::AlignArrayWithSchema(
                     "Complete non exist field failed, target type cannot cast to a struct data "
                     "type");
             }
-            auto struct_target_type = checked_pointer_cast<arrow::StructType>(target_type);
-            std::vector<std::string> field_names;
+            auto target_fields = target_type->fields();
             arrow::ArrayVector converted_array;
-            field_names.reserve(target_type->num_fields());
-            converted_array.reserve(target_type->num_fields());
-            for (int32_t i = 0; i < struct_target_type->num_fields(); i++) {
-                const auto& target_field = struct_target_type->field(i);
-                const std::string& target_name = target_field->name();
-                field_names.push_back(target_name);
-                auto src_field = struct_src_array->GetFieldByName(target_name);
+            converted_array.reserve(target_fields.size());
+            for (auto& target_field : target_fields) {
+                auto src_field = struct_src_array->GetFieldByName(target_field->name());
                 if (src_field) {
                     PAIMON_ASSIGN_OR_RAISE(
                         std::shared_ptr<arrow::Array> converted,
                         AlignArrayWithSchema(src_field, target_field->type(), pool));
+                    if (!target_field->type()->Equals(*converted->type())) {
+                        target_field = target_field->WithType(converted->type());
+                    }
                     converted_array.push_back(converted);
                 } else {
                     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
@@ -146,7 +147,7 @@ Result<std::shared_ptr<arrow::Array>> ManifestMetaReader::AlignArrayWithSchema(
             PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
                 std::shared_ptr<arrow::Array> arrow_array,
                 arrow::StructArray::Make(
-                    converted_array, field_names, struct_src_array->null_bitmap(),
+                    converted_array, target_fields, struct_src_array->null_bitmap(),
                     struct_src_array->null_count(), struct_src_array->offset()));
             return arrow_array;
         }

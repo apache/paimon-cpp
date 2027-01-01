@@ -152,7 +152,9 @@ Result<BatchReader::ReadBatchWithBitmap> DataEvolutionFileReader::NextBatchWithB
         assert(sub_array->num_fields() > field_offsets_[i]);
         // Each file is already aligned to its read schema by its FieldMappingReader.
         auto column = sub_array->field(field_offsets_[i]);
-        fields[i] = fields[i]->WithType(column->type());
+        if (!fields[i]->type()->Equals(*column->type())) {
+            fields[i] = fields[i]->WithType(column->type());
+        }
         target_sub_array_vec.push_back(std::move(column));
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> target_array,

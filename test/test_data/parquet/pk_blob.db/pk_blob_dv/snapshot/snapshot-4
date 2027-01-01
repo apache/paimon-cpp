@@ -1,0 +1,18 @@
+{
+  "version" : 3,
+  "uuid" : "147dc269-ea07-4935-8620-ba55e569a733",
+  "id" : 4,
+  "schemaId" : 0,
+  "baseManifestList" : "manifest-list-51dafcee-d137-477f-9728-bef93773cdd2-2",
+  "baseManifestListSize" : 1300,
+  "deltaManifestList" : "manifest-list-51dafcee-d137-477f-9728-bef93773cdd2-3",
+  "deltaManifestListSize" : 1259,
+  "indexManifest" : "index-manifest-cb552d22-0336-4107-b161-0152af6367f5-0",
+  "commitUser" : "febaf634-8289-404d-895c-629ac2224fd6",
+  "commitIdentifier" : 9223372036854775807,
+  "commitKind" : "COMPACT",
+  "timeMillis" : 1798096248127,
+  "totalRecordCount" : 6,
+  "deltaRecordCount" : -1,
+  "nextRowId" : 0
+}

@@ -426,6 +426,12 @@ Result<std::optional<std::shared_ptr<arrow::DataType>>> NestedProjectionUtils::P
             if (list_substitution) {
                 return std::optional<std::shared_ptr<arrow::DataType>>(read_type);
             }
+            // Inline BLOB elements use binary offsets in the file projection.
+            if (BlobUtils::IsBlobField(read_type->field(0)) &&
+                data_type->field(0)->type()->id() == arrow::Type::BINARY &&
+                BlobUtils::IsBlobMetadata(data_type->field(0)->metadata())) {
+                return std::optional<std::shared_ptr<arrow::DataType>>(data_type);
+            }
             // Added fields (schema evolution) are allowed; dropped fields still fail.
             PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::DataType> item,
                                    PruneRepeatedItemType(read_type->field(0)->type(),
@@ -444,9 +450,16 @@ Result<std::optional<std::shared_ptr<arrow::DataType>>> NestedProjectionUtils::P
             PAIMON_ASSIGN_OR_RAISE(
                 std::shared_ptr<arrow::DataType> key,
                 PruneRepeatedItemType(read_map->key_type(), data_map->key_type(), "map"));
-            PAIMON_ASSIGN_OR_RAISE(
-                std::shared_ptr<arrow::DataType> item,
-                PruneRepeatedItemType(read_map->item_type(), data_map->item_type(), "map"));
+            // Only the MAP value can be an inline BLOB. Always validate the key above.
+            std::shared_ptr<arrow::DataType> item;
+            if (BlobUtils::IsBlobField(read_map->item_field()) &&
+                data_map->item_type()->id() == arrow::Type::BINARY &&
+                BlobUtils::IsBlobMetadata(data_map->item_field()->metadata())) {
+                item = data_map->item_type();
+            } else {
+                PAIMON_ASSIGN_OR_RAISE(item, PruneRepeatedItemType(read_map->item_type(),
+                                                                   data_map->item_type(), "map"));
+            }
             return std::optional<std::shared_ptr<arrow::DataType>>(std::make_shared<arrow::MapType>(
                 data_map->key_field()->WithType(key), data_map->item_field()->WithType(item),
                 data_map->keys_sorted()));
@@ -650,7 +663,10 @@ Result<std::shared_ptr<arrow::Array>> NestedProjectionUtils::FilterMapArrayBySel
                                       arrow::MakeBuilder(arrow::utf8(), pool));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::unique_ptr<arrow::ArrayBuilder> value_builder_u,
                                       arrow::MakeBuilder(values_array->type(), pool));
-    arrow::MapBuilder map_builder(pool, std::move(key_builder_u), std::move(value_builder_u));
+    auto output_type =
+        std::make_shared<arrow::MapType>(map_type->value_field(), /*keys_sorted=*/false);
+    arrow::MapBuilder map_builder(pool, std::move(key_builder_u), std::move(value_builder_u),
+                                  output_type);
     auto* key_builder = checked_cast<arrow::StringBuilder*>(map_builder.key_builder());
     auto* value_builder = map_builder.item_builder();
     PAIMON_RETURN_NOT_OK_FROM_ARROW(map_builder.Reserve(num_maps));
@@ -987,8 +1003,11 @@ Result<std::shared_ptr<arrow::Array>> NestedProjectionUtils::AlignArrayToReadTyp
             // dictionary encoding, string/binary offset width). Genuine type
             // evolution is handled by FieldMappingReader's cast executors and
             // rejected upstream in PruneDataType, so fail anything else.
-            if (!NormalizeLeafRepresentation(array->type())
-                     ->Equals(*NormalizeLeafRepresentation(read_type))) {
+            // PK ARRAY<BLOB> and MAP<K, BLOB> values may still have 32-bit file offsets.
+            auto source_type = NormalizeLeafRepresentation(array->type());
+            bool binary_to_blob = source_type->id() == arrow::Type::BINARY &&
+                                  read_type->id() == arrow::Type::LARGE_BINARY;
+            if (!binary_to_blob && !source_type->Equals(*NormalizeLeafRepresentation(read_type))) {
                 return Status::Invalid(
                     fmt::format("AlignArrayToReadType unsupported leaf type change: data {} vs "
                                 "read {}",

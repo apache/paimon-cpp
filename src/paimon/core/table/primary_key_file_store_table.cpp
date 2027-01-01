@@ -27,10 +27,12 @@
 #include <vector>
 
 #include "fmt/format.h"
+#include "paimon/common/data/blob_utils.h"
 #include "paimon/common/global_index/btree/btree_defs.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/utils/checked_cast.h"
 #include "paimon/common/utils/fields_comparator.h"
+#include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
@@ -104,6 +106,20 @@ Result<std::unique_ptr<FileStoreWrite>> PrimaryKeyFileStoreTable::CreateWrite(
     const std::shared_ptr<IOManager>& io_manager, bool ignore_previous_files) const {
     const std::shared_ptr<FileStorePathFactory>& file_store_path_factory = path_factory;
     auto schema = checked_pointer_cast<TableSchema>(schema_);
+
+    // New and compacted files need .blobref sidecars to keep managed BLOBs live during cleanup.
+    // A write option override cannot change how the table stores existing BLOBs.
+    PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> inline_fields,
+                           CoreOptions::ResolveBlobInlineFields(schema->Options()));
+    for (const auto& field : schema->Fields()) {
+        if (BlobUtils::IsAnyBlobField(field.ArrowField()) &&
+            !ObjectUtils::Contains(inline_fields, field.Name())) {
+            return Status::NotImplemented(fmt::format(
+                "Cannot write or compact a primary key table with managed BLOB field '{}'",
+                field.Name()));
+        }
+    }
+
     auto schema_manager = GetSchemaManager();
     const std::string& branch = CurrentBranch();
     FileStore file_store(root_path_, options);

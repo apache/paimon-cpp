@@ -126,9 +126,9 @@ Result<std::shared_ptr<arrow::Array>> FieldMappingReader::CastNonPartitionArrayI
     int32_t field_count = struct_array->num_fields();
     assert(static_cast<size_t>(field_count) == non_partition_info_.cast_executors.size());
     arrow::ArrayVector casted_array;
-    std::vector<std::string> casted_field_names;
+    arrow::FieldVector casted_fields;
     casted_array.reserve(field_count);
-    casted_field_names.reserve(field_count);
+    casted_fields.reserve(field_count);
     for (int32_t i = 0; i < field_count; i++) {
         std::shared_ptr<arrow::Array> column;
         if (non_partition_info_.cast_executors[i] != nullptr) {
@@ -155,11 +155,15 @@ Result<std::shared_ptr<arrow::Array>> FieldMappingReader::CastNonPartitionArrayI
                             column, non_partition_info_.non_partition_read_schema[i].Type(),
                             arrow_pool_.get()));
         }
-        casted_array.push_back(column);
-        casted_field_names.push_back(non_partition_info_.non_partition_data_schema[i].Name());
+        auto field = non_partition_info_.non_partition_data_schema[i].ArrowField();
+        if (!field->type()->Equals(*column->type())) {
+            field = field->WithType(column->type());
+        }
+        casted_fields.push_back(std::move(field));
+        casted_array.push_back(std::move(column));
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> arrow_array,
-                                      arrow::StructArray::Make(casted_array, casted_field_names));
+                                      arrow::StructArray::Make(casted_array, casted_fields));
     return arrow_array;
 }
 
@@ -311,37 +315,35 @@ Result<std::shared_ptr<arrow::Scalar>> FieldMappingReader::ReadPartitionScalar(
 Result<std::shared_ptr<arrow::Array>> FieldMappingReader::GeneratePartitionArray(
     int32_t batch_size) const {
     arrow::ArrayVector partition_array;
-    std::vector<std::string> partition_field_names;
+    arrow::FieldVector partition_fields;
     partition_array.reserve(partition_info_.value().partition_read_schema.size());
-    partition_field_names.reserve(partition_info_.value().partition_read_schema.size());
+    partition_fields.reserve(partition_info_.value().partition_read_schema.size());
     for (size_t i = 0; i < partition_info_.value().partition_read_schema.size(); i++) {
         PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> single_partition_array,
                                GenerateSinglePartitionArray(i, batch_size));
         partition_array.push_back(single_partition_array);
-        partition_field_names.push_back(partition_info_.value().partition_read_schema[i].Name());
+        partition_fields.push_back(partition_info_.value().partition_read_schema[i].ArrowField());
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-        std::shared_ptr<arrow::Array> arrow_array,
-        arrow::StructArray::Make(partition_array, partition_field_names));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> arrow_array,
+                                      arrow::StructArray::Make(partition_array, partition_fields));
     return arrow_array;
 }
 
 Result<std::shared_ptr<arrow::Array>> FieldMappingReader::GenerateNonExistArray(
     int32_t batch_size) const {
     arrow::ArrayVector non_exist_array;
-    std::vector<std::string> non_exist_field_names;
+    arrow::FieldVector non_exist_fields;
     non_exist_array.reserve(non_exist_field_info_.value().non_exist_read_schema.size());
-    non_exist_field_names.reserve(non_exist_field_info_.value().non_exist_read_schema.size());
+    non_exist_fields.reserve(non_exist_field_info_.value().non_exist_read_schema.size());
     for (const auto& non_exist_field : non_exist_field_info_.value().non_exist_read_schema) {
         PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
             std::shared_ptr<arrow::Array> null_array,
             arrow::MakeArrayOfNull(non_exist_field.Type(), batch_size, arrow_pool_.get()));
         non_exist_array.push_back(null_array);
-        non_exist_field_names.push_back(non_exist_field.Name());
+        non_exist_fields.push_back(non_exist_field.ArrowField());
     }
-    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(
-        std::shared_ptr<arrow::Array> arrow_array,
-        arrow::StructArray::Make(non_exist_array, non_exist_field_names));
+    PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> arrow_array,
+                                      arrow::StructArray::Make(non_exist_array, non_exist_fields));
     return arrow_array;
 }
 
@@ -363,9 +365,14 @@ Status FieldMappingReader::MappingFields(const std::shared_ptr<arrow::Array>& da
                                        field_array, read_field.ArrowField(), arrow_pool_.get()));
         }
 
-        (*target_fields)[idx_in_target_schema[i]] =
-            read_field.ArrowField()->WithType(field_array->type());
+        // The column or its nested fields may retain dictionary encoding even when
+        // the logical type is unchanged.
+        auto field = read_field.ArrowField();
+        if (!field->type()->Equals(*field_array->type())) {
+            field = field->WithType(field_array->type());
+        }
         (*target_array)[idx_in_target_schema[i]] = std::move(field_array);
+        (*target_fields)[idx_in_target_schema[i]] = std::move(field);
     }
     return Status::OK();
 }

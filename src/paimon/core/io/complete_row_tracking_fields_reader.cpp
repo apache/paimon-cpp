@@ -148,7 +148,9 @@ CompleteRowTrackingFieldsBatchReader::NextBatchWithBitmap() {
                     "Data file does not contain field {} in CompleteRowTrackingFieldsBatchReader",
                     field_name));
             }
-            field = field->WithType(sub_array->type());
+            if (!field->type()->Equals(*sub_array->type())) {
+                field = field->WithType(sub_array->type());
+            }
             sub_array_vec.push_back(sub_array);
         }
     }

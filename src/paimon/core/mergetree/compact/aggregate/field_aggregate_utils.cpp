@@ -170,6 +170,7 @@ Result<VariantType> FieldAggregateUtils::GetValue(const DataGetters& getters, in
             return VariantType(getters.GetDouble(pos));
         case arrow::Type::STRING:
         case arrow::Type::BINARY:
+        case arrow::Type::LARGE_BINARY:
             return VariantType(getters.GetStringView(pos));
         case arrow::Type::TIMESTAMP: {
             std::shared_ptr<arrow::TimestampType> timestamp_type =
@@ -228,6 +229,7 @@ Result<bool> FieldAggregateUtils::Equals(const VariantType& lhs, const VariantTy
                        DataDefine::GetVariantValue<double>(rhs)) == 0;
         case arrow::Type::STRING:
         case arrow::Type::BINARY:
+        case arrow::Type::LARGE_BINARY:
             return DataDefine::GetStringView(lhs) == DataDefine::GetStringView(rhs);
         case arrow::Type::TIMESTAMP:
             return DataDefine::GetVariantValue<Timestamp>(lhs) ==
@@ -267,6 +269,7 @@ bool FieldAggregateUtils::IsHashableType(const std::shared_ptr<arrow::DataType>&
         case arrow::Type::DOUBLE:
         case arrow::Type::STRING:
         case arrow::Type::BINARY:
+        case arrow::Type::LARGE_BINARY:
         case arrow::Type::TIMESTAMP:
             return true;
         default:
@@ -305,6 +308,7 @@ size_t FieldAggregateUtils::Hash(const VariantType& value,
                                            DataDefine::GetVariantValue<double>(value))));
         case arrow::Type::STRING:
         case arrow::Type::BINARY:
+        case arrow::Type::LARGE_BINARY:
             return CombineHash(result,
                                std::hash<std::string_view>{}(DataDefine::GetStringView(value)));
         case arrow::Type::TIMESTAMP: {

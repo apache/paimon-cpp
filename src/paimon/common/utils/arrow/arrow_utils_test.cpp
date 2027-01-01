@@ -31,6 +31,7 @@
 #include "arrow/ipc/api.h"
 #include "arrow/util/byte_size.h"
 #include "gtest/gtest.h"
+#include "paimon/common/data/blob_utils.h"
 #include "paimon/common/types/data_field.h"
 #include "paimon/common/types/geospatial_type.h"
 #include "paimon/common/utils/checked_cast.h"
@@ -71,6 +72,41 @@ TEST(CheckedCastTest, DelegatesToArrowCheckedCast) {
     ASSERT_EQ(checked_pointer_cast<CastDerived>(wrong_type), nullptr);
     ASSERT_EQ(checked_cast<CastDerived*>(wrong_type.get()), nullptr);
 #endif
+}
+
+// Before the fix in cmake_modules/arrow.diff, MapBuilder::type() rebuilt the entries, key,
+// and item fields without their metadata, losing the item's BLOB marker. This caused the
+// type comparison with check_metadata=true to fail even before Finish().
+TEST(ArrowUtilsTest, MapBuilderPreservesNestedFields) {
+    auto key = arrow::field("id", arrow::int32(), /*nullable=*/false,
+                            arrow::key_value_metadata({"source"}, {"key"}));
+    auto item = BlobUtils::ToArrowField("ref", /*nullable=*/true);
+    auto entries = arrow::field("pairs", arrow::struct_({key, item}), /*nullable=*/false,
+                                arrow::key_value_metadata({"source"}, {"entries"}));
+    auto map_type = std::make_shared<arrow::MapType>(entries, /*keys_sorted=*/true);
+    auto type = arrow::struct_({arrow::field("refs", arrow::list(map_type))});
+    auto builder = arrow::MakeBuilder(type).ValueOrDie();
+    auto* rows = checked_cast<arrow::StructBuilder*>(builder.get());
+    auto* list = checked_cast<arrow::ListBuilder*>(rows->field_builder(0));
+    auto* map = checked_cast<arrow::MapBuilder*>(list->value_builder());
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(rows->Append().ok());
+        ASSERT_TRUE(list->Append().ok());
+        ASSERT_TRUE(map->Append().ok());
+        ASSERT_TRUE(checked_cast<arrow::Int32Builder*>(map->key_builder())->Append(i).ok());
+        ASSERT_TRUE(
+            checked_cast<arrow::LargeBinaryBuilder*>(map->item_builder())->Append("ref").ok());
+        ASSERT_TRUE(builder->type()->Equals(*type, /*check_metadata=*/true));
+        auto result = builder->Finish().ValueOrDie();
+        ASSERT_TRUE(result->ValidateFull().ok());
+        ASSERT_TRUE(result->type()->Equals(*type, /*check_metadata=*/true));
+        auto lists = checked_pointer_cast<arrow::ListArray>(
+            checked_pointer_cast<arrow::StructArray>(result)->field(0));
+        auto maps = checked_pointer_cast<arrow::MapArray>(lists->values());
+        ASSERT_TRUE(maps->type()->Equals(*map_type, /*check_metadata=*/true));
+        ASSERT_TRUE(maps->values()->type()->Equals(*entries->type(), /*check_metadata=*/true));
+        ASSERT_EQ(i, checked_pointer_cast<arrow::Int32Array>(maps->keys())->Value(0));
+    }
 }
 
 TEST(ArrowUtilsTest, TestCreateProjection) {

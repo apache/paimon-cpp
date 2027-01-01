@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -63,6 +64,9 @@ class KeyValueTableRead : public TableRead {
                       const std::shared_ptr<arrow::Schema>& realtime_primary_key_logical_schema,
                       bool force_keep_delete, const std::shared_ptr<MemoryPool>& memory_pool,
                       const std::shared_ptr<Executor>& executor);
+
+    Result<std::unique_ptr<BatchReader>> CreateSplitReader(
+        const std::function<Result<std::unique_ptr<BatchReader>>(KeyValueTableRead&)>& open_reader);
 
     Result<std::unique_ptr<BatchReader>> CreateDiskReader(const std::shared_ptr<Split>& split);
 

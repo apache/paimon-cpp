@@ -524,13 +524,24 @@ Result<std::unique_ptr<FieldMappingReader>> AbstractSplitRead::CreateFieldMappin
     }
     std::unique_ptr<FieldMapping> field_mapping;
     if (!data_schema->PrimaryKeys().empty()) {
-        // for pk table, add special fields to file schema when field mapping without copying all
-        // table fields
         const std::vector<DataField> prefix_fields = {SpecialFields::SequenceNumber(),
                                                       SpecialFields::ValueKind()};
-        PAIMON_ASSIGN_OR_RAISE(field_mapping,
-                               field_mapping_builder->CreateFieldMappingWithPrefixFields(
-                                   prefix_fields, data_schema->Fields()));
+        // PK files store every BLOB reference inline, including array elements and map values.
+        // Keep the original fields for tables without BLOBs to avoid copying wide schemas.
+        const auto& fields = data_schema->Fields();
+        std::vector<std::string> blob_inline_fields;
+        for (const auto& field : fields) {
+            if (BlobUtils::IsAnyBlobField(field.ArrowField())) {
+                blob_inline_fields.push_back(field.Name());
+            }
+        }
+        std::vector<DataField> file_fields;
+        if (!blob_inline_fields.empty()) {
+            file_fields = BlobUtils::ConvertBlobInlineDataFields(fields, blob_inline_fields);
+        }
+        PAIMON_ASSIGN_OR_RAISE(
+            field_mapping, field_mapping_builder->CreateFieldMappingWithPrefixFields(
+                               prefix_fields, blob_inline_fields.empty() ? fields : file_fields));
     } else {
         PAIMON_ASSIGN_OR_RAISE(
             std::vector<DataField> projected_data_fields,

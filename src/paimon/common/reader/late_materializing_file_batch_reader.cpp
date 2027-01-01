@@ -230,9 +230,10 @@ Result<FileBatchReader::ReadBatch> LateMaterializingFileBatchReader::AssembleFul
     const std::shared_ptr<arrow::Array>& probe_array) {
     auto payload_struct = arrow::internal::checked_pointer_cast<arrow::StructArray>(payload_array);
     auto probe_struct = arrow::internal::checked_pointer_cast<arrow::StructArray>(probe_array);
+    arrow::FieldVector fields = full_schema_->fields();
     arrow::ArrayVector children;
-    children.reserve(full_schema_->num_fields());
-    for (const auto& field : full_schema_->fields()) {
+    children.reserve(fields.size());
+    for (auto& field : fields) {
         std::shared_ptr<arrow::Array> col = payload_struct->GetFieldByName(field->name());
         if (!col) {
             col = probe_struct->GetFieldByName(field->name());
@@ -242,10 +243,13 @@ Result<FileBatchReader::ReadBatch> LateMaterializingFileBatchReader::AssembleFul
                 fmt::format("field {} missing in both payload and probe columns", field->name()));
         }
         PAIMON_ASSIGN_OR_RAISE(col, ArrowUtils::NormalizeArrayOffsets(col, arrow_pool_.get()));
+        if (!field->type()->Equals(*col->type())) {
+            field = field->WithType(col->type());
+        }
         children.push_back(std::move(col));
     }
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::StructArray> full_struct,
-                                      arrow::StructArray::Make(children, full_schema_->fields()));
+                                      arrow::StructArray::Make(children, fields));
     std::unique_ptr<::ArrowArray> c_array = std::make_unique<::ArrowArray>();
     std::unique_ptr<::ArrowSchema> c_schema = std::make_unique<::ArrowSchema>();
     PAIMON_RETURN_NOT_OK_FROM_ARROW(

@@ -319,7 +319,7 @@ class UnPooledListBuilder : public EmptyBuilder {
         : EmptyBuilder(pool), type_(type), value_builder_(value_builder) {}
 
     std::shared_ptr<arrow::DataType> type() const override {
-        return arrow::list(value_builder_->type());
+        return arrow::list(type_->field(0)->WithType(value_builder_->type()));
     }
 
     arrow::Status SetNulls(const uint8_t* valid_bytes, int64_t length) {
@@ -416,8 +416,8 @@ class UnPooledMapBuilder : public EmptyBuilder {
     std::shared_ptr<arrow::DataType> type() const override {
         auto map_type = checked_cast<arrow::MapType*>(type_.get());
         auto list_type = checked_pointer_cast<arrow::ListType>(list_builder_->type());
-        return std::make_shared<arrow::MapType>(arrow::field("entries", list_type->value_type()),
-                                                map_type->keys_sorted());
+        return std::make_shared<arrow::MapType>(
+            map_type->field(0)->WithType(list_type->value_type()), map_type->keys_sorted());
     }
 
     arrow::Status SetNulls(const uint8_t* valid_bytes, int64_t length) {
