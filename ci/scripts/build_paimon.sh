@@ -180,6 +180,9 @@ fi
 
 cmake "${CMAKE_ARGS[@]}" "${source_dir}"
 cmake --build . -- -j "${build_jobs}"
+if [[ "${check_clang_tidy}" == "true" ]]; then
+    cmake --build . --target check-clang-tidy
+fi
 if [[ "${verify_full_text_archives}" == "true" ]]; then
     # TestCrossReadFixtures copies the full-text archives written by Paimon C++ here.
     full_text_archive_dir="${build_dir}/full_text_archives"
@@ -197,10 +200,6 @@ if [[ "${verify_full_text_archives}" == "true" ]]; then
     "${full_text_venv}/bin/python" \
         "${source_dir}/test/test_data/full_text_fixtures/generate_fixtures.py" \
         --verify "${full_text_archive_dir}"
-fi
-
-if [[ "${check_clang_tidy}" == "true" ]]; then
-    cmake --build . --target check-clang-tidy
 fi
 
 if [[ "${install_smoke}" == "true" ]]; then

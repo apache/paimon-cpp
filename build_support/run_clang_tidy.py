@@ -122,6 +122,11 @@ if __name__ == "__main__":
             if (lintutils.need_do_lint(path, exclude_globs)):
                 linted_filenames.append(path)
 
+    if not linted_filenames:
+        if not arguments.quiet:
+            print("No files to lint.")
+        sys.exit(0)
+
     if not arguments.quiet:
         msg = 'Tidying {}' if arguments.fix else 'Checking {}'
         print("\n".join(map(msg.format, linted_filenames)))
