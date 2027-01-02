@@ -29,6 +29,7 @@
 #include "paimon/bucket/bucket_function_type.h"
 #include "paimon/common/fs/resolving_file_system.h"
 #include "paimon/core/options/expire_config.h"
+#include "paimon/core/schema/table_schema.h"
 #include "paimon/defs.h"
 #include "paimon/fs/local/local_file_system.h"
 #include "paimon/statistics_mode.h"
@@ -870,6 +871,91 @@ TEST(CoreOptionsTest, TestDynamicPartitionOverwriteOption) {
             CoreOptions::FromMap({{Options::DYNAMIC_PARTITION_OVERWRITE, "true"}}));
         ASSERT_TRUE(core_options.DynamicPartitionOverwrite());
     }
+}
+
+TEST(CoreOptionsTest, TestDynamicBucketOptions) {
+    {
+        ASSERT_OK_AND_ASSIGN(CoreOptions core_options, CoreOptions::FromMap({}));
+        ASSERT_EQ(core_options.GetDynamicBucketTargetRowNum(), 2000000L);
+        ASSERT_EQ(core_options.GetDynamicBucketMaxBuckets(), -1);
+        ASSERT_FALSE(core_options.GetDynamicBucketInitialBuckets().has_value());
+        ASSERT_FALSE(core_options.GetDynamicBucketAssignerParallelism().has_value());
+    }
+    {
+        ASSERT_OK_AND_ASSIGN(CoreOptions core_options,
+                             CoreOptions::FromMap({
+                                 {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "128"},
+                                 {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "16"},
+                                 {Options::DYNAMIC_BUCKET_INITIAL_BUCKETS, "50000"},
+                                 {Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM, "2"},
+                             }));
+        ASSERT_EQ(core_options.GetDynamicBucketTargetRowNum(), 128L);
+        ASSERT_EQ(core_options.GetDynamicBucketMaxBuckets(), 16);
+        ASSERT_EQ(core_options.GetDynamicBucketInitialBuckets(), 50000);
+        ASSERT_EQ(core_options.GetDynamicBucketAssignerParallelism(), 2);
+    }
+    auto arrow_schema = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false)});
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> append_schema,
+                         TableSchema::Create(/*schema_id=*/0, arrow_schema, /*partition_keys=*/{},
+                                             /*primary_keys=*/{}, /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<TableSchema> pk_schema,
+                         TableSchema::Create(/*schema_id=*/0, arrow_schema, /*partition_keys=*/{},
+                                             /*primary_keys=*/{"id"}, /*options=*/{}));
+    auto from_pk_map = [&pk_schema](const std::map<std::string, std::string>& opts) {
+        return CoreOptions::FromMap(opts, /*specified_file_system=*/nullptr,
+                                    /*fs_scheme_to_identifier_map=*/{}, pk_schema.get());
+    };
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "0"}}),
+                        "dynamic-bucket.target-row-num");
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "-1"}}),
+                        "dynamic-bucket.target-row-num");
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "0"}}),
+                        "dynamic-bucket.max-buckets");
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "-2"}}),
+                        "dynamic-bucket.max-buckets");
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "32769"}}),
+                        "dynamic-bucket.max-buckets");
+    ASSERT_OK_AND_ASSIGN(CoreOptions max_bucket_boundary,
+                         from_pk_map({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "32768"}}));
+    ASSERT_EQ(max_bucket_boundary.GetDynamicBucketMaxBuckets(), 32768);
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_INITIAL_BUCKETS, "0"}}),
+                        "dynamic-bucket.initial-buckets");
+    ASSERT_NOK_WITH_MSG(from_pk_map({{Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM, "0"}}),
+                        "dynamic-bucket.assigner-parallelism");
+
+    const std::map<std::string, std::string> out_of_range_dynamic = {
+        {Options::DYNAMIC_BUCKET_TARGET_ROW_NUM, "0"},
+        {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "0"},
+        {Options::DYNAMIC_BUCKET_INITIAL_BUCKETS, "0"},
+        {Options::DYNAMIC_BUCKET_ASSIGNER_PARALLELISM, "0"},
+    };
+    ASSERT_OK(CoreOptions::FromMap(out_of_range_dynamic));
+    ASSERT_OK(CoreOptions::FromMap(out_of_range_dynamic, /*specified_file_system=*/nullptr,
+                                   /*fs_scheme_to_identifier_map=*/{}, append_schema.get()));
+    std::map<std::string, std::string> fixed_bucket_opts = out_of_range_dynamic;
+    fixed_bucket_opts[Options::BUCKET] = "2";
+    ASSERT_OK(from_pk_map(fixed_bucket_opts));
+    ASSERT_OK(CoreOptions::FromMap(fixed_bucket_opts));
+    std::map<std::string, std::string> postpone_bucket_opts = out_of_range_dynamic;
+    postpone_bucket_opts[Options::BUCKET] = "-2";
+    ASSERT_OK(from_pk_map(postpone_bucket_opts));
+    ASSERT_NOK_WITH_MSG(from_pk_map(out_of_range_dynamic), "dynamic-bucket.target-row-num");
+    ASSERT_NOK_WITH_MSG(
+        CoreOptions::FromMap({{Options::BUCKET, "2"}, {Options::DYNAMIC_BUCKET_MAX_BUCKETS, "bad"}},
+                             /*specified_file_system=*/nullptr, /*fs_scheme_to_identifier_map=*/{},
+                             pk_schema.get()),
+        "dynamic-bucket.max-buckets");
+    auto cross_part_arrow = arrow::schema({arrow::field("pt", arrow::int32(), /*nullable=*/false),
+                                           arrow::field("id", arrow::int32(), /*nullable=*/false)});
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<TableSchema> key_dynamic_schema,
+        TableSchema::Create(/*schema_id=*/0, cross_part_arrow, /*partition_keys=*/{"pt"},
+                            /*primary_keys=*/{"id"}, /*options=*/{}));
+    ASSERT_NOK_WITH_MSG(
+        CoreOptions::FromMap({{Options::DYNAMIC_BUCKET_MAX_BUCKETS, "0"}},
+                             /*specified_file_system=*/nullptr, /*fs_scheme_to_identifier_map=*/{},
+                             key_dynamic_schema.get()),
+        "dynamic-bucket.max-buckets");
 }
 
 TEST(CoreOptionsTest, TestNumSortedRunsStopTriggerFloorAndDefault) {

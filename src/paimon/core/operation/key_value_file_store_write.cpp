@@ -61,9 +61,10 @@ KeyValueFileStoreWrite::KeyValueFileStoreWrite(
     const std::shared_ptr<SnapshotManager>& snapshot_manager,
     const std::shared_ptr<SchemaManager>& schema_manager, const std::string& commit_user,
     const std::string& root_path, const std::shared_ptr<TableSchema>& table_schema,
-    const std::shared_ptr<arrow::Schema>& schema,
+    std::vector<std::string> trimmed_primary_keys, const std::shared_ptr<arrow::Schema>& schema,
     const std::shared_ptr<RealtimeSchemaLayout>& realtime_schema_layout,
     const std::shared_ptr<arrow::Schema>& partition_schema,
+    const std::shared_ptr<DynamicBucketIndexMaintainer::Factory>& dynamic_bucket_maintainer_factory,
     const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
     const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>&
         primary_key_index_maintainer_factory,
@@ -77,7 +78,8 @@ KeyValueFileStoreWrite::KeyValueFileStoreWrite(
     const std::shared_ptr<Executor>& executor, const std::shared_ptr<MemoryPool>& pool)
     : AbstractFileStoreWrite(
           file_store_path_factory, snapshot_manager, schema_manager, commit_user, root_path,
-          table_schema, schema, /*write_schema=*/schema, realtime_schema_layout, partition_schema,
+          table_schema, std::move(trimmed_primary_keys), schema, /*write_schema=*/schema,
+          realtime_schema_layout, partition_schema, dynamic_bucket_maintainer_factory,
           dv_maintainer_factory, primary_key_index_maintainer_factory, io_manager, options,
           ignore_previous_files, is_streaming_mode, ignore_num_bucket_check, executor, pool),
       enable_multi_thread_spill_(enable_multi_thread_spill),
@@ -123,8 +125,6 @@ Result<std::shared_ptr<BatchWriter>> KeyValueFileStoreWrite::CreateWriter(
                      partition.ToString().c_str(), bucket);
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> data_file_path_factory,
                            file_store_path_factory_->CreateDataFilePathFactory(partition, bucket));
-    PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> trimmed_primary_keys,
-                           table_schema_->TrimmedPrimaryKeys());
     std::map<std::string, std::string> partition_map;
     std::shared_ptr<CompactManager> compact_manager;
     std::shared_ptr<RealtimeContextImpl> realtime_context_impl;
@@ -161,7 +161,7 @@ Result<std::shared_ptr<BatchWriter>> KeyValueFileStoreWrite::CreateWriter(
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<MergeTreeWriter> writer,
         MergeTreeWriter::Create(
-            restore_max_seq_number, trimmed_primary_keys, data_file_path_factory, key_comparator_,
+            restore_max_seq_number, trimmed_primary_keys_, data_file_path_factory, key_comparator_,
             user_defined_seq_comparator_, merge_function_wrapper_, table_schema_->Id(), schema_,
             options_, compact_manager, realtime_context_ ? nullptr : io_manager_,
             enable_multi_thread_spill_, pool_));
@@ -169,7 +169,7 @@ Result<std::shared_ptr<BatchWriter>> KeyValueFileStoreWrite::CreateWriter(
         return std::shared_ptr<BatchWriter>(std::move(writer));
     }
     return RealtimePrimaryKeyWriter::Create(
-        partition_map, bucket, realtime_schema_layout_, trimmed_primary_keys,
+        partition_map, bucket, realtime_schema_layout_, trimmed_primary_keys_,
         table_schema_->PrimaryKeys(), key_comparator_, options_, realtime_context_impl,
         realtime_store_state.value(), restore_max_seq_number, writer, pool_);
 }

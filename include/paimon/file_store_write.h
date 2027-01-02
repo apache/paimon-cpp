@@ -115,6 +115,12 @@ class PAIMON_EXPORT FileStoreWrite {
     ///         representing the generated commit messages.
     /// @note Real-time writers must use `PrepareCommitWithProgress()` so offset ranges are not
     ///       discarded.
+    /// @note If `PrepareCommit()` fails partway through (for example, after draining bucket data
+    ///       increments and failing to write an index file such as a dynamic-bucket `HASH` index),
+    ///       the writer may have already drained buffered increments. Do not retry
+    ///       `PrepareCommit()` on the failed writer; close and recreate `FileStoreWrite` (and
+    ///       `BucketAssigner` for dynamic-bucket tables) from the latest committed snapshot and
+    ///       replay uncommitted records.
     virtual Result<std::vector<std::shared_ptr<CommitMessage>>> PrepareCommit(
         bool wait_compaction = true, int64_t commit_identifier = BATCH_WRITE_COMMIT_IDENTIFIER) = 0;
 

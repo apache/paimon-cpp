@@ -51,6 +51,7 @@ namespace paimon {
 
 class ExpireConfig;
 class Cache;
+class TableSchema;
 
 class PAIMON_EXPORT CoreOptions {
  public:
@@ -75,6 +76,12 @@ class PAIMON_EXPORT CoreOptions {
         const std::shared_ptr<FileSystem>& specified_file_system = nullptr,
         const std::map<std::string, std::string>& fs_scheme_to_identifier_map = {});
 
+    static Result<CoreOptions> FromMap(
+        const std::map<std::string, std::string>& options_map,
+        const std::shared_ptr<FileSystem>& specified_file_system,
+        const std::map<std::string, std::string>& fs_scheme_to_identifier_map,
+        const TableSchema* table_schema);
+
     static Result<std::shared_ptr<FileSystem>> ResolveFileSystem(
         const std::map<std::string, std::string>& options,
         const std::shared_ptr<FileSystem>& specified_file_system,
@@ -87,7 +94,13 @@ class PAIMON_EXPORT CoreOptions {
     CoreOptions& operator=(const CoreOptions&);
     ~CoreOptions();
 
+    static constexpr int32_t MAX_DYNAMIC_BUCKETS = 32768;
+
     int32_t GetBucket() const;
+    int64_t GetDynamicBucketTargetRowNum() const;
+    std::optional<int32_t> GetDynamicBucketInitialBuckets() const;
+    int32_t GetDynamicBucketMaxBuckets() const;
+    std::optional<int32_t> GetDynamicBucketAssignerParallelism() const;
     std::shared_ptr<FileFormat> GetFileFormat() const;
     std::shared_ptr<FileFormat> GetVectorFileFormat() const;
     std::shared_ptr<FileFormat> GetWriteFileFormat(int32_t level) const;

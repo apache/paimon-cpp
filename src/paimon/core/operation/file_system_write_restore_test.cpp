@@ -48,7 +48,9 @@ namespace paimon::test {
 namespace {
 
 Result<std::unique_ptr<FileSystemWriteRestore>> CreateRestore(
-    const std::string& table_path, const std::shared_ptr<MemoryPool>& pool) {
+    const std::string& table_path, const std::shared_ptr<MemoryPool>& pool,
+    std::optional<int64_t> snapshot_id = std::nullopt,
+    std::optional<int32_t> bucket_filter = std::nullopt, bool include_index_handler = true) {
     auto fs = std::make_shared<LocalFileSystem>();
     auto schema_manager = std::make_shared<SchemaManager>(fs, table_path);
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<TableSchema> table_schema,
@@ -82,23 +84,26 @@ Result<std::unique_ptr<FileSystemWriteRestore>> CreateRestore(
                              partition_schema));
     auto scan_filter = std::make_shared<ScanFilter>(
         /*predicate=*/nullptr,
-        /*partition_filters=*/std::vector<std::map<std::string, std::string>>{},
-        /*bucket_filter=*/std::nullopt);
+        /*partition_filters=*/std::vector<std::map<std::string, std::string>>{}, bucket_filter);
     PAIMON_ASSIGN_OR_RAISE(
         std::unique_ptr<KeyValueFileStoreScan> scan,
         KeyValueFileStoreScan::Create(snapshot_manager, schema_manager, manifest_list,
                                       manifest_file, table_schema, arrow_schema, scan_filter,
                                       options, CreateDefaultExecutor(), pool));
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<IndexManifestFile> index_manifest_file,
-        IndexManifestFile::Create(
-            fs, options.GetManifestFormat(), options.GetManifestCompression(), path_factory,
-            ResolveBucketMode(options.GetBucket(), table_schema), pool, options));
-    auto index_file_handler = std::make_shared<IndexFileHandler>(
-        fs, std::move(index_manifest_file), std::make_shared<IndexFilePathFactories>(path_factory),
-        options.DeletionVectorsBitmap64(), pool);
+    std::shared_ptr<IndexFileHandler> index_file_handler;
+    if (include_index_handler) {
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<IndexManifestFile> index_manifest_file,
+            IndexManifestFile::Create(
+                fs, options.GetManifestFormat(), options.GetManifestCompression(), path_factory,
+                ResolveBucketMode(options.GetBucket(), table_schema), pool, options));
+        index_file_handler = std::make_shared<IndexFileHandler>(
+            fs, std::move(index_manifest_file),
+            std::make_shared<IndexFilePathFactories>(path_factory),
+            options.DeletionVectorsBitmap64(), pool);
+    }
     return std::make_unique<FileSystemWriteRestore>(snapshot_manager, std::move(scan),
-                                                    index_file_handler);
+                                                    index_file_handler, snapshot_id);
 }
 
 }  // namespace
@@ -109,7 +114,7 @@ TEST(FileSystemWriteRestoreTest, LatestCommittedIdentifierNoSnapshot) {
         fs, paimon::test::GetDataDir() + "/orc/append_09.db/not_exist");
 
     FileSystemWriteRestore restore(snapshot_manager, /*scan=*/nullptr,
-                                   /*index_file_handler=*/nullptr);
+                                   /*index_file_handler=*/nullptr, /*snapshot_id=*/std::nullopt);
 
     ASSERT_OK_AND_ASSIGN(int64_t latest_identifier,
                          restore.LatestCommittedIdentifier("unknown_user"));
@@ -122,7 +127,7 @@ TEST(FileSystemWriteRestoreTest, LatestCommittedIdentifierWithSnapshot) {
         fs, paimon::test::GetDataDir() + "/orc/append_09.db/append_09");
 
     FileSystemWriteRestore restore(snapshot_manager, /*scan=*/nullptr,
-                                   /*index_file_handler=*/nullptr);
+                                   /*index_file_handler=*/nullptr, /*snapshot_id=*/std::nullopt);
 
     ASSERT_OK_AND_ASSIGN(int64_t latest_identifier,
                          restore.LatestCommittedIdentifier("b02e4322-9c5f-41e1-a560-c0156fdf7b9c"));
@@ -135,10 +140,11 @@ TEST(FileSystemWriteRestoreTest, GetRestoreFilesReturnsEmptyWhenNoLatestSnapshot
         fs, paimon::test::GetDataDir() + "/orc/append_09.db/not_exist");
 
     FileSystemWriteRestore restore(snapshot_manager, /*scan=*/nullptr,
-                                   /*index_file_handler=*/nullptr);
+                                   /*index_file_handler=*/nullptr, /*snapshot_id=*/std::nullopt);
 
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RestoreFiles> files,
                          restore.GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/0,
+                                                 /*scan_dynamic_bucket_index=*/false,
                                                  /*scan_deletion_vectors_index=*/true,
                                                  /*scan_source_index_payloads=*/false));
     ASSERT_FALSE(files->GetSnapshot().has_value());
@@ -154,6 +160,7 @@ TEST(FileSystemWriteRestoreTest, RestoresSourceBackedIndexPayloads) {
                          CreateRestore(table_path, GetDefaultPool()));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<RestoreFiles> files,
                          restore->GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/0,
+                                                  /*scan_dynamic_bucket_index=*/false,
                                                   /*scan_deletion_vectors_index=*/false,
                                                   /*scan_source_index_payloads=*/true));
 
@@ -162,6 +169,69 @@ TEST(FileSystemWriteRestoreTest, RestoresSourceBackedIndexPayloads) {
         files->PrimaryKeyIndexPayloads()[0]->GetGlobalIndexMeta();
     ASSERT_TRUE(global_index_meta.has_value());
     ASSERT_NE(global_index_meta->source_meta, nullptr);
+}
+
+TEST(FileSystemWriteRestoreTest, RestoresDynamicBucketAndDeletionVectorIndexesBySnapshot) {
+    const std::string table_path =
+        paimon::test::GetDataDir() + "/parquet/pk_dynamic_bucket_dv.db/pk_dynamic_bucket_dv/";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileSystemWriteRestore> restore_s2,
+                         CreateRestore(table_path, GetDefaultPool(), /*snapshot_id=*/2,
+                                       /*bucket_filter=*/0));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<RestoreFiles> files_s2,
+                         restore_s2->GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/0,
+                                                     /*scan_dynamic_bucket_index=*/true,
+                                                     /*scan_deletion_vectors_index=*/true,
+                                                     /*scan_source_index_payloads=*/false));
+    ASSERT_TRUE(files_s2->GetSnapshot().has_value());
+    EXPECT_EQ(files_s2->GetSnapshot()->Id(), 2);
+    ASSERT_NE(files_s2->DynamicBucketIndex(), nullptr);
+    EXPECT_EQ(files_s2->DynamicBucketIndex()->IndexType(), HashIndexFile::HASH_INDEX);
+    EXPECT_EQ(files_s2->DynamicBucketIndex()->RowCount(), 3);
+    EXPECT_TRUE(files_s2->DeleteVectorsIndex().empty());
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileSystemWriteRestore> restore_s6,
+                         CreateRestore(table_path, GetDefaultPool(), /*snapshot_id=*/6,
+                                       /*bucket_filter=*/1));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<RestoreFiles> files_s6,
+                         restore_s6->GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/1,
+                                                     /*scan_dynamic_bucket_index=*/true,
+                                                     /*scan_deletion_vectors_index=*/true,
+                                                     /*scan_source_index_payloads=*/false));
+    ASSERT_TRUE(files_s6->GetSnapshot().has_value());
+    EXPECT_EQ(files_s6->GetSnapshot()->Id(), 6);
+    ASSERT_NE(files_s6->DynamicBucketIndex(), nullptr);
+    EXPECT_EQ(files_s6->DynamicBucketIndex()->IndexType(), HashIndexFile::HASH_INDEX);
+    EXPECT_EQ(files_s6->DynamicBucketIndex()->RowCount(), 3);
+    ASSERT_EQ(files_s6->DeleteVectorsIndex().size(), 1u);
+    EXPECT_EQ(files_s6->DeleteVectorsIndex()[0]->IndexType(),
+              DeletionVectorsIndexFile::DELETION_VECTORS_INDEX);
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileSystemWriteRestore> restore_latest,
+                         CreateRestore(table_path, GetDefaultPool(), /*snapshot_id=*/std::nullopt,
+                                       /*bucket_filter=*/99));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<RestoreFiles> files_missing_bucket,
+                         restore_latest->GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/99,
+                                                         /*scan_dynamic_bucket_index=*/true,
+                                                         /*scan_deletion_vectors_index=*/true,
+                                                         /*scan_source_index_payloads=*/false));
+    ASSERT_TRUE(files_missing_bucket->GetSnapshot().has_value());
+    EXPECT_EQ(files_missing_bucket->DynamicBucketIndex(), nullptr);
+    EXPECT_TRUE(files_missing_bucket->DeleteVectorsIndex().empty());
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<FileSystemWriteRestore> restore_no_handler,
+                         CreateRestore(table_path, GetDefaultPool(), /*snapshot_id=*/6,
+                                       /*bucket_filter=*/0, /*include_index_handler=*/false));
+    ASSERT_NOK_WITH_MSG(restore_no_handler->GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/0,
+                                                            /*scan_dynamic_bucket_index=*/true,
+                                                            /*scan_deletion_vectors_index=*/false,
+                                                            /*scan_source_index_payloads=*/false),
+                        "Dynamic bucket index restore requires an index file handler");
+    ASSERT_NOK_WITH_MSG(restore_no_handler->GetRestoreFiles(BinaryRow::EmptyRow(), /*bucket=*/0,
+                                                            /*scan_dynamic_bucket_index=*/false,
+                                                            /*scan_deletion_vectors_index=*/true,
+                                                            /*scan_source_index_payloads=*/false),
+                        "Deletion vector index restore requires an index file handler");
 }
 
 }  // namespace paimon::test

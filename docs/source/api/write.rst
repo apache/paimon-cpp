@@ -49,6 +49,10 @@ Interface
    :members:
    :undoc-members:
 
+.. doxygenclass:: paimon::BucketAssigner
+   :members:
+   :undoc-members:
+
 .. doxygenclass:: paimon::WriteContextBuilder
    :members:
    :undoc-members:

@@ -448,7 +448,10 @@ Result<std::vector<std::string>> FileSystemCatalog::GetSchemaExternalPaths(
     std::set<std::string> external_paths_set;
     for (const auto& schema : schemas) {
         const auto& options = schema->Options();
-        PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options, CoreOptions::FromMap(options));
+        PAIMON_ASSIGN_OR_RAISE(
+            CoreOptions core_options,
+            CoreOptions::FromMap(options, /*specified_file_system=*/nullptr,
+                                 /*fs_scheme_to_identifier_map=*/{}, schema.get()));
         // collect external data file path
         PAIMON_ASSIGN_OR_RAISE(std::vector<std::string> data_external_paths,
                                core_options.CreateExternalPaths());

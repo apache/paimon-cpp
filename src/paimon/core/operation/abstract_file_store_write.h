@@ -36,9 +36,11 @@
 #include "paimon/common/io/cache/cache_manager.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/deletionvectors/bucketed_dv_maintainer.h"
+#include "paimon/core/index/dynamic_bucket_index_maintainer.h"
 #include "paimon/core/index/pk/bucketed_primary_key_index_maintainer.h"
 #include "paimon/core/memory/writer_memory_manager.h"
 #include "paimon/core/realtime/realtime_context_impl.h"
+#include "paimon/core/table/bucket_mode.h"
 #include "paimon/file_store_write.h"
 #include "paimon/logging.h"
 #include "paimon/metrics.h"
@@ -83,10 +85,12 @@ class AbstractFileStoreWrite : public FileStoreWrite {
         const std::shared_ptr<SnapshotManager>& snapshot_manager,
         const std::shared_ptr<SchemaManager>& schema_manager, const std::string& commit_user,
         const std::string& root_path, const std::shared_ptr<TableSchema>& table_schema,
-        const std::shared_ptr<arrow::Schema>& schema,
+        std::vector<std::string> trimmed_primary_keys, const std::shared_ptr<arrow::Schema>& schema,
         const std::shared_ptr<arrow::Schema>& write_schema,
         const std::shared_ptr<RealtimeSchemaLayout>& realtime_schema_layout,
         const std::shared_ptr<arrow::Schema>& partition_schema,
+        const std::shared_ptr<DynamicBucketIndexMaintainer::Factory>&
+            dynamic_bucket_maintainer_factory,
         const std::shared_ptr<BucketedDvMaintainer::Factory>& dv_maintainer_factory,
         const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>&
             primary_key_index_maintainer_factory,
@@ -119,15 +123,18 @@ class AbstractFileStoreWrite : public FileStoreWrite {
         WriterContainer(
             const std::shared_ptr<T>& writer, int32_t total_buckets,
             const std::optional<int64_t>& base_snapshot_id,
+            const std::shared_ptr<DynamicBucketIndexMaintainer>& dynamic_bucket_maintainer,
             const std::shared_ptr<BucketedPrimaryKeyIndexMaintainer>& primary_key_index_maintainer)
             : writer(writer),
               total_buckets(total_buckets),
               base_snapshot_id(base_snapshot_id),
+              dynamic_bucket_maintainer(dynamic_bucket_maintainer),
               primary_key_index_maintainer(primary_key_index_maintainer) {}
         std::shared_ptr<T> writer;
         int64_t last_modified_commit_identifier = std::numeric_limits<int64_t>::min();
         int32_t total_buckets = -1;
         std::optional<int64_t> base_snapshot_id;
+        std::shared_ptr<DynamicBucketIndexMaintainer> dynamic_bucket_maintainer;
         std::shared_ptr<BucketedPrimaryKeyIndexMaintainer> primary_key_index_maintainer;
     };
 
@@ -191,7 +198,10 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     std::shared_ptr<arrow::Schema> write_schema_;
     std::shared_ptr<RealtimeSchemaLayout> realtime_schema_layout_;
     std::shared_ptr<TableSchema> table_schema_;
+    const BucketMode bucket_mode_;
+    std::vector<std::string> trimmed_primary_keys_;
     std::shared_ptr<arrow::Schema> partition_schema_;
+    std::shared_ptr<DynamicBucketIndexMaintainer::Factory> dynamic_bucket_maintainer_factory_;
     std::shared_ptr<BucketedDvMaintainer::Factory> dv_maintainer_factory_;
     std::shared_ptr<BucketedPrimaryKeyIndexMaintainer::Factory>
         primary_key_index_maintainer_factory_;
@@ -204,6 +214,16 @@ class AbstractFileStoreWrite : public FileStoreWrite {
     std::shared_ptr<CompactionMetrics> compaction_metrics_;
 
  private:
+    struct WriterHandle {
+        std::shared_ptr<BatchWriter> writer;
+        std::shared_ptr<DynamicBucketIndexMaintainer> dynamic_bucket_maintainer;
+    };
+
+    Result<WriterHandle> GetWriterHandle(const BinaryRow& partition, int32_t bucket);
+    Status WriteToBucket(const BinaryRow& partition, int32_t bucket,
+                         std::unique_ptr<RecordBatch>&& batch,
+                         const std::vector<int32_t>& key_hashes);
+
     Status CheckRealtimeWriteUsable() const;
     void InvalidateRealtimeContext();
     Status PoisonRealtimeWrite(const Status& cause);

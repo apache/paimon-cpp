@@ -301,9 +301,10 @@ Result<std::shared_ptr<ReadSchemaPlan>> InternalReadContext::CreateReadSchemaPla
 Result<std::unique_ptr<InternalReadContext>> InternalReadContext::Create(
     const std::shared_ptr<ReadContext>& context, const std::shared_ptr<TableSchema>& table_schema,
     const std::map<std::string, std::string>& options) {
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions core_options,
-                           CoreOptions::FromMap(options, context->GetSpecificFileSystem(),
-                                                context->GetFileSystemSchemeToIdentifierMap()));
+    PAIMON_ASSIGN_OR_RAISE(
+        CoreOptions core_options,
+        CoreOptions::FromMap(options, context->GetSpecificFileSystem(),
+                             context->GetFileSystemSchemeToIdentifierMap(), table_schema.get()));
     return CreateFromCoreOptions(context, table_schema, std::move(core_options));
 }
 
@@ -609,7 +610,7 @@ Result<std::unique_ptr<InternalReadContext>> InternalReadContext::CreateForFallb
         CoreOptions core_options,
         CoreOptions::FromMap(options,
                              use_context_load ? context->GetSpecificFileSystem() : file_system,
-                             fs_scheme_map));
+                             fs_scheme_map, schema.get()));
     return CreateForTable(context, schema, std::move(core_options), root_path, fs_scheme_map);
 }
 

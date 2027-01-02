@@ -186,7 +186,8 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const WriteContext* ctx) {
     opts[Options::BRANCH] = branch;
     PAIMON_ASSIGN_OR_RAISE(
         CoreOptions options,
-        CoreOptions::FromMap(opts, specific_fs, ctx->GetFileSystemSchemeToIdentifierMap()));
+        CoreOptions::FromMap(opts, specific_fs, ctx->GetFileSystemSchemeToIdentifierMap(),
+                             schema.get()));
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<Table> table,
         ManagedTable(ctx->GetRootPath(), branch, schema, std::move(options), ctx->GetIdentifier(),
@@ -254,7 +255,9 @@ Result<std::shared_ptr<Table>> TableFactory::Create(const CommitContext* ctx) {
     // The metadata paths below are built for this branch, so what reads through these options,
     // whose cache keys are scoped by it, has to read the same one.
     opts[Options::BRANCH] = branch;
-    PAIMON_ASSIGN_OR_RAISE(CoreOptions options, CoreOptions::FromMap(opts, specific_fs));
+    PAIMON_ASSIGN_OR_RAISE(
+        CoreOptions options,
+        CoreOptions::FromMap(opts, specific_fs, /*fs_scheme_to_identifier_map=*/{}, schema.get()));
     PAIMON_ASSIGN_OR_RAISE(
         std::shared_ptr<Table> table,
         ManagedTable(ctx->GetRootPath(), branch, schema, std::move(options), ctx->GetIdentifier(),
@@ -325,9 +328,9 @@ Result<std::shared_ptr<Table>> CreateReadTable(
     if (options_map.count(Options::BRANCH) != 0) {
         options_map[Options::BRANCH] = resolved_branch;
     }
-    PAIMON_ASSIGN_OR_RAISE(
-        CoreOptions options,
-        CoreOptions::FromMap(options_map, context->GetSpecificFileSystem(), fs_scheme_map));
+    PAIMON_ASSIGN_OR_RAISE(CoreOptions options,
+                           CoreOptions::FromMap(options_map, context->GetSpecificFileSystem(),
+                                                fs_scheme_map, schema.get()));
     return ManagedTable(path, resolved_branch, schema, std::move(options), context->GetIdentifier(),
                         std::nullopt, fs_scheme_map);
 }
